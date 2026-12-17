@@ -1,312 +1,154 @@
-//! gam#2926 acceptance, survival route: where the conditional law of the score
-//! moves on the marginal-index span, the survival marginal-slope default fits the
-//! location-scale Gaussian law and certifies it against the Gaussian,
-//! location-scale empirical and local laws by their cross-fitted excess anchoring
-//! loss, each row's two anchors read at its partner row's times.
+//! Survival marginal-slope models whose score `z` has a law that moves with `x`. The default fit
+//! takes a law of location and scale with a Gaussian residual. It compares that one with a fitted
+//! residual and with local laws, by the loss of their anchors on rows that were left out (#2926).
+//! The anchors of a row are read at the times of another row: its own exit time is an outcome of
+//! its score, and there the wrong law won (#2949).
 //!
-//! The model is `S(t | x, z) = Φ(−(α(q(t, x), x) + b·z))`, `q(t, x) = γ₀ + γ₁·log t +
-//! β_x·x`, with `α` defined by the anchoring equation on the TRUE law of `z | x`:
-//! for a normal mixture `Σ_j p_j(x) Φ(−(α + b·μ_j(x))/√(1 + b²σ_j²)) = Φ(−q)`.
-//!
-//! 1. **A law whose shape moves is certified local**, and the local fit is closer
-//!    to the true conditional survival than the declared location-scale law's.
-//!    `z | x` is a two-normal mixture whose weight on the upper component is
-//!    `Φ(1.5·x)`, which no location-scale law follows.
-//! 2. **A location-scale law is certified on its Gaussian residual.** `z | x` is
-//!    `N(0.6·x, 0.64)`; the location-scale Gaussian law is the true law, so no
-//!    re-solve happens. A row's own exit time is an outcome of its score, and a
-//!    certificate that read the anchors there chose the location-scale empirical
-//!    law on a Gaussian-residual fixture (gam#2949, job 1249280); this is the pin.
+//! A row with the anchor `a` has the survival `Φ(−(a + b z))`, and the mean of that over the law of
+//! its score is `Φ(−q)`. Over a normal part of the law it is `Φ(−(a + b m)/√(1 + b² s²))`.
 
+use super::{install, predict_at_training_rows};
 use csv::StringRecord;
-use gam_data::encode_recordswith_inferred_schema;
-use gam_linalg::utils::splitmix64;
+use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_math::probability::normal_cdf;
 use gam_models::bms::{LatentLawConsumed, MovingLawArm, MovingLawCertificate};
 use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
-use gam_models::survival::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
-    predict_survival,
-};
-use ndarray::Array1;
-use std::collections::HashMap;
+use gam_test_support::calibration::standard_normal_quantile;
+use gam_test_support::rng::TestRng;
 
-const LOCATION_LEVEL: f64 = -1.15;
-const LOCATION_TREND: f64 = 0.95;
-const BETA_X: f64 = 0.4;
 const SLOPE: f64 = 0.9;
 
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
+/// The weight, the mean and the standard deviation of each normal part.
+type Law = Vec<[f64; 3]>;
+
+fn marginal_survival(law: &Law, anchor: f64) -> f64 {
+    let part = |[weight, mean, sd]: &[f64; 3]| {
+        weight * normal_cdf(-(anchor + SLOPE * mean) / (1.0 + (SLOPE * sd).powi(2)).sqrt())
+    };
+    law.iter().map(part).sum()
 }
 
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
-/// Root of a monotone function on `[low, high]` by bisection, `increasing` giving
-/// its direction.
-fn root(f: impl Fn(f64) -> f64, target: f64, increasing: bool, low: f64, high: f64) -> f64 {
-    let (mut low, mut high) = (low, high);
-    for _ in 0..200 {
-        let mid = 0.5 * (low + high);
-        if (f(mid) < target) == increasing {
-            low = mid;
-        } else {
-            high = mid;
-        }
+fn anchor(law: &Law, q: f64) -> f64 {
+    let (mut low, mut high) = (-40.0, 40.0);
+    for _ in 0..64 {
+        let middle = 0.5 * (low + high);
+        if marginal_survival(law, middle) > normal_cdf(-q) { low = middle } else { high = middle }
     }
     0.5 * (low + high)
 }
 
-/// `(weight, mean, sd)` of each normal component of `z | x`.
-type Components = Vec<(f64, f64, f64)>;
-
-/// The true conditional survival `S(t | x, z)` of the anchored model on `law(x)`.
-fn survival(components: &Components, x: f64, z: f64, t: f64) -> f64 {
-    let q = LOCATION_LEVEL + LOCATION_TREND * t.ln() + BETA_X * x;
-    let alpha = root(
-        |alpha| {
-            components
-                .iter()
-                .map(|&(weight, mean, sd)| {
-                    weight * normal_cdf(-(alpha + SLOPE * mean) / (1.0 + SLOPE * SLOPE * sd * sd).sqrt())
-                })
-                .sum()
-        },
-        normal_cdf(-q),
-        false,
-        -40.0,
-        40.0,
-    );
-    normal_cdf(-(alpha + SLOPE * z))
-}
-
-struct Fixture {
-    data: gam_data::EncodedDataset,
-    /// The true `S(t_i | x_i, z_i)` at every row's recorded time.
+struct Sample {
+    data: EncodedDataset,
+    /// The survival of each row at its own time.
     truth: Vec<f64>,
 }
 
-fn fixture(n: usize, seed: u64, law: impl Fn(f64) -> Components) -> Fixture {
-    let mut state = seed;
-    let mut rows = Vec::with_capacity(n);
+/// Rows with the marginal index `q = −1.15 + 0.95 ln t + 0.4 x`.
+fn sample(n: usize, seed: u64, law: impl Fn(f64) -> Law) -> Sample {
+    let mut rng = TestRng::new(seed);
     let mut truth = Vec::with_capacity(n);
-    for _ in 0..n {
-        let x = next_gauss(&mut state);
-        let components = law(x);
-        let pick = next_unit(&mut state);
-        let mut cumulative = 0.0;
-        let &(_, mean, sd) = components
-            .iter()
-            .find(|&&(weight, _, _)| {
-                cumulative += weight;
-                pick < cumulative
-            })
-            .unwrap_or_else(|| components.last().expect("a component"));
-        let z = mean + sd * next_gauss(&mut state);
-        let u = next_unit(&mut state).clamp(1e-6, 1.0 - 1e-6);
-        let censor = 0.35 + 5.0 * next_unit(&mut state);
-        // `S(t | x, z)` decreases in `t`: invert `S(T) = u` for `log T`.
-        let log_time = root(|log_t| survival(&components, x, z, log_t.exp()), u, false, -6.0, 6.0);
-        let event_time = log_time.exp();
-        let (time, event) = if event_time <= censor {
-            (event_time, 1u8)
-        } else {
-            (censor, 0u8)
-        };
-        let time = time.clamp(1e-3, 1e3);
-        truth.push(survival(&components, x, z, time));
-        rows.push(StringRecord::from(vec![
-            time.to_string(),
-            event.to_string(),
-            z.to_string(),
-            x.to_string(),
-        ]));
-    }
-    let headers = ["time", "event", "z", "x"].iter().map(|s| s.to_string()).collect();
-    Fixture {
-        data: encode_recordswith_inferred_schema(headers, rows)
-            .expect("encode the #2926 survival moving-law fixture"),
-        truth,
-    }
+    let records = (0..n).map(|_| {
+        let x = rng.normal();
+        let law = law(x);
+        let u = rng.unit();
+        let mut below = 0.0;
+        let drawn = law.iter().find(|part| {
+            below += part[0];
+            u < below
+        });
+        let [_, mean, sd] = *drawn.unwrap_or(&law[law.len() - 1]);
+        let z = mean + sd * rng.normal();
+        let survival = rng.unit().clamp(1e-6, 1.0 - 1e-6);
+        let censored = 0.35 + 5.0 * rng.unit();
+        let start = -standard_normal_quantile(survival) - SLOPE * z;
+        let q = -standard_normal_quantile(marginal_survival(&law, start));
+        let event = ((q + 1.15 - 0.4 * x) / 0.95).exp();
+        let time = event.min(censored).clamp(1e-3, 1e3);
+        let q = -1.15 + 0.95 * time.ln() + 0.4 * x;
+        truth.push(normal_cdf(-(anchor(&law, q) + SLOPE * z)));
+        let row = [time, f64::from(event <= censored), z, x];
+        StringRecord::from(row.map(|value| value.to_string()).to_vec())
+    });
+    let records = records.collect();
+    let headers = ["time", "event", "z", "x"].map(String::from).to_vec();
+    let data = encode_recordswith_inferred_schema(headers, records).expect("a table");
+    Sample { data, truth }
 }
 
-fn config(latent_measure: Option<&str>) -> FitConfig {
-    FitConfig {
+/// The law that the fit used, and the error of the survival of each row.
+fn fit(sample: &Sample, measure: Option<&str>) -> (LatentLawConsumed, Vec<f64>) {
+    let config = FitConfig {
         survival_likelihood: Some("marginal-slope".to_string()),
         z_column: Some("z".to_string()),
         slope_formula: Some("1".to_string()),
         time_num_internal_knots: 3,
-        latent_measure: latent_measure.map(str::to_string),
+        latent_measure: measure.map(str::to_string),
         ..FitConfig::default()
-    }
-}
-
-struct Fitted {
-    label: &'static str,
-    consumed: LatentLawConsumed,
-    /// `|Ŝ(t_i | x_i, z_i) − S(t_i | x_i, z_i)|` per row.
-    errors: Vec<f64>,
-}
-
-fn fit(fixture: &Fixture, latent_measure: Option<&str>) -> Fitted {
-    let payload = fit_formula_to_payload(
-        "Surv(time, event) ~ x".to_string(),
-        &fixture.data,
-        &config(latent_measure),
-    )
-    .unwrap_or_else(|e| panic!("survival marginal-slope fit: {e}"));
-    let consumed = payload
-        .latent_law_consumed
-        .clone()
-        .expect("a saved marginal-slope model records the law it consumed");
-    let model = FittedModel::from_payload(payload);
-    let col_map: HashMap<String, usize> = fixture
-        .data
-        .headers
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (name.clone(), index))
-        .collect();
-    let zeros = Array1::<f64>::zeros(fixture.data.values.nrows());
-    let prediction = predict_survival(
-        SurvivalPredictRequest {
-            model: &model,
-            data: fixture.data.values.view(),
-            col_map: &col_map,
-            training_headers: Some(&fixture.data.headers),
-            primary_offset: &zeros,
-            noise_offset: &zeros,
-            time_grid: None,
-            with_uncertainty: false,
-            estimand: SurvivalPredictEstimand::Plugin,
-        },
-        SurvivalPredictionCovarianceMode::Conditional,
-    )
-    .expect("survival marginal-slope prediction at the training rows");
-    let errors = (0..fixture.truth.len())
-        .map(|row| (prediction.survival[[row, 0]] - fixture.truth[row]).abs())
-        .collect();
-    Fitted {
-        label: consumed.label(),
-        consumed,
-        errors,
-    }
-}
-
-fn certificate(fitted: &Fitted) -> &MovingLawCertificate {
-    let LatentLawConsumed::EstimatedMovingLaw {
-        certificate: Some(certificate),
-        ..
-    } = &fitted.consumed
-    else {
-        panic!("a moving conditional law must be certified; got {}", fitted.label)
     };
-    eprintln!(
-        "[2926 survival moving law] {}: {}",
-        fitted.label,
-        certificate
-            .arms
-            .iter()
-            .map(|s| format!(
-                "{:?} loss={:.4e} d={:+.3e} row_se={:.3e} fold_se={:.3e}",
-                s.arm, s.loss, s.difference, s.row_se, s.fold_se
-            ))
-            .collect::<Vec<_>>()
-            .join(" | ")
-    );
+    let payload = fit_formula_to_payload("Surv(time, event) ~ x".to_string(), &sample.data, &config)
+        .unwrap_or_else(|error| panic!("{measure:?}: {error}"));
+    let law = payload.latent_law_consumed.clone().expect("a law");
+    let predicted = predict_at_training_rows(&FittedModel::from_payload(payload), &sample.data);
+    let rows = predicted.survival.column(0).into_iter().zip(&sample.truth);
+    (law, rows.map(|(fitted, truth)| (fitted - truth).abs()).collect())
+}
+
+fn certificate(law: &LatentLawConsumed) -> &MovingLawCertificate {
+    let LatentLawConsumed::EstimatedMovingLaw { certificate: Some(certificate), .. } = law else {
+        panic!("the law is {}, without a certificate", law.label());
+    };
+    eprintln!("{}: {certificate:?}", law.label());
     certificate
 }
 
-/// The mean of `a − b` over the rows and its standard error.
-fn paired(a: &[f64], b: &[f64]) -> (f64, f64) {
-    let n = a.len() as f64;
-    let diffs: Vec<f64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
-    let mean = diffs.iter().sum::<f64>() / n;
-    let var = diffs.iter().map(|d| (d - mean) * (d - mean)).sum::<f64>() / (n - 1.0);
-    (mean, (var / n).sqrt())
+/// Whether the residual of location and scale passed its screen as a Gaussian one.
+fn is_gaussian(certificate: &MovingLawCertificate) -> bool {
+    let mut arms = certificate.arms.iter();
+    let arm = arms.find(|arm| arm.arm == MovingLawArm::LocationScaleGaussian).expect("an arm");
+    assert!(arm.adequacy.is_some(), "there was no screen: {arm:?}");
+    arm.admissible()
 }
 
+/// The weight of the upper of two normal parts grows with `x`, which no location and scale follow.
 #[test]
 fn a_survival_law_whose_shape_moves_is_certified_local_2926() {
-    super::initialize_cpu_fitting();
-    gam_runtime::test_support::install_diagnostic_logger();
-    let fixture = fixture(10_000, 0x2926_5A9E_0000_0002, |x| {
+    install();
+    let sample = sample(10_000, 0x2926_5A9E_0000_0002, |x| {
         let upper = normal_cdf(1.5 * x);
-        vec![(1.0 - upper, -0.8 + 0.2 * x, 0.45), (upper, 1.3 + 0.2 * x, 0.35)]
+        vec![[1.0 - upper, -0.8 + 0.2 * x, 0.45], [upper, 1.3 + 0.2 * x, 0.35]]
     });
-    let default = fit(&fixture, None);
-    let certificate = certificate(&default);
-    let location_scale = fit(&fixture, Some("conditional-location-scale"));
-    let (gap, gap_se) = paired(&default.errors, &location_scale.errors);
-    let mean = |errors: &[f64]| errors.iter().sum::<f64>() / errors.len() as f64;
-    eprintln!(
-        "[2926 survival moving law] mean |Ŝ − S|: default ({}) {:.5}, declared location-scale \
-         {:.5}; paired difference {gap:+.5} (se {gap_se:.5})",
-        default.label,
-        mean(&default.errors),
-        mean(&location_scale.errors),
-    );
-    assert_eq!(default.label, "estimated-local");
-    // gam#2926: a shape that moves leaves the pooled residual ζ a mixture, which fails
-    // the adequacy screen, so the location-scale Gaussian arm is not a candidate and
-    // the fit starts on the location-scale empirical arm.
-    let location_scale_gaussian = certificate
-        .arms
-        .iter()
-        .find(|score| score.arm == MovingLawArm::LocationScaleGaussian)
-        .expect("the location-scale Gaussian arm is scored");
-    assert!(
-        location_scale_gaussian.adequacy.is_some() && !location_scale_gaussian.admissible(),
-        "a moving shape's ζ must fail the screen: {location_scale_gaussian:?}"
-    );
+    let (law, errors) = fit(&sample, None);
+    let certificate = certificate(&law);
+    assert_eq!(law.label(), "estimated-local");
+    // The residuals of all rows together are a mixture, so the fit starts on their fitted law.
+    assert!(!is_gaussian(certificate));
     assert_eq!(certificate.fitted, MovingLawArm::LocationScaleEmpirical);
     assert_eq!(certificate.argmin, MovingLawArm::Local);
     assert_eq!(certificate.chosen, MovingLawArm::Local);
-    for score in certificate.arms.iter().filter(|s| s.arm != MovingLawArm::Local) {
-        assert!(
-            score.difference > score.rule_se(),
-            "the local law must beat the {:?} law by more than one paired standard error: \
-             {score:?}",
-            score.arm
-        );
+    for arm in certificate.arms.iter().filter(|arm| arm.arm != MovingLawArm::Local) {
+        assert!(arm.difference > arm.rule_se(), "no more than one standard error worse: {arm:?}");
     }
-    assert!(
-        gap < -gap_se,
-        "the local fit must be closer to the true conditional survival than the declared \
-         location-scale law's: paired difference {gap:+.5} (se {gap_se:.5})"
-    );
+    // It is also closer to the truth.
+    let (_, others) = fit(&sample, Some("conditional-location-scale"));
+    let n = errors.len() as f64;
+    let gaps: Vec<f64> = errors.iter().zip(&others).map(|(one, other)| one - other).collect();
+    let mean = gaps.iter().sum::<f64>() / n;
+    let variance = gaps.iter().map(|gap| (gap - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    let error = (variance / n).sqrt();
+    eprintln!("the local law is off by {mean:+.5} more, with an error of {error:.5}");
+    assert!(mean < -error, "the local law is off by {mean:+.5} more, with an error of {error:.5}");
 }
 
 #[test]
 fn a_survival_location_scale_law_is_certified_on_its_gaussian_residual_2926() {
-    super::initialize_cpu_fitting();
-    gam_runtime::test_support::install_diagnostic_logger();
-    let fixture = fixture(6_000, 0x2926_1055_0000_0002, |x| vec![(1.0, 0.6 * x, 0.8)]);
-    let default = fit(&fixture, None);
-    let certificate = certificate(&default);
-    assert_eq!(default.label, "estimated-location-scale-gaussian");
+    install();
+    let sample = sample(6_000, 0x2926_1055_0000_0002, |x| vec![[1.0, 0.6 * x, 0.8]]);
+    let (law, _) = fit(&sample, None);
+    let certificate = certificate(&law);
+    assert_eq!(law.label(), "estimated-location-scale-gaussian");
+    assert!(is_gaussian(certificate));
     assert_eq!(certificate.fitted, MovingLawArm::LocationScaleGaussian);
-    assert_eq!(
-        certificate.chosen,
-        MovingLawArm::LocationScaleGaussian,
-        "the true law is location-scale with a Gaussian residual: {certificate:?}"
-    );
-    // gam#2926: the arm is a candidate because its residual passes the adequacy
-    // screen, so the admissibility rule admits a Gaussian arm the data support and
-    // is not a ban on Gaussian arms.
-    let arm = certificate
-        .arms
-        .iter()
-        .find(|score| score.arm == MovingLawArm::LocationScaleGaussian)
-        .expect("the location-scale Gaussian arm is scored");
-    assert!(
-        arm.adequacy.is_some() && arm.admissible(),
-        "a Gaussian residual must be screened and admitted: {arm:?}"
-    );
+    assert_eq!(certificate.chosen, MovingLawArm::LocationScaleGaussian);
 }

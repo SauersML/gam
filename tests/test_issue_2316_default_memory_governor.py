@@ -43,7 +43,7 @@ def test_default_governor_admits_small_gaussian_fit(
     issue_2316_frames: tuple[pd.DataFrame, pd.DataFrame],
 ) -> None:
     gaussian, _ = issue_2316_frames
-    model = gamfit.fit(gaussian, "y ~ smooth(x)", family="gaussian")
+    model = gamfit.fit(gaussian, "y ~ s(x)", family="gaussian")
     _assert_finite_training_prediction(model, gaussian)
 
 
@@ -53,7 +53,7 @@ def test_default_governor_admits_small_binomial_fit(
     _, binomial = issue_2316_frames
     model = gamfit.fit(
         binomial,
-        "y ~ smooth(x1) + smooth(x2)",
+        "y ~ s(x1) + s(x2)",
         family="binomial",
     )
     _assert_finite_training_prediction(model, binomial)
@@ -65,8 +65,8 @@ def test_default_governor_admits_small_gaussian_location_scale_fit(
     gaussian, _ = issue_2316_frames
     model = gamfit.fit(
         gaussian,
-        "y ~ smooth(x)",
+        "y ~ s(x)",
         family="gaussian",
-        noise_formula="smooth(x)",
+        noise_formula="s(x)",
     )
     _assert_finite_training_prediction(model, gaussian)

@@ -229,10 +229,6 @@ impl BernoulliMarginalSlopeFamily {
         let slices = block_slices(self);
         let primary = primary_slices(&slices);
         let n = self.y.len();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS exact-cache build n={n} p={}",
-            slices.total
-        ));
         if self.effective_flex_active(block_states)? {
             exact_kernel::reset_tail_cell_moment_cache();
         }
@@ -251,7 +247,6 @@ impl BernoulliMarginalSlopeFamily {
         } else {
             None
         };
-        drop(process_monitor_guard);
         Ok(BernoulliMarginalSlopeExactEvalCache {
             slices,
             primary,
@@ -364,9 +359,6 @@ impl BernoulliMarginalSlopeFamily {
         if !self.cell_moments_fit(max_cells, max_degree) {
             return Ok(None);
         }
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS row-cell-moments n={n} degree={max_degree}"
-        ));
         let beta_h = self.score_beta(block_states)?;
         let beta_w = self.link_beta(block_states)?;
         let rows = (0..n)
@@ -381,7 +373,6 @@ impl BernoulliMarginalSlopeFamily {
                 row_cell_moments(cells, max_degree)
             })
             .collect::<Result<Vec<_>, String>>()?;
-        drop(process_monitor_guard);
         Ok(Some(RowCellMomentsBundle { max_degree, rows }))
     }
 
@@ -395,17 +386,11 @@ impl BernoulliMarginalSlopeFamily {
         if !self.cell_moments_fit(base.rows.iter().map(Vec::len).sum(), max_degree) {
             return Ok(None);
         }
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS row-cell-moments upgrade n={} degree={}->{max_degree}",
-            base.rows.len(),
-            base.max_degree
-        ));
         let rows = base
             .rows
             .par_iter()
             .map(|cells| row_cell_moments(cells.iter().map(|cell| cell.partition_cell), max_degree))
             .collect::<Result<Vec<_>, String>>()?;
-        drop(process_monitor_guard);
         Ok(Some(RowCellMomentsBundle { max_degree, rows }))
     }
 
@@ -1098,15 +1083,10 @@ impl BernoulliMarginalSlopeFamily {
         if !use_gpu {
             return self.build_row_primary_hessian_cpu_cache(block_states, cache, &plan);
         }
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS row-primary-hessian-device n={n} r={r} kernel={}",
-            gpu_decision.kernel.as_str()
-        ));
         #[cfg(target_os = "linux")]
         if resident {
             let device_state =
                 self.build_row_primary_hessian_device_resident(block_states, cache)?;
-            drop(process_monitor_guard);
             return Ok(RowPrimaryEvalCache::Device(device_state));
         }
         let outputs = self.build_row_primary_hessian_device_outputs(block_states, cache)?;
@@ -1115,7 +1095,6 @@ impl BernoulliMarginalSlopeFamily {
             .map_err(|err| format!("bms_flex_row grad shape: {err}"))?;
         let packed_hess = Array2::<f64>::from_shape_vec((n, r * r), outputs.hess)
             .map_err(|err| format!("bms_flex_row hess shape: {err}"))?;
-        drop(process_monitor_guard);
         Ok(RowPrimaryEvalCache::Host(RowPrimaryEvalPin::new(
             packed_neglog,
             packed_grad,
@@ -1181,16 +1160,11 @@ impl BernoulliMarginalSlopeFamily {
         plan: &RowPrimaryHessianCachePlan,
     ) -> Result<RowPrimaryEvalCache, String> {
         let n = self.y.len();
-        let r = cache.primary.total;
         if !plan.materialize {
             let tiled_budget_bytes = plan
                 .global_pin_budget_bytes
                 .saturating_sub(plan.workspace_pinned_bytes);
             if plan.bytes <= tiled_budget_bytes && n > 0 {
-                let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-                    "BMS row-primary-hessian-tiles n={n} r={r} bytes={} tile_rows={} global_budget={}",
-                    plan.bytes, BMS_ROW_PRIMARY_HESSIAN_TILE_ROWS, plan.global_pin_budget_bytes
-                ));
                 let tiles = (0..n)
                     .step_by(BMS_ROW_PRIMARY_HESSIAN_TILE_ROWS)
                     .map(|row_start| {
@@ -1202,7 +1176,6 @@ impl BernoulliMarginalSlopeFamily {
                         })
                     })
                     .collect::<Result<Vec<_>, String>>()?;
-                drop(process_monitor_guard);
                 return Ok(RowPrimaryEvalCache::Tiled(RowPrimaryEvalTiles {
                     tile_rows: BMS_ROW_PRIMARY_HESSIAN_TILE_ROWS,
                     tiles,
@@ -1210,12 +1183,7 @@ impl BernoulliMarginalSlopeFamily {
             }
             return Ok(RowPrimaryEvalCache::Empty);
         }
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS row-primary-hessian-cache n={n} r={r} bytes={} single_budget={} global_budget={}",
-            plan.bytes, plan.single_cache_budget_bytes, plan.global_pin_budget_bytes
-        ));
         let rows = self.build_row_primary_hessian_pin(block_states, cache, 0..n)?;
-        drop(process_monitor_guard);
         Ok(RowPrimaryEvalCache::Host(rows))
     }
 

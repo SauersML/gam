@@ -14,7 +14,7 @@ The reported coefficient is the posterior MEAN (SPEC: the posterior mean is the
 default, never MAP). With an active bound only the MAP sits on the bound; the
 mean of the truncated posterior lies strictly inside it, about one posterior SD
 away. The Rust regression
-``tests/regressions/smooths/posterior_sampling_box_coefficient_constraint_1507.rs``
+``tests/inference/misc/saved_posterior_draws.rs``
 checks the persisted MAP; these tests check the reported mean against the draws.
 
 These tests attack the fix from several independent angles so a regression of

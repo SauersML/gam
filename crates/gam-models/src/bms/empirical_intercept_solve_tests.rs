@@ -30,7 +30,7 @@ fn reference_resolution(reference: f64, target_q: f64, slope: f64, nodes: &[f64]
 }
 
 /// The node gam-cli's default posterior-mean predict refused (gam#2927
-/// regression, `cli_bernoulli_marginal_slope_fit_saves_covariance_so_default_predict_succeeds`),
+/// regression, `cli_fit_saves_covariance_so_default_predict_succeeds`),
 /// as captured at a35efd6588: the fixture's fitted 12-node law and one
 /// Gauss–Hermite node with a steep slope. Under opt 75bb98e the solve evaluated
 /// `F = −9.1e-6` at `a ≈ 10.176` in its warm-start probes, bracketed from the

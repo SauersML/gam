@@ -17,7 +17,7 @@ coefficient count for each smooth kind under ``identifiability=``:
                                totally_bogus -> InvalidConfigurationError
     matern(x, z, centers=12)   default 17.920984918 / 12    none 16.4488998173 / 13
                                totally_bogus -> InvalidConfigurationError
-    thinplate(x, z, ...)       default 23.2530695654 / 12   none 23.2499534845 / 13
+    tps(x, z, ...)       default 23.2530695654 / 12   none 23.2499534845 / 13
                                totally_bogus -> InvalidConfigurationError
     duchon(x, z, ...)          totally_bogus -> InvalidConfigurationError
 
@@ -83,7 +83,7 @@ def _fit(formula: str) -> tuple[float, int]:
 
 
 @pytest.mark.parametrize(
-    "term", ["te(x, z, k=5)", "matern(x, z, centers=12)", "thinplate(x, z, centers=12)"]
+    "term", ["te(x, z, k=5)", "matern(x, z, centers=12)", "tps(x, z, centers=12)"]
 )
 def test_control_siblings_honour_identifiability_none(term: str) -> None:
     """Green today: `none` drops the centering constraint and returns a column."""
@@ -98,7 +98,7 @@ def test_control_siblings_honour_identifiability_none(term: str) -> None:
     [
         "te(x, z, k=5)",
         "matern(x, z, centers=12)",
-        "thinplate(x, z, centers=12)",
+        "tps(x, z, centers=12)",
         "duchon(x, z, centers=12)",
     ],
 )

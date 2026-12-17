@@ -1,5 +1,3 @@
-use gam_problem::MonotoneRootError;
-
 /// A root of a strictly monotone calibration equation `F(a) = 0`.
 #[derive(Clone, Copy, Debug)]
 pub struct MonotoneRootSolution {
@@ -27,15 +25,11 @@ pub fn solve_monotone_root(
     convergence_tol: f64,
     max_bracket_iters: usize,
     max_refine_iters: usize,
-) -> Result<MonotoneRootSolution, MonotoneRootError> {
+) -> Result<MonotoneRootSolution, String> {
     let config = opt::RootConfig::new(convergence_tol, max_bracket_iters, max_refine_iters);
-    let oracle = |a: f64| {
-        eval(a)
-            .map(|(value, d1, d2)| opt::RootSample { value, d1, d2 })
-            .map_err(|source| (a, source))
-    };
+    let oracle = |a: f64| eval(a).map(|(value, d1, d2)| opt::RootSample { value, d1, d2 });
     let solution = opt::find_root_monotone(oracle, a_init, &config, None)
-        .map_err(|err| map_root_err(label, err))?;
+        .map_err(|err| root_error_message(label, err))?;
     Ok(MonotoneRootSolution {
         root: solution.root,
         abs_deriv: solution.abs_deriv,
@@ -44,42 +38,35 @@ pub fn solve_monotone_root(
     })
 }
 
-/// The solver's error under the equation's name.
-fn map_root_err(label: &str, err: opt::RootError<(f64, String)>) -> MonotoneRootError {
+/// What went wrong with the equation `label`. An error of the evaluation speaks
+/// for itself.
+fn root_error_message(label: &str, err: opt::RootError<String>) -> String {
     match err {
-        opt::RootError::Eval((a, source)) => MonotoneRootError::EvalFailed {
-            label: label.to_string(),
-            a,
-            source,
-        },
+        opt::RootError::Eval(source) => source,
         opt::RootError::ExactRootDegenerate { at } => {
-            MonotoneRootError::exact_root_degenerate(label, at)
+            format!("{label}: zero or non-finite derivative at exact root a={at:.6}")
         }
-        opt::RootError::DegenerateDerivative { at, derivative } => {
-            MonotoneRootError::DegenerateDerivative {
-                label: label.to_string(),
-                a: at,
-                fp: derivative,
-            }
+        opt::RootError::DegenerateDerivative { at, .. } => {
+            format!("{label}: initial derivative is zero or non-finite at a={at:.6}")
         }
         opt::RootError::BracketInvalid { lo, hi } => {
-            MonotoneRootError::analytic_bracket_invalid(label, lo, hi)
+            format!("{label}: invalid analytic bracket [{lo:.6}, {hi:.6}]")
         }
-        opt::RootError::BracketNoStraddle { f_lo, f_hi } => {
-            MonotoneRootError::analytic_bracket_no_straddle(label, f_lo, f_hi)
-        }
+        opt::RootError::BracketNoStraddle { f_lo, f_hi } => format!(
+            "{label}: analytic bracket does not straddle root (f_lo={f_lo:.3e}, f_hi={f_hi:.3e})"
+        ),
         opt::RootError::BracketingExhausted { direction, seed } => {
-            MonotoneRootError::search_exhausted(label, direction, seed)
+            format!("{label}: failed to bracket root (searched {direction:+.0} from a={seed:.6})")
         }
         opt::RootError::ConvergedRootDegenerate { at } => {
-            MonotoneRootError::converged_root_degenerate(label, at)
+            format!("{label}: zero or non-finite derivative at converged root a={at:.6}")
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MonotoneRootError, MonotoneRootSolution, solve_monotone_root};
+    use super::{MonotoneRootSolution, solve_monotone_root};
     use std::cell::RefCell;
 
     #[test]
@@ -175,49 +162,12 @@ mod tests {
     }
 
     #[test]
-    fn degenerate_derivative_returns_error() {
-        // F'(a_init) = 0 is degenerate; the solver must return Err rather than
-        // infinite-loop or divide by zero.
-        let err = solve_monotone_root(
-            |a| Ok((a - 5.0, 0.0, 0.0)),
-            0.0,
-            "degenerate_fp",
-            1e-12,
-            32,
-            32,
-        )
-        .unwrap_err();
-        match err {
-            MonotoneRootError::DegenerateDerivative { .. } => {}
-            other => panic!("expected DegenerateDerivative, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn search_exhausted_with_zero_bracket_iters() {
-        // max_bracket_iters=0 and init is not at root → bracketing cannot succeed.
-        let err = solve_monotone_root(
-            |a| Ok((a - 100.0, 1.0, 0.0)),
-            0.0,
-            "no_bracket",
-            1e-12,
-            0, // no bracket iterations allowed
-            32,
-        )
-        .unwrap_err();
-        match err {
-            MonotoneRootError::BracketingExhausted { .. } => {}
-            other => panic!("expected BracketingExhausted, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn errors_name_the_equation_and_the_point() {
         let degenerate =
             solve_monotone_root(|a| Ok((a - 5.0, 0.0, 0.0)), 0.0, "caldbg", 1e-12, 32, 32)
                 .unwrap_err();
         assert_eq!(
-            degenerate.to_string(),
+            degenerate,
             "caldbg: initial derivative is zero or non-finite at a=0.000000"
         );
 
@@ -225,7 +175,7 @@ mod tests {
             solve_monotone_root(|a| Ok((a - 100.0, 1.0, 0.0)), 0.0, "caldbg", 1e-12, 0, 32)
                 .unwrap_err();
         assert_eq!(
-            exhausted.to_string(),
+            exhausted,
             "caldbg: failed to bracket root (searched +1 from a=0.000000)"
         );
 
@@ -238,6 +188,6 @@ mod tests {
             32,
         )
         .unwrap_err();
-        assert_eq!(eval_failed.to_string(), "inner calibration blew up");
+        assert_eq!(eval_failed, "inner calibration blew up");
     }
 }

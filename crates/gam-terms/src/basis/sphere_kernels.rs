@@ -217,10 +217,6 @@ fn wahba_sphere_kernel_sobolev_closed_form_derivative_dhav(
     // from the side where they are small and exact (#2489).
     let u = sep.u;
     let v = sep.v;
-    // assert!, not debug_assert!: the ban-scanner forbids debug_assert (silent
-    // in release → debug/release divergence). An O(1) comparison in front of a
-    // dilogarithm is free.
-    //
     // Only `u > 0` is asserted. `v == 0` is the antipode, which is an ordinary
     // interior point of all three closed forms — every one of them is finite
     // and smooth there — and is handled by the removable-singularity arms

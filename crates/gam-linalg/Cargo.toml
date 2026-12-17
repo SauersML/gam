@@ -7,8 +7,8 @@ description = "Dense/sparse linear-algebra and ridge-solver foundation for the g
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/SauersML/gam"
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
 
 [dependencies]
 dyn-stack = "0.13.2"

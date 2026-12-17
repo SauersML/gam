@@ -1,55 +1,59 @@
-/// Emits the `theta`-keyed memoization accessors shared verbatim by the
-/// single-block and n-block exact-joint design caches. Both carry the same
-/// `current_theta` / `last_cost` / `last_eval` fields, so the cost/eval
-/// lookups and the `store_eval` writer are identical; this macro is the single
-/// source so the two inherent impls cannot drift.
-macro_rules! impl_exact_joint_theta_memo {
-    () => {
-        fn memoized_cost(&self, theta: &Array1<f64>) -> Option<f64> {
-            if self
-                .current_theta
-                .as_ref()
-                .is_some_and(|cached| theta_values_match(cached, theta))
-            {
-                self.last_eval
-                    .as_ref()
-                    .map(|cached| cached.0)
-                    .or(self.last_cost)
-            } else {
-                None
-            }
-        }
+/// The last criterion evaluation of a joint smoothing search, keyed by its θ.
+///
+/// A value trial records no derivatives, so it never answers a request for one.
+/// A cache empties its memo when it realizes another θ: an answer is only given
+/// while the realized design is the one it was computed on.
+#[derive(Default)]
+struct EvalMemo {
+    theta: Option<Array1<f64>>,
+    cost: f64,
+    derivatives: Option<(Array1<f64>, gam_problem::HessianValue)>,
+}
 
-        fn memoized_eval(
-            &self,
-            theta: &Array1<f64>,
-        ) -> Option<(f64, Array1<f64>, gam_problem::HessianValue)> {
-            if self
-                .current_theta
-                .as_ref()
-                .is_some_and(|cached| theta_values_match(cached, theta))
-            {
-                self.last_eval.clone()
-            } else {
-                None
-            }
-        }
+impl EvalMemo {
+    fn cost(&self, theta: &Array1<f64>) -> Option<f64> {
+        self.theta
+            .as_ref()
+            .is_some_and(|held| theta_values_match(held, theta))
+            .then_some(self.cost)
+    }
 
-        fn store_eval(&mut self, eval: (f64, Array1<f64>, gam_problem::HessianValue)) {
-            self.last_cost = Some(eval.0);
-            self.last_eval = Some(eval);
+    /// The evaluation at `theta`, if it holds the derivatives `order` asks for.
+    ///
+    /// An armed certificate capture is answered by evaluating again: a memo
+    /// publishes none of the evidence its evaluation did (gam#3331).
+    fn eval(
+        &self,
+        theta: &Array1<f64>,
+        order: gam_solve::rho_optimizer::OuterEvalOrder,
+    ) -> Option<(f64, Array1<f64>, gam_problem::HessianValue)> {
+        if gam_solve::estimate::outer_eval_capture::certificate_parts_capture_enabled() {
+            return None;
         }
-    };
+        let cost = self.cost(theta)?;
+        let (gradient, hessian) = self.derivatives.as_ref()?;
+        let answers = hessian.is_analytic()
+            || !matches!(order, gam_solve::rho_optimizer::OuterEvalOrder::ValueGradientHessian);
+        answers.then(|| (cost, gradient.clone(), hessian.clone()))
+    }
+
+    fn store_cost(&mut self, theta: &Array1<f64>, cost: f64) {
+        *self = Self { theta: Some(theta.clone()), cost, derivatives: None };
+    }
+
+    fn store_eval(
+        &mut self,
+        theta: &Array1<f64>,
+        (cost, gradient, hessian): (f64, Array1<f64>, gam_problem::HessianValue),
+    ) {
+        *self = Self { theta: Some(theta.clone()), cost, derivatives: Some((gradient, hessian)) };
+    }
 }
 
 struct SingleBlockExactJointDesignCache<'d> {
     realizer: FrozenTermCollectionIncrementalRealizer<'d>,
     current_theta: Option<Array1<f64>>,
-    // Memo key for `last_cost`/`last_eval`: the θ they were evaluated at, which
-    // trails `current_theta` between a realization and its evaluation.
-    last_eval_theta: Option<Array1<f64>>,
-    last_cost: Option<f64>,
-    last_eval: Option<(f64, Array1<f64>, gam_problem::HessianValue)>,
+    memo: EvalMemo,
     // The κ hyper-directions (the n×k ∂X/∂ψ slabs and their penalty derivatives)
     // of the realized design, keyed by the realizer's `design_revision`: a second
     // request at one θ reuses the O(n·k²) build.
@@ -74,9 +78,7 @@ impl<'d> SingleBlockExactJointDesignCache<'d> {
                 data, spec, design, policy,
             )?,
             current_theta: None,
-            last_eval_theta: None,
-            last_cost: None,
-            last_eval: None,
+            memo: EvalMemo::default(),
             cached_hyper_dirs: None,
             spatial_terms,
             rho_dim,
@@ -111,9 +113,8 @@ impl<'d> SingleBlockExactJointDesignCache<'d> {
         )?
         .ok_or_else(|| {
             EstimationError::InvalidInput(format!(
-                "failed to build {} hyper_dirs at current {}",
-                kind.adjective(),
-                kind.coord_name(),
+                "{}: a spatial term has no length-scale derivatives at this trial point",
+                kind.label(),
             ))
         })?;
         // Every accepted step realizes a new design revision, so this rebuild
@@ -167,66 +168,11 @@ impl<'d> SingleBlockExactJointDesignCache<'d> {
             t_ensure.elapsed().as_secs_f64(),
         );
         self.current_theta = Some(theta.clone());
-        self.last_eval_theta = None;
-        self.last_cost = None;
-        self.last_eval = None;
+        self.memo = EvalMemo::default();
         Ok(())
     }
 
-    // Keyed on `last_eval_theta`, not `current_theta`: a design realized at a new
-    // θ must not answer with the previous θ's value.
-    fn memoized_cost(&self, theta: &Array1<f64>) -> Option<f64> {
-        if self
-            .last_eval_theta
-            .as_ref()
-            .is_some_and(|cached| theta_values_match(cached, theta))
-        {
-            self.last_eval
-                .as_ref()
-                .map(|cached| cached.0)
-                .or(self.last_cost)
-        } else {
-            None
-        }
-    }
-
-    fn memoized_eval(
-        &self,
-        theta: &Array1<f64>,
-    ) -> Option<(f64, Array1<f64>, gam_problem::HessianValue)> {
-        if self
-            .last_eval_theta
-            .as_ref()
-            .is_some_and(|cached| theta_values_match(cached, theta))
-        {
-            self.last_eval.clone()
-        } else {
-            None
-        }
-    }
-
-    /// Record an eval result keyed to the θ it was computed at.
-    fn store_eval_at(
-        &mut self,
-        theta: &Array1<f64>,
-        eval: (f64, Array1<f64>, gam_problem::HessianValue),
-    ) {
-        self.last_eval_theta = Some(theta.clone());
-        self.last_cost = Some(eval.0);
-        self.last_eval = Some(eval);
-    }
-
-    /// Record a cost-only result keyed to the θ it was computed at, so
-    /// `memoized_cost` keys on the EVAL θ (matching `store_eval_at`).
-    fn store_cost_at(&mut self, theta: &Array1<f64>, cost: f64) {
-        self.last_eval_theta = Some(theta.clone());
-        self.last_cost = Some(cost);
-        // A cost-only probe carries no gradient/Hessian, so drop any prior
-        // full eval: `memoized_cost` prefers `last_eval.0`, and a stale
-        // `last_eval` from a different θ must never answer for this θ.
-        self.last_eval = None;
-    }
-
+    #[cfg(test)]
     fn spec(&self) -> &TermCollectionSpec {
         self.realizer.spec()
     }
@@ -234,5 +180,4 @@ impl<'d> SingleBlockExactJointDesignCache<'d> {
     fn design(&self) -> &TermCollectionDesign {
         self.realizer.design()
     }
-
 }

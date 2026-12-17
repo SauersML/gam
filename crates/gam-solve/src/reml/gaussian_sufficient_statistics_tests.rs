@@ -15,6 +15,7 @@
 
 #![cfg(test)]
 
+use super::reml_outer_engine::EvalMode;
 use super::tests::gaussian_identity_glm_spec;
 use super::*;
 use crate::rho_optimizer::OuterEvalOrder;
@@ -185,6 +186,25 @@ fn outer_criterion_on_sufficient_statistics_matches_observed_rows() {
             assert_close(&format!("compute_gradient_{k}"), gradient[k], want.gradient[k]);
         }
     }
+}
+
+/// Requests at one ρ share one bundle and price one spectral operator, so `H`
+/// is decomposed once however many orders are evaluated there.
+#[test]
+fn requests_at_one_rho_price_one_spectral_operator() {
+    let fixture = Fixture::new(400);
+    let state = fixture.state();
+    let rho = Array1::from(vec![0.5, 1.0]);
+    let operator = |mode| {
+        let bundle = state.obtain_outer_eval_bundle(&rho).expect("bundle");
+        state
+            .build_auto_assembly(&rho, &bundle, mode, false)
+            .expect("assembly")
+            .hessian_op
+    };
+    let value = operator(EvalMode::ValueOnly);
+    let derivatives = operator(EvalMode::ValueGradientHessian);
+    assert!(std::ptr::addr_eq(Arc::as_ptr(&value), Arc::as_ptr(&derivatives)));
 }
 
 /// A row consumer after a sufficient-statistic outer evaluation gets fitted

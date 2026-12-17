@@ -40,7 +40,6 @@ const NOISE_SD: f64 = 0.05;
 
 fn high_edf_options() -> FitOptions {
     FitOptions {
-        compute_inference: true,
         max_iter: 200,
         tol: 1e-11,
         nullspace_dims: vec![0],
@@ -86,21 +85,31 @@ fn gaussian_high_edf_scale_uses_residual_df_not_mle_1765() {
     let weights = Array1::<f64>::ones(N);
     let offset = Array1::<f64>::zeros(N);
     let penalty = BlockwisePenalty::new(0..P, s.clone());
-
-    let fit = fit_gamwith_heuristic_log_lambdas(
-        x.clone(),
-        y.view(),
-        weights.view(),
-        offset.view(),
-        &[penalty],
-        None,
-        LikelihoodSpec::new(
-            ResponseFamily::Gaussian,
-            InverseLink::Standard(StandardLink::Identity),
-        ),
-        &high_edf_options(),
-    )
-    .expect("Gaussian high-EDF fit");
+    let fitted_with = |options: &FitOptions| {
+        fit_gamwith_heuristic_log_lambdas(
+            x.clone(),
+            y.view(),
+            weights.view(),
+            offset.view(),
+            std::slice::from_ref(&penalty),
+            None,
+            LikelihoodSpec::new(
+                ResponseFamily::Gaussian,
+                InverseLink::Standard(StandardLink::Identity),
+            ),
+            options,
+        )
+        .expect("Gaussian high-EDF fit")
+    };
+    let fit = fitted_with(&high_edf_options());
+    // Leaving out the standard errors leaves the scale as it is.
+    let bare = fitted_with(&FitOptions { compute_inference: false, ..high_edf_options() });
+    assert!(
+        (bare.standard_deviation / fit.standard_deviation - 1.0).abs() < 1e-9,
+        "{} without inference, {} with it",
+        bare.standard_deviation,
+        fit.standard_deviation
+    );
 
     let edf = fit.edf_total().expect("edf_total available with inference");
     let sigma_hat = fit.standard_deviation;

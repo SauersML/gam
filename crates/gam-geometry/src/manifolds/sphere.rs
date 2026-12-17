@@ -136,7 +136,7 @@ impl RiemannianManifold for SphereManifold {
         check_len("Sphere tangent", tangent_vec.len(), m)?;
         // `point` need not satisfy ‖p‖ = 1: this is the forward whose reverse
         // mode [`exp_map_vjp`](Self::exp_map_vjp) differentiates, and the
-        // finite-difference pins (`tests/sphere_exp_map_vjp_matches_finite_difference.rs`)
+        // finite-difference pins (`tests/manifolds/geometry.rs`)
         // step `point` off the unit sphere on purpose, so the map must stay
         // smooth in the raw ambient coordinates rather than reject them. With
         // `c = p·v` the tangent component is `ξ = v − c·p` (the orthogonal
@@ -241,19 +241,6 @@ impl RiemannianManifold for SphereManifold {
         check_len("Sphere projection vector", vec.len(), self.ambient_dim())?;
         self.require_unit(point)?;
         Ok(vec.to_owned() - &(point.to_owned() * dot(point, vec)))
-    }
-
-    /// The round sphere carries the metric *induced* from the ambient Euclidean
-    /// inner product, so the Riemannian gradient is the orthogonal projection of
-    /// the ambient gradient onto the tangent space `T_pS = p^⊥` — exactly
-    /// [`Self::project_tangent`]. (The metric-raising default would give the same
-    /// vector but only after building the dense `m×m` identity metric.)
-    fn riemannian_gradient(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        self.project_tangent(point, euclidean_grad)
     }
 
     fn exp_map_vjp(

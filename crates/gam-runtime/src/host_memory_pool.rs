@@ -43,7 +43,14 @@
 //!   stuck behind ends its record or dies. A waiter asks once more after it has
 //!   bound its bell, so no ring that could admit it is lost.
 //! * **Optional memory never waits.** A cache entry or an idle scratch buffer is
-//!   kept only if the pool has room for it at once.
+//!   kept only if the pool and the host have room for it at once.
+//! * **Other programs count too.** The budget is a share of the host's capacity,
+//!   part of which other programs may be using. A request the pool admits still
+//!   waits while the host has fewer bytes free than it asks for, but only as long
+//!   as running gam processes hold enough to make up the difference. Memory of
+//!   other programs is never waited for: no gam process can release it, so such a
+//!   wait might never end. The waiter asks again whenever a gam process changes
+//!   what it holds.
 //! * **Crashed holders are reclaimed.** A process holds an exclusive OS lock
 //!   on its own presence file (named by pid *and* start time) for as long as
 //!   its record exists. The kernel drops that lock when the process dies, so
@@ -287,20 +294,38 @@ fn fits(ledger: &LedgerFile, index: usize, need: u64, seniority: bool) -> bool {
         <= ledger.budget_bytes
 }
 
-/// Every record that holds bytes is blocked: waiting itself, or an ancestor of
-/// a waiter. Nothing held will be released, so no wait can end by release.
+/// This record cannot release what it holds: it waits itself, or it is an ancestor
+/// of a waiter.
+fn blocked(ledger: &LedgerFile, record: &HolderRecord) -> bool {
+    record.pending_bytes > 0
+        || ledger.holders.iter().any(|waiter| {
+            waiter.pending_bytes > 0 && waiter.waiting_ancestors.contains(&record.pid)
+        })
+}
+
+/// Every record that holds bytes is blocked. Nothing held will be released, so no
+/// wait can end by release.
 fn stalled(ledger: &LedgerFile) -> bool {
-    let blocked = |record: &HolderRecord| {
-        record.pending_bytes > 0
-            || ledger.holders.iter().any(|waiter| {
-                waiter.pending_bytes > 0 && waiter.waiting_ancestors.contains(&record.pid)
-            })
-    };
     ledger
         .holders
         .iter()
         .filter(|record| record.held_bytes > 0)
-        .all(blocked)
+        .all(|record| blocked(ledger, record))
+}
+
+/// Would waiting give record `index`, which waits under `ancestors`, the
+/// `shortfall` bytes the host lacks? Only if the other processes that can still
+/// release memory hold that much.
+fn release_covers(ledger: &LedgerFile, index: usize, ancestors: &[u32], shortfall: u64) -> bool {
+    ledger
+        .holders
+        .iter()
+        .enumerate()
+        .filter(|(other, record)| {
+            *other != index && !ancestors.contains(&record.pid) && !blocked(ledger, record)
+        })
+        .fold(0u64, |sum, (_, record)| sum.saturating_add(record.held_bytes))
+        >= shortfall
 }
 
 fn grant(record: &mut HolderRecord, target: u64) {
@@ -312,8 +337,8 @@ fn grant(record: &mut HolderRecord, target: u64) {
 /// One transaction: move `me`'s record to hold exactly `target` bytes if the
 /// pool admits it now. Otherwise mark it waiting, with `waiting_ancestors` as the
 /// chain it waits under, or leave the ledger alone when the caller passes none.
-/// Pure over the ledger and the liveness oracle, so the policy is unit-testable
-/// without processes.
+/// `host_free` is what the host has available. Pure over the ledger, that number and
+/// the liveness oracle, so the policy is unit-testable without processes.
 ///
 /// `alive` answers, for each `(pid, start_time)`, whether that exact process
 /// still exists; it is consulted only when a request does not fit.
@@ -323,6 +348,7 @@ pub(crate) fn settle(
     label: &str,
     target: u64,
     waiting_ancestors: Option<&[u32]>,
+    host_free: u64,
     alive: &mut LivenessProbe<'_>,
 ) -> Settlement {
     // A record with this pid but another start time belongs to a dead
@@ -369,8 +395,15 @@ pub(crate) fn settle(
         }
     };
     let need = target - held_now;
+    let shortfall = need.saturating_sub(host_free);
+    let host_admits = |ledger: &LedgerFile, index: usize| match waiting_ancestors {
+        _ if shortfall == 0 => true,
+        Some(ancestors) => !release_covers(ledger, index, ancestors, shortfall),
+        None => false,
+    };
     let admits = |ledger: &LedgerFile, index: usize| {
-        target <= quantum_of(ledger.budget_bytes) || fits(ledger, index, need, true)
+        target <= quantum_of(ledger.budget_bytes)
+            || (fits(ledger, index, need, true) && host_admits(ledger, index))
     };
     if !admits(ledger, index) {
         // Contention: reclaim the records of processes that are gone.
@@ -633,8 +666,9 @@ impl HostMemoryPool {
         target: u64,
         waiting_ancestors: Option<&[u32]>,
     ) -> std::io::Result<(Settlement, Vec<ProcessIdentity>)> {
+        let (host_free, _) = crate::resource::host_memory_now();
         self.transact(presence, |ledger, alive| {
-            settle(ledger, self.me, &self.label, target, waiting_ancestors, alive)
+            settle(ledger, self.me, &self.label, target, waiting_ancestors, host_free, alive)
         })
     }
 
@@ -962,7 +996,7 @@ impl HostLease {
                     }
                     None => {
                         log::warn!(
-                            "{context}: waiting for {} bytes of the host-wide gam memory pool \
+                            "{context}: waiting for {} bytes that other gam processes hold \
                              (this process already holds {leased}; its own budget admits the \
                              request, only the timing waits on other processes); {}",
                             target - leased,
@@ -1144,7 +1178,7 @@ mod tests {
     }
 
     fn at(ledger: &mut LedgerFile, who: ProcessIdentity, target: u64) -> Settlement {
-        settle(ledger, who, "test", target, Some(&[]), &mut everyone_alive)
+        settle(ledger, who, "test", target, Some(&[]), u64::MAX, &mut everyone_alive)
     }
 
     fn held(ledger: &LedgerFile, who: ProcessIdentity) -> Option<(u64, u64)> {
@@ -1222,7 +1256,7 @@ mod tests {
         assert_eq!(at(&mut ledger, small, BIG / 1024), GRANTED);
 
         let optional = |ledger: &mut LedgerFile, who, target| {
-            settle(ledger, who, "test", target, None, &mut everyone_alive)
+            settle(ledger, who, "test", target, None, u64::MAX, &mut everyone_alive)
         };
         let before = ledger.holders.clone();
         assert_eq!(optional(&mut ledger, small, 1 << 30), Settlement::Full);
@@ -1230,6 +1264,51 @@ mod tests {
         assert_eq!(ledger.holders, before);
         assert_eq!(at(&mut ledger, waiter, 0), GRANTED);
         assert_eq!(optional(&mut ledger, small, 1 << 30), GRANTED);
+    }
+
+    #[test]
+    fn a_short_host_is_waited_for_only_while_a_release_can_cover_it() {
+        fn ask(
+            ledger: &mut LedgerFile,
+            who: ProcessIdentity,
+            target: u64,
+            ancestors: Option<&[u32]>,
+            host_free: u64,
+        ) -> Settlement {
+            settle(ledger, who, "test", target, ancestors, host_free, &mut everyone_alive)
+        }
+        let (a, b, c) = (process(1), process(2), process(3));
+        // Alone, there is nobody to wait for: other programs use the memory.
+        let mut ledger = ledger();
+        assert_eq!(ask(&mut ledger, b, 400, Some(&[]), 0), GRANTED);
+        assert_eq!(at(&mut ledger, b, 0), GRANTED);
+
+        // The pool has room, the host lacks 100 bytes, and `a` holds 300.
+        assert_eq!(at(&mut ledger, a, 300), GRANTED);
+        assert_eq!(ask(&mut ledger, b, 400, Some(&[]), 300), Settlement::Waiting);
+        assert_eq!(ask(&mut ledger, b, 400, Some(&[]), 400), GRANTED);
+        assert_eq!(at(&mut ledger, b, 0), GRANTED);
+
+        // `a` holds less than the host lacks, or waits for `b` to finish.
+        assert_eq!(ask(&mut ledger, b, 400, Some(&[]), 99), GRANTED);
+        assert_eq!(at(&mut ledger, b, 0), GRANTED);
+        assert_eq!(ask(&mut ledger, b, 400, Some(&[a.pid]), 300), GRANTED);
+        assert_eq!(at(&mut ledger, b, 0), GRANTED);
+
+        // Once `a` waits itself it will not release anything, and `c` holds too little.
+        let mut ledger = self::ledger();
+        assert_eq!(at(&mut ledger, b, 1), GRANTED);
+        assert_eq!(at(&mut ledger, a, 300), GRANTED);
+        assert_eq!(at(&mut ledger, c, 50), GRANTED);
+        assert_eq!(ask(&mut ledger, b, 401, Some(&[]), 300), Settlement::Waiting);
+        assert_eq!(at(&mut ledger, a, 1_000), Settlement::Waiting);
+        assert_eq!(ask(&mut ledger, b, 401, Some(&[]), 300), GRANTED);
+
+        // Optional memory is not kept on a short host, whoever holds what.
+        let mut ledger = self::ledger();
+        assert_eq!(ask(&mut ledger, b, 400, None, 399), Settlement::Full);
+        assert_eq!(ledger.holders, Vec::new());
+        assert_eq!(ask(&mut ledger, b, 400, None, 400), GRANTED);
     }
 
     #[test]
@@ -1300,12 +1379,12 @@ mod tests {
         let (parent, child) = (process(10), process(11));
         assert_eq!(at(&mut ledger, parent, 700), GRANTED);
         assert_eq!(
-            settle(&mut ledger, child, "child", 600, Some(&[99]), &mut everyone_alive),
+            settle(&mut ledger, child, "child", 600, Some(&[99]), u64::MAX, &mut everyone_alive),
             Settlement::Waiting,
             "an unrelated holder is presumed to release"
         );
         assert_eq!(
-            settle(&mut ledger, child, "child", 600, Some(&[10, 1]), &mut everyone_alive),
+            settle(&mut ledger, child, "child", 600, Some(&[10, 1]), u64::MAX, &mut everyone_alive),
             Settlement::Settled {
                 beyond_budget: true
             }
@@ -1324,7 +1403,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            settle(&mut ledger, live, "live", 900, Some(&[]), &mut only_live),
+            settle(&mut ledger, live, "live", 900, Some(&[]), u64::MAX, &mut only_live),
             GRANTED
         );
         assert_eq!(held(&ledger, dead), None);
@@ -1353,7 +1432,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            settle(&mut ledger, process(3), "other", 900, Some(&[]), &mut recycled),
+            settle(&mut ledger, process(3), "other", 900, Some(&[]), u64::MAX, &mut recycled),
             GRANTED
         );
     }

@@ -743,7 +743,6 @@ mod tests {
         NORMAL_CDF_RELATIVE_ERROR, NORMAL_CDF_UNDERFLOW_FLOOR, normal_pdf_bounded,
     };
     use gam_math::roundoff::{UNIT_ROUNDOFF, accumulation_growth, inflated};
-    use gam_math::score_opt::certified_ln_positive;
     use gam_math::special::CertifiedGaussLegendreRule;
 
     /// `h(y) = slope·y` on `[-1, 1]` for two rows — exactly affine, so the
@@ -1134,8 +1133,8 @@ mod tests {
                 k if k == g - 1 => 2.6,
                 _ => y.ln(),
             };
-            let enclosure = certified_ln_positive(y).expect("a positive grid node has a logarithm");
-            value_errors.push((value - enclosure.lo).abs().max((enclosure.hi - value).abs()));
+            // The library's logarithm is within one unit in the last place of the exact one.
+            value_errors.push((value - y.ln()).abs() + f64::EPSILON * y.ln().abs());
             let (slope, slope_error) = match k {
                 // `|1/y_lo − y_hi| = |y_lo·y_hi − 1|/y_lo`, the product minus one
                 // carried by one fused rounding.
