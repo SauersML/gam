@@ -409,14 +409,15 @@ pub(crate) fn first_order_correction(
 
 /// The smoothing correction of a covariance that is averaged over every smoothing parameter whose
 /// coefficients have no constraint, on the variance scale. `None` where there is none, or one misses
-/// its precision ([`crate::strength_average`]). `scale` is the coefficients' covariance scale.
+/// its precision ([`crate::strength_average`]). `scale` is the coefficients' covariance scale, and
+/// `inverse_root` a `Z` with `Z·Zᵀ = H⁻¹`.
 pub(crate) fn averaged_smoothing_correction(
     reml_state: &RemlState<'_>,
     fit: &pirls::PirlsResult,
     strengths: &Array1<f64>,
     scale: f64,
     hessian: &Array2<f64>,
-    inverse: &Array2<f64>,
+    inverse_root: &Array2<f64>,
     rho_covariance: &Array2<f64>,
     slopes: &Array2<f64>,
     walls: Option<&crate::strength_average::Walls>,
@@ -465,7 +466,7 @@ pub(crate) fn averaged_smoothing_correction(
         let rows = crate::model_types::weighted_row_count(reml_state.weights);
         // The penalized deviance is a parabola around the coefficients without the constraints. It
         // is read at the constrained mode, where the lines meet.
-        let step = inverse.dot(&gradient);
+        let step = inverse_root.dot(&inverse_root.t().dot(&gradient));
         let above = walls.map_or(0.0, |walls| {
             let away = &walls.mode - &beta + &step;
             away.dot(&hessian.dot(&away))
@@ -486,7 +487,7 @@ pub(crate) fn averaged_smoothing_correction(
         strengths,
         noise,
     }
-    .averaged_correction(inverse, rho_covariance, slopes, walls)
+    .averaged_correction(inverse_root, rho_covariance, slopes, walls)
     .map_err(failed)
 }
 

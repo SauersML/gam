@@ -86,6 +86,11 @@ impl IdentifiedHessianInverse {
         }
     }
 
+    /// `Z`, one column a direction, with `Z·Zᵀ = H⁺`.
+    pub(crate) fn root(&self) -> Array2<f64> {
+        &self.basis * &self.reduced_inverse.diag().mapv(f64::sqrt)
+    }
+
     /// The IFT sensitivity operator `U·M⁻¹·Uᵀ`.
     pub(crate) fn sensitivity(&self) -> crate::sensitivity::FitSensitivity<'_> {
         crate::sensitivity::FitSensitivity::from_projected(&self.basis, &self.reduced_inverse)

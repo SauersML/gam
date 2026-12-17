@@ -993,6 +993,17 @@ pub fn householder_r(mut a: Array2<f64>) -> Array2<f64> {
     mat_to_array(upper_trapezoid(qr.as_ref(), exponent).as_ref())
 }
 
+/// `R⁻¹` of an upper triangular `R` without a zero on its diagonal.
+pub fn inverse_of_upper(r: &Array2<f64>) -> Array2<f64> {
+    let mut inverse = Mat::<f64>::identity(r.nrows(), r.nrows());
+    faer::linalg::triangular_solve::solve_upper_triangular_in_place(
+        FaerArrayView::new(r).as_ref(),
+        inverse.as_mut(),
+        decomposition_parallelism(),
+    );
+    mat_to_array(inverse.as_ref())
+}
+
 /// The unit lower trapezoidal reflector basis of a factored `QR` buffer.
 fn reflector_basis(qr: MatRef<'_, f64>) -> Mat<f64> {
     let (m, n) = qr.shape();

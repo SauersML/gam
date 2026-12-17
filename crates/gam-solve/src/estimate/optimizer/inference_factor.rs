@@ -301,6 +301,14 @@ impl<'a> OriginalBasisHessianFactor<'a> {
         }
     }
 
+    /// `Z` with `Z·Zᵀ = H⁻¹`.
+    pub(super) fn inverse_root(&self) -> Array2<f64> {
+        match self {
+            Self::Strict(factor) => factor.inverse_root(),
+            Self::Identified { inverse, .. } => inverse.root(),
+        }
+    }
+
     /// The right-hand side a solve is certified against: `B` for the strict
     /// factor, `U·Uᵀ·B` for the identified inverse.
     pub(super) fn solved_rhs(&self, rhs: &Array2<f64>) -> Array2<f64> {
