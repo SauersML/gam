@@ -5242,9 +5242,9 @@ pub(crate) enum BlockCorrectionDecision {
 }
 
 /// The #784 block quadrature latched beside the admission (#2623). The block
-/// marginal is integrated axis by axis, with an analytic mixed-axis term, and each
-/// axis keeps the rule it was admitted on. Every later evaluation integrates on
-/// these rules, so the criterion is one fixed rule's value at every ρ and its
+/// marginal is integrated axis by axis, with a mixed-axis part over the pairs and
+/// triples of axes that need one, and both keep the rule they were admitted on. Every
+/// later evaluation integrates on these rules, so the criterion is one fixed rule's value at every ρ and its
 /// gradient is that rule's derivative (#2748).
 ///
 /// The block itself is latched as its SPECTRAL POSITIONS: the ranks, in the
@@ -5259,6 +5259,7 @@ pub(crate) enum BlockCorrectionDecision {
 pub(crate) struct BlockQuadratureLatch {
     pub(crate) block_positions: Vec<usize>,
     pub(crate) pieces: Vec<LatchedPieceRule>,
+    pub(crate) coupled: Arc<outer_eval::CoupledSets>,
 }
 
 /// One latched piece of a #784 block. The variant is the rule, so a consumer that
