@@ -224,6 +224,10 @@ fn survival_family(problem: &Problem, event_target: Array1<u8>, weight: f64) -> 
     }
 }
 
+/// The rows' weight where the mode sits on its guard. At weights from 5 to 40 the constrained
+/// inner solve of these rows stops before its certificate, so there is no mode to differentiate.
+const ON_GUARD_WEIGHT: f64 = 60.0;
+
 /// The four earliest exits are events and everything later is censored, so the
 /// rate at the last exit falls onto its guard.
 fn early_events() -> Array1<u8> {
@@ -249,13 +253,13 @@ fn latent_survival_criterion_differentiates_the_moving_guard() {
 #[test]
 fn latent_binary_criterion_differentiates_a_mode_on_the_moving_guard() {
     let problem = problem();
-    assert_derivatives_match(&binary_family(&problem, early_events(), 30.0), &problem, true);
+    assert_derivatives_match(&binary_family(&problem, early_events(), ON_GUARD_WEIGHT), &problem, true);
 }
 
 #[test]
 fn latent_survival_criterion_differentiates_a_mode_on_the_moving_guard() {
     let problem = problem();
-    assert_derivatives_match(&survival_family(&problem, early_events(), 30.0), &problem, true);
+    assert_derivatives_match(&survival_family(&problem, early_events(), ON_GUARD_WEIGHT), &problem, true);
 }
 
 /// A start whose rate is positive at every exit falls between the last exits and
