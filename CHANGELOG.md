@@ -5,12 +5,26 @@
   point, where every step is refused, and the fit was refused after many of them. They now search
   the range that the other survival models use, which ends where the scale can still be saved.
 
+- **A smooth's basis no longer grows for a gain that cannot be seen.** A fit with default bases was
+  fitted again with larger ones for any gain of evidence above the least its criterion resolves. The
+  smooths of a fit may now give up log evidence of a hundredth of its degrees of freedom together:
+  the fit's own error is about half a unit for each degree of freedom, and this is what 1 % more of
+  that error is worth. A Gaussian fit with 20 smooths and 10,000 rows takes 8.1 seconds instead of
+  21.0, a yes/no fit with four smooths 4.5 instead of 10.2, with the same error against the truth.
 - **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
   the constraints one after another and used to subtract each from the covariance of the rest. With
   more constraints than free directions one of them can have next to no variance left, and the rule
   divided by it. In three interval-censored fits on 300 simulated rows the rule then worked with a
   covariance that was wrong by 0.1 to 9 variances. gam refused those fits; a smaller error of this kind
   would have gone unnoticed. The rule now turns the coordinates instead, which loses nothing.
+- **A binomial fit with a learned link no longer runs into a place that is not there.** The search
+  for the smoothing parameters of `link(type=flexible(...))` weighs how wide the likelihood is around
+  the fitted coefficients, by its curvature at that one point. Part of that curvature comes from the
+  link bending with the index. It can cancel the rest at the point though the likelihood is no
+  wider, and the criterion then fell without limit. Such fits were refused, or certified on the way
+  down (#2748). The criterion now leaves that part out. For given smoothing parameters the
+  coefficients and their standard errors are the same; the smoothing parameters chosen, and so the
+  fits with a learned link, change.
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the

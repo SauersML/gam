@@ -36,16 +36,53 @@ pub(super) enum FlatTail {
     Falls { rho: Array1<f64>, value: f64 },
 }
 
-/// Walk the smoothing parameters of `result` that show no minimum there, all of them or
-/// those in `among`: each the way its slope falls, and each the other way.
+/// The smoothing parameters of `result` that show no minimum there, each with its way:
+/// the way its slope falls for `downhill = -1`, the other way for `1`.
 ///
-/// A coordinate walks when neither its slope that way nor its curvature raises the criterion
+/// A coordinate shows none when neither its slope that way nor its curvature raises the criterion
 /// by more than the dominance band `b` ([`outer_dominance_band`]) over one e-fold of `λ_k`,
 /// and its interval has that e-fold left. A curvature above that shows a minimum, which the
-/// search reaches by itself however steep the slope is (#2454). All of them move together
-/// and each is judged by its own slope, so the number of evaluations does not grow with
-/// their number. One leaves once the criterion rises by more than `b` per e-fold, or at the
-/// end of its interval; the next trial has it back where it was.
+/// search reaches by itself however steep the slope is (#2454).
+fn level_coordinates(
+    config: &OuterConfig,
+    rho_dim: usize,
+    result: &OuterResult,
+    downhill: f64,
+) -> Vec<(usize, f64)> {
+    let Some(gradient) = result.final_gradient() else {
+        return Vec::new();
+    };
+    let rho = &result.rho;
+    let (lower, upper) = outer_model_domain_bounds_template(config, rho.len());
+    let level = outer_dominance_band(config, result.final_value, result.final_value);
+    (0..rho_dim)
+        .filter(|&k| lower[k].is_finite() && upper[k].is_finite())
+        .map(|k| (k, if gradient[k] > 0.0 { downhill } else { -downhill }))
+        .filter(|&(k, way)| {
+            let room = if way < 0.0 { rho[k] - lower[k] } else { upper[k] - rho[k] };
+            let curvature = result.final_hessian.as_ref().map_or(0.0, |h| h[[k, k]]);
+            room >= 1.0 && (way * gradient[k]).max(0.0) + 0.5 * curvature <= level
+        })
+        .collect()
+}
+
+/// Whether [`walk_tails`] would evaluate anything from `result`.
+pub(super) fn shows_level_coordinates(
+    config: &OuterConfig,
+    rho_dim: usize,
+    result: &OuterResult,
+) -> bool {
+    [-1.0, 1.0].iter().any(|&way| !level_coordinates(config, rho_dim, result, way).is_empty())
+}
+
+/// Walk the smoothing parameters of `result` that show no minimum there
+/// ([`level_coordinates`]), all of them or those in `among`: each the way its slope falls, and
+/// each the other way.
+///
+/// All of them move together and each is judged by its own slope, so the number of evaluations
+/// does not grow with their number. One leaves once the criterion rises by more than the
+/// dominance band `b` ([`outer_dominance_band`]) per e-fold, or at the end of its interval; the
+/// next trial has it back where it was.
 ///
 /// The walk ends at the first lower state where a walking coordinate has a slope above `b`: a
 /// search sees that slope, reaches the minimum with its curvature, and is walked from there
@@ -87,16 +124,9 @@ pub(super) fn walk_tails(
     let own_error = own_error.unwrap_or_else(|| outer_value_band(config, value, None));
     let mut lowest: Option<(Array1<f64>, f64, f64)> = None;
     for downhill in [-1.0, 1.0] {
-        let walking: Vec<(usize, f64)> = (0..obj.capability().theta_layout().rho_dim())
-            .filter(|k| among.is_none_or(|among| among.contains(k)))
-            .filter(|&k| lower[k].is_finite() && upper[k].is_finite())
-            .map(|k| (k, if gradient[k] > 0.0 { downhill } else { -downhill }))
-            .filter(|&(k, way)| {
-                let room = if way < 0.0 { rho[k] - lower[k] } else { upper[k] - rho[k] };
-                let curvature = result.final_hessian.as_ref().map_or(0.0, |h| h[[k, k]]);
-                room >= 1.0 && (way * gradient[k]).max(0.0) + 0.5 * curvature <= level
-            })
-            .collect();
+        let rho_dim = obj.capability().theta_layout().rho_dim();
+        let mut walking = level_coordinates(config, rho_dim, result, downhill);
+        walking.retain(|(k, _)| among.is_none_or(|among| among.contains(k)));
         let mut groups = vec![(walking, 0.0, gradient.clone())];
         while let Some((mut walking, mut passed, mut slopes)) = groups.pop() {
             if !walking.is_empty() && terminal_state_is_reset(obj, config) {
