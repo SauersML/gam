@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A binomial fit with a log link searches its smoothing parameters along the right slope.** Its
+  linear predictor cannot be positive. Where the criterion integrates over a skewed direction of the
+  coefficients, the end of that range moves with the smoothing parameters, and its slope left that
+  out: it was off by 4 % in a simulated fit with two smooths.
 - **A fit is no longer refused by a decrease its criterion does not deliver.** At the end of the search
   gam asks how far the criterion could still fall by the quadratic model of its slope and curvature,
   and takes that step. Where the criterion did not fall along it, gam meant to go back to the test of
