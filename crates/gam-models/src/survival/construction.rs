@@ -795,8 +795,9 @@ pub fn initial_survival_baseline_config_for_fit(
 /// quantity by one e-fold per unit, so its interval is `seed ± ln(1/√ε)`.
 /// The Gompertz shape enters the hazard as `exp(shape·t)`, so the same
 /// number of e-folds at the oldest observed exit age is `ln(1/√ε) / max t`.
-/// It is the one baseline θ domain: the marginal-slope frozen offset chart owns
-/// it for its joint solver, and the standalone baseline optimizer searches it.
+/// It is the one baseline θ domain: the frozen offset charts of the marginal-slope
+/// and the latent families own it for their joint solvers, and the standalone
+/// baseline optimizer searches it.
 /// It replaces a hand-supplied `seed ± 6` box and, in the standalone optimizer,
 /// the outer engine's ±30 fallback (SPEC rule 20, #2902 row 8).
 fn survival_baseline_theta_domain(
@@ -4166,6 +4167,10 @@ impl LatentSurvivalFrozenOffsetChart {
 
     pub(crate) fn initial_theta(&self) -> &Array1<f64> {
         &self.initial_theta
+    }
+
+    pub(crate) fn theta_domain(&self) -> Result<(Array1<f64>, Array1<f64>), String> {
+        survival_baseline_theta_domain(self.target, &self.initial_theta, self.age_exit.view())
     }
 
     /// The prepared offsets moved to the baseline at `theta`, with their partials.

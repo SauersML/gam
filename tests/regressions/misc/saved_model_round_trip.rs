@@ -247,8 +247,8 @@ fn latent_survival() {
     latent_round_trips("latent");
 }
 
-/// This fit once never ended: its outer slope left out how the baseline's shape moves the
-/// monotonicity bound, and its inner solve repeated one cycle without moving.
+/// The events do not depend on the exit time, so the criterion falls with the Weibull shape down to
+/// the end of its range. The search has to stop there instead of asking for a scale below every `f64`.
 #[test]
 fn latent_binary() {
     latent_round_trips("latent-binary");

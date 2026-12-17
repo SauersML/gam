@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A latent survival fit whose events do not depend on time ends.** Its Weibull shape goes to 0,
+  and the scale leaves the range of a double long before that. The latent models searched past that
+  point, where every step is refused, and the fit was refused after many of them. They now search
+  the range that the other survival models use, which ends where the scale can still be saved.
+
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
