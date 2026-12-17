@@ -757,12 +757,6 @@ impl DenseSpectralOperator {
     }
 
     #[inline]
-    pub(crate) fn projected_matrix(&self, matrix: &Array2<f64>) -> Array2<f64> {
-        let left = gam_linalg::faer_ndarray::fast_atb(&self.w_factor, matrix);
-        gam_linalg::faer_ndarray::fast_ab(&left, &self.w_factor)
-    }
-
-    #[inline]
     pub(crate) fn projected_operator(
         &self,
         factor: &Array2<f64>,

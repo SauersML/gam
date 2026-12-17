@@ -218,15 +218,21 @@ fn psi_trace_gram<'a>(
     hop: &dyn HessianFactorization,
     drifts: impl Iterator<Item = &'a HyperCoordDrift>,
 ) -> Array2<f64> {
-    if let Some(dense_hop) = hop.as_exact_dense_spectral() {
+    // Where `H₊⁻¹ = F·Fᵀ` is held, each drift is projected once and not once for every pair.
+    let held = match hop.as_exact_dense_spectral() {
+        Some(spectral) => Some((&spectral.w_factor, &spectral.projected_factor_cache)),
+        None => hop.inverse_root().map(|root| (&root.factor, &root.products)),
+    };
+    if let Some((factor, cache)) = held {
+        use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
         let projected: Vec<Array2<f64>> = drifts
             .map(|drift| match hyper_coord_drift_operator_arc(drift, hop.dim()) {
-                Some(op) => dense_hop.projected_operator(&dense_hop.w_factor, op.as_ref()),
-                None => dense_hop.projected_matrix(&drift.materialize()),
+                Some(op) => op.projected_matrix_cached(factor, cache),
+                None => fast_atb(factor, &fast_ab(&drift.materialize(), factor)),
             })
             .collect();
         return symmetric_from_pairs(projected.len(), |d, e| {
-            dense_hop.trace_projected_cross(&projected[d], &projected[e])
+            dense::trace_product(&projected[d], &projected[e])
         });
     }
     let drifts: Vec<(Option<Arc<dyn HyperOperator>>, Option<Array2<f64>>)> = drifts
