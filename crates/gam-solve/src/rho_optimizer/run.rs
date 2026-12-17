@@ -3334,7 +3334,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     let tau_stat = outer_criterion_resolution(config);
     let point_band =
         super::decrement_bands::outer_value_band(config, evaluation.cost, Some(&terminal_evidence));
-    let point_resolution = super::decrement_bands::outer_resolution(tau_stat, point_band);
+    let point_resolution = super::decrement_bands::certificate_resolution(tau_stat, point_band);
 
     let analytic_lane_inner_converged = inner_solve_converged(config.inner_progress.as_ref());
     if !analytic_lane_inner_converged {
@@ -4099,7 +4099,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         // values, so its tolerance charges both bands (#3286).
         let objective_tol = point_resolution;
         let probe_tol = |probe: f64| {
-            super::decrement_bands::outer_resolution(
+            super::decrement_bands::certificate_resolution(
                 tau_stat,
                 point_band + super::decrement_bands::value_representation_band(probe),
             )
@@ -4662,6 +4662,14 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         // refusal so a railed or budget-exhausted crawl explains which
         // certificate gate refused instead of failing silently.
         let mut summary = native_certificate_summary(&certificate, config);
+        if point_band > super::decrement_bands::LARGEST_CERTIFIED_BAND {
+            summary = format!(
+                "{summary}; the criterion's value carries an error of {point_band:.3e} here, too \
+                 large to place a smoothing parameter by: one standard deviation of it changes the \
+                 criterion by {}",
+                super::decrement_bands::LARGEST_CERTIFIED_BAND,
+            );
+        }
         // `|Pg|` alone does not say which coordinate carries it, so a refusal at a
         // railed point cannot tell a projection defect (the mass sits on a railed
         // coordinate) from a search defect (it sits on an interior one). Name the

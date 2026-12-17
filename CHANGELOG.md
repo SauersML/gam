@@ -20,6 +20,14 @@
   rounding of the log determinant is larger, so the outcome depended on the processor. The check now
   allows the error the evaluation states for itself, at most the `1/(2n)` the fit is judged to.
 
+- **A large error of the criterion no longer certifies a fit.** Beside a very heavy penalty the
+  criterion's value can carry a large rounding error, which gam estimates. Where that error was
+  above `1/(2n)`, the certificate took it as its tolerance without an upper limit. A fit with a
+  flexible link on 500 rows was certified with a slope of 2.2, ten above the minimum, because
+  its criterion of 440 stated an error of 11,000. The certificate now uses at most an error of 1/2,
+  the change of the criterion over one standard deviation of a smoothing parameter. A fit that
+  needs more is refused, and the message names the error.
+
 - **A measure-jet smooth of two or more variables keeps its default size.** A fit starts most smooths
   small and gives them more functions while the data ask for them. That needs every size to contain
   the one before, which no size of `mjs()` does, because it moves its centers to the middle of the

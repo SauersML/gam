@@ -712,6 +712,24 @@ fn a_point_certified_at_the_criterions_own_error_records_its_bound_3993() {
     }
 }
 
+/// An error of the value lets a point pass only up to one half, the change of the criterion over
+/// one standard deviation of a smoothing parameter. `V = n·(0.6 + ½ρ²)` at `ρ = 0.01` and `0.05`,
+/// `0.1` and `2.5` above its minimum with slopes of 20 and 100: with an error of `0.4` the first is
+/// certified at that error and says so. With an error of `668` both would have been, whatever
+/// their slope. The second is refused, and the refusal names the error.
+#[test]
+fn an_error_above_one_half_lets_no_slope_through() {
+    const QUADRATIC: fn(f64) -> [f64; 3] = |rho| [0.6 + 0.5 * rho * rho, rho, 1.0];
+    let at = |theta, energy| {
+        certify_scripted_2954(2_000, theta, (-20.0, 20.0), None, QUADRATIC, Some(energy)).0
+    };
+    let within = at(0.01, 0.4).expect("the decrease left is below the criterion's error");
+    assert_eq!(within.stationarity.rung().label, "curvature-resolvability");
+    assert!(within.criterion_error.expect("a bound").value_band >= 0.4);
+    let refusal = at(0.05, 668.0).expect_err("no error certifies a slope of 100").to_string();
+    assert!(refusal.contains("carries an error of 6.680e2"), "{refusal}");
+}
+
 /// `V = n·(0.6 + ½ρ²)`, handed over where `λ̂² = n·ρ² = 1.5·tol`, with `tol` the
 /// decrease the verdict may leave to the minimum. The decrement bounds the
 /// decrease left, `V − V* = ½λ̂²` here, only up to the factor two a general
