@@ -152,7 +152,7 @@ fn correct(
         options,
         &rho,
         "the block correction's tests",
-        |state| {
+        |state, _| {
             let bundle = state.obtain_eval_bundle(&rho)?;
             state.block_local_quadrature_correction_compute(&rho, &bundle, 0, false, 1e-9, rules)
         },

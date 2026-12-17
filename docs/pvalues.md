@@ -45,8 +45,17 @@ for row in model.summary().basis_checks:
   from `tau = 0.5` and with few rows they are too small.
 
 When no valid test exists there is no p-value, and `p_value_unavailable` gives the
-reason. Shape-constrained smooths are one such case. A coefficient that a fit holds at a
-bound counts as fixed while the other terms are tested.
+reason:
+
+| Reason | Meaning |
+| --- | --- |
+| `shape_constrained` | The smooth has a `shape=`, so its estimate cannot fall on both sides of zero. |
+| `not_identified` | The other terms already explain everything this one could, or the fit holds one of its coefficients at a bound. |
+| `residual_df_unavailable` | The model has as many coefficients as there are rows. |
+| `indefinite_curvature` | The likelihood curves the wrong way in this term, which happens in custom families. |
+| `fit_curvature_unavailable`, `dispersion_unavailable` | The saved model does not hold what the test needs. |
+
+A coefficient that a fit holds at a bound counts as fixed while the other terms are tested.
 
 p-values assume that you chose the model before you looked at the data. After
 trying many formulas, they are too small.

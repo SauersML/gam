@@ -12,6 +12,7 @@ use gam_models::inference::model_payload_builders::{
 use gam_models::inference::saved_summary::saved_model_summary;
 use gam_models::inference::summary_text::render_summary_text;
 use gam_solve::estimate::UnifiedFitResult;
+use gam_solve::model_types::SmoothingCorrectionMethod;
 
 const ROWS: usize = 120;
 /// One unpenalized direction, the intercept.
@@ -217,5 +218,32 @@ fn the_summary_warns_of_narrow_intervals_only_where_a_constraint_holds_the_fit()
         let summary = saved_model_summary(&FittedModel::from_payload(payload)).expect("summary");
         let warned = render_summary_text(&summary).contains("intervals can be far too narrow");
         assert_eq!(warned, held, "bend {bend}: {:?}", summary.notes);
+    }
+}
+
+/// Intervals without an average over the smoothing parameters say what they lack.
+#[test]
+fn the_summary_says_where_intervals_have_only_the_first_order_correction() {
+    let rows = (0..ROWS).map(|i| {
+        let [x, z, y] = row(i);
+        [x, z, y, 1.0]
+    });
+    let mut payload = fit_formula_to_payload("y ~ s(z)".to_string(), &encode(rows), &config("gaussian"))
+        .expect("the fit certifies");
+    for averaged in [true, false] {
+        if !averaged {
+            let fit = payload.fit_result.as_mut().expect("a standard payload carries its fit");
+            let inference = fit.inference.as_mut().expect("the inference");
+            inference.smoothing_correction = inference.smoothing_correction_first_order.take();
+            inference.smoothing_correction_method =
+                Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
+                    active_rank: 1,
+                    rho_dimension: 1,
+                });
+        }
+        let model = FittedModel::from_payload(payload.clone());
+        let notes = saved_model_summary(&model).expect("summary").notes;
+        let said = notes.iter().any(|note| note.contains("only the first-order correction"));
+        assert_eq!(said, !averaged, "{notes:?}");
     }
 }
