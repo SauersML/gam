@@ -71,8 +71,7 @@ standard error.
 Under a log or cloglog link that holds only while the linear predictor of a row has a
 posterior standard deviation of at most 2. A row above that has no posterior mean: its
 prediction and its interval are NaN, `mean_plugin` is still given, and gamfit warns with
-the number of such rows. The other rows are not affected. If every training row is above
-8, `predict` refuses and names the number of events.
+the number of such rows. The other rows are not affected.
 
 `return_type="dict"` (or `"pandas"`, `"polars"`, `"pyarrow"`, `"numpy"`) sets the
 type of the table. `id_column="patient"` copies an identifier into it.

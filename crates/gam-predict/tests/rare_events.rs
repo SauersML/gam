@@ -1,8 +1,7 @@
 //! Under a canonical link the averaged predictions of the training rows add up to the events that were
 //! seen, as the plug-in ones do. Averaged over a normal at the mode of a skewed posterior they
 //! came to half as many again with five events, and to 1e37 with one. A probability has a mean however
-//! little is known about it. Under a log link a row whose predictor is hardly known is refused alone;
-//! a fit in which every row is like that is refused, and the refusal names the events.
+//! little is known about it. Under a log link a row whose predictor is hardly known is refused alone.
 
 use faer::Side;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
@@ -120,8 +119,8 @@ fn the_covariance_is_the_inverse_of_its_own_averaged_curvature() {
 }
 
 #[test]
-fn a_fit_of_one_or_two_events_adds_up_or_is_refused() {
-    let (mut refused, mut unfitted) = (0, 0);
+fn a_fit_of_one_or_two_events_adds_up() {
+    let mut unfitted = 0;
     for family in ["binomial", "poisson"] {
         for (rows, events) in [(50, vec![25]), (50, vec![10, 30]), (100, vec![48]), (200, vec![90, 140])] {
             let model = match fitted(family, rows, &events) {
@@ -136,32 +135,19 @@ fn a_fit_of_one_or_two_events_adds_up_or_is_refused() {
                 Err(reason) => panic!("{reason}"),
             };
             let count = events.len();
-            match predicted(&model) {
-                Ok(found) => {
-                    // The centre of a rate is also sought along rows too wide for a mean of their own,
-                    // up to a limit. A wider one enters by its score at the coefficients.
-                    let shift = model.fit.posterior_shift().expect("a centre").expect("a mode");
-                    let center = &found.eta + &model.design.design.dot(shift);
-                    let spread = &found.credible.as_ref().expect("its band").eta_standard_error;
-                    let entered = |row: usize| match (found.mean[row], spread[row]) {
-                        (mean, _) if mean.is_finite() => mean,
-                        (_, wide) if wide > PosteriorCenter::WIDEST => found.mean_plugin[row],
-                        (_, wide) => (center[row] + 0.5 * wide * wide).exp(),
-                    };
-                    let total: f64 = (0..rows).map(entered).sum();
-                    let share = total / count as f64;
-                    assert!((share - 1.0).abs() < 1e-2, "{family}, {rows} rows, {count}: {share}");
-                }
-                Err(error) => {
-                    let noun = if count == 1 { "event" } else { "events" };
-                    let evidence = format!("{count} {noun} in {rows} rows");
-                    assert!(error.to_string().contains(&evidence), "{error}");
-                    refused += 1;
-                }
-            }
+            let found = predicted(&model).expect("a posterior mean");
+            // A rate that is given no mean of its own has one under the law of the others.
+            let shift = model.fit.posterior_shift().expect("a centre").expect("a mode");
+            let center = &found.eta + &model.design.design.dot(shift);
+            let spread = &found.credible.as_ref().expect("its band").eta_standard_error;
+            let entered = |row: usize| {
+                let mean = found.mean[row];
+                if mean.is_finite() { mean } else { (center[row] + 0.5 * spread[row].powi(2)).exp() }
+            };
+            let share = (0..rows).map(entered).sum::<f64>() / count as f64;
+            assert!((share - 1.0).abs() < 1e-2, "{family}, {rows} rows, {count}: {share}");
         }
     }
-    eprintln!("[rare events] of 8, {unfitted} not fitted and {refused} without a posterior mean");
     assert!(unfitted < 4, "no Poisson fit is left");
 }
 

@@ -2043,27 +2043,9 @@ pub enum PosteriorCenter {
 }
 
 impl PosteriorCenter {
-    /// The largest posterior standard deviation of a linear predictor along which the centre is sought
-    /// under a link with a limit, in the predictor's own units. A wider row says next to nothing about
-    /// the coefficients it shares with the others.
-    pub const WIDEST: f64 = 8.0;
-
-    /// [`Self::WIDEST`], or infinity where every width is averaged. A logistic or a probit mean is a
-    /// probability whose score grows no faster than the predictor, so a normal law of any width has
-    /// a centre near the posterior's. Beside a wall at zero the predictor is measured in the
-    /// response's units and its law ends at the wall.
-    pub fn widest_averaged(family: &gam_problem::LikelihoodSpec) -> f64 {
-        use gam_problem::{EtaFeasibility, InverseLink, StandardLink};
-        let probability =
-            matches!(family.link, InverseLink::Standard(StandardLink::Logit | StandardLink::Probit));
-        if probability || family.eta_feasibility() != EtaFeasibility::Unrestricted {
-            f64::INFINITY
-        } else {
-            Self::WIDEST
-        }
-    }
-
-    /// The largest posterior standard deviation of a linear predictor that is given a posterior mean.
+    /// The largest posterior standard deviation of a linear predictor that is given a posterior mean,
+    /// infinite where a score grows no faster than the predictor. Beside a wall at zero the predictor
+    /// is measured in the response's units and its law ends at the wall.
     ///
     /// Compared with exact posteriors of groups of 5 to 1000 rows, a logistic or probit mean misses by
     /// less than half the standard error printed beside it at any width. Under a link whose score
@@ -2071,14 +2053,14 @@ impl PosteriorCenter {
     /// log-log mean of a group without events misses by a whole standard error, and a rate beyond the
     /// data is three times too large.
     pub fn widest_predicted(family: &gam_problem::LikelihoodSpec) -> f64 {
-        use gam_problem::{InverseLink, StandardLink};
+        use gam_problem::{EtaFeasibility, InverseLink, StandardLink};
         let exponential = matches!(
             family.link,
             InverseLink::Standard(StandardLink::Log | StandardLink::CLogLog | StandardLink::LogLog)
                 | InverseLink::LatentCLogLog(_)
         );
-        let averaged = Self::widest_averaged(family);
-        if exponential && averaged.is_finite() { 2.0 } else { averaged }
+        let walled = family.eta_feasibility() != EtaFeasibility::Unrestricted;
+        if exponential && !walled { 2.0 } else { f64::INFINITY }
     }
 }
 

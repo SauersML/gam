@@ -2,13 +2,12 @@
 
 - **One row the data say little about no longer stops a prediction.** A model with a link such as
   logit or log refused every prediction as soon as the linear predictor of one training row had a
-  posterior standard deviation above 8, as in a group without events. Under logit and probit every row
-  is now predicted. Under log and cloglog a row above 2 has no posterior mean and no band: they are
-  NaN, `mean_plugin` and the linear predictor stay, and every other row is predicted. Python warns
-  with `GamInferenceWarning` and keeps the reason in the table's `missing_mean_note`; `gam predict`
-  prints it as a note. Prediction is still refused where every training row is above 8. Against exact
-  posteriors of simulated groups, predictions within these limits missed by less than half their
-  standard error. Inverse and square-root links have no such limit.
+  posterior standard deviation above 8, as in a group without events. Every row is now predicted,
+  except under log, log-log and complementary log-log links. There a row above 2 has no posterior mean
+  and no band: they are NaN, `mean_plugin` and the linear predictor stay, and every other row is
+  predicted. Python warns with `GamInferenceWarning` and keeps the reason in the table's
+  `missing_mean_note`; `gam predict` prints it as a note. Against exact posteriors of simulated groups,
+  predictions within that limit missed by less than half their standard error.
 - **A complementary log-log model with few events predicts.** The search for the posterior's centre
   ended with "saturated Bernoulli row inconsistent with response" where a row without an event could
   have a probability that rounds to one. It now reads the slope of the log likelihood itself.
@@ -1479,13 +1478,14 @@
   of `Model.sample` that come from a normal stand on the centre of the posterior, where the gradient
   of its logarithm has mean zero. `Model.design_matrix` returns it as `posterior_center`. The
   coefficients, `linear_predictor_plugin` and `mean_plugin` do not change.
+  - The covariance of that normal is the inverse of the curvature averaged under it. The curvature at the
+    fitted coefficients can make it many times too wide where the data say little. `Model.design_matrix`
+    returns both covariances of that normal; those of the summary stay as they were.
   - Single predictions do not come closer to the true risk. In the same fits the 95% bands cover it in
     90% of the rows, where they covered it in 93%, and the log loss rises by 0.003.
   - A logit or probit model predicts every row, however little is known about it. Under a log or
-    cloglog link one or two events may say too little for a mean. Where the linear predictor of every
-    row has a posterior standard deviation above 8, the prediction refuses and names the events, as in "no posterior mean can
-    be computed from 1 event in 50 rows". One such model had predicted 7e37 events. The fit itself
-    and its summary are still available.
+    cloglog link one or two events may say too little for a mean, and such rows are NaN. One such model
+    had predicted 7e37 events.
   - Fits with inequality constraints or with the Firth penalty still average around the fitted
     coefficients. Saved models have to be fitted again.
 
