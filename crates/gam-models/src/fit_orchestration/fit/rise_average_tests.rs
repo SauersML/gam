@@ -144,16 +144,19 @@ fn errors(law: &Law, truth: &Law) -> [f64; 3] {
 
 /// The six rows have no best fit: their likelihood grows as the baseline stops rising. The average
 /// has the integral, the means and the spreads of the posterior, but for the error of the normal
-/// law at each place. With `n` times the rows that error is of order `1/n` in the criterion and in
-/// the deviations and `1/√n` in the means, counted in deviations. An error of any other origin
-/// stays or falls at another rate.
+/// law at each place. With `n` times the rows and `n` times the penalty the posterior is the `n`-th
+/// power of one law, and that error is of order `1/n` in the criterion and in the deviations and
+/// `1/√n` in the means, counted in deviations. An error of any other origin stays or falls at
+/// another rate. (Under a fixed strong penalty the first copies would raise the error, because the
+/// penalty alone is a normal law.)
 #[test]
 fn average_over_the_total_rise_is_the_posterior_4593() {
     const FINE: f64 = 1e-3;
     for rho in [-2.0_f64, 0.0, 3.0] {
         let found = [1, 10, 100, 1000].map(|copies| {
-            let truth = by_grid(rho.exp(), copies);
-            let fine = by_average(rho, copies, Some(FINE));
+            let strength = rho.exp() * f64::from(copies);
+            let truth = by_grid(strength, copies);
+            let fine = by_average(strength.ln(), copies, Some(FINE));
             let error = errors(&fine, &truth);
             println!("rho {rho}, {copies} copies: {error:.5?}\n  average {fine:.4?}\n  grid    {truth:.4?}");
             error
