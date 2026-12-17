@@ -387,24 +387,24 @@ pub(super) fn materialize_resolved<'a>(
 }
 
 /// Refuse a constrained term in a model whose solver does not read term
-/// constraints. Only the standard fit does; every other family would fit the
-/// coefficient as if it were free.
+/// constraints and would fit the coefficient as if it were free. The standard fit
+/// reads them all, a Gaussian or dispersion location-scale fit all but the interval of
+/// `bounded()`. A binomial one models a threshold, which the probability falls with, so
+/// a bound or a shape would hold for the opposite of what the term says.
 fn refuse_unread_term_constraints(request: &FitRequest<'_>) -> Result<(), WorkflowError> {
     let (model, specs) = match request {
         FitRequest::Standard(request) if request.wiggle.is_none() => return Ok(()),
         FitRequest::Standard(request) => ("a link-wiggle fit", vec![&request.spec]),
-        FitRequest::GaussianLocationScale(request) => (
-            "a location-scale fit",
-            vec![&request.spec.meanspec, &request.spec.log_sigmaspec],
-        ),
+        FitRequest::GaussianLocationScale(request) => {
+            return refuse_bounded_terms([&request.spec.meanspec, &request.spec.log_sigmaspec]);
+        }
         FitRequest::BinomialLocationScale(request) => (
-            "a location-scale fit",
+            "a binomial location-scale fit",
             vec![&request.spec.thresholdspec, &request.spec.log_sigmaspec],
         ),
-        FitRequest::DispersionLocationScale(request) => (
-            "a location-scale fit",
-            vec![&request.spec.meanspec, &request.spec.log_dispspec],
-        ),
+        FitRequest::DispersionLocationScale(request) => {
+            return refuse_bounded_terms([&request.spec.meanspec, &request.spec.log_dispspec]);
+        }
         FitRequest::BernoulliMarginalSlope(request) => (
             "a marginal-slope fit",
             vec![&request.spec.marginalspec, &request.spec.slopespec],
@@ -431,6 +431,18 @@ fn refuse_unread_term_constraints(request: &FitRequest<'_>) -> Result<(), Workfl
     };
     TermCollectionSpec::refuse_constrained_terms(model, specs)
         .map_err(|reason| WorkflowError::InvalidConfig { reason })
+}
+
+/// `bounded()` maps its coefficient into the interval, which only the standard fit does.
+fn refuse_bounded_terms(specs: [&TermCollectionSpec; 2]) -> Result<(), WorkflowError> {
+    if specs.iter().any(|spec| spec.has_bounded_linear_terms()) {
+        return Err(WorkflowError::InvalidConfig {
+            reason: "a location-scale fit does not support bounded(). \
+                     linear(x, min=, max=) holds a coefficient in an interval there"
+                .to_string(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

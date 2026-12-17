@@ -22,6 +22,7 @@ use crate::estimate::EstimationError;
 use crate::model_types::ProjectedKktResidual;
 use ndarray::{Array1, Array2};
 use std::cell::RefCell;
+use std::sync::{Arc, OnceLock};
 
 /// Which derivative order one probe evaluation returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -585,6 +586,59 @@ pub struct CertificateEvidence {
     /// correction spliced into it. `None` when no correction is spliced, which
     /// is an exact zero and not a missing term (#3004).
     pub quadrature: Option<QuadratureCharge>,
+    /// The terms the outer Hessian lacks because the model does not publish them. The evaluation's
+    /// pair callbacks fill it, on any thread and as late as the Hessian's materialization.
+    pub missing_curvature: Arc<OnceLock<&'static str>>,
+    /// Another optimum of the coefficients at this point that holds more mass than the priced one.
+    pub likelier_optimum: Option<Arc<LikelierOptimum>>,
+}
+
+/// One optimum of the coefficients at given smoothing strengths.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptimumSummary {
+    pub penalized_objective: f64,
+    /// Its Laplace value.
+    pub criterion: f64,
+    /// The smallest and the largest value of each block's predictor.
+    pub predictors: Vec<[f64; 2]>,
+}
+
+/// Two optima at one point, where the one with the lower penalized objective is priced and the
+/// other has the lower Laplace value. A search that came along the likelier one finds every such
+/// point worse than where it stands, and ends without a certificate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LikelierOptimum {
+    pub blocks: Vec<String>,
+    pub priced: OptimumSummary,
+    pub likelier: OptimumSummary,
+}
+
+impl std::fmt::Display for LikelierOptimum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let place = |optimum: &OptimumSummary| {
+            let predictors: Vec<String> = self
+                .blocks
+                .iter()
+                .zip(&optimum.predictors)
+                .map(|(block, [low, high])| format!("{block} in [{low:.4}, {high:.4}]"))
+                .collect();
+            format!(
+                "criterion {:.6}, penalized objective {:.6}, predictors {}",
+                optimum.criterion,
+                optimum.penalized_objective,
+                predictors.join(", "),
+            )
+        };
+        write!(
+            f,
+            "two solutions at the same smoothing strengths: the likelier one is at {}; the one \
+             with the lower penalized objective is at {}, and has exp({:.2}) times the mass of the \
+             likelier one by the Laplace approximation",
+            place(&self.likelier),
+            place(&self.priced),
+            self.likelier.criterion - self.priced.criterion,
+        )
+    }
 }
 
 /// The #784 block-local quadrature's error in an evaluation's value (#3004).
@@ -650,13 +704,13 @@ thread_local! {
 /// This capture records those and nothing else: none of the ρ-block audit's
 /// drift split, penalty frame or penalty energy, so arming it costs the
 /// evaluation almost nothing, and a caller's armed audit is never touched.
-pub(crate) fn begin_certificate_parts_capture() {
+pub fn begin_certificate_parts_capture() {
     CERTIFICATE_EVIDENCE.with(|slot| *slot.borrow_mut() = Some(CertificateEvidence::default()));
     CERTIFICATE_BAND_RESIDUAL.with(|slot| *slot.borrow_mut() = None);
 }
 
 /// Disarm the capture and take what the last evaluation published.
-pub(crate) fn take_certificate_evidence() -> CertificateEvidence {
+pub fn take_certificate_evidence() -> CertificateEvidence {
     CERTIFICATE_BAND_RESIDUAL.with(|slot| *slot.borrow_mut() = None);
     CERTIFICATE_EVIDENCE.with(|slot| slot.borrow_mut().take().unwrap_or_default())
 }
@@ -664,7 +718,7 @@ pub(crate) fn take_certificate_evidence() -> CertificateEvidence {
 /// What the armed capture holds right now, without disarming it: the evidence
 /// the evaluation that just finished published, for a cache that must hand it
 /// back when it answers the same evaluation later. `None` when disarmed.
-pub(crate) fn peek_certificate_evidence() -> Option<CertificateEvidence> {
+pub fn peek_certificate_evidence() -> Option<CertificateEvidence> {
     CERTIFICATE_EVIDENCE.with(|slot| slot.borrow().clone())
 }
 
@@ -672,7 +726,7 @@ pub(crate) fn peek_certificate_evidence() -> Option<CertificateEvidence> {
 /// the window holds (no-op when disarmed). A cache that answers an evaluation
 /// without re-running it calls this, so the certificate reading the answer
 /// stands on the evidence that evaluation published and not on an empty window.
-pub(crate) fn republish_certificate_evidence(evidence: &CertificateEvidence) {
+pub fn republish_certificate_evidence(evidence: &CertificateEvidence) {
     CERTIFICATE_EVIDENCE.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
             *state = evidence.clone();
@@ -680,11 +734,29 @@ pub(crate) fn republish_certificate_evidence(evidence: &CertificateEvidence) {
     });
 }
 
+/// The record an evaluation names its outer Hessian's missing terms in: the armed capture's,
+/// or one nobody reads.
+pub fn missing_curvature_record() -> Arc<OnceLock<&'static str>> {
+    CERTIFICATE_EVIDENCE.with(|slot| {
+        slot.borrow().as_ref().map_or_else(Arc::default, |state| Arc::clone(&state.missing_curvature))
+    })
+}
+
+/// Name an optimum that holds more mass than the one the evaluation priced (no-op when disarmed).
+pub fn record_likelier_optimum(optimum: LikelierOptimum) {
+    CERTIFICATE_EVIDENCE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.likelier_optimum = Some(Arc::new(optimum));
+        }
+    });
+}
+
 /// Whether an outer certificate is listening for the next evaluation's evidence (#2954).
 ///
-/// Public so an outer objective outside this crate that memoizes its evaluations knows when a
-/// memoized answer would be wrong: a cached value carries no evidence, and a certificate that
-/// reads an empty window derives no standard (gam#3331).
+/// Public so an outer objective outside this crate that memoizes its evaluations knows when an
+/// answer needs its evidence beside it ([`peek_certificate_evidence`],
+/// [`republish_certificate_evidence`]): a certificate that reads an empty window derives no
+/// standard (gam#3331).
 pub fn certificate_parts_capture_enabled() -> bool {
     CERTIFICATE_EVIDENCE.with(|slot| slot.borrow().is_some())
 }

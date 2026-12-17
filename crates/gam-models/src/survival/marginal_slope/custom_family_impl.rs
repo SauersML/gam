@@ -197,7 +197,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         specs: &[ParameterBlockSpec],
         states: &[ParameterBlockState],
         log_likelihood: f64,
-        penalty_value: f64,
+        block_penalties: Option<&[f64]>,
         s_lambdas: &[Array2<f64>],
     ) -> Result<Option<CoefficientModeRefusal>, String> {
         let geometry = FrozenTimeGeometry::new(self)?;
@@ -208,31 +208,13 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             states,
             s_lambdas,
             log_likelihood,
-            penalty_value,
+            block_penalties,
         )?;
         log::debug!("[survival-marginal-slope] frozen-time certificate {verdict:?}");
         Ok(verdict
             .refusal_reason()
             .map(|reason| CoefficientModeRefusal::NotIdentified { reason }))
     }
-
-    /// #808: engage the inner self-vanishing Levenberg–Marquardt μ on a
-    /// full-rank-but-ill-conditioned penalized Hessian. Clustered-PC marginal +
-    /// slope share a matern PC basis → `H_pen` is full rank (`nullity == 0`)
-    /// yet cond ≈ 5.8e6; the nullity-only μ gate would leave the trust-region
-    /// Newton oscillating on the near-singular mode. μ is self-vanishing
-    /// (∝ ‖∇L − Sβ‖∞ → 0 at the fixed point), so the converged β is the exact
-    /// unconditioned solution — slope conditioned, NOT reduced. Survival-local.
-    fn levenberg_on_ill_conditioning(&self) -> bool {
-        true
-    }
-
-    // `inner_objective_is_self_concordant` keeps its `false` default (#3003).
-    // The event-row barrier `−log q̇` is self-concordant, but the damped-Newton
-    // guarantee (Nesterov Thm 4.1.12) needs the WHOLE objective convex, and
-    // this one is not: `η = q·√(1+b²) + b·z` couples the time and slope
-    // coefficients nonlinearly, and the refused certificates measure
-    // `λ_min(H_lik)` down to −1.6e8.
 
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
         true
@@ -382,10 +364,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         }))
     }
 
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        true
-    }
-
     fn exact_newton_joint_hessian_workspace(
         &self,
         block_states: &[ParameterBlockState],
@@ -468,6 +446,11 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         // Exact twin of the gradient capability above. The first trust attempt
         // may read the workspace's cached scalar likelihood for its acceptance
         // test and retain the same workspace for the post-accept gradient.
+        !self.per_z_slope_active() && parameter_block_specs_match_rows(specs, self.n)
+    }
+
+    fn outer_hyper_hessian_dense_available(&self, specs: &[ParameterBlockSpec]) -> bool {
+        // One slope per score publishes no second derivative of the joint Hessian.
         !self.per_z_slope_active() && parameter_block_specs_match_rows(specs, self.n)
     }
 

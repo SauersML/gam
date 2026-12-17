@@ -1712,8 +1712,7 @@ pub(crate) fn build_marginal_blockspec_bms(
         // the slope block yields it (#322).
         gauge_priority: GAUGE_PRIORITY_MARGINAL,
         jacobian_callback: Some(callback),
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     })
 }
 
@@ -1756,8 +1755,7 @@ pub(crate) fn build_slope_blockspec_bms(
         initial_beta: beta_hint,
         gauge_priority: GAUGE_PRIORITY_SLOPE,
         jacobian_callback: Some(callback),
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     })
 }
 

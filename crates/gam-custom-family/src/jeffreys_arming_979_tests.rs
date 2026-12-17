@@ -13,7 +13,9 @@
 //! The same family also pins which mode a not-identified certificate judges (gam#3003).
 
 use super::*;
-use crate::test_support::outerobjectivegradienthessian_labeled;
+use crate::test_support::{
+    exact_newton_block, label_layout, outerobjectivegradienthessian_labeled,
+};
 use gam_solve::model_types::UnifiedFitResult;
 use ndarray::array;
 
@@ -50,11 +52,12 @@ impl CustomFamily for ArmableQuarticFamily {
         specs: &[ParameterBlockSpec],
         states: &[ParameterBlockState],
         log_likelihood: f64,
-        penalty_value: f64,
+        block_penalties: Option<&[f64]>,
         s_lambdas: &[Array2<f64>],
     ) -> Result<Option<CoefficientModeRefusal>, String> {
         assert_eq!((specs.len(), s_lambdas.len()), (1, 1), "the quartic family has one block");
-        assert!(log_likelihood.is_finite() && penalty_value > 0.0);
+        assert!(log_likelihood.is_finite());
+        assert!(matches!(block_penalties, Some([share]) if *share > 0.0));
         self.asked.lock().expect("the list of modes").push(states[0].beta[0]);
         Ok(self.refuses.then(|| CoefficientModeRefusal::NotIdentified {
             reason: "a lower limit at infinity".to_string(),
@@ -75,10 +78,10 @@ impl CustomFamily for ArmableQuarticFamily {
             log_likelihood: self.linear * beta
                 - 0.5 * beta * beta
                 - self.curvature * beta.powi(4) / 12.0,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![self.linear - beta - self.curvature * beta.powi(3) / 3.0],
-                hessian: SymmetricMatrix::Dense(array![[1.0 + self.curvature * beta * beta]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(
+                array![self.linear - beta - self.curvature * beta.powi(3) / 3.0],
+                array![[1.0 + self.curvature * beta * beta]],
+            )],
         })
     }
 
@@ -138,22 +141,16 @@ fn quartic_family() -> ArmableQuarticFamily {
 
 fn quartic_specs() -> Vec<ParameterBlockSpec> {
     vec![ParameterBlockSpec {
-        name: "quartic".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.75]),
-        ..ParameterBlockSpec::defaults()
+        ..gam_problem::test_support::spec_from_dense("quartic", array![[1.0]])
     }]
 }
 
 fn quartic_options() -> BlockwiseFitOptions {
     BlockwiseFitOptions {
         inner_tol: 1e-11,
-        use_remlobjective: true,
-        use_outer_hessian: true,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     }
 }
@@ -175,9 +172,7 @@ fn a_clean_fit_through_the_arming_lifecycle_is_the_unarmed_fit_979() {
     let plain = fit_custom_family(&family.with_jeffreys_armed(None), &specs, &options)
         .expect("the unarmed quartic fit must certify");
 
-    let penalty_counts = validate_blockspecs(&specs).expect("valid quartic spec");
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("valid label layout");
+    let layout = label_layout(&specs);
     let value_at = |member: &ArmableQuarticFamily| {
         outerobjectivegradienthessian_labeled(
             member,
@@ -358,13 +353,13 @@ impl CustomFamily for CoupledQuarticPairFamily {
         let quartic = |j: usize| {
             self.linear[j] * beta[j] - 0.5 * beta[j] * beta[j] - self.curvature * beta[j].powi(4) / 12.0
         };
-        let working_set = |j: usize| BlockWorkingSet::ExactNewton {
-            gradient: array![
+        let working_set = |j: usize| exact_newton_block(
+            array![
                 self.linear[j] - beta[j] - self.curvature * beta[j].powi(3) / 3.0
                     + self.coupling * beta[1 - j]
             ],
-            hessian: SymmetricMatrix::Dense(array![[1.0 + self.curvature * beta[j] * beta[j]]]),
-        };
+            array![[1.0 + self.curvature * beta[j] * beta[j]]],
+        );
         Ok(FamilyEvaluation {
             log_likelihood: quartic(0) + quartic(1) + self.coupling * beta[0] * beta[1],
             blockworking_sets: vec![working_set(0), working_set(1)],
@@ -449,19 +444,14 @@ fn armed_outer_gradient_without_a_contracted_completion_is_the_value_derivative_
         coupling: 0.3,
     };
     let block = |name: &str| ParameterBlockSpec {
-        name: name.to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.75]),
-        ..ParameterBlockSpec::defaults()
+        ..gam_problem::test_support::spec_from_dense(name, array![[1.0]])
     };
     let specs = vec![block("first"), block("second")];
     let options = quartic_options();
-    let penalty_counts = validate_blockspecs(&specs).expect("valid coupled quartic specs");
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("valid label layout");
+    let layout = label_layout(&specs);
     let evaluate = |rho: &Array1<f64>, mode: EvalMode| {
         outerobjectivegradienthessian_labeled(
             &family,

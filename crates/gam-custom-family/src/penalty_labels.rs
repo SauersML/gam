@@ -75,11 +75,19 @@ impl PenaltyLabelLayout {
         self.physical_to_outer.len()
     }
 
-    /// The outer coordinate of every penalty in the evaluator's order: the
-    /// per-block ones, then the joint ones. `None` for a fixed penalty.
-    pub(crate) fn evaluator_to_outer(&self) -> Vec<Option<usize>> {
-        let joint = self.joint_to_outer.iter().copied().map(Some);
+    /// The outer coordinate of every strength the evaluator counts: those of the blocks, then
+    /// the joint ones. A fixed strength has none.
+    pub(crate) fn all_to_outer(&self) -> Vec<Option<usize>> {
+        let joint = self.joint_to_outer.iter().map(|&outer| Some(outer));
         self.physical_to_outer.iter().copied().chain(joint).collect()
+    }
+
+    /// The outer coordinates that move the given strengths, each once and in order.
+    pub(crate) fn outer_coordinates(&self, strengths: &[usize]) -> Vec<usize> {
+        let to_outer = self.all_to_outer();
+        let outer: std::collections::BTreeSet<usize> =
+            strengths.iter().filter_map(|&strength| to_outer[strength]).collect();
+        outer.into_iter().collect()
     }
 
     /// Whether an optimizer-coordinate rho must be expanded before it can be
@@ -249,13 +257,6 @@ pub(crate) fn expand_labeled_log_lambdas(
     Ok(expanded)
 }
 
-pub(crate) fn split_labeled_log_lambdas(
-    rho: &Array1<f64>,
-    layout: &PenaltyLabelLayout,
-) -> Result<Vec<Array1<f64>>, CustomFamilyError> {
-    let expanded = expand_labeled_log_lambdas(rho, layout)?;
-    split_log_lambdas(&expanded, &layout.penalty_counts)
-}
 
 pub(crate) fn aggregate_labeled_gradient(
     gradient: &Array1<f64>,
@@ -277,7 +278,7 @@ pub(crate) fn aggregate_labeled_gradient(
         });
     }
     let mut out = Array1::<f64>::zeros(layout.initial_rho.len());
-    for (slot, outer) in layout.evaluator_to_outer().into_iter().enumerate() {
+    for (slot, outer) in layout.all_to_outer().into_iter().enumerate() {
         if let Some(outer) = outer {
             out[outer] += gradient[slot];
         }
@@ -296,13 +297,10 @@ mod tests {
     ) -> ParameterBlockSpec {
         let penalty_count = penalties.len();
         ParameterBlockSpec {
-            name: "layout".to_string(),
-            design: crate::DesignMatrix::from(Array2::<f64>::eye(2)),
-            offset: Array1::zeros(2),
             penalties,
             nullspace_dims: vec![0; penalty_count],
             initial_log_lambdas: Array1::from_vec(initial_log_lambdas),
-            ..ParameterBlockSpec::defaults()
+            ..gam_problem::test_support::spec_from_dense("layout", Array2::<f64>::eye(2))
         }
     }
 
@@ -340,6 +338,26 @@ mod tests {
         assert_eq!(layout.joint_to_outer, vec![1]);
         assert!(layout.physical_rho_requires_remap());
         assert!(!layout.supports_direct_physical_efs());
+    }
+
+    #[test]
+    fn strengths_are_named_by_the_coordinates_that_move_them() {
+        let eye = || PenaltyMatrix::Dense(Array2::<f64>::eye(2));
+        let specs = vec![one_block(
+            vec![
+                eye().with_fixed_log_lambda(2.0),
+                eye().with_precision_label("shared"),
+                eye().with_precision_label("shared"),
+            ],
+            vec![2.0, -1.0, -1.0],
+        )];
+        let layout =
+            penalty_label_layout_with_joint(&specs, vec![3], vec![joint_penalty("own", -2.0)])
+                .expect("a fixed, two tied and one joint strength");
+        assert_eq!(layout.all_to_outer(), vec![None, Some(0), Some(0), Some(1)]);
+        assert_eq!(layout.outer_coordinates(&[0, 1, 2]), vec![0]);
+        assert_eq!(layout.outer_coordinates(&[3]), vec![1]);
+        assert!(layout.outer_coordinates(&[0]).is_empty());
     }
 
     #[test]

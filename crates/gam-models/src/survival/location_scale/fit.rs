@@ -14,9 +14,9 @@ use crate::fit_orchestration::FitFailure;
 /// geometry's penalized Hessian is `H` itself — matching the exact-Newton joint
 /// geometry the coupled survival path stores. Exact-Newton curvature has no
 /// single diagonal row representation, so `working` is explicitly `None`. The
-/// shared [`crate::custom_family::blockwise_fit_from_parts`] assembler then
-/// computes EDF (= parameter count, since unpenalized) and the inference block
-/// exactly as for any custom-family fit.
+/// EDF is the parameter count, since nothing is penalized. The shared
+/// [`crate::custom_family::blockwise_fit_from_parts`] assembler builds the
+/// inference block exactly as for any custom-family fit.
 pub(crate) fn fit_reduced_parametric_aft(
     prepared: &PreparedSurvivalLocationScaleModel,
 ) -> Result<UnifiedFitResult, FitFailure> {
@@ -54,7 +54,10 @@ pub(crate) fn fit_reduced_parametric_aft(
         Err(_) => None,
     };
 
-    let geometry = Some(FitGeometry {
+    let log_lambdas = Array1::<f64>::zeros(0);
+    let edf = crate::custom_family::custom_family_blockwise_edf(&h, specs, &log_lambdas.view(), None)?;
+    let likelihood_curvature = h.clone();
+    let geometry = FitGeometry {
         coefficient_gauge: gam_problem::gauge::Gauge::identity(
             &specs
                 .iter()
@@ -64,7 +67,7 @@ pub(crate) fn fit_reduced_parametric_aft(
         penalized_hessian: h.into(),
         constrained_posterior: None,
         working: None,
-    });
+    };
 
     // The block states carry their η in the family's native row layout — the
     // stacked `[exit; entry; deriv]` channels (`solver_design().nrows()` rows)
@@ -92,8 +95,7 @@ pub(crate) fn fit_reduced_parametric_aft(
             // survival location-scale fit keeps `−2·log_likelihood` as its
             // reported deviance (#2786).
             deviance: None,
-            log_lambdas: Array1::<f64>::zeros(0),
-            lambdas: Array1::<f64>::zeros(0),
+            log_lambdas,
             covariance_conditional,
             stable_penalty_term: 0.0,
             // No penalties and no smoothing parameters: the reported objective
@@ -103,9 +105,9 @@ pub(crate) fn fit_reduced_parametric_aft(
             outer_gradient_norm: Some(0.0),
             criterion_certificate: None,
             inner_cycles: 0,
-            outer_converged: true,
             geometry,
-            precomputed_edf: None,
+            likelihood_curvature,
+            edf,
             joint_log_lambdas: None,
             smoothing_corrected: None,
             smoothing_correction_absence: None,

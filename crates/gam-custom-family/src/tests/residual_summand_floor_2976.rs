@@ -115,10 +115,10 @@ impl CustomFamily for CancellingRowSumFamily {
         let sum = self.row_sum(block_states[0].beta[0]);
         Ok(FamilyEvaluation {
             log_likelihood: sum.log_likelihood,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![sum.gradient],
-                hessian: SymmetricMatrix::Dense(array![[self.model_curvature()]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(
+                array![sum.gradient],
+                array![[self.model_curvature()]],
+            )],
         })
     }
 
@@ -160,17 +160,12 @@ fn fit_result(
     inner_max_cycles: usize,
 ) -> BlockwiseInnerResult {
     let spec = ParameterBlockSpec {
-        name: "location".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         initial_beta: Some(array![start]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("location", array![[1.0]])
     };
     let options = BlockwiseFitOptions {
         inner_max_cycles,
         inner_tol: INNER_TOL,
-        use_remlobjective: false,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     inner_blockwise_fit(family, &[spec], &[Array1::zeros(0)], &options, None)
@@ -298,38 +293,112 @@ fn a_mode_parked_above_its_target_refuses_by_name_before_the_cycle_budget_2977()
     );
 }
 
-/// #2977 — an early exit that records no refusal report of its own still names
-/// the block carrying its residual (gam#2943).
-///
-/// Pin (c)'s stalled mode leaves on the flat-residual stall, one of the early
-/// exits that recorded no `KktRefusalReport` at the iterate it refused. The exit
-/// then logged "structured KKT refusal report unavailable" and returned no
-/// `terminal_carrying_block`, so the refusal that left the solve named no block.
+/// An unconverged solve names the block carrying its residual (gam#2943, #2977).
 #[test]
-fn an_early_exit_without_its_own_report_still_names_its_carrying_block_2977() {
+fn an_unconverged_solve_names_the_block_carrying_its_residual_2977() {
     let family = CancellingRowSumFamily::new(1.0, false);
     let budget = BlockwiseFitOptions::default().inner_max_cycles;
     let result = fit_result(&family, family.mode() + 0.5, budget);
-    let reason = match result.terminal_convergence_state.as_ref() {
-        Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
-            termination_reason, ..
-        }) => termination_reason.clone(),
-        other => panic!("the joint-Newton solve must record its terminal state, got {other:?}"),
-    };
-    println!(
-        "[2977] early exit: converged={} cycles={}/{budget} reason={reason:?} \
-         carrying_block={:?}",
-        result.converged, result.cycles, result.terminal_carrying_block
-    );
     assert!(!result.converged, "a mode above its target must not settle");
-    assert!(
-        matches!(reason, gam_problem::JointNewtonTerminalReason::FlatResidualStall { .. }),
-        "the fixture must leave on the flat-residual stall, an exit that records no report \
-         of its own: reason {reason:?}"
-    );
     assert_eq!(
         result.terminal_carrying_block.as_deref(),
         Some("location"),
-        "an early exit must name the block carrying its residual"
+        "an unconverged solve must name the block carrying its residual"
     );
+}
+
+/// Weights of 1e12 on nine responses within 1e-3 of a line. At the mode the score is the rounding
+/// of the predictors times the weight, and the family reports no rounding of its own.
+#[derive(Clone)]
+struct SteepLineFamily;
+
+impl SteepLineFamily {
+    const WEIGHT: f64 = 1.0e12;
+
+    fn design() -> Array2<f64> {
+        Array2::from_shape_fn((9, 2), |(row, column)| [1.0, (row as f64 + 0.3).sqrt()][column])
+    }
+
+    fn misfit(beta: &Array1<f64>) -> Array1<f64> {
+        let design = Self::design();
+        let responses = Array1::from_shape_fn(design.nrows(), |row| {
+            12.3 - 7.1 * design[[row, 1]] + 1.0e-3 * (row as f64).cos()
+        });
+        responses - design.dot(beta)
+    }
+
+    fn score(beta: &Array1<f64>) -> Array1<f64> {
+        Self::design().t().dot(&(Self::misfit(beta) * Self::WEIGHT))
+    }
+}
+
+impl CustomFamily for SteepLineFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        let design = Self::design();
+        let beta = &block_states[0].beta;
+        let misfit = Self::misfit(beta);
+        Ok(FamilyEvaluation {
+            log_likelihood: -0.5 * Self::WEIGHT * misfit.dot(&misfit),
+            blockworking_sets: vec![exact_newton_block(
+                Self::score(beta),
+                design.t().dot(&design) * Self::WEIGHT,
+            )],
+        })
+    }
+}
+
+/// The Newton steps end at 1e-15 with a score near 1e-2, and no further step lowers it (#4592).
+#[test]
+fn a_score_at_the_rounding_of_its_predictors_settles_4592() {
+    let spec = ParameterBlockSpec {
+        initial_beta: Some(array![11.0, -6.0]),
+        ..spec_from_dense("line", SteepLineFamily::design())
+    };
+    let options = BlockwiseFitOptions { inner_tol: INNER_TOL, ..BlockwiseFitOptions::default() };
+    let result =
+        inner_blockwise_fit(&SteepLineFamily, &[spec], &[Array1::zeros(0)], &options, None)
+            .expect("the solve ends with an inner result");
+    let score = SteepLineFamily::score(&result.block_states[0].beta);
+    let largest = score.iter().fold(0.0_f64, |size, value| size.max(value.abs()));
+    assert!(largest > INNER_TOL * (1.0 + largest), "the score must stand above its target: {score}");
+    assert!(result.converged, "score {score} after {} cycles", result.cycles);
+}
+
+/// `½(β₀ + β₁ − 1)²` and Huber's loss of `β₀ − β₁`, which beyond 1 has a slope and no curvature.
+#[derive(Clone)]
+struct LinearTailFamily;
+
+impl CustomFamily for LinearTailFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        let beta = &block_states[0].beta;
+        let (sum, difference) = (beta[0] + beta[1] - 1.0, beta[0] - beta[1]);
+        let (loss, slope, bend) = if difference.abs() <= 1.0 {
+            (0.5 * difference * difference, difference, 1.0)
+        } else {
+            (difference.abs() - 0.5, difference.signum(), 0.0)
+        };
+        Ok(FamilyEvaluation {
+            log_likelihood: -0.5 * sum * sum - loss,
+            blockworking_sets: vec![exact_newton_block(
+                array![-sum - slope, slope - sum],
+                array![[1.0 + bend, 1.0 - bend], [1.0 - bend, 1.0 + bend]],
+            )],
+        })
+    }
+}
+
+/// From the linear part the Hessian is singular, and only the slope says where the mode is (#4592).
+#[test]
+fn a_solve_that_starts_on_a_linear_tail_finds_its_mode_4592() {
+    let spec = ParameterBlockSpec {
+        initial_beta: Some(array![25.5, -24.5]),
+        ..spec_from_dense("tail", Array2::eye(2))
+    };
+    let options = BlockwiseFitOptions { inner_tol: INNER_TOL, ..BlockwiseFitOptions::default() };
+    let result =
+        inner_blockwise_fit(&LinearTailFamily, &[spec], &[Array1::zeros(0)], &options, None)
+            .expect("the solve ends with an inner result");
+    let beta = &result.block_states[0].beta;
+    assert!(result.converged, "{beta} after {} cycles", result.cycles);
+    assert!(beta.iter().all(|value| (value - 0.5).abs() < 1e-6), "{beta}");
 }

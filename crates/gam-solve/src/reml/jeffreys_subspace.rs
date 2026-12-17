@@ -50,6 +50,7 @@ use super::reml_outer_engine::DenseCholeskyOperator;
 use faer::Side;
 mod mixed;
 mod scalar_third;
+pub use mixed::JeffreysDirectionFrame;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
 use ndarray::{Array1, Array2, ArrayView2};
 
@@ -1060,41 +1061,11 @@ impl JeffreysSubspace {
     }
 }
 
-/// Build `Z_J` for a block: the FULL identifiable coefficient span of the
-/// (post-rank-deficiency-removal) reduced block design — the entire reduced
-/// coefficient space, `Z_J = I_p`.
+/// An orthonormal basis of `ker(S)`, the directions that no penalty reaches (gam#2612).
+/// `aggregate_penalty` is the positive semidefinite sum `S`; a zero one gives `I_p`.
 ///
-/// PRINCIPLE (why this is the right span, not `ker(S)`). The Jeffreys penalty
-/// `Φ = ½ log|I_r(β)|` is SELF-LIMITING: its score is `O(1)` against the data's
-/// `O(n)` Fisher information. So on a data-identified direction (penalized OR
-/// not) its only effect is the `O(1/n)` Firth bias-reduction correction — it
-/// does not bias a genuine smooth fit. It bites ONLY where `I(β)` is
-/// near-singular, i.e. a separating direction, supplying the missing
-/// `O(1)`-bounding curvature there regardless of whether that direction lives in
-/// `ker(S)` (an unpenalized nullspace direction) or `range(S)` (a penalized
-/// spline direction). Scoping `Z_J` to `ker(S)` only — the previous behavior —
-/// could not reach a near-separation on a penalized spline direction, which is
-/// the residual BMS-probit pathology. Using the full identifiable span makes the
-/// inner objective coercive with a finite unique minimizer on EVERY direction,
-/// without any design surgery and with the optimizer untouched.
-///
-/// `aggregate_penalty` is `p x p` and PSD (`sum_k S_k`); it is used only to
-/// validate squareness and pick up `p`. Rank-softness, if any, is absorbed by
-/// the reduced-Fisher Cholesky in [`joint_jeffreys_term`] (which simply omits the
-/// `Φ` value contribution for a not-yet-SPD trial point while the step machinery
-/// still bounds the coefficient).
-/// (gam#2612) The body computes what the type says: an orthonormal basis of
-/// `ker(S_aggregate)`. Passing the ZERO operator therefore returns `I_p`, which
-/// is what every current caller does and why this is behaviour-preserving —
-/// `build_joint_jeffreys_subspace` hands it a zero matrix and gets the full span
-/// back, bit for bit. What changes is that a caller who has a real aggregate can
-/// now ask for the directions it does not reach, instead of the function
-/// discarding the argument.
-///
-/// A PSD Gram's numerical null space is its eigenvectors at (relative) zero;
-/// `100·p·ε·λ_max` is the classification, the same relative rule the penalty-rank
-/// measurements use — an eigenvalue at or below it is zero at the precision the
-/// aggregate's own assembly carries.
+/// An eigenvalue at or below `100·p·ε·λ_max` counts as zero. The penalty-rank measurements
+/// use the same rule.
 pub fn jeffreys_subspace_from_penalty(
     aggregate_penalty: ArrayView2<'_, f64>,
 ) -> Result<JeffreysSubspace, String> {
@@ -1111,10 +1082,7 @@ pub fn jeffreys_subspace_from_penalty(
             columns: Array2::zeros((0, 0)),
         });
     }
-    // The zero operator is the overwhelmingly common argument and its kernel is
-    // the whole space; answering it directly keeps the identity EXACT (no
-    // eigensolver rotation of an arbitrary basis) so the historical callers are
-    // byte-identical rather than merely equivalent.
+    // An eigensolver would return an arbitrary rotation of the identity.
     if aggregate_penalty.iter().all(|value| *value == 0.0) {
         return Ok(JeffreysSubspace {
             columns: Array2::eye(p),
@@ -2509,29 +2477,11 @@ where
     })
 }
 
-/// [`joint_jeffreys_term_batched`] from a provider of the axes already rotated into the
-/// plan's eigenbasis `U = Z_J V`: row `k` of `rotated_axes(U)` is `vec(sym(Uᵀ Hdot[e_k] U))`,
-/// so no `p × p` axis matrix is formed (#1082). When the provider declines, `hessian_axes`
-/// supplies the dense batch and the term is exactly [`joint_jeffreys_term_batched`]'s.
-pub fn joint_jeffreys_term_batched_rotated<RotatedFn, AxesFn>(
-    h_joint: ArrayView2<'_, f64>,
-    z_j: ArrayView2<'_, f64>,
-    assembly_band: Option<ArrayView2<'_, f64>>,
-    rotated_axes: RotatedFn,
-    hessian_axes: AxesFn,
-) -> Result<JointJeffreysTerm, String>
-where
-    RotatedFn: FnOnce(ArrayView2<'_, f64>) -> Result<Option<Array2<f64>>, String>,
-    AxesFn: FnOnce() -> Result<Option<Vec<Array2<f64>>>, String>,
-{
-    let plan = JointJeffreysPlan::prepare_with_assembly_band(h_joint, z_j, assembly_band)?;
-    joint_jeffreys_term_from_reduced_axes(plan, |z_j, evecs| {
-        let p = z_j.nrows();
-        let m = evecs.ncols();
-        let basis = z_j.dot(evecs);
-        let Some(rows) = rotated_axes(basis.view())? else {
-            return reduce_dense_jeffreys_axes(z_j, evecs, hessian_axes);
-        };
+impl JointJeffreysPlan {
+    /// The term from the axes rotated into the plan's eigenbasis `U = Z_J V`: row `k` of `rows`
+    /// is `vec(sym(Uᵀ Hdot[e_k] U))`, so no `p × p` axis matrix is formed (#1082).
+    pub fn term_from_rotated_rows(&self, rows: &Array2<f64>) -> Result<JointJeffreysTerm, String> {
+        let (p, m) = (self.coefficient_dim(), self.reduced_dim);
         if rows.dim() != (p, m * m) {
             return Err(format!(
                 "joint_jeffreys_term: rotated axis rows have shape {:?}, expected ({p}, {})",
@@ -2539,16 +2489,16 @@ where
                 m * m
             ));
         }
-        Ok(Some(
-            rows.outer_iter()
-                .map(|row| {
-                    row.to_owned()
-                        .into_shape_with_order((m, m))
-                        .expect("each rotated axis row holds one m x m block")
-                })
-                .collect(),
-        ))
-    })
+        let reduced = rows
+            .outer_iter()
+            .map(|row| {
+                row.to_owned()
+                    .into_shape_with_order((m, m))
+                    .expect("each rotated axis row holds one m x m block")
+            })
+            .collect();
+        joint_jeffreys_term_from_reduced_axes(self.clone(), |_, _| Ok(Some(reduced)))
+    }
 }
 
 /// `Ṽ_k = Vᵀ (Z_Jᵀ Hdot[e_k] Z_J) V` for every canonical axis from the dense batch, or
@@ -4071,8 +4021,7 @@ impl JeffreysHphiDriftBase {
 ///
 /// This is the single-perturbation entry point used by the explicit-ρ-derivative
 /// path; it prepares a [`JeffreysHphiDriftBase`] and applies one perturbation.
-/// The batched mode-response drift instead prepares the base ONCE and applies it
-/// across every direction (see `custom_family_outer_jeffreys_hphi_drift_batched`).
+/// A caller with many directions prepares the base once and applies it to each.
 pub fn joint_jeffreys_hphi_perturbation_derivative<BaseFn, PertFn>(
     h_joint: ArrayView2<'_, f64>,
     z_j: ArrayView2<'_, f64>,
@@ -5366,7 +5315,7 @@ mod tests {
     /// difference_below_floor` grades the test-only per-direction oracle, not
     /// `JeffreysHphiDriftBase::perturbation_derivative_batched_axes` — the object
     /// the outer LAML gradient actually folds through
-    /// `JeffreysHphiAwareJointDerivatives`. And it plants `H(β) = H₀ + β₀A₀`, for
+    /// `JeffreysAwareJointDerivatives`. And it plants `H(β) = H₀ + β₀A₀`, for
     /// which `H²dot[δ, e_a] ≡ 0`: the entire second-directional half of the drift
     /// is multiplied by zero, so a defect there passes. Every real family has a
     /// non-zero `H²dot` — a row-streamed information is quadratic in β at least.
@@ -5592,10 +5541,9 @@ mod tests {
     }
 
     /// #1082: the Jeffreys term and the drift base from rotated axis rows, over the full span
-    /// and over a Jeffreys span narrower than the coefficient space. A declining provider
-    /// leaves the term bitwise equal to the dense entry; rows that are the dense axes rotated
-    /// into the plan's eigenbasis reproduce the dense term to rounding and the dense drift
-    /// base bitwise.
+    /// and over a Jeffreys span narrower than the coefficient space. Rows that are the dense
+    /// axes rotated into the plan's eigenbasis reproduce the dense term to rounding and the
+    /// dense drift base bitwise.
     #[test]
     fn jeffreys_term_and_drift_base_from_rotated_rows_match_the_dense_axes_1082() {
         let p = 4usize;
@@ -5636,34 +5584,13 @@ mod tests {
             let dense = joint_jeffreys_term_batched(h0.view(), z.view(), None, || Ok(Some(hdots.clone())))
                 .map(JointJeffreysTerm::into_triple)
                 .expect("dense Jeffreys term");
-            let declined = joint_jeffreys_term_batched_rotated(
-                h0.view(),
-                z.view(),
-                None,
-                |_| Ok(None),
-                || Ok(Some(hdots.clone())),
-            )
-            .map(JointJeffreysTerm::into_triple)
-            .expect("declined rotated Jeffreys term");
-            assert_eq!(dense.0.to_bits(), declined.0.to_bits(), "span width {width}: declined value");
-            assert!(
-                bitwise(dense.1.as_slice().expect("gradient"), declined.1.as_slice().expect("gradient")),
-                "span width {width}: a declining provider must leave the gradient bitwise unchanged"
-            );
-            assert!(
-                bitwise(dense.2.as_slice().expect("curvature"), declined.2.as_slice().expect("curvature")),
-                "span width {width}: a declining provider must leave the curvature bitwise unchanged"
-            );
-
-            let rotated = joint_jeffreys_term_batched_rotated(
-                h0.view(),
-                z.view(),
-                None,
-                |basis| gam_problem::custom_family::jeffreys_rotated_axis_rows(&hdots, basis).map(Some),
-                || Err("the dense provider must not run when rows are supplied".to_string()),
-            )
-            .map(JointJeffreysTerm::into_triple)
-            .expect("rotated Jeffreys term");
+            let plan = JointJeffreysPlan::prepare(h0.view(), z.view()).expect("Jeffreys plan");
+            let from_rows = |axes: &[Array2<f64>]| {
+                gam_problem::custom_family::jeffreys_rotated_axis_rows(axes, plan.ambient_eigenbasis().view())
+                    .and_then(|rows| plan.term_from_rotated_rows(&rows))
+                    .map(JointJeffreysTerm::into_triple)
+            };
+            let rotated = from_rows(&hdots).expect("rotated Jeffreys term");
             let gradient = dense.1.as_slice().expect("gradient");
             let curvature = dense.2.as_slice().expect("curvature");
             let scale = max_abs(gradient).max(max_abs(curvature));
@@ -5681,15 +5608,7 @@ mod tests {
                 "span width {width}: rotated rows differ from the dense axes (gradient {gradient_gap:e}, \
                  curvature {curvature_gap:e}, bar {tolerance:e})"
             );
-            let wrong = joint_jeffreys_term_batched_rotated(
-                h0.view(),
-                z.view(),
-                None,
-                |basis| gam_problem::custom_family::jeffreys_rotated_axis_rows(&other, basis).map(Some),
-                || Ok(None),
-            )
-            .map(JointJeffreysTerm::into_triple)
-            .expect("rotated Jeffreys term of other axes");
+            let wrong = from_rows(&other).expect("rotated Jeffreys term of other axes");
             let wrong_gap = max_gap(curvature, wrong.2.as_slice().expect("curvature"));
             assert!(
                 wrong_gap > 1e3 * tolerance,
@@ -5697,7 +5616,6 @@ mod tests {
                  bar {tolerance:e})"
             );
 
-            let plan = JointJeffreysPlan::prepare(h0.view(), z.view()).expect("Jeffreys plan");
             let rows = gam_problem::custom_family::jeffreys_rotated_axis_rows(&hdots, plan.ambient_eigenbasis().view())
                 .expect("rotated dense axes");
             let dense_base = JeffreysHphiDriftBase::prepare_with_plan_axes(plan.clone(), hdots.clone())

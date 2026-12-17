@@ -575,8 +575,7 @@ impl OuterStationarityCertificate {
 ///
 /// Two questions are asked of the same matrix. Whether the interior sub-block is positive
 /// semidefinite as assembled is the measured fact, which reports and any consumer demanding a
-/// genuine PSD certificate (`OwnedModeCurvatureRequirement::CertifiedLocalMinimum`) receive
-/// unchanged. Whether its most negative direction is distinguishable from zero by the
+/// genuine PSD certificate receive unchanged. Whether its most negative direction is distinguishable from zero by the
 /// instrument that produced it is the verdict that may admit a minted optimum.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CurvatureFloorClearance {
@@ -724,6 +723,13 @@ pub enum CurvatureEvidence {
     /// a decrease `½|λ_min|·α_max²` under the criterion's resolution, so no trial was
     /// evaluated. Admissible, like a direction inside the gradient-residue floor.
     CriterionUnresolvable,
+    /// A Hessian existed, but the model does not publish the terms `missing` names, so the
+    /// matrix's signature settles nothing about the criterion's.
+    Incomplete {
+        // The type is stored as `Option<bool>`. Without this the derive asks for `'de: 'static`.
+        #[serde(skip)]
+        missing: &'static str,
+    },
 }
 
 impl CurvatureEvidence {
@@ -736,7 +742,8 @@ impl CurvatureEvidence {
             | Self::NotAvailable
             | Self::NoEstimand
             | Self::CriterionContradicted
-            | Self::CriterionUnresolvable => None,
+            | Self::CriterionUnresolvable
+            | Self::Incomplete { .. } => None,
         }
     }
 
@@ -748,7 +755,11 @@ impl CurvatureEvidence {
     pub fn withdrawn_by_criterion(self) -> bool {
         match self {
             Self::CriterionContradicted | Self::CriterionUnresolvable => true,
-            Self::Measured { .. } | Self::NotSpent | Self::NotAvailable | Self::NoEstimand => false,
+            Self::Measured { .. }
+            | Self::NotSpent
+            | Self::NotAvailable
+            | Self::NoEstimand
+            | Self::Incomplete { .. } => false,
         }
     }
 
@@ -787,6 +798,7 @@ impl std::fmt::Display for CurvatureEvidence {
             Self::NoEstimand => "no-estimand",
             Self::CriterionContradicted => "criterion-contradicted",
             Self::CriterionUnresolvable => "criterion-unresolvable",
+            Self::Incomplete { .. } => "not-checked",
         })
     }
 }
@@ -986,7 +998,8 @@ impl OuterCriterionCertificate {
             CurvatureEvidence::CriterionUnresolvable => CurvatureAdmissibility::Admissible,
             evidence @ (CurvatureEvidence::NotSpent
             | CurvatureEvidence::NotAvailable
-            | CurvatureEvidence::NoEstimand) => CurvatureAdmissibility::Unevaluated { evidence },
+            | CurvatureEvidence::NoEstimand
+            | CurvatureEvidence::Incomplete { .. }) => CurvatureAdmissibility::Unevaluated { evidence },
         }
     }
 
@@ -1075,7 +1088,12 @@ impl OuterCriterionCertificate {
     /// Whether every audited fact is clean (stationary, PSD-or-untracked
     /// curvature, no railed smoothing coordinate) — the report-level verdict.
     pub fn is_clean(&self) -> bool {
-        self.certifies() && self.curvature.psd() != Some(false) && self.lambdas_railed.is_empty()
+        self.certifies()
+            && !matches!(
+                self.curvature,
+                CurvatureEvidence::Measured { psd: false } | CurvatureEvidence::Incomplete { .. }
+            )
+            && self.lambdas_railed.is_empty()
     }
 
     /// One-line human-readable rendering for logs and reports.
@@ -1153,6 +1171,7 @@ impl OuterCriterionCertificate {
             // beside it carries what happened to it.
             CurvatureEvidence::CriterionContradicted => "terminal-analytic-contradicted",
             CurvatureEvidence::CriterionUnresolvable => "terminal-analytic-unresolvable",
+            CurvatureEvidence::Incomplete { .. } => "terminal-analytic-incomplete",
         };
         let verdict = match self.refusal() {
             None => "stationary".to_string(),
@@ -1172,6 +1191,7 @@ impl OuterCriterionCertificate {
                 clearance.measured_resolution,
                 clearance.decided_at_resolution,
             ),
+            (CurvatureEvidence::Incomplete { missing }, _) => format!(" (missing: {missing})"),
             _ => String::new(),
         };
         format!(
@@ -2574,8 +2594,6 @@ pub enum SmoothingCorrectionAbsence {
 pub enum OuterHessianAbsence {
     /// The fit's options turned the outer Hessian off.
     DisabledByOptions,
-    /// The family's outer objective prices no `log|H|` term.
-    ObjectiveWithoutLogdetH,
     /// The family's derivative policy exposes first-order calculus only.
     FirstOrderCapability,
     /// The armed Jeffreys term needs a third information derivative the family does not provide.
@@ -2589,7 +2607,6 @@ impl std::fmt::Display for OuterHessianAbsence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::DisabledByOptions => "the fit's options turned the outer Hessian off",
-            Self::ObjectiveWithoutLogdetH => "the family's outer objective prices no log|H| term",
             Self::FirstOrderCapability => "the family exposes first-order outer calculus only",
             Self::ArmedJeffreysWithoutThirdInformationDerivative => {
                 "the armed Jeffreys term needs a third information derivative the family does not provide"
@@ -6594,6 +6611,7 @@ mod curvature_evidence_serialized_contract_2561_tests {
             (CurvatureEvidence::NoEstimand, "null"),
             (CurvatureEvidence::CriterionContradicted, "null"),
             (CurvatureEvidence::CriterionUnresolvable, "null"),
+            (CurvatureEvidence::Incomplete { missing: "a term" }, "null"),
         ] {
             let wire = serde_json::to_string(&evidence).expect("evidence serializes");
             assert_eq!(
@@ -6630,6 +6648,7 @@ mod curvature_evidence_serialized_contract_2561_tests {
             CurvatureEvidence::NoEstimand,
             CurvatureEvidence::CriterionContradicted,
             CurvatureEvidence::CriterionUnresolvable,
+            CurvatureEvidence::Incomplete { missing: "a term" },
         ] {
             let wire = serde_json::to_string(&lossy).expect("serializes");
             let back: CurvatureEvidence = serde_json::from_str(&wire).expect("reloads");

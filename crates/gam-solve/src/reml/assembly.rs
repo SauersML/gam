@@ -8,11 +8,12 @@
 //! [`InnerAssembly::evaluate`] or [`InnerAssembly::build`].
 
 use super::reml_outer_engine::{
-    ConeNormalizerTerm, ContractedPsiSecondOrderFn, DenseSpectralOperator, DispersionHandling,
+    ConeNormalizerTerm, ContractedPsiSecondOrderFn, DispersionHandling,
     EvalMode, FixedDriftDerivFn, GaussianDerivatives, HessianDerivativeProvider,
     HessianFactorization, HyperCoord, HyperCoordPairFn, HyperCoordPairResult, InnerSolution,
     PenaltyCoordinate, PenaltyLogdetDerivs, PenaltySubspaceTrace, PseudoLogdetMode, RemlLamlError,
-    RemlLamlResult, SharedFixedDriftDerivFn, memoized_pair_fn, reml_laml_evaluate,
+    RemlLamlResult, SharedFixedDriftDerivFn, factor_joint_hessian, memoized_pair_fn,
+    reml_laml_evaluate,
 };
 use crate::model_types::ProjectedKktResidual;
 use gam_linalg::faer_ndarray::fast_xt_diag_x;
@@ -188,19 +189,18 @@ impl<'dp> InnerAssembly<'dp> {
             lambda.mapv_inplace(|value| value * scale);
         }
         // `Λ` is positive definite at a strict cone minimum, which `ConeLaplace` has just
-        // certified, so the criterion prices its exact unregularized spectrum: no rank floor, no
-        // smooth eigenvalue regularization, and a refusal where the spectrum disagrees.
-        let lambda_op = DenseSpectralOperator::from_symmetric_with_mode(
-            &lambda,
-            PseudoLogdetMode::PositiveDefinite,
-        )
-        .map_err(|error| {
-            RemlLamlError::Failed(format!(
-                "the constrained Laplace term's precision Λ = M + AᵀT̃A is not a positive \
-                 definite operator: {error} (gam#2765)"
-            ))
-        })?;
-        let installed: Arc<dyn HessianFactorization> = Arc::new(lambda_op);
+        // certified, so one LLT serves its log-determinant, traces and solves, with no rank floor
+        // and no regularization. The LLT's error does not move with the units of a coefficient. An
+        // eigensolver's `p·ε·‖Λ‖₂·Σ1/σᵢ` does: where the smoothing strengths run apart it passed
+        // the criterion's statistical resolution, and the search stopped short of the optimum
+        // (gam#4567).
+        let installed = factor_joint_hessian(&lambda, PseudoLogdetMode::PositiveDefinite)
+            .map_err(|error| {
+                RemlLamlError::Failed(format!(
+                    "the constrained Laplace term's precision Λ = M + AᵀT̃A is not a positive \
+                     definite operator: {error} (gam#2765)"
+                ))
+            })?;
         let displaced = std::mem::replace(&mut self.hessian_op, installed);
         if self.mode_response_op.is_none() {
             self.mode_response_op = Some(displaced);

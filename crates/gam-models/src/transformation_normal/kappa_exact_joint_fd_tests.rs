@@ -417,6 +417,62 @@ fn ctn_kappa_fd_driver(
     }
 }
 
+/// gam#3173: a walk whose starts agreed follows one mode from step to step. Its last point is
+/// solved from every start again, and so is every point the certificate moves on to: only an
+/// accepted step lets a mode be followed. Here the length scale moves alone.
+#[test]
+fn nothing_is_followed_before_the_walk_has_accepted_a_step_3173() {
+    use std::sync::atomic::Ordering;
+    let fixture = build_fixture(DuchonNullspaceOrder::Linear, 2.0, 3, 240, 10);
+    let options = fixture.options();
+    let mut theta = Array1::<f64>::zeros(fixture.rho_dim + 1);
+    let seed = fixture.geometry_at(&theta);
+    let rho = seed.family.penalty_scale_log_lambdas().expect("penalty-scale ρ seed");
+    theta.slice_mut(s![..fixture.rho_dim]).assign(&rho);
+    let fixed_start = CustomFamilyWarmStart::from_cached_beta(
+        &[seed.blocks[0].design.ncols()],
+        seed.blocks[0].initial_beta.as_ref().expect("the block's own start"),
+    )
+    .expect("a start of the block's width");
+
+    let signals = crate::exact_mode_branch::OuterWalkSignals::default();
+    let mut branch = ExactCoefficientModeBranch::new(signals.clone());
+    let mut follows = |psi: f64| {
+        let eval_mode = gam_problem::EvalMode::ValueAndGradient;
+        theta[fixture.rho_dim] = psi;
+        let geometry = fixture.geometry_at(&theta);
+        let (_, mut starts) = branch.candidates(eval_mode, &theta, &rho);
+        starts.push(Some(fixed_start.clone()));
+        let mode = evaluate_custom_family_joint_hyper_best_mode_shared(
+            &geometry.family,
+            &geometry.blocks,
+            &options,
+            &rho,
+            Arc::clone(&geometry.hyper_layout),
+            &starts,
+            eval_mode,
+        )
+        .expect("the convex criterion has a mode")
+        .result
+        .warm_start;
+        let followed = mode.was_followed();
+        branch.record_value(eval_mode, &theta, mode, true);
+        followed
+    };
+    let accept_step = || signals.accepted_steps.fetch_add(1, Ordering::Relaxed);
+
+    assert!(!follows(0.0));
+    assert!(!follows(0.1), "no step is accepted yet");
+    accept_step();
+    assert!(follows(0.2), "the starts agreed at the last step");
+    accept_step();
+    signals.walk_resets.fetch_add(1, Ordering::Relaxed);
+    assert!(!follows(0.2), "the walk's last point");
+    assert!(!follows(0.21), "a step of the certificate");
+    accept_step();
+    assert!(follows(0.22), "the next walk follows again");
+}
+
 /// The shipped large-scale CTN preprocessor chart: hybrid Duchon–Matérn with
 /// the constant-only null space and spectral power 9, in three PC dimensions.
 #[test]

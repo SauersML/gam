@@ -617,6 +617,93 @@ fn criterion_contradicts_a_lying_hessian_and_the_point_certifies_2612() {
 // still mint the escape. `certify_mints_saddle_escape_reseed_at_interior_saddle`
 // above is that control, unchanged.
 
+/// Audit `ρ = 0` of a criterion whose Hessian comes from a model that names a missing term.
+fn audit_with_a_missing_term(
+    eval: fn(&Array1<f64>) -> OuterEval,
+) -> Result<OuterResult, OuterStationaryPointRejection> {
+    audit_with_curvature(eval, true)
+}
+
+fn audit_with_curvature(
+    eval: fn(&Array1<f64>) -> OuterEval,
+    lacks_a_term: bool,
+) -> Result<OuterResult, OuterStationaryPointRejection> {
+    let problem = OuterProblem::new(2)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(DeclaredHessianForm::Dense)
+        .with_initial_rho(array![0.0, 0.0]);
+    let mut obj = problem.build_objective(
+        (),
+        move |_: &mut (), rho: &Array1<f64>| Ok(eval(rho).cost),
+        move |_: &mut (), rho: &Array1<f64>| {
+            if lacks_a_term {
+                crate::estimate::outer_eval_capture::missing_curvature_record()
+                    .get_or_init(|| "one second derivative");
+            }
+            Ok(eval(rho))
+        },
+        None::<fn(&mut ())>,
+        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+    );
+    audit_stationary_point(
+        &mut obj,
+        array![0.0, 0.0],
+        SADDLE_FIXTURE_N_OBS,
+        SADDLE_FIXTURE_P,
+        "a Hessian that lacks a term",
+    )
+}
+
+/// A Hessian that lacks terms neither certifies the curvature nor refuses the point; a descent of
+/// the criterion still does.
+#[test]
+fn an_incomplete_hessian_is_reported_as_not_checked() {
+    let bowl = |rho: &Array1<f64>| OuterEval {
+        hessian: HessianValue::Dense(ndarray::Array2::eye(2)),
+        ..lying_hessian_eval(rho)
+    };
+    for eval in [bowl as fn(&Array1<f64>) -> OuterEval, lying_hessian_eval] {
+        let certificate = audit_with_a_missing_term(eval)
+            .expect("a minimum is not refused for a term its model lacks")
+            .criterion_certificate
+            .expect("a certified point carries its certificate");
+        assert_eq!(
+            certificate.curvature,
+            CurvatureEvidence::Incomplete {
+                missing: "one second derivative"
+            },
+        );
+        assert!(certificate.criterion_error.is_none() && !certificate.is_clean());
+        assert!(certificate_meets_curvature_requirement(
+            &certificate,
+            true,
+            CertificationFidelity::Mint
+        ));
+        assert!(
+            certificate.summary().contains("hessian_psd=not-checked (missing: one second"),
+            "{}",
+            certificate.summary()
+        );
+    }
+    let rejection = audit_with_a_missing_term(saddle_eval)
+        .expect_err("the criterion falls along the saddle's axis");
+    assert!(rejection.result.saddle_escape_reseed.is_some());
+}
+
+/// A gradient above the first-order band is admitted by the Newton decrease that is left, which a
+/// Hessian without all its terms does not bound.
+#[test]
+fn an_incomplete_hessian_bounds_no_gradient() {
+    let tilted_bowl: fn(&Array1<f64>) -> OuterEval = |rho| OuterEval {
+        cost: 0.5 * rho.dot(rho) + 1.0e-4 * rho[0],
+        gradient: rho + &array![1.0e-4, 0.0],
+        hessian: HessianValue::Dense(ndarray::Array2::eye(2)),
+        inner_beta_hint: None,
+    };
+    assert!(audit_with_curvature(tilted_bowl, false).is_ok());
+    assert!(audit_with_curvature(tilted_bowl, true).is_err());
+}
+
 // A saddle whose descent is real but lives BELOW the old fixed ladder's last
 // rung.
 //

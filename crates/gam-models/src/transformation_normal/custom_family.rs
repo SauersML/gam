@@ -83,22 +83,6 @@ impl TransformationNormalFamily {
 }
 
 impl CustomFamily for TransformationNormalFamily {
-    /// The direct-α chart makes `h'` affine in β, so the change-of-variables
-    /// Jacobian `−log h'` is a canonical self-concordant barrier (the `−½h²`
-    /// Gaussian kernel and the quadratic penalty are trivially self-concordant).
-    /// The inner Newton may therefore globalize with the self-concordant damped
-    /// step, which converges to the tiny-positive-`h'` interior optimum instead
-    /// of the trust-region metric's `1/h'²` linear-rate crawl (gam#979).
-    ///
-    /// There is no fitted-endpoint normalizer: the MLT negative log-likelihood
-    /// is a quadratic in `h` plus this barrier. The damped step keys its
-    /// decrement on the barrier, whose `1/h'²` curvature is the term that
-    /// otherwise stalls the trust-region crawl, so flagging the family
-    /// self-concordant is the correct trigger for that step.
-    fn inner_objective_is_self_concordant(&self) -> bool {
-        true
-    }
-
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let row = self.row_quantities(single_block_beta(block_states)?)?;
         Ok(FamilyEvaluation {

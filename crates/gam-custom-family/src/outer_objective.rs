@@ -1,103 +1,23 @@
-//! The outer (ρ) objective: the `inner_blockwise_fit` driver, the joint
-//! derivative providers (borrowed / owned / Jeffreys-aware), the ext-coord bundle
-//! and scaled hyper-operators, inner-assembly construction, the unified joint
-//! cost/gradient/EFS evaluators, and the outer-objective entry points
-//! (`outerobjectivegradienthessian_internal`, `outerobjectiveefs`). Also the
-//! blockwise-fit assembly-from-parts, warm-start carriers, and labeled-lambda
-//! layout helpers shared with the outer engine.
+//! The outer objective's result carriers and the layout between physical and labeled
+//! smoothing parameters.
 
 use super::*;
 
-// Unified exact joint hyper-calculus over theta = [rho, psi].
+// The outer problem is one Laplace surface over θ = [ρ, ψ] with one joint mode β(θ). With V_i,
+// g_i and H_i the derivatives in θ_i, at fixed β, of the penalized objective, its gradient and
+// its Hessian, and V_ij, g_ij and H_ij the second ones:
 //
-// The correct outer problem is not “a rho objective plus a separate psi
-// objective”. It is one profiled/Laplace surface over one flattened hypervector
+//   β_i  = −H⁻¹ g_i
+//   β_ij = −H⁻¹ (g_ij + H_i β_j + H_j β_i + D_βH[β_i] β_j)
+//   Ḣ_i  = H_i + D_βH[β_i]
+//   Ḧ_ij = H_ij + D_βH_i[β_j] + D_βH_j[β_i] + D_βH[β_ij] + D²_βH[β_i, β_j]
+//   J_i  = V_i + ½ tr(H⁻¹ Ḣ_i) − ½ ∂_i log|S|₊
+//   J_ij = V_ij − g_iᵀ H⁻¹ g_j + ½ [tr(H⁻¹ Ḧ_ij) − tr(H⁻¹ Ḣ_j H⁻¹ Ḣ_i)] − ½ ∂²_ij log|S|₊
 //
-//   theta = [rho, psi],
-//
-// one flattened joint coefficient vector
-//
-//   beta = [beta_1; ...; beta_B],
-//
-// and one joint exact mode system
-//
-//   F(beta, theta) := V_beta(beta, theta) = 0,
-//   H(beta, theta) := V_beta_beta(beta, theta).
-//
-// For every hypercoordinate theta_i we need the fixed-beta objects
-//
-//   V_i = partial_{theta_i} V,
-//   g_i = partial_{theta_i} F,
-//   H_i = partial_{theta_i} H,
-//
-// and for every pair (i, j)
-//
-//   V_ij, g_ij, H_ij,
-//
-// together with the beta-curvature contractions
-//
-//   D_beta H[u],
-//   D_beta^2 H[u, v],
-//   T_i[u] := D_beta H_i[u].
-//
-// The exact profiled mode response and total Hessian drifts are then
-//
-//   beta_i  = -H^{-1} g_i,
-//   beta_ij = -H^{-1}(g_ij + H_i beta_j + H_j beta_i + D_beta H[beta_i] beta_j),
-//
-//   dot H_i
-//   = H_i + D_beta H[beta_i],
-//
-//   ddot H_ij
-//   = H_ij
-//     + T_i[beta_j]
-//     + T_j[beta_i]
-//     + D_beta H[beta_ij]
-//     + D_beta^2 H[beta_i, beta_j].
-//
-// Hence the exact joint profiled/Laplace derivatives are
-//
-//   J_i
-//   = V_i + 0.5 tr(H^{-1} dot H_i) - 0.5 partial_i log|S(theta)|_+,
-//
-//   J_ij
-//   = (V_ij - g_i^T H^{-1} g_j)
-//     + 0.5 [ tr(H^{-1} ddot H_ij)
-//             - tr(H^{-1} dot H_j H^{-1} dot H_i) ]
-//     - 0.5 partial^2_{ij} log|S(theta)|_+.
-//
-// In this unified view rho and psi are the same outer calculus. They differ
-// only in where their fixed-beta derivative objects come from:
-//
-// - rho coordinates often contribute only through the penalty surface,
-//     but the generic assembler intentionally treats the penalty as S(theta),
-//     not S(rho), so mixed rho/psi penalty terms are allowed whenever realized
-//     component penalties move with psi:
-//       V_i  = D_i  + 0.5 beta^T S_i beta
-//       g_i  = D_beta_i  + S_i beta
-//       H_i  = D_beta_beta_i + S_i
-//       V_ij = D_ij + 0.5 beta^T S_ij beta
-//       g_ij = D_beta_ij + S_ij beta
-//       H_ij = D_beta_beta_ij + S_ij.
-//
-// - psi coordinates come from the family-specific joint exact psi hooks, while
-//   the generic assembler still owns any realized-penalty motion through
-//   S_i / S_ij:
-//     objective_psi            <-> V_i
-//     score_psi                <-> g_i
-//     hessian_psi              <-> H_i
-//     objective_psi_psi        <-> V_ij
-//     score_psi_psi            <-> g_ij
-//     hessian_psi_psi          <-> H_ij
-//     D_beta H_psi[u]          <-> T_i[u].
-//
-// For coupled families this means any block-local psi path is wrong. Even when
-// g_i is sparse or penalty-local, beta_i is defined by the full joint solve
-//
-//   beta_i = -H^{-1} g_i,
-//
-// so every exact outer derivative must be assembled in this joint flattened
-// space.
+// ρ and ψ differ only in where the derivatives at fixed β come from. Both take the penalty's
+// from S_i and S_ij, since a penalty may move with ψ; ψ takes the likelihood's from the
+// family's joint ψ hooks. β_i needs the full joint solve even where g_i is sparse, so no
+// derivative can be assembled block by block.
 
 pub(crate) fn with_block_geometry<F: CustomFamily + ?Sized, T>(
     family: &F,

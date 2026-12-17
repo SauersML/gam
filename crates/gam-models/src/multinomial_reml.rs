@@ -1254,8 +1254,7 @@ impl MultinomialFamily {
                     initial_beta: None,
                     gauge_priority: priority,
                     jacobian_callback: None,
-                    stacked_design: None,
-                    stacked_offset: None,
+                    ..ParameterBlockSpec::defaults()
                 };
                 spec.jacobian_callback = Some(Arc::new(MultinomialClassChannelJacobian::new(
                     AdditiveBlockJacobian {
@@ -3112,41 +3111,6 @@ impl CustomFamily for MultinomialFamily {
         true
     }
 
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        // Off-diagonal block coupling in H ⇒ blockwise diagonal surrogate
-        // is mathematically invalid; force the joint exact path.
-        true
-    }
-
-    fn levenberg_on_ill_conditioning(&self) -> bool {
-        // Engage the self-vanishing Levenberg–Marquardt damping on a FULL-RANK
-        // but ILL-CONDITIONED penalized joint Hessian, not only on a
-        // rank-deficient one.
-        //
-        // The penalized multinomial joint information is `H = Jᵀ W(β) J + S_λ`
-        // with the softmax Fisher weight `W = diag(p) − p pᵀ`, which collapses
-        // toward zero as fitted probabilities saturate near the simplex boundary
-        // (the near-separating regime of small, well-fit categorical data — e.g.
-        // the penguins `species ~ s(bill) + s(flipper) + body_mass` fit). There
-        // `H` stays full rank but becomes ILL-CONDITIONED: range-space
-        // curvature directions sit just above the rank cutoff. Undamped, the
-        // range-restricted joint-Newton step takes an
-        // enormous `component/λ` proposal on those near-singular modes, the trust
-        // region clips it every cycle, and the stationarity residual along that
-        // mode never settles — the inner solve oscillates and never certifies a
-        // KKT point, so the outer REML startup seeds are all rejected (#715
-        // real-data arm: "canonical-gauge null direction rejects all REML
-        // seeds"; the macOS verdict's `phantom_multiplier_with_well_conditioned_H`
-        // is the same near-singular-but-full-rank certificate failure).
-        //
-        // Because `μ ∝ ‖∇L − Sβ‖∞ → 0` at the fixed point, the damping only
-        // shapes the trajectory (oscillation → bounded descent); the converged β,
-        // the selected λ, and the KKT certificate are unchanged, so the
-        // truth-recovery / match-or-beat bars are evaluated against the same
-        // optimum and are never weakened.
-        true
-    }
-
     fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
         self.specs_match_workspace_shape(specs)
     }
@@ -3602,7 +3566,7 @@ impl ExactNewtonJointHessianWorkspace for MultinomialHessianWorkspace {
         // `trace_projected_factor_all_axes_with_xf`.
         //
         // The single-direction hook is what the outer Hessian's per-pair IFT
-        // correction calls (`exact_newton_dh_apply`), once per ρ pair. Left to the
+        // correction calls, once per ρ pair. Left to the
         // trait default it wrapped `directional_derivative`, a dense
         // `dense_block_xtwx` assembly over every row for every pair (#1082).
         self.family
@@ -6868,7 +6832,6 @@ mod tests {
         crate::custom_family::BlockwiseFitOptions {
             inner_max_cycles,
             inner_tol: SUMMAND_FLOOR_INNER_TOL,
-            use_remlobjective: false,
             compute_covariance: false,
             ..crate::custom_family::BlockwiseFitOptions::default()
         }
@@ -6885,7 +6848,6 @@ mod tests {
             &family,
             &specs,
             &summand_floor_options(budget),
-            None,
         )
         .unwrap_or_else(|error| {
             panic!("a multinomial mode on its summand floor must settle on its measured band: {error}")
@@ -6943,7 +6905,6 @@ mod tests {
             &family,
             &specs,
             &summand_floor_options(2),
-            None,
         ) {
             Ok(_) => panic!(
                 "a two-cycle solve from the uniform start must not settle: every state's summand \
@@ -7316,9 +7277,8 @@ mod tests {
     /// `MultinomialFamily` is a `CustomFamily`, so the formula REML entry
     /// (`fit_penalized_multinomial_formula` → `fit_custom_family_with_rho_prior`)
     /// can fold the term `Φ = ½ log|Z_Jᵀ H Z_J|` into the coupled joint Newton
-    /// solve through `build_joint_jeffreys_subspace` +
-    /// `custom_family_joint_jeffreys_term`. Those wrappers are private to
-    /// `custom_family.rs`, but they do exactly two things this test reproduces
+    /// solve through `build_joint_jeffreys_subspace` + `JeffreysInformation`. Those are
+    /// private to the custom-family crate, but they do exactly two things this test reproduces
     /// verbatim against the multinomial family's own exact joint Hessian and
     /// analytic directional derivative:
     ///   1. build the full-span basis `Z_J = I` (one identity per block,
@@ -7393,7 +7353,7 @@ mod tests {
         let states = states_at_betas(&family, &betas);
 
         // Family's EXACT coupled joint Hessian at the separating iterate — the
-        // same payload `custom_family_joint_jeffreys_term` pulls.
+        // information the solve's Jeffreys term reads.
         let h_joint = family
             .exact_newton_joint_hessian(&states)
             .expect("joint Hessian eval")
@@ -7431,8 +7391,7 @@ mod tests {
         }
 
         // Evaluate the universal Jeffreys term against the family's analytic
-        // directional derivative — the identical closure
-        // `custom_family_joint_jeffreys_term` constructs.
+        // directional derivative.
         let (phi, grad_phi, hphi) =
             joint_jeffreys_term(h_joint.view(), z_joint.view(), |direction: &Array1<f64>| {
                 family.exact_newton_joint_hessian_directional_derivative(&states, direction)

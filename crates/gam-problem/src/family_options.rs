@@ -1,11 +1,5 @@
 //! The outer objective and the exact derivative order that a custom family declares.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExactNewtonOuterObjective {
-    RidgedQuadraticReml,
-    StrictPseudoLaplace,
-}
-
 /// Highest exact outer derivative order a family wants to expose at the
 /// current realized problem scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

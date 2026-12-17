@@ -82,6 +82,8 @@ posterior diagnostic.
 
 ### Changed
 
+- A fit at given smoothing strengths reports the complete criterion.
+- Survival, marginal-slope, location-scale and multinomial fits have one solver instead of two. Where the coefficients have several optima it takes the lowest one, so coefficients and smoothing can differ from 0.1.277.
 - `x*g` and `g*h`: no level of a factor is a reference any more. The slopes of the levels are deviations from their average and share one penalty.
 - `s(x, g, bs="re")` is `group(g)` plus random slopes `g:x`. With numbered groups the formula has to say `group(g)`.
 - `pca()` takes its projections, `pca(x1, x2, basis=...)`, instead of a file of scores.
@@ -119,6 +121,7 @@ posterior diagnostic.
 
 ### Added
 
+- `linear(x, min=, max=)`, `nonnegative()`, `nonpositive()` and `s(x, shape=)` work in location-scale fits, in the mean and in the noise formula. `bounded()` and binomial fits with a noise formula still refuse them.
 - Event histories take laboratory values and other measurements, with marks declared `measured`.
 - Event-history forecasts are posterior means and come with a standard deviation. Saved models can be loaded from Python.
 - `gam fit --response-geometry` fits a response on a manifold from the command line.
@@ -170,6 +173,7 @@ posterior diagnostic.
 
 ### Fixed: fits that were refused, predictions that took too long
 
+- A fit whose coefficients left one basin for another was refused a few steps before the optimum ([#4592](https://github.com/SauersML/gam/issues/4592)).
 - `predict` no longer refuses a whole model because one training row is hardly known ([#4648](https://github.com/SauersML/gam/issues/4648)). Under log, log-log and complementary log-log links such a row has no posterior mean: it is NaN, with a warning, and `mean_plugin` is still given.
 - Predicting from the default survival model no longer takes minutes: 20 held-out people of a lung cancer table, on the default time grid, took about 40 minutes in 0.1.277 and take 0.7 s now (one run each).
 - Additive models with many smooths, refused as "not stationary". A reported table with 921 rows is refused by 0.1.277 and now fits in 2.5 to 3.9 s.
@@ -186,6 +190,7 @@ posterior diagnostic.
 
 ### Known problems
 
+- A survival marginal-slope fit with the same smooth in both formulas can be refused although the data have a time trend. We saw it on 3 of 14 simulated tables that the solver before this one fits.
 Wrong or misleading, without a warning:
 
 - Default smooths of gamma, inverse Gaussian, Tweedie and log-link Gaussian fits can stay far too small, as in 0.1.277: ten waves in 400 rows come out as a flat line. Give the smooth a size, such as `s(x, k=30)`.

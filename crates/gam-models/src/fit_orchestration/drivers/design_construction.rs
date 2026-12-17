@@ -2029,6 +2029,11 @@ impl JeffreysArming for BoundedLinearFamily {
 }
 
 impl CustomFamily for BoundedLinearFamily {
+    // The interval map bends every bounded column, whatever the likelihood.
+    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+        true
+    }
+
     // A bounded coefficient can run to its bound on separated data. The
     // self-limiting Jeffreys/Firth curvature bounds it there, but it is armed
     // only when the unarmed fit proves it is needed (#979).
@@ -2978,8 +2983,7 @@ fn fit_bounded_term_collection_with_design(
                 design: fit_design.clone(),
                 bounded_terms: bounded_terms.clone(),
             })),
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
     let fit_options = BlockwiseFitOptions {
         inner_tol: options.tol,

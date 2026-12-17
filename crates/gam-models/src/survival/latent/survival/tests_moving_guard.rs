@@ -105,8 +105,7 @@ fn problem() -> Problem {
         initial_beta: None,
         gauge_priority: 150,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let blocks = vec![build_time_blockspec(&prepared, &time), mean];
     Problem { time, prepared, blocks, chart }

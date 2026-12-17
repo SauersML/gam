@@ -7,11 +7,10 @@ use gam::custom_family::{
 };
 use gam::families::custom_family::{
     CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout, CustomFamilyJointHyperResult,
-    EvalMode, ExactNewtonOuterObjective, evaluate_custom_family_joint_hyper,
+    EvalMode, evaluate_custom_family_joint_hyper,
 };
 use gam::matrix::SymmetricMatrix;
 use gam::pirls::{ConstraintSet, LinearInequalityConstraints};
-use gam_problem::ExactNewtonJointPsiTerms;
 use ndarray::{Array1, Array2, array};
 use num_dual::{DualNum, first_derivative, second_derivative};
 
@@ -44,9 +43,7 @@ fn evaluate<F: CustomFamily + Clone + Send + Sync + 'static>(
     mode: EvalMode,
 ) -> CustomFamilyJointHyperResult {
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         compute_covariance: false,
-        ridge_floor: 1e-12,
         inner_tol,
         ..BlockwiseFitOptions::default()
     };
@@ -380,121 +377,5 @@ fn active_bound_gradient_matches_autodiff() {
         let result = evaluate(&family, &specs, &[rho], None, 1e-6, GRADIENT);
         let exact = first_derivative(|rho| family.criterion(rho), rho);
         assert_value_and_gradient(&result, exact, (5e-10, 5e-10), &format!("rho={rho}"));
-    }
-}
-
-/// `|β - targets|² + ¼ψ²` under the strict pseudo-Laplace criterion. Its Hessian
-/// is `2I`, so `½ log|H|` is known exactly. That term once collapsed from
-/// `½ ln 2` to 0.0044 (#1395).
-#[derive(Clone)]
-struct PseudoLaplace {
-    targets: Array1<f64>,
-    psi: f64,
-}
-
-impl PseudoLaplace {
-    fn criterion<D: DualNum<f64> + Copy>(&self, rho: D) -> D {
-        let lambda = rho.exp();
-        let curvature = lambda + 2.0;
-        let mut total = curvature.ln() * (0.5 * self.targets.len() as f64);
-        for &target in &self.targets {
-            let beta = curvature.recip() * (2.0 * target);
-            total += (beta - target) * (beta - target) + lambda * beta * beta * 0.5;
-        }
-        total
-    }
-}
-
-impl CustomFamily for PseudoLaplace {
-    fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let residual = &states[0].beta - &self.targets;
-        Ok(FamilyEvaluation {
-            log_likelihood: -residual.dot(&residual) - 0.25 * self.psi * self.psi,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                hessian: SymmetricMatrix::Dense(Array2::eye(residual.len()) * 2.0),
-                gradient: residual * -2.0,
-            }],
-        })
-    }
-
-    fn exact_newton_outerobjective(&self) -> ExactNewtonOuterObjective {
-        ExactNewtonOuterObjective::StrictPseudoLaplace
-    }
-
-    fn exact_newton_joint_hessian(&self, states: &[ParameterBlockState]) -> Matrix {
-        Ok(Some(Array2::eye(states[0].beta.len()) * 2.0))
-    }
-
-    fn exact_newton_hessian_directional_derivative(
-        &self,
-        states: &[ParameterBlockState],
-        block: usize,
-        direction: &Array1<f64>,
-    ) -> Matrix {
-        assert_eq!(states[block].beta.len(), direction.len());
-        Ok(Some(Array2::zeros((direction.len(), direction.len()))))
-    }
-
-    fn exact_newton_joint_hessian_directional_derivative(
-        &self,
-        states: &[ParameterBlockState],
-        direction: &Array1<f64>,
-    ) -> Matrix {
-        self.exact_newton_hessian_directional_derivative(states, 0, direction)
-    }
-
-    /// `ψ` is also the target of the single coefficient.
-    fn exact_newton_joint_psi_terms(
-        &self,
-        states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        layout: &CustomFamilyHyperLayout,
-        axis: usize,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        assert_eq!((states.len(), specs.len(), layout.block_count(), axis), (1, 1, 1, 0));
-        Ok(Some(ExactNewtonJointPsiTerms {
-            objective_psi: -2.0 * (states[0].beta[0] - self.psi) + 0.5 * self.psi,
-            score_psi: array![0.0],
-            hessian_psi: array![[0.0]],
-            hessian_psi_operator: None,
-        }))
-    }
-}
-
-/// The wide case takes the dense route, where the trace term is O(p).
-#[test]
-fn pseudo_laplace_rho_gradient_matches_autodiff_1395() {
-    let wide = Array1::from_shape_fn(512, |i| 0.5 + 0.013 * i as f64);
-    for (targets, tolerance) in [(array![1.4], (2e-12, 5e-10)), (wide, (1e-9, 1e-9))] {
-        let specs = [block("ridge", targets.len(), true, 0.0)];
-        let family = PseudoLaplace { targets, psi: 0.0 };
-        for rho in [-1.7, -0.8, 0.0, 0.9, 1.8] {
-            let result = evaluate(&family, &specs, &[rho], None, 1e-6, GRADIENT);
-            let exact = first_derivative(|rho| family.criterion(rho), rho);
-            let case = format!("rho={rho} width={}", family.targets.len());
-            assert_value_and_gradient(&result, exact, tolerance, &case);
-        }
-    }
-}
-
-/// Without a penalty the criterion is `¼ψ² + ½ ln 2`.
-#[test]
-fn pseudo_laplace_psi_gradient_matches_closed_form_1395() {
-    for psi in [-2.0, -0.7, 0.0, 0.5, 1.6] {
-        let family = PseudoLaplace { targets: array![psi], psi };
-        let still = Array2::zeros((1, 1));
-        let axis = CustomFamilyBlockPsiDerivative::new(
-            Some(0),
-            still.clone(),
-            still,
-            Some(Vec::new()),
-            None,
-            None,
-            None,
-        );
-        let specs = [block("free", 1, false, 0.0)];
-        let result = evaluate(&family, &specs, &[], Some((axis, psi)), 1e-6, GRADIENT);
-        let exact = (0.25 * psi * psi + 0.5 * std::f64::consts::LN_2, 0.5 * psi);
-        assert_value_and_gradient(&result, exact, (2e-12, 5e-10), &format!("psi={psi}"));
     }
 }

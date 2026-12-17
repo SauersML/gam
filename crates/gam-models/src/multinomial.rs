@@ -3085,8 +3085,7 @@ pub fn fit_penalized_multinomial_formula(
         }
     };
     // One raw-unit map, used by BOTH joint covariance-frame matrices. `C` lives
-    // in the same lifted frame as `V_cond` (it is assembled against it — see
-    // `BlockwiseFitAssembly::smoothing_corrected`), so it must take the same
+    // in the same lifted frame as `V_cond` (it is assembled against it), so it must take the same
     // congruence; mapping only one of the pair would publish `V_cond + C` in two
     // different parameterizations.
     let to_raw_units = |matrix_std: &Array2<f64>| -> Vec<f64> {
