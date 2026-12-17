@@ -278,7 +278,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let free = accept_fit(&state, &cfg, None, y, w, offset, &rho)?;
     let constrained = constraints
         .as_ref()
-        .filter(|_| !gaussian)
+        .filter(|_| !gaussian && opts.fit.shaped_curves.is_none())
         .map(|constraints| {
             let constrained = Some((constraints, &free.likelihood));
             accept_fit(&state, &cfg, constrained, y, w, offset, &rho)
@@ -357,11 +357,12 @@ pub(crate) fn optimize_external_design_with_specs(
     let constrained_posterior = match (&constraints, &nearest) {
         (Some(constraints), Some(nearest)) => {
             Some(inference::constrained_posterior(
-                accepted,
+                &fit,
                 nearest,
                 &factors.transformed,
                 &dispersion,
                 constraints,
+                opts.fit.shaped_curves.as_ref(),
             )?)
         }
         _ => None,

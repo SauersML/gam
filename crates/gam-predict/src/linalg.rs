@@ -559,6 +559,7 @@ mod tests {
             normal_mean_shift: array![0.2, 0.1],
             rows: vec![0, 1],
             walls: gam_problem::LinearInequalityConstraints { a: Array2::zeros((0, 2)), b: Array1::zeros(0) },
+            nearest: None,
         };
         correction.apply_to_covariance_in_place(&mut dense);
         let backend = PredictionCovarianceBackend::from_factorized_hessian_scaled_with_correction(
@@ -595,6 +596,7 @@ mod tests {
             normal_mean_shift: array![0.2, 0.1],
             rows: vec![0, 1],
             walls: gam_problem::LinearInequalityConstraints { a: Array2::zeros((0, 2)), b: Array1::zeros(0) },
+            nearest: None,
         };
         let factor = SymmetricMatrix::Dense(precision.clone())
             .factorize(gam_linalg::roundoff::SymmetricAssembly::Mirrored)

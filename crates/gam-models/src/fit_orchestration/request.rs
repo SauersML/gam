@@ -610,6 +610,7 @@ impl Default for FitConfig {
             adaptive_resolution: None,
             evidence_only: false,
             start_log_strengths: None,
+            shaped_curves: None,
         }
     }
 }

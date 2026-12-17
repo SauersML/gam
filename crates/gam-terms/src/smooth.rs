@@ -38,6 +38,8 @@ pub(crate) use self::structure_analysis::analyze_smooth_ownership;
 mod structure_warnings;
 pub use self::structure_warnings::collect_smooth_structure_warnings;
 
+pub use self::shape_constraints::spline_mean_square;
+
 mod term_design;
 use term_design::chart_slot;
 pub(crate) use term_design::{anchored_end_sets_the_level, factor_by_level_slope_axes};

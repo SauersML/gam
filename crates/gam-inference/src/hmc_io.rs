@@ -161,6 +161,8 @@ pub enum PosteriorSampler {
     /// Reflective HMC on the inequality-truncated Gaussian posterior
     /// approximation; `rhat` / `ess` are measured.
     TruncatedLaplaceHmc,
+    /// Slice sampling of the curves of a shape nearest to the free fit, zeros included.
+    NearestCurve,
 }
 
 impl PosteriorSampler {
@@ -170,6 +172,7 @@ impl PosteriorSampler {
             Self::ReflectiveHmc { .. } => "hmc",
             Self::Laplace => "laplace",
             Self::TruncatedLaplaceHmc => "truncated-laplace",
+            Self::NearestCurve => "nearest-curve",
         }
     }
 
@@ -181,7 +184,7 @@ impl PosteriorSampler {
                 accepted,
                 proposals,
             } => Some(accepted as f64 / proposals as f64),
-            Self::Laplace | Self::TruncatedLaplaceHmc => None,
+            Self::Laplace | Self::TruncatedLaplaceHmc | Self::NearestCurve => None,
         }
     }
 

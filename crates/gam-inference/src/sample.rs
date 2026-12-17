@@ -875,6 +875,9 @@ fn sample_standard_truncated(
          inequality-truncated posterior identity; refit with the current schema"
             .to_string()
     })?;
+    if constrained.nearest_curves().is_some() {
+        return sample_nearest_curves(fit, &geometry.coefficient_gauge, cfg);
+    }
     // In the units of the solve, whose tolerance the feasible start answers to.
     let unit = constrained.coefficient_unit();
     let mode = &constrained.mode / unit;
@@ -916,16 +919,47 @@ fn sample_standard_truncated(
     draws.chains *= unit;
     // Diagnosed in the active frame the chains move in: a rectangular gauge can
     // add deterministic raw coordinates, whose zero variance has no R-hat.
-    let mut result = draws.into_result(PosteriorSampler::TruncatedLaplaceHmc);
+    let result = draws.into_result(PosteriorSampler::TruncatedLaplaceHmc);
+    in_saved_coefficients(result, fit, &geometry.coefficient_gauge)
+}
 
-    // Public draws use the saved/raw coefficient order. The persisted
-    // inequalities and precision live in the gauge's active frame, so sample
-    // there and then apply the exact affine section β_saved = Tθ_active + a.
-    if !geometry.coefficient_gauge.is_identity() {
-        result.set_samples(lift_active_samples_to_saved(
-            &result.samples,
-            &geometry.coefficient_gauge,
-        )?);
+/// Draws of the curves of a shape under the law of the fit's intervals: with the uncertainty of the
+/// smoothing parameters where the fit has it, as the draws of a fit without a shape.
+fn sample_nearest_curves(
+    fit: &gam_solve::estimate::UnifiedFitResult,
+    gauge: &gam_problem::gauge::Gauge,
+    cfg: &NutsConfig,
+) -> Result<NutsResult, String> {
+    let mode = if fit.beta_covariance_corrected().is_some() {
+        InferenceCovarianceMode::SmoothingCorrected
+    } else {
+        InferenceCovarianceMode::Conditional
+    };
+    let (ambient, law) = fit.constrained_law(mode).map_err(|error| error.to_string())?;
+    let count = NUTS_CHAINS * cfg.n_samples;
+    let seed = chain_stream_seed(cfg.seed, 0, 0x7290_C047_5D6E_B14Du64);
+    let draws = law.curve_draws(&ambient, count, seed)?;
+    let shape = (NUTS_CHAINS, cfg.n_samples, draws.ncols());
+    let draws = crate::truncated_gaussian::HmcDraws {
+        chains: draws.into_shape_with_order(shape).map_err(|error| error.to_string())?,
+        warmup_transitions: 0,
+        accepted: count,
+    };
+    let mut result = draws.into_result(PosteriorSampler::NearestCurve);
+    result.covariance = mode;
+    in_saved_coefficients(result, fit, gauge)
+}
+
+/// Public draws use the saved/raw coefficient order. The persisted inequalities and precision live
+/// in the gauge's active frame, so the draws are made there and then taken through the exact affine
+/// section `β_saved = Tθ_active + a`.
+fn in_saved_coefficients(
+    mut result: NutsResult,
+    fit: &gam_solve::estimate::UnifiedFitResult,
+    gauge: &gam_problem::gauge::Gauge,
+) -> Result<NutsResult, String> {
+    if !gauge.is_identity() {
+        result.set_samples(lift_active_samples_to_saved(&result.samples, gauge)?);
     }
     if result.samples.ncols() != fit.beta.len() {
         return Err(format!(
