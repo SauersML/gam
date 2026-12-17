@@ -74,10 +74,18 @@ impl gam_problem::custom_family::IndependentOuterSearch<BernoulliMarginalSlopeFa
     /// joined by any negative-curvature direction, so the saddle escape cannot
     /// reach the second from the first; each of these starts gets its own full,
     /// certified search and the lowest certified value wins.
-    fn additional_outer_start_levels(&self) -> Vec<f64> {
+    fn additional_outer_starts(&self) -> Vec<gam_problem::custom_family::OuterStart> {
         self.outer_start_levels
-            .clone()
-            .unwrap_or_else(|| super::family::DEFAULT_OUTER_START_LEVELS.to_vec())
+            .as_deref()
+            .unwrap_or(&super::family::DEFAULT_OUTER_START_LEVELS)
+            .iter()
+            .map(|&level| gam_problem::custom_family::OuterStart::Level(level))
+            .collect()
+    }
+
+    /// Their searches price over kept ranks that differ, so a lower value proves nothing.
+    fn searches_price_one_criterion(&self) -> bool {
+        false
     }
 }
 

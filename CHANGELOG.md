@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **A fit with a learned link is searched from two starts.** On some data the search ran to a place
+  where one mode of the coefficients vanishes and the criterion falls without limit, and the fit was
+  refused although it has a good optimum. A second search now starts from the fit with the plain
+  link, and the lower certified optimum is published. If the other search came lower without a
+  certificate, the fit is still refused, so a fit that misses the link's shape is not published
+  silently (gam#2748).
+
 - **One strong penalty no longer takes other terms out of a Gaussian fit.** With two equal columns in
   the model the solver decides which directions the data and the penalties determine. It did so on
   the scale of the largest penalty, so with penalties of very different size it could drop

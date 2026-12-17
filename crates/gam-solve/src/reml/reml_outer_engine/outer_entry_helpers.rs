@@ -222,6 +222,17 @@ impl InnerModeFold {
         self.cubic_correction.is_some_and(|share| share >= 1.0)
     }
 
+    /// How much too low the criterion is priced at a fold (gam#2748): what `½ log σ` lacks
+    /// against the curvature `σ₁ = (5t₃²/24)^{1/3}`, where the cubic share reaches one.
+    ///
+    /// Below `σ₁` the Laplace series no longer describes the integral along `v`, but its first
+    /// term goes on to `−∞` with `½ log σ`. Priced at `σ₁` instead, the criterion is higher by
+    /// `½ log(σ₁/σ) = log(share)/6` and stays finite as the mode vanishes. Zero where the series
+    /// holds, and where `t₃` was not priced.
+    pub fn criterion_shortfall(&self) -> f64 {
+        self.cubic_correction.map_or(0.0, |share| share.max(1.0).ln() / 6.0)
+    }
+
     /// The displacement from this mode that lands past the saddle bounding its basin along `v`,
     /// `2s*·v` with `s* = −2σ/t₃` (gam#3173).
     ///

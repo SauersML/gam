@@ -888,14 +888,13 @@ where
 
 impl OuterProblem {
     /// The starts a multistart searches, in seed order: this problem's own derived
-    /// start (`outer_start_point`), one start per level of `additional_levels`, every
-    /// coordinate at that level, and last `joined` (a joined warm start) when given.
-    /// Each is projected into the search box and exact duplicates are dropped, so a
-    /// level beyond a face lands on that face.
+    /// start (`outer_start_point`), then `additional_starts`, and last `joined` (a
+    /// joined warm start) when given. Each is projected into the search box and exact
+    /// duplicates are dropped, so a start beyond a face lands on that face.
     pub fn multistart_seeds(
         &self,
         joined: Option<Array1<f64>>,
-        additional_levels: &[f64],
+        additional_starts: &[Array1<f64>],
     ) -> Result<Vec<Array1<f64>>, EstimationError> {
         let config = self.config();
         let model_domain_bounds = outer_model_domain_bounds_template(&config, self.n_params);
@@ -905,11 +904,8 @@ impl OuterProblem {
             self.n_params,
             &model_domain_bounds,
         )?;
-        let mut seeds: Vec<Array1<f64>> = Vec::with_capacity(2 + additional_levels.len());
-        let levels = additional_levels
-            .iter()
-            .map(|&level| Array1::from_elem(self.n_params, level));
-        for start in std::iter::once(own).chain(levels).chain(joined) {
+        let mut seeds: Vec<Array1<f64>> = Vec::with_capacity(2 + additional_starts.len());
+        for start in std::iter::once(own).chain(additional_starts.iter().cloned()).chain(joined) {
             let projected = project_to_bounds(&start, Some(&bounds));
             if !seeds.contains(&projected) {
                 seeds.push(projected);
@@ -944,7 +940,7 @@ impl OuterProblem {
     /// one more seed.
     pub fn run_certified_multistart<R, Run>(
         &self,
-        additional_levels: &[f64],
+        additional_starts: &[Array1<f64>],
         context: &str,
         serial_available_bytes: u64,
         working_set_bytes: usize,
@@ -961,7 +957,7 @@ impl OuterProblem {
     {
         self.run_certified_multistart_on(
             gam_runtime::resource::MemoryGovernor::global(),
-            additional_levels,
+            additional_starts,
             context,
             serial_available_bytes,
             working_set_bytes,
@@ -973,7 +969,7 @@ impl OuterProblem {
     pub(crate) fn run_certified_multistart_on<R, Run>(
         &self,
         governor: &gam_runtime::resource::MemoryGovernor,
-        additional_levels: &[f64],
+        additional_starts: &[Array1<f64>],
         context: &str,
         serial_available_bytes: u64,
         working_set_bytes: usize,
@@ -1028,7 +1024,7 @@ impl OuterProblem {
             .filter(|warm_start| !warm_start.same_inputs);
         let seeds = cold.multistart_seeds(
             joined.map(|warm_start| warm_start.theta.clone()),
-            additional_levels,
+            additional_starts,
         )?;
         if let Some(warm_start) = joined {
             warm_start.record(gam_problem::custom_family::WarmStartOutcome::JoinedMultistart);

@@ -46,13 +46,13 @@ fn railed_and_well(rho: f64, side: f64, centre: f64) -> OuterEval {
 
 /// The fixture problem started at `own`, with `levels` the declared starts
 /// searched beside it.
-fn problem_with_starts(own: f64, levels: &[f64]) -> (OuterProblem, Vec<f64>) {
+fn problem_with_starts(own: f64, levels: &[f64]) -> (OuterProblem, Vec<Array1<f64>>) {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Unavailable)
         .with_initial_rho(array![own])
         .with_bounds(array![-8.0], array![8.0]);
-    (problem, levels.to_vec())
+    (problem, levels.iter().map(|&level| array![level]).collect())
 }
 
 /// Run one seed of a multistart on the fixture, recording every ρ it evaluated.
@@ -569,7 +569,7 @@ fn warm_start(theta: f64, value: f64, same_inputs: bool) -> gam_problem::custom_
 /// fixture, searching `levels` beside the problem's own start.
 fn published_two_basin(
     problem: &OuterProblem,
-    levels: &[f64],
+    levels: &[Array1<f64>],
 ) -> (Vec<Array1<f64>>, f64, f64, usize) {
     let outcome = problem
         .run_certified_multistart(levels, "two basins", 0, 1, |_, seed_problem, _| {
@@ -1036,7 +1036,7 @@ fn run_convex_well_seed(
 #[test]
 fn a_certified_quorum_releases_a_seed_that_cannot_beat_it_3325() {
     let problem = convex_well_problem(0.0, Some(200));
-    let levels = [1.0, 5.0];
+    let levels = [array![1.0], array![5.0]];
     let seeds = problem.multistart_seeds(None, &levels).expect("seeds");
     assert_eq!(seeds, vec![array![0.0], array![1.0], array![5.0]]);
     let evaluations = SeedRecords::new(seeds.len());
@@ -1088,7 +1088,7 @@ fn a_certified_quorum_releases_a_seed_that_cannot_beat_it_3325() {
 fn a_multistart_without_an_observation_count_releases_no_seed_3325() {
     let problem = convex_well_problem(0.0, None);
     let outcome = problem
-        .run_certified_multistart(&[1.0, 5.0], "no quorum", 0, 1, |_, seed_problem, _| {
+        .run_certified_multistart(&[array![1.0], array![5.0]], "no quorum", 0, 1, |_, seed_problem, _| {
             assert!(seed_problem.seed_release.is_none());
             run_convex_well_seed(&seed_problem, false)
         })

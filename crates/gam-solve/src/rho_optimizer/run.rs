@@ -849,6 +849,12 @@ impl OuterProblem {
         }
     }
 
+    /// How far one criterion value of this problem must lie below another before it
+    /// contradicts a certificate there ([`outer_dominance_band`]).
+    pub fn dominance_band(&self, certified: f64, lower: f64) -> f64 {
+        outer_dominance_band(&self.config(), certified, lower)
+    }
+
     /// Derive the runner configuration from the builder state.
     pub(crate) fn config(&self) -> OuterConfig {
         OuterConfig {

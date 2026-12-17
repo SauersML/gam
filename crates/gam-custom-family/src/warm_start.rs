@@ -1341,6 +1341,10 @@ pub(crate) struct CustomOuterState {
     /// How far the incumbent's own mode sat above the mode the most recent successful
     /// evaluation published (gam#3173), through `OuterObjective::incumbent_mode_excess`.
     pub(crate) last_incumbent_mode_excess: Option<f64>,
+    /// The lowest criterion this search evaluated and where, at a fold with what the Laplace
+    /// term lacks there ([`InnerModeFold::criterion_shortfall`]). It survives a reset: when the
+    /// search is refused, it decides whether another search's optimum may be published (gam#2748).
+    pub(crate) lowest: Option<(f64, Array1<f64>)>,
     /// The fit's fixed starts (gam#3173): every evaluation also solves a mode from each, and
     /// publishes the certified mode with the lowest penalized objective ([`evaluate_on_branch`]).
     pub(crate) fixed_starts: Vec<Option<ConstrainedWarmStart>>,
@@ -1407,7 +1411,17 @@ impl CustomOuterState {
             value_probe: None,
             last_criterion_rank: None,
             last_incumbent_mode_excess: None,
+            lowest: None,
             fixed_starts: Vec::new(),
+        }
+    }
+
+    /// Note what a successful evaluation at `rho` priced ([`Self::lowest`]).
+    pub(crate) fn record_lowest(&mut self, rho: &Array1<f64>, eval: &OuterObjectiveEvalResult) {
+        let lacks = eval.inner_mode_fold.as_ref().map_or(0.0, InnerModeFold::criterion_shortfall);
+        let value = eval.objective + lacks;
+        if self.lowest.as_ref().is_none_or(|(lowest, _)| value < *lowest) {
+            self.lowest = Some((value, rho.clone()));
         }
     }
 

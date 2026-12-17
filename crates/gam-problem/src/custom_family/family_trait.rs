@@ -371,6 +371,18 @@ pub trait ContractedTraceHessianAtSnapshot: Send + Sync {
     fn contract(&self, weight: &Array2<f64>) -> Result<Option<Array2<f64>>, String>;
 }
 
+/// A start searched beside the fit's own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OuterStart {
+    /// This log smoothing strength for every coordinate; `+∞` names the upper face
+    /// of the search box.
+    Level(f64),
+    /// The fit's own start with every penalty of this block at the largest eigenvalue
+    /// of the block's Gram against it. The data then decide no direction of the block
+    /// more than the penalty does.
+    SmoothedBlock(usize),
+}
+
 /// A family whose outer searches run as independent members of a parallel
 /// multistart (gnomon#2359): each seed searches on its own member, and the
 /// multistart starts a search only once the memory governor has granted its
@@ -389,12 +401,14 @@ pub trait IndependentOuterSearch<F> {
     /// has it, and its memory choices read from `lane`.
     fn outer_search_member(&self, lane: Arc<gam_runtime::resource::SearchLaneBudget>) -> F;
 
-    /// The starts searched beside the fit's own derived start, each a common
-    /// log-smoothing level `ℓ` for every coordinate (`+∞` names the upper face of
-    /// the search box). The runner projects each into the search box and drops
-    /// duplicates. Empty means the family's surface has no second certified basin
-    /// on record, and the fit runs one search.
-    fn additional_outer_start_levels(&self) -> Vec<f64>;
+    /// The starts searched beside the fit's own derived start. The runner projects
+    /// each into the search box and drops duplicates. Empty means the family's surface
+    /// has no second certified basin on record, and the fit runs one search.
+    fn additional_outer_starts(&self) -> Vec<OuterStart>;
+
+    /// Whether the criterion values of two searches compare. Then the fit is refused
+    /// when a search that did not certify came below the certified optimum.
+    fn searches_price_one_criterion(&self) -> bool;
 }
 
 
