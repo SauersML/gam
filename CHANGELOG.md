@@ -5,6 +5,7 @@
   methods of `RiemannianManifold` that served only them (`retract`, `retraction_is_second_order`,
   `riemannian_gradient`, `riemannian_hessian`) are gone. `opt::RiemannianTrustRegion` is the
   method itself and stays; steps along a geodesic are `exp_map`.
+
 - **Leave-one-out diagnostics of a constrained fit use the posterior it reports.** The coefficients of
   such a fit are the mean of a normal truncated to its constraints, but a row was deleted from that
   mean with the curvature at the mode. Where a constraint binds this moved the mean across it: for 12
@@ -388,7 +389,9 @@
   This holds for models with one predictor and with several: location-scale, flexible-link,
   marginal-slope, multinomial and all survival models, and fits with `bounded()` coefficients.
   In a Gaussian location-scale fit with thirty weak groups the 95 % intervals held the truth in 88 %
-  of cases before, and in 63 % where the group variance was estimated at zero.
+  of cases before, and in 63 % where the group variance was estimated at zero. They now hold it in
+  96 % and 94 %. With strong groups they stay at 91 %, where a fit with one predictor has 95 %: they
+  are 9 % narrower there.
 
   **Not covered:** fits too large for a dense covariance keep the first-order correction, and so
   does what a fit learns besides its smoothing parameters, such as a length scale or the shape of
@@ -514,12 +517,6 @@
   a fit recorded no error for its criterion, so it was never compared with a larger basis and
   stayed at its first, coarse one. `te(x, z)` on data of `x * sin(z)` could miss most of the
   surface, and one row far from all others could leave a whole curve nearly straight.
-
-- **Fits of yes/no and count data no longer search twice for the same curve** (gam#784, gam#4595).
-  Where few rows make the posterior skewed, the smoothing search used to be repeated under a
-  corrected criterion. That second search now runs only if the correction moves the curve by more
-  than 2 % of its posterior variance. Otherwise the correction is added once to the reported
-  criterion.
 
 - **A yes/no fit no longer stops at a row whose fitted probability is nearly zero.** With `link=log`
   a row at a linear predictor of -326 has a probability of 1e-142, and its derivatives were formed
@@ -1248,15 +1245,6 @@
   link too, not only the interval. A fit with such a term and a shape constraint refused every
   interval; it now gives one without that variance.
 
-- **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
-  `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
-  let that index move with the mean coefficients, and so did posterior draws. The standard
-  errors of the linear predictor came out far too large, which pulled the default
-  prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
-  not affected.
-  In the tails their 95% intervals still cover the truth less often than stated, in simulations
-  76% to 87% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
-
 - **Binary marginal-slope fits with `linkwiggle()` are many times faster when the score's
   distribution is taken from the data** (gam#3290, gam#4564). Every row built derivatives of the
   deviations' full width at every node of that distribution. A node now adds to a few sums whose
@@ -1280,34 +1268,12 @@
   `noise_formula="1"`. A constant sigma is only the scale of the threshold, so there is nothing to
   fit. It is still accepted with a known log-sigma offset that varies by row.
 
-- **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
-  replaced the gradient of the smoothing search with one of its own, which did not belong to the
-  value the search minimizes: at some points of a search the two were 1e8 and more apart, and the
-  gap grew with the smoothing parameter. Searches from most starts then ended without a
-  certificate, and the start with the heaviest smoothing won with a value hundreds above a point
-  another start had reached. On three of four generated tables with 20,000 rows and six covariates
-  in one smooth, the error of the fitted risk was 0.116 to 0.117; with the gradient of the
-  evaluation itself all four are at 0.011 to 0.012. The four fits took 44 to 98 s and now take 8 to
-  15 s, one run each on 16 cores. Which term of the replaced gradient was wrong is not known; the
-  code is deleted. Fits of this family made before should be made again. One good fit is lost for
-  now: of 15 fits with learned length scales, a 16-dimensional Matern smooth with 24 centres on 768
-  rows was certified before and is refused now, because its search stops at a point that is not a
-  minimum.
-
 - **A smooth beside a very steep linear term keeps its shape.** A linear term has a penalty by
   default. With a trend about 10,000 times the noise or more, the search stopped before that penalty
   was weak enough, its remainder counted as noise, and `s(z)` in `y ~ x + s(z)` came out too smooth
   or flat, without a warning. The search now goes on until the penalty no longer counts.
   The closed-form Gaussian solvers behind `gamfit.reml` had the same fault: beside a slope of 1e6
   the noise variance came out 100,000 times too large.
-
-- **A Gaussian response without noise is fitted, not refused.** Where the smooths reproduce the
-  response to its last digits, the search for the smoothing parameters kept gaining from digits that
-  are only rounding and ended without an optimum. A residual sum of squares below 1e-8 of what the
-  smooths have to explain now counts as an exact fit. An offset and the trend of a linear term are
-  left out of that measure, so a large one no longer flattens the smooth beside it. A steep trend
-  inside `s(x)` and large differences between the levels of a factor or random effect do count, so
-  very small detail beside them can be lost.
 
 - **A fit is no longer refused with "composite partition breakpoints are not strictly increasing".** The
   correction for a skewed posterior splits its integral into cells, and may put a border so close to
@@ -1340,14 +1306,6 @@
 - **`matern(x1, x2, x3)` fits past about 20,000 rows.** It was refused with "Indefinite penalty
   matrix". The symmetric eigensolver lost accuracy on matrices with small entries and returned a
   negative eigenvalue for a positive definite penalty. Every matrix is now decomposed at unit scale.
-
-- **Sparse autoencoders and the torch bridge moved to
-  [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
-  `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
-  are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
-  of gam-sae holds the code as it left. `gamfit.penalties` loses `TopKActivationPenalty`,
-  `SheafConsistencyPenalty` and `GatedSAEDecoder`, which described autoencoders and which no gam fit
-  needed, and the `nested_prefix` descriptor.
 
 - **The penalties that only autoencoders used are gone.** `IsometryPenalty`,
   `MechanismSparsityPenalty`, `OrderedBetaBernoulliPenalty`, `SoftmaxAssignmentSparsityPenalty`,
@@ -1433,11 +1391,6 @@
   fitted by its intercept with every slope at zero, also where the formula excludes zero, as in
   `linear(x, min=1, max=2)`.
 
-- **A competing-risks fit keeps the fixed part of an anchored smooth.** With a non-zero
-  `anchor_left=` or `anchor_right=`, a `Surv(time, cause)` fit with several causes, and a survival
-  fit with precision priors, left the anchor's fixed function out of the likelihood while
-  prediction added it. Fit such models again.
-
 - **Left-truncated survival fits start their smoothing search where the criterion has a value**
   (gam#4589). With delayed entry the marginal likelihood can have no value at the seed smoothing,
   and the fit was then refused. The seed is now raised by one e-fold at a time until the criterion
@@ -1459,11 +1412,6 @@
 - **The censoring curve behind the IPCW Brier score counts a tied death as already gone.** On
   rounded times, survivors past the horizon got too small a weight.
 
-- **A multinomial model predicts new rows by their factor labels.** It read the new table's own
-  level numbers as the training ones, so one row with group "c" was scored as group "a", and so
-  was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
-  Saved multinomial models have to be fitted again.
-
 - **Predictions of rare events add up.** A posterior-mean prediction averaged over a normal centred on
   the fitted coefficients. Those are the mode of the posterior, and with few events its mean lies
   elsewhere. In simulated binomial fits with five expected events the predictions added up to 1.57
@@ -1481,11 +1429,6 @@
   - Fits with inequality constraints or with the Firth penalty still average around the fitted
     coefficients. Saved models have to be fitted again.
 
-- **`gam report` draws each smooth's own curve.** With data given, the partial-effect plots and the
-  terminal's preview read a smooth's columns from the start of the design instead of from the start
-  of its smooth block. The curve therefore held the intercept and missed the last basis functions.
-  A smooth anchored at a nonzero value is drawn with its fixed part.
-
 - **A survival marginal-slope model with a score warp or a link deviation predicts the function it
   was fitted with.** Prediction subtracted a projection of the flexible block onto the other blocks
   that the likelihood never used. Such models have to be fitted again.
@@ -1498,6 +1441,117 @@
 
 - **A time wiggle beside a slope for each score is refused by name in a survival marginal-slope
   model.** Its coefficients got no gradient there, so a fit could not have used them.
+
+- **A factor stored as numbers in a Parquet file can be used for prediction.** A model with
+  `group(region)` could be fitted to a Parquet file with an integer column `region`, but every
+  prediction, diagnosis or report from such a file was refused because "the data column is
+  numeric".
+
+- **Text columns of a Parquet file have the same level order as in a CSV file.** They kept the
+  order in which the labels occur, so a factor could have another reference level than the same
+  data in a CSV file. A model fitted again from Parquet can change its reference level.
+
+- Decimal columns of Arrow tables and Parquet files are read as numbers instead of being refused.
+  An empty label among the records of a prediction is a level the fit never saw, as it already is
+  in a file.
+
+- **Yes/no fits take about a quarter to a third of the time** (gam#4595). Measured on one
+  machine with one thread, old and new in turn: three data sets of 3,000 rows with one smooth went
+  from 28.2 to 9.4 s, from 36.3 to 10.2 s and from 111.6 to 29.5 s, and a second round agreed within
+  4 %. A probit fit of 200,000 rows with three smooths, run once each, went from 4,177 to 1,106 s.
+  Basis sizes are the same, and predictions differ only by rounding.
+
+- **A grouped binomial row no longer stops a fit when its fitted mean equals the observed share.**
+  With a link other than logit, that row's deviance, which is zero there, could round below zero,
+  and the row was refused.
+
+- **The summary of a flexible-link fit says that its intervals are too narrow in the tails**
+  (gam#2141). There the 95% intervals cover the truth 76% to 87% of the time in simulations;
+  `docs/families-and-links.md` has the numbers.
+
+- **A steep linear term no longer makes a noisy fit count as exact.** The rule for a Gaussian
+  response without noise now measures the residual against what the smooths have to explain,
+  without the trend of a linear term, so a large trend no longer flattens the smooth beside it. A
+  steep trend inside `s(x)` and large differences between the levels of a factor or random effect
+  still count, so very small detail beside them can be lost.
+
+## gamfit 0.1.277 (2026-12-16)
+
+- **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
+  `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
+  let that index move with the mean coefficients, and so did posterior draws. The standard
+  errors of the linear predictor came out far too large, which pulled the default
+  prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
+  not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
+
+- **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
+  replaced the gradient of the smoothing search with one of its own, which did not belong to the
+  value the search minimizes: at some points of a search the two were 1e8 and more apart, and the
+  gap grew with the smoothing parameter. Searches from most starts then ended without a
+  certificate, and the start with the heaviest smoothing won with a value hundreds above a point
+  another start had reached. On three of four generated tables with 20,000 rows and six covariates
+  in one smooth, the error of the fitted risk was 0.116 to 0.117; with the gradient of the
+  evaluation itself all four are at 0.011 to 0.012. The four fits took 44 to 98 s and now take 8 to
+  15 s, one run each on 16 cores. Which term of the replaced gradient was wrong is not known; the
+  code is deleted. Fits of this family made before should be made again. One good fit is lost for
+  now: of 15 fits with learned length scales, a 16-dimensional Matern smooth with 24 centres on 768
+  rows was certified before and is refused now, because its search stops at a point that is not a
+  minimum.
+
+- **A Gaussian response without noise is fitted, not refused.** Where the smooths reproduce the
+  response to its last digits, the search for the smoothing parameters kept gaining from digits that
+  are only rounding and ended without an optimum. A residual sum of squares below 1e-8 of what the
+  penalized terms have to explain now counts as an exact fit. An offset is left out of that measure,
+  so a large one no longer flattens the smooth beside it. A steep trend does count, inside `s(x)` or
+  as a linear term, which has a penalty by default, so very small detail beside it can be lost.
+
+- **Known problem: `te(x, z)` without a given size can stay too coarse, or take minutes.** The basis
+  now grows until it fits. On eight generated surfaces with 3,000 rows five fits were right in 2 to
+  26 seconds, two stayed at their first size and were wrong, with the warning "Refit with a larger
+  basis", and one had not ended after four minutes. A given size avoids both: `te(x, z, k=15)` was
+  right in about 5 seconds on six of seven of these surfaces and refused the seventh.
+
+- **Known problem: competing risks can still be refused.** A marginal-slope survival fit of a rare
+  competing event can end with an error instead of a model. On eight generated tables with 2,000 to
+  20,000 people all eight fits of the competing event (221 cases among 20,000 people) were refused,
+  and so were three of the eight fits of the main event, the one with 20,000 people among them.
+  0.1.274 refuses the same fits. The five that both versions fit have the same error.
+
+- **Known problem: a Poisson fit can lose a real slope.** In `y ~ x` with an offset, the search for
+  the penalty of the slope can end where the slope is zero, without a warning. This happened to 8 of
+  30 generated tables with 240 rows, where the slope should have been 0.09 to 0.15. 0.1.274 loses the
+  same eight. None of 30 logistic fits did.
+
+- **Known problem: a very steep trend flattens the smooth beside it,** without a warning. In
+  `y ~ x + s(z)` with noise of 0.1 and a wave of height 1 in `z`, a slope of 1,000 did no harm, a
+  slope of 10,000 damped the wave, and a slope of 100,000 removed it. 0.1.274 does the same.
+
+- **There is no wheel for free-threaded Python any more.** Each free-threaded version needed a
+  wheel of its own on every platform, which doubled what a release takes up on PyPI. `pip` builds
+  gamfit from the source distribution there, which needs a Rust toolchain. Ordinary Python 3.10
+  and later installs the same wheel as before.
+
+- **Sparse autoencoders and the torch bridge moved to
+  [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
+  `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
+  are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
+  of gam-sae holds the code as it left.
+
+- **A competing-risks fit keeps the fixed part of an anchored smooth.** With a non-zero
+  `anchor_left=` or `anchor_right=`, a `Surv(time, cause)` fit with several causes, and a survival
+  fit with precision priors, left the anchor's fixed function out of the likelihood while
+  prediction added it. Fit such models again.
+
+- **A multinomial model predicts new rows by their factor labels.** It read the new table's own
+  level numbers as the training ones, so one row with group "c" was scored as group "a", and so
+  was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
+  Saved multinomial models have to be fitted again.
+
+- **`gam report` draws each smooth's own curve.** With data given, the partial-effect plots and the
+  terminal's preview read a smooth's columns from the start of the design instead of from the start
+  of its smooth block. The curve therefore held the intercept and missed the last basis functions.
+  A smooth anchored at a nonzero value is drawn with its fixed part; beside other smooths, whose
+  fixed parts the model does not hold apart, the report says that it draws no curves.
 
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits
@@ -1528,29 +1582,6 @@
   5.3e-11 to 6.1e-2, and the outer search stopped at a different point. The bound is now the
   Cholesky factorization's componentwise one, which does not move with units.
 
-- **A factor stored as numbers in a Parquet file can be used for prediction.** A model with
-  `group(region)` could be fitted to a Parquet file with an integer column `region`, but every
-  prediction, diagnosis or report from such a file was refused because "the data column is
-  numeric".
-
-- **Text columns of a Parquet file have the same level order as in a CSV file.** They kept the
-  order in which the labels occur, so a factor could have another reference level than the same
-  data in a CSV file. A model fitted again from Parquet can change its reference level.
-
-- Decimal columns of Arrow tables and Parquet files are read as numbers instead of being refused.
-  An empty label among the records of a prediction is a level the fit never saw, as it already is
-  in a file.
-
-- **Yes/no fits take about a quarter to a third of the time** (gam#4595). Measured on one
-  machine with one thread, old and new in turn: three data sets of 3,000 rows with one smooth went
-  from 28.2 to 9.4 s, from 36.3 to 10.2 s and from 111.6 to 29.5 s, and a second round agreed within
-  4 %. A probit fit of 200,000 rows with three smooths, run once each, went from 4,177 to 1,106 s.
-  Basis sizes are the same, and predictions differ only by rounding.
-
-- **A grouped binomial row no longer stops a fit when its fitted mean equals the observed share.**
-  With a link other than logit, that row's deviance, which is zero there, could round below zero,
-  and the row was refused.
-
 - **A spatial smooth whose length scale was optimized predicts new rows correctly again.** When
   the length-scale search accepted a new scale, the fitted model kept a term specification whose
   parametric-residualization chart was still marked stale, so every prediction re-derived that
@@ -1574,6 +1605,13 @@
   kept its five pilot knots in the data-free span and fitted the bulk with a line (RMSE 0.75
   against 0.03). That withdrawal now records the bound it measured: the Newton decrease on the
   resolved directions plus the most the unresolvable direction can give inside the box.
+
+- **A smoothing-parameter drift is judged by the rule its penalties were admitted by** (gam#2155).
+  The smoothing-mixture drift `Σ λ_k S_k` was refused as not positive semidefinite against the
+  eigensolver band `p·ε·‖D‖`, a hundred times tighter than the `100·p·ε·‖S‖` every penalty is
+  admitted with. A binomial `flexible(loglog)` link-wiggle fit was refused for a drift eigenvalue
+  of `−9.35e−13` against `8.94e−13`, curvature its own penalties carried. The drift now reads the
+  same admission band, published as `psd_admission_band`.
 
 - **The log-determinant's root is taken from the design's rows, not from its Gram** (gam#2644,
   gam#3201). When the assembled Hessian cannot resolve `log|H|`, REML prices it from a root of
@@ -1608,6 +1646,8 @@
   certificate evaluates exactly the point the search last evaluated, so it read an empty evidence
   window, derived no standard, and judged the fit against the solver's `1e-4` band. While a
   certificate is listening, those routes now evaluate again instead of answering from the memo.
+
+## Shipped by the last published version, never filed under one
 
 - **P-IRLS damps a coordinate by its curvature's magnitude** (gam#3962). The Levenberg–Marquardt
   scale `D²` was the penalized Hessian's diagonal floored to its rounding band, so a coordinate whose
@@ -1706,6 +1746,24 @@
   re-derives it on the training rows, and a later freeze keeps the re-derived one. Prediction
   replays the fit's `R` bit for bit.
 
+- **A constrained fit's smoothing-corrected posterior is the θ-mixture of its cone-truncated
+  laws, and the fit and the predictor read that one object** (gam#3229). Before this, a
+  custom-family fit published `V_cond + C` against the truncated covariance, while the predictor
+  read the same `C` as an inflation of the ambient Gaussian and truncated `Σ + C`. That gave two
+  posteriors for one fit, and neither carried the `½ tr(V″ V_θ)` term, which is the same order
+  as `J V_θ Jᵀ`. On the one-row witness the terms are `2.77e-5` and `−1.99e-5`, and their sum is
+  the exact mixture's `7.84e-6`. The mixture is the symmetric `2r`-node rule over `Var(θ̂)`
+  (exact for every cubic in `δ`). Each node is the quadratic model's truncated Gaussian at
+  `M̂ + Σ_k expm1(δ_k) D_k`. The fit publishes the mixture's covariance, or on a factorized route
+  its standard errors through one factored node precision per node. The predictor's
+  smoothing-corrected interval is the equal-tailed interval of the same mixture law. Lanes that
+  cannot form it report why: `ConstrainedMixtureOverDesignAxes` and
+  `ConstrainedMixtureWithoutAmbientMoments`. The payload version is now v41; a v40 document of a
+  constrained fit carries a `C` under one of the two old readings. Separately, a projection's
+  residual variance is now floored at the rounding band of its two quadratic forms, not at
+  `p·ε·max`. That floor had sent an exact half-normal node, whose lift rounded to `1 − ulp`,
+  through the orthant cubature.
+
 - **`curv()` recovers the sign of κ on data from its own kernel family, reports its range on the
   distance-kernel face when the profile reaches it, and certifies a κ̂ resting on a derived chart
   wall by local box-KKT** (#1464). The range solve reported an interior minimum at ℓ = 2.3e6 on
@@ -1734,29 +1792,44 @@
   Near either rail a symmetric band puts all of its miss mass in one tail, and the clamp covers
   an endpoint the law never reaches. Each surface now inverts the law its mean already
   integrates, using the landed `central_response_interval` machinery:
-  - Marginal slope: `S = Φ(−η(q, b))` over the bivariate Gaussian primaries, taken on `η` and
-    mapped through `Φ(−·)`.
-  - Location-scale: the bivariate Gaussian law of `h − location` and `log σ`. The mean survival, its
-    standard error and the hazard integrate that law as far out as anything in it matters, so a
-    survival near zero is right relative to itself.
-  - A posterior cut by a monotone baseline's cone, and models with a wiggle, a warp or a deviation:
-    the certified quantiles over the nodes of the coefficient law.
-  - Transformation and Weibull: the image of the normal interval of `log H`.
+  - Marginal slope, exact anchored rule: `S = Φ(−η(q, b))` over the bivariate Gaussian
+    primaries, taken on `η` and mapped through `Φ(−·)`.
+  - Marginal slope, sigma-point rule: the image of the index's interval, with `η` for marginal
+    slope and `log H` for the transformation and Weibull families.
+  - Location-scale: the `(h, threshold, log σ)` law. Under a link wiggle it adds one standard
+    normal for the conditional wiggle contribution, so the band's law is exactly the nested one
+    the moments integrate. A cone-truncated fit's posterior is the joint rule's mixture
+    `Σ w_i N(A_i, B_i²)` of the row's index, one exactly resolved normal coordinate per node
+    (the wiggle's own, or `h`'s given `(threshold, log σ)`). Its band is that mixture's
+    quantiles, solved on the `f64` lattice and certified on the replicate lattices' spread of
+    the band levels.
   - Competing risks: the survival, cumulative-hazard, hazard and overall-survival bands, over
     the joint normal law of every cause's `log H_k` and its rate.
 
   New entry points: `predict_survival_with_band` (fills `SurvivalPredictResult::survival_lower`
-  and `survival_upper`) and `predict_competing_risks_with_band` (fills
-  `CompetingRisksPredictResult::bands`). `gam predict --uncertainty` and the Python competing-risks
-  payload publish these bands.
+  and `survival_upper`), `predict_survival_location_scale_band` and
+  `predict_competing_risks_with_band` (fills `CompetingRisksPredictResult::bands`). `gam predict
+  --uncertainty` and the Python competing-risks payload publish these bands.
   `response_interval_from_mean_sd` and the pyffi `competing_risks_matrix_bounds` and
   `competing_risks_surface_bounds` are deleted.
 
-  **The competing-risks cumulative incidence has a band.** `CIF_k(t) = ∫ h_k S du` depends on
-  every cause's whole curve, so its band is the certified pair of quantiles of that integral over
-  the coefficient posterior's own nodes: `CompetingRisksBands::cif_lower`/`cif_upper`, the Python
-  `cif_lower`/`cif_upper` and the `failure_prob_*_lower`/`_upper` columns. `BandRefusal` and
-  `cif_band_refusal` are gone, and the overall-survival band no longer stops at four causes.
+  **The competing-risks cumulative-incidence band is refused, not published.**
+  `CIF_k(t) = ∫ h_k S du` depends on every cause's whole linear-predictor curve, so no central
+  interval of its law is derived, and the clamped symmetric band it used to publish is not one.
+  Under an interval request the payload carries `cif_band_refusal`, the typed reason
+  `BandRefusal::WholeCurveFunctional`, in place of `cif_lower`/`cif_upper`. The
+  `failure_prob_*_lower`/`_upper` columns are gone. The point CIF and its standard error still
+  publish. This is the one item of gam#3560 still open.
+
+  `predict_survival`'s truncated-law rule gets the same mixture band. A Royston-Parmar cell's
+  `log H` is linear in the coefficients, so given a node's constraint-normal coordinates it is
+  exactly `N(w(c_u), ‖g‖²)`, with `g` read off the residual factor's columns. A location-scale
+  cell uses the row-law resolution above, over the flattened `(row, time)` input.
+
+  Also refused by name rather than approximated:
+  - A location-scale band on a time-wiggle model under the truncated law.
+  - An overall-survival band over more than four causes.
+  - A sigma-point cell whose nodes are split between a rail and the interior.
 
 - **Full-conformal predictions are reproducible: each test row's tie uniform is a fixed function
   of its position in the request** (#3338). The smoothed conformal p-value needs one uniform `U`
@@ -2074,6 +2147,31 @@
   tests pin both ways: exact where that rule is adequate, and falling by more than an order from
   15 outer points to 31 on a correlated pair whose resolved axis keeps only a third of the drive.
 
+- **A K >= 2 survival marginal-slope fit keeps the law its own conditional evidence chose,
+  and the saved model carries the map that law was read on** (gam#2949).
+  With several scores the anchor reads the drive `rᵀz`, whose law is the joint latent law,
+  so the one-score moving-law certificate could not score the arms and the fit threw the
+  whole decision away: every column was forced back to the closed form and the primary
+  recorded `gaussian-uncertified`, naming the moving score. That was more than the
+  certificate's absence required. The joint law transports one pooled residual law by
+  `μ + L(a)·ε`, and a location-scale arm's map is divided out of the score BEFORE the law is
+  built, so what the law compresses is the standardised residual: every arm but the LOCAL one
+  — the gate's finding that a column's SHAPE moves on the span — is carried exactly. The fit
+  now keeps the fitted arm for those columns and labels it through `uncertified`, the field
+  that exists for an anchor the certificate does not evaluate; a local column still sends
+  every column back to the closed form.
+  Carrying the arm means carrying its map: `SurvivalJointLatentLaw` gains one
+  `Option<LatentZConditionalCalibration>` per coordinate (`#[serde(default)]`, so every law
+  written before this reads back as "no coordinate was calibrated"), prediction applies each
+  coordinate's map before the law's unit map, and the single-surface payload field stays
+  empty so no coordinate is mapped twice. The two save refusals move with it: a calibrated
+  coordinate whose map the law does NOT carry is still refused at the point of loss, and so
+  is a scalar map beside the law's.
+  **Behavior change:** a K >= 2 fit whose score's conditional law moves in mean or variance
+  now anchors on that law instead of the closed form, and saves. Its label is
+  `estimated-moving-law` with `uncertified` set, not `gaussian-uncertified`. A score whose
+  law moves in SHAPE is unchanged.
+
 - **Every binomial `flexible(...)` link fit panicked with `capacity overflow`** (gam#4570). The mean-wiggle
   loop's Anderson mixer took `options.outer_max_iter` as its history depth and the accelerator preallocated that
   depth, so once gam#4566 made the custom-family outer budget unbounded the preallocation overflowed before the
@@ -2105,7 +2203,11 @@
   band no producer carries yet; a declaration above the block's own dimension is refused with both
   numbers named. `SmoothTerm::declared_unpenalized_dim` reads the same intersection through each
   penalty's declared frame where one exists, as a sum of orthogonal projectors whose spectrum is
-  `0` on the intersection and at least `1` off it rather than one carrying the builder's `√ε`.
+  `0` on the intersection and at least `1` off it rather than one carrying the builder's `√ε`, and
+  `gam_solve::estimate::term_edf_below_declared_null` is the acceptance those two feed: a term's
+  EDF is `p_local − tr(H⁻¹ S_term(λ))` and `rank(S_term(λ)) = p_local − m`, so under the `H ⪰ λ_k
+  S̃_k` certificate each block already publishes, `edf_term ≥ m` with no tolerance on either side.
+  It is the per-term form of the `[mp, p]` floor the bundle already applies to `edf_total`.
 
 - **A penalty's structural rank was read off its SQUARED Gram, which resolves half the digits its
   energy factor does, so a rank frozen at one κ could not be realized at another and every trial
@@ -2148,6 +2250,18 @@
   finite-difference gate covers the `CenterSumToZero` arm, which the file's existing ℓ gate
   structurally cannot reach: that one builds from a `FrozenTransform` spec, which is the arm
   that holds `Z` fixed.
+
+- **The measure-jet range screen's jet is judged against a band the differences measure, not
+  a relative tolerance** (#2902). `range_screen_jet_matches_central_differences_2902` accepted
+  `V′` and `V″` within `1e-3·(1 + |value|)` of a single central difference. That bar is
+  denominated in the criterion's own scale, not in anything the comparison costs, so it
+  measured how large `V′` happens to be: it passed the frozen-`Z` jet whose error was `1.5e-3`
+  relative and would have passed a larger error at a larger range. Each derivative is now
+  differenced at two steps, `h` and `2h`. The observed gap between them IS the `3C·h²`
+  truncation of the `h` difference, so the truncation is measured on this fixture at this
+  range rather than named, and the bar is that whole gap plus Wilkinson's `γ_{n+p}` on the
+  differenced values amplified by `1/(2h)`. The window-containment check trades its `1e-9`
+  for the `exp`/`ln` round trip it is actually owed. No production code moves.
 
 - **A criterion that DECLARES it has no outer ρ-Hessian was read as an assembly failure, and the
   fit refused** (gam#1561, gam#3234, gam#3203). A term priced on a PROFILED posterior -- every
@@ -2302,6 +2416,26 @@
   pair grid would square it. The standard route is unchanged: there `A` and `b` are the fit's
   own `linear_constraints_transformed`, fixed for the fit, so `None` is exact.
 
+- **The smoothing-corrected covariance carries the curvature half of the theta-mixture
+  variance, where the identity it rests on holds** (gam#3229).
+  A smoothing-corrected covariance reports `Var(β | y) = E_θ[V(θ)] + Var_θ(m(θ))`, which to
+  first order in `V_θ` is `V(θ̂) + J_m V_θ J_mᵀ + ½ Σ_jk V_θ[j,k] ∂²V/∂θ_j∂θ_k`. Only the
+  middle term was ever assembled, and the third is the SAME ORDER, not a remainder: on the
+  issue's Gauss-Hermite witness they are `2.77e-5` and `−1.99e-5` at `V_θ = 0.005`, and their
+  sum `7.8e-6` is the exact mixture's `7.84e-6` while the carried term alone is off by a
+  factor of three and a half. `gam_solve::estimate::smoothing_curvature` derives the missing
+  term in closed form wherever the reported conditional covariance is the penalized
+  precision's inverse: the penalties carry no ρ, so `Ṁ_k = λ_k S̃_k` and `M̈_jk = δ_jk λ_k S̃_k`
+  exactly, and `½ tr(V''V_ρ)` is `V[Σ_m E_m V E_m]V − ½ V[Σ_k V_ρ[k,k] D_k]V` with
+  `E_m = Σ_j L[j,m] D_j` over any factorization `V_ρ = L Lᵀ` — `k` products, the same order as
+  the first-order term's own chain, rather than the `k²` a double sum would cost. The term is
+  symmetric and INDEFINITE, which is why it is added as a matrix and not folded into the
+  correction's PSD factor. Two regimes are named rather than priced with the ambient
+  identity, because either would be a third convention on top of the two this issue reports:
+  a constrained mode, where the reported `V` is the truncated-Gaussian covariance on the cone
+  and its second derivative is a cumulant object, and a design (ψ) axis, whose `M̈` is the
+  family's own second design derivative and is published by no family.
+
 - **A survival location-scale joint Hessian's two triangles accumulated the same summands in a
   different order, so the eigendecomposition refused the matrix it was handed** (gam#1561,
   gam#4350). The packed coefficient lowering added a within-block cross-channel group's `product`
@@ -2385,18 +2519,34 @@
   barrier's remaining consumer was not the sparse-exact backend, which no constrained fit reaches,
   but exactly these box-bounded fits. With them on the term it has none.
 
-- **The honest full-conformal map re-selects the smoothing strength for Poisson too** (#4103). The
-  GLM full-conformal sets under-covered at small n because the penalty was frozen at the training
-  fit, a map that is not symmetric in the n + 1 augmented points: a 1000-rep benchmark measured
-  0.8912 for Poisson at n = 30 against a 0.9009 single-ridge control, and those rows were labelled
-  `conformal_certificate = -7`. Every candidate count is now fitted at the strength the augmented
-  rows select. The selection reads the counts rounded down to a multiple of `⌊√y⌋` and capped at the
-  second largest, which treats all n + 1 responses alike; the fit and the scores read them as they
-  are. Counts that round alike share one search, so the counts up to `m` take about `3√m` searches,
-  and all counts from the largest labeled one on share the last, which lets the set end.
-  **Behavior change:** these Poisson-log fits report `ConformalCertificate::HonestRefit` instead of
-  the `-7` refusal. The Gamma dispersion and the negative-binomial θ are themselves estimated from
-  the responses, so those families keep the frozen-penalty refusal.
+- **The honest full-conformal map re-selects the smoothing strength for Poisson too, by walking
+  the levels instead of the score coordinate** (#4103). The GLM full-conformal sets under-covered at
+  small n because the penalty was frozen at the training fit, a map that is not symmetric in the
+  n + 1 augmented points once a strength was selected from the n training responses; the 1000-rep
+  benchmark measured 0.8912 for Poisson at n = 30 against a 0.9009 single-ridge control, and those
+  rows were labelled `conformal_certificate = -7` (`refused:glm_frozen_penalty`). Bernoulli already
+  re-selected `ρ̂(z)` per level. The count families could not take the same route because
+  `count_set` bisects the test-SCORE coordinate with `Augmentation::Tilt(s)`: it is a single frozen
+  penalty that makes `z ↦ u_*` monotone, which is what gives a score interval a count image and
+  lets one solve decide a whole run of counts. Re-selecting per level gives every level its own
+  penalty and its own score map, so neither the bracket nor the monotonicity survives. The honest
+  count set is now walked level by level, one certified outer selection and one certified solve
+  each, and the family-specific half of the criterion is one function: `weight_jet` returns the
+  IRLS curvature and its two η-derivatives, `(σ(η)σ(−η), w(1−2μ), w(1−6w))` for Bernoulli-logit and
+  `(μ, μ, μ)` for Poisson-log, where `μ = e^η` is its own derivative. The walk closes on a bound
+  that does not mention the penalty: at any augmented fit whose intercept column is unpenalised the
+  intercept KKT row reads `Σ_i u_i + u_* = 0` and `u_i = y_i − μ_i < y_i`, so the existing
+  `count_score_tail` bound holds at every strength and a level whose own fit puts `|u_*|` past it
+  is a non-member whatever strength that fit selected. What re-selection removes is the guarantee
+  that no LARGER level returns, so the walk never truncates on it: it is bounded by the first level
+  the frozen substrate's own score carries to that tail, and a walk still open there returns the
+  whole support, the conservative answer this module already gives where no tail is provable.
+  **Behavior change:** a Poisson-log fit that selected exactly one smoothing strength now reports
+  `ConformalCertificate::HonestRefit` instead of the `-7` refusal, and more than one strength
+  reports `refused:multi_penalty` rather than `refused:glm_frozen_penalty`, so the two reasons are
+  no longer conflated. The Gamma dispersion and the negative-binomial θ are themselves estimated
+  from the responses, so re-selecting the strength alone would move that asymmetry rather than
+  remove it, and those families keep the frozen-penalty refusal.
 
 - **The torch path built its own penalty for two smooth kinds, so `gamfit.torch.fit` and
   `gamfit.fit` fitted different models under the same spec** (gam#4492). `_build_design_penalty`
@@ -2564,6 +2714,40 @@
   gone. The ring rung is unchanged: it keeps its EM, its fixed-point certificate and its
   Schwarz price, and the shared `bic_half` column now carries a Laplace `−ln Z` for the
   free rung beside a Schwarz value for the ring one, which its doc states.
+
+- **The negative-binomial joint certificate names the component of its theta bound it
+  could not derive, instead of pricing it at zero** (#4560). The `(theta, rho, beta)`
+  certificate judges the theta-score Newton residual against the score's own rounding band
+  plus the displacement the rho and beta certificates still leave the theta root in. Every
+  piece of that displacement that could not be formed silently became `0.0`: a missing
+  eta-gradient, a mode that does not move by the assumed law, an unrecorded inner KKT
+  tolerance, an unavailable rho curvature, an indefinite judged curvature, and a non-finite
+  sum all collapsed to the same value, and so did a log-theta curvature that is not finite
+  and positive. A zero there is not conservative. It shrinks the resolution the certificate
+  demands, so a round refuses a point it has no evidence against, and the refusal
+  `NegativeBinomialAlternationDidNotConverge` could not tell a stalled alternation from an
+  allowance that was never formed. The displacement is now derived or named:
+  `negbin_theta_joint_bound` returns the missing `NegbinRootDisplacementGap`, a round whose
+  resolution has an underived component neither certifies nor competes for the best
+  checkpoint, and the refusal reports the rounding band and the displacement separately, the
+  latter as a value or as the component that is absent.
+
+- **A pure-Duchon closed-form penalty refuses a centre set with no separation, where the cause
+  is visible** (gam#2469). Outside the regimes `closed_form_penalty::self_pair_bundle` covers,
+  the self-pair integral does not converge and the diagonal is read at the smallest lag the
+  centre set resolves, `√(γ_d·R²_max)`. A centre set whose every pair coincides resolves no lag
+  at all, and `pure_duchon_diagonal_epsilon` used to answer `0`: the pair kernel was then read
+  at its singularity and the non-representable Gram surfaced two layers later, in
+  `PenaltyCandidate::from_energy_factor`, naming neither the centres nor the regime. It now
+  returns `Result` and refuses with both. The decision between "there is an analytic zero-lag
+  value" and "read the smallest resolved lag" moves into one function,
+  `basis::closed_form_diagonal_lag`, and every route takes its answer as an argument:
+  `closed_form_anisotropic_pair_block_with_origin`,
+  `closed_form_operator_penalty_in_total_basis` and `ClosedFormPenaltyOperator::new`. That is
+  what lets the operator stay infallible — the `PenaltyOp` contract cannot carry a refusal, and
+  `matvec` and `dense_form` now rest on a lag their caller validated — and what stops the dense
+  Gram and the operator handle beside it from forming a diagonal on two different rules.
+  `basis::closed_form_anisotropic_pair_block` returns `Result` for the same reason.
 
 - **Every check that compared the tree against a list of tolerated offenders is deleted, and
   the bar is zero** (gam#2469, gam#2899, gam#2902).
@@ -5573,6 +5757,7 @@ each fix does not reach. The summary above is derived from these; this is the
 record. (Two headings, not one, because `.github/workflows/publish.yml`
 extracts the FIRST `## ` section as the GitHub release body, and the record
 below is four hundred kilobytes.)
+
 
 - **A converged, certified fit now says whether the basis it converged on can
   represent what it was asked to model (#2774).** The filed fixture is a
@@ -9467,6 +9652,7 @@ below is four hundred kilobytes.)
   data — a response transform — where a boundary knot's multiplicity is
   invisible because the evaluation point never moves across it.
 
+
 - **The multinomial's Firth/Jeffreys separation certificate is now taken on
   `ker(S_λ)` — the directions no smoothing parameter reaches — instead of the
   whole identifiable span (#2612).** `27301d428` fixed which *matrix* the arming
@@ -12935,6 +13121,8 @@ parity reference) actually uses.
   weight `w_s` rather than the observed-information weight `w_h`, with a
   defense-in-depth reject of non-positive `snr_proxy` in the SAE global-optimality
   verdict.
+
+
 
 Broad correctness, inference-accuracy, and performance release on top of
 0.3.142. The headline changes: grouped-**binomial proportion responses** are

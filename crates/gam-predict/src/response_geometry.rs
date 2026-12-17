@@ -19,7 +19,7 @@ use gam_models::inference::model::FittedModel;
 use gam_models::fit_orchestration::fit_provisioned_standard_formula;
 use gam_models::response_geometry::fit_tangent_coordinates;
 use gam_solve::estimate::EstimationError;
-use gam_terms::inference::formula_dsl::formula_with_response;
+use gam_terms::inference::formula_dsl::{formula_response_column, formula_with_response};
 use ndarray::{Array1, Array2, ArrayD, Axis};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -202,8 +202,14 @@ pub fn fit_response_geometry(
     let dataset = drop_zero_weight_rows(dataset, &fit_config).map_err(ResponseGeometryError::Fit)?;
     let weights = weights_of(&dataset)?;
 
+    // The left side is only a label, and a formula may leave it out. A column of the response
+    // stands in for it, since none of them is a covariate.
+    let labelled = match (formula_response_column(formula), request.response_columns.first()) {
+        (None, Some(first)) => formula_with_response(formula, first)?,
+        (Some(_), _) | (None, None) => formula.to_string(),
+    };
     let automatic = expand_automatic_fit_formula(
-        formula,
+        &labelled,
         &without_columns(&dataset, &request.response_columns),
         &fit_config,
     )
