@@ -344,6 +344,8 @@ pub struct PenaltyPseudologdet {
     pub(crate) rank: usize,
     /// log|S|₊ = Σ log σ_i for positive eigenvalues.
     pub(crate) value: f64,
+    /// How far rounding can have moved `value`, to first order.
+    pub(crate) value_error: f64,
     /// Block/rank spans when the penalty eigenspace was assembled from disjoint blocks.
     pub(crate) block_spans: Vec<PenaltyBlockSpan>,
 }
@@ -444,6 +446,7 @@ impl PenaltyPseudologdet {
                 inv_evals_sq: Array1::zeros(0),
                 rank: 0,
                 value: 0.0,
+                value_error: 0.0,
                 block_spans: Vec::new(),
             });
         }
@@ -566,6 +569,7 @@ impl PenaltyPseudologdet {
             pub(crate) u_null_local: Array2<f64>,
             pub(crate) inv_evals_sq: Vec<f64>,
             pub(crate) value: f64,
+            pub(crate) value_error: f64,
             pub(crate) rank: usize,
             pub(crate) nullity: usize,
             pub(crate) diagonal_rows: Option<Vec<usize>>,
@@ -628,6 +632,7 @@ impl PenaltyPseudologdet {
                     .unwrap_or_else(|| Array2::<f64>::zeros((bd.end - bd.start, 0))),
                 inv_evals_sq: block_pld.inv_evals_sq.to_vec(),
                 value: block_pld.value,
+                value_error: block_pld.value_error,
                 rank: block_pld.rank,
                 nullity,
                 diagonal_rows,
@@ -710,6 +715,7 @@ impl PenaltyPseudologdet {
             inv_evals_sq: inv_evals_sq_combined,
             rank: total_rank,
             value: total_value,
+            value_error: block_results.iter().map(|br| br.value_error).sum(),
             block_spans,
         })
     }
@@ -730,6 +736,7 @@ impl PenaltyPseudologdet {
                 inv_evals_sq: Array1::zeros(0),
                 rank: 0,
                 value: 0.0,
+                value_error: 0.0,
                 block_spans: Vec::new(),
             });
         }
@@ -882,6 +889,7 @@ impl PenaltyPseudologdet {
                 inv_evals_sq: Array1::zeros(0),
                 rank: 0,
                 value: 0.0,
+                value_error: 0.0,
                 block_spans: Vec::new(),
             });
         }
@@ -919,14 +927,17 @@ impl PenaltyPseudologdet {
     /// `σ_i²` and eigenvectors are the right singular vectors, so the result
     /// plugs into the same [`Self::from_eigensystem`] tail.
     ///
-    /// A component's rows are those of its root, placed at `col_range`.
+    /// A component's rows are those of its root, placed at `col_range`. One given without a root
+    /// has it from its own eigensystem. What that moves `log|S|₊` by is the third result: at most
+    /// `m·ε·Σ_i σ_max/σ_i` over the component's own spectrum, since `C·S⁺·Cᵀ ≤ I` for each root.
     fn eigensystem_from_scaled_roots(
         components: &[ScaledComponent<'_>],
         ridge: Option<f64>,
         p_dim: usize,
-    ) -> Result<(Array1<f64>, Array2<f64>), String> {
+    ) -> Result<(Array1<f64>, Array2<f64>, f64), String> {
         // Collect scaled root rows.
         let mut rows: Vec<Array1<f64>> = Vec::new();
+        let mut component_error = 0.0;
         for ScaledComponent { lambda, local, root, col_range } in components {
             if !(lambda.is_finite() && *lambda >= 0.0) {
                 return Err(format!(
@@ -941,6 +952,11 @@ impl PenaltyPseudologdet {
                 Some(root) => *root,
                 None => {
                     own = psd_component_root(*local)?;
+                    let modes: Vec<f64> = own.rows().into_iter().map(|row| row.dot(&row)).collect();
+                    let largest = modes.iter().copied().fold(0.0_f64, f64::max);
+                    component_error += local.nrows() as f64
+                        * f64::EPSILON
+                        * modes.iter().map(|mode| largest / mode).sum::<f64>();
                     own.view()
                 }
             };
@@ -1004,7 +1020,7 @@ impl PenaltyPseudologdet {
                 evecs[[row, j]] = vt[[src, row]];
             }
         }
-        Ok((evals, evecs))
+        Ok((evals, evecs, component_error))
     }
 
     /// Build with a structural rank hint from the weighted components
@@ -1028,14 +1044,19 @@ impl PenaltyPseudologdet {
                 inv_evals_sq: Array1::zeros(0),
                 rank: 0,
                 value: 0.0,
+                value_error: 0.0,
                 block_spans: Vec::new(),
             });
         }
         if components.iter().all(|part| gam_terms::construction::is_diagonal(part.local)) {
             return Self::from_diagonal_components(components, ridge, rank_hint, p_dim);
         }
-        let (evals, evecs) = Self::eigensystem_from_scaled_roots(components, ridge, p_dim)?;
-        Self::from_eigensystem(s_total, evals, evecs, ridge, rank_hint, SpectrumScale::Root)
+        let (evals, evecs, component_error) =
+            Self::eigensystem_from_scaled_roots(components, ridge, p_dim)?;
+        let mut pld =
+            Self::from_eigensystem(s_total, evals, evecs, ridge, rank_hint, SpectrumScale::Root)?;
+        pld.value_error += component_error;
+        Ok(pld)
     }
 
     /// [`Self::from_scaled_components_with_rank_hint`] when every component is
@@ -1116,6 +1137,9 @@ impl PenaltyPseudologdet {
             inv_evals_sq,
             rank,
             value,
+            // Each entry is a sum of products without a cancellation, read off a logarithm.
+            value_error: rank as f64
+                * gam_linalg::roundoff::accumulation_growth(components.len() + 2),
             block_spans: vec![PenaltyBlockSpan {
                 start: 0,
                 end: p_dim,
@@ -1263,6 +1287,19 @@ impl PenaltyPseudologdet {
             }
         };
 
+        // A singular value `√σ_i` of the stacked roots moves by at most `p·ε·√σ_max`, an
+        // eigenvalue `σ_i` of the assembled sum by at most `p·ε·σ_max`.
+        let largest = evals.iter().fold(0.0_f64, |largest, &value| largest.max(value));
+        let relative = |idx: &usize| largest / evals[*idx];
+        let value_error = p_dim as f64
+            * f64::EPSILON
+            * match scale {
+                SpectrumScale::Root => {
+                    2.0 * positive_indices.iter().map(|idx| relative(idx).sqrt()).sum::<f64>()
+                }
+                SpectrumScale::Assembled => positive_indices.iter().map(relative).sum::<f64>(),
+            };
+
         // W factor: p × rank, W_{:,j} = u_j / √σ_j for positive eigenvalues.
         let mut w_factor = Array2::<f64>::zeros((p_dim, rank));
         let mut inv_evals_sq = Array1::<f64>::zeros(rank);
@@ -1295,6 +1332,7 @@ impl PenaltyPseudologdet {
             inv_evals_sq,
             rank,
             value,
+            value_error,
             block_spans: Vec::new(),
         })
     }
@@ -1412,6 +1450,7 @@ impl PenaltyPseudologdet {
                     .unwrap_or_else(|| Array2::<f64>::zeros((end - start, 0))),
                 inv_evals_sq: block_pld.inv_evals_sq.to_vec(),
                 value: block_pld.value,
+                value_error: block_pld.value_error,
                 rank: block_pld.rank,
                 nullity,
                 diagonal_rows,
@@ -1477,6 +1516,7 @@ impl PenaltyPseudologdet {
             inv_evals_sq,
             rank: total_rank,
             value: total_value,
+            value_error: block_results.iter().map(|br| br.value_error).sum(),
             block_spans,
         })
     }
@@ -1484,6 +1524,11 @@ impl PenaltyPseudologdet {
     /// log|S|₊.
     pub fn value(&self) -> f64 {
         self.value
+    }
+
+    /// How far rounding can have moved [`Self::value`], to first order.
+    pub fn value_error(&self) -> f64 {
+        self.value_error
     }
 
     /// Positive eigenspace rank.
@@ -2481,7 +2526,7 @@ mod tests {
             })
             .collect();
         let rank = structural_rank_from_canonical_penalties(&penalties, &lambdas, p_total).unwrap();
-        let (evals, evecs) =
+        let (evals, evecs, _) =
             PenaltyPseudologdet::eigensystem_from_scaled_roots(&components, None, p_total)
                 .unwrap();
         let generic = PenaltyPseudologdet::from_eigensystem(
@@ -2859,6 +2904,9 @@ mod tests {
                 l_wiggle / l_shrink,
                 pld.value(),
             );
+            // The stated error covers it, and is the root's, not the assembled matrix's.
+            assert!(error <= pld.value_error(), "{error:.3e} above {:.3e}", pld.value_error());
+            assert!(pld.value_error() <= 1.0e-6, "{:.3e}", pld.value_error());
         }
     }
 
@@ -2933,6 +2981,8 @@ mod tests {
                 "log|S| at λ = {lambda}: {} vs {exact}",
                 priced.value()
             );
+            assert!((priced.value() - exact).abs() <= priced.value_error());
+            assert!(priced.value_error() < 1.0e-7, "{}", priced.value_error());
         }
     }
 

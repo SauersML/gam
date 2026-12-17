@@ -42,9 +42,9 @@ pub(crate) fn coordinate_parts<'e>(
 ///     ([`CertificateCriterion`]) on its own magnitude, because the assembled
 ///     `|V|` understates the rounding whenever the channels cancel. A route that
 ///     publishes no channels is charged `γ_1·|V|`;
-///   * the factor term `B_factor = ½·δ_logdet` is the first-order forward error
-///     the inner factorization's own backward error carries into the
-///     `½·log|H_β|` channel ([`InnerFactorCondition`]), with the `O(‖δH‖²)`
+///   * the factor term `B_factor = ½·(δ_logdet + δ_penalty)` is the first-order forward error
+///     the two factorizations' own backward errors carry into the `½·log|H_β|` and
+///     `½·log|S_λ|₊` channels ([`InnerFactorCondition`]), with the `O(‖δH‖²)`
 ///     remainder dropped. The factor in hand derives it for its own kernel: for
 ///     the symmetric eigensolver (Weyl, a normwise backward error `‖E‖₂ ≤
 ///     p·ε·‖H‖₂`) `δ_logdet = p·ε·‖H‖₂·Σ_active 1/σ_i`; for the SVD of a root
@@ -193,7 +193,7 @@ pub(crate) fn outer_objective_band(
         factor: criterion
             .filter(|criterion| criterion.logdet_h != 0.0)
             .zip(evidence.inner_factor)
-            .map(|(_, factor)| 0.5 * factor.logdet_forward_error.abs())
+            .map(|(_, factor)| 0.5 * (factor.logdet_forward_error + factor.penalty_forward_error))
             .filter(|band| band.is_finite())
             .unwrap_or(0.0),
         inner_residual,
@@ -343,7 +343,8 @@ pub(crate) struct ObjectiveBand {
     /// `γ_m·(|fixed_beta| + |logdet_h| + |logdet_s| + |kkt|)`, the rounding of
     /// `V`'s channels (`γ_1·|V|` where the route publishes none).
     pub(crate) channels: f64,
-    /// `½·δ_logdet`, the inner factor's forward error in the `½·log|H_β|` channel.
+    /// `½·(δ_logdet + δ_penalty)`, the forward errors of the factors behind `½·log|H_β|` and
+    /// `½·log|S_λ|₊`.
     pub(crate) factor: f64,
     /// `|½·rᵀH_β⁻¹r|`, the error the inner mode's residual leaves in `V`.
     pub(crate) inner_residual: f64,

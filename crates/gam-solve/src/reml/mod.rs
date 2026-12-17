@@ -4213,6 +4213,7 @@ pub(crate) struct SparseExactEvalData {
     pub(crate) hessian: Arc<faer::sparse::SparseColMat<usize, f64>>,
     pub(crate) logdet_h: f64,
     pub(crate) logdet_s_pos: f64,
+    pub(crate) logdet_s_error: f64,
     pub(crate) penalty_rank: usize,
     pub(crate) det1_values: Arc<Array1<f64>>,
 }

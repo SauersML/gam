@@ -173,8 +173,8 @@ fn row_block(p: usize) -> usize {
 ///
 /// Each Householder QR of an `m × p` block moves column `j` by at most `γ_(mp)·‖b_j‖` (Higham,
 /// Theorem 19.4), and the tree of `weighted_row_root` applies one to a block of rows and one to
-/// `2p` rows on each level above. To first order `Δ log|H| = 2·tr(B⁺ΔB)`, and with `B = UΣVᵀ`
-/// that is at most `2γ·Σ_i σ_i⁻¹·Σ_j ‖b_j‖·|v_ij|`.
+/// `2p` rows on each level above. To first order `Δ log|H| = 2·tr(B⁺ΔB)`. Row `j` of `B⁺` has the
+/// length `(H⁻¹)_jj^½`, so that is at most `2γ·Σ_j ‖b_j‖·(H⁻¹)_jj^½`, whatever the columns' units.
 fn rows_logdet_error(data: &DataRoot, singular: &Array1<f64>, vectors_t: &Array2<f64>) -> f64 {
     let p = data.column_norms.len();
     let block = row_block(p);
@@ -182,15 +182,15 @@ fn rows_logdet_error(data: &DataRoot, singular: &Array1<f64>, vectors_t: &Array2
     let growth = gam_math::roundoff::accumulation_growth(
         data.source_rows.min(block).max(1) * p + levels * 2 * p * p,
     );
-    let through: f64 = vectors_t
-        .rows()
+    let reach: f64 = vectors_t
+        .columns()
         .into_iter()
-        .zip(singular)
-        .map(|(v, sigma)| {
-            v.iter().zip(&data.column_norms).map(|(v, norm)| v.abs() * norm).sum::<f64>() / sigma
+        .zip(&data.column_norms)
+        .map(|(v, norm)| {
+            norm * v.iter().zip(singular).map(|(v, sigma)| (v / sigma).powi(2)).sum::<f64>().sqrt()
         })
         .sum();
-    2.0 * growth * through
+    2.0 * growth * reach
 }
 
 /// The triangular factor of `√W·X`, or of `√W·[X z]` with a response `z`, and the squared lengths
