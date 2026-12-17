@@ -1,16 +1,23 @@
 ## Unreleased
 
-- **One row the data say little about no longer stops a prediction.** A model with a curved link, such as
-  logit or log, refused every prediction as soon as the linear predictor of one training row had a posterior standard deviation
-  above 8, as in a group without events. Such a row now has no posterior mean and no band: they are
-  NaN, `mean_plugin` and the linear predictor stay, and every other row is predicted. Python warns
-  with `GamInferenceWarning` and keeps the reason in the table's `missing_mean_note`; `gam predict`
-  prints it as a note. Prediction is still refused where every training row is like that. The limit
-  of 8 is where a mean counts as unknown. It promises no accuracy for the rows below it. Inverse and
-  square-root links have no such limit.
+- **One row the data say little about no longer stops a prediction.** A model with a link such as
+  logit or log refused every prediction as soon as the linear predictor of one training row had a
+  posterior standard deviation above 8, as in a group without events. Such a row now has no posterior
+  mean and no band: they are NaN, `mean_plugin` and the linear predictor stay, and every other row is
+  predicted. Python warns with `GamInferenceWarning` and keeps the reason in the table's
+  `missing_mean_note`; `gam predict` prints it as a note. Prediction is still refused where every
+  training row is like that. The limit of 8 is where a mean counts as unknown. It promises no accuracy
+  for the rows below it. Inverse and square-root links have no such limit.
 - **A complementary log-log model with few events predicts.** The search for the posterior's centre
   ended with "saturated Bernoulli row inconsistent with response" where a row without an event could
   have a probability that rounds to one. It now reads the slope of the log likelihood itself.
+- **Latent survival models no longer condition on surviving the first instant.** A row without
+  delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
+  and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
+  likelihood where the fitted Weibull shape is small: at shape 0.012 four fifths of the hazard up to
+  time 1 lies before 1e-9. Such a row is now followed from the start, in the fit, in predictions and
+  in leave-one-out diagnostics, as in the other survival models. Latent fits with delayed entry in
+  every row do not change.
 - **A prediction refuses a matrix that is no covariance.** A negative variance of a coefficient was set
   to zero before the matrix was checked, so a row along that coefficient was predicted without any
   uncertainty. The check now reads the matrix as it was saved.

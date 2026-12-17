@@ -1416,7 +1416,8 @@ pub struct FitOptions {
     /// Where the search starts, one entry per penalty block, when an earlier fit
     /// of the same terms left it: `ln(λ/c)`, `c` the scale the block's penalty was
     /// normalized by. That is the strength of the penalty itself, which a nested
-    /// basis of another size shares and the normalized `λ` does not.
+    /// basis of another size shares and the normalized `λ` does not. An entry that
+    /// is not finite is not known, and the search places it as in a first fit.
     pub start_log_strengths: Option<Vec<f64>>,
     /// The fit is only where another search starts. Its own search stops at the first
     /// certified point and does not follow the criterion along level smoothing parameters:
