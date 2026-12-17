@@ -2873,6 +2873,9 @@ mod standard_payload_penalty_topology_tests {
         .expect("the fit can be saved");
         let bytes = serde_json::to_vec(&payload).expect("serialize the payload");
         let payload: FittedModelPayload = serde_json::from_slice(&bytes).expect("reload the payload");
+        let model = crate::inference::model::FittedModel::from_payload(payload.clone());
+        let summary = crate::inference::saved_summary::saved_model_summary(&model).expect("the model has a summary");
+        assert!(summary.notes.iter().any(|note| note.starts_with("Constraints hold this fit")), "{:?}", summary.notes);
         let saved = payload.fit_result.expect("the payload keeps its fit");
         let saved = saved.geometry.and_then(|g| g.constrained_posterior).expect("the posterior is saved");
         assert_eq!(saved.added_curvature.map(|a| a.lowest), Some(added_lowest));

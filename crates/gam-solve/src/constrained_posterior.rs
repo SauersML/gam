@@ -759,6 +759,18 @@ impl ConstrainedPosteriorGeometry {
         }
     }
 
+    /// What a reader of the fit has to know where curvature was added.
+    pub fn added_curvature_note(&self) -> Option<String> {
+        let lowest = self.added_curvature.as_ref()?.lowest;
+        Some(format!(
+            "Constraints hold this fit where its curvature is negative ({lowest:.2e} of the squared \
+             multipliers). Its posterior has the size of that curvature instead, so the distance of the \
+             estimates from those constraints, and its spread, can be off by about {:.2} of themselves; \
+             near 1 and above they are orders of magnitude only.",
+            -4.0 * lowest
+        ))
+    }
+
     pub fn with_added_curvature(mut self, added: Option<AddedCurvature>) -> Self {
         self.added_curvature = added;
         self

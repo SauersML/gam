@@ -2418,6 +2418,40 @@ mod tests {
         assert!(refused.is_err(), "no multiplier holds the third coordinate: {refused:?}");
     }
 
+    /// One row with multiplier `μ` and curvature `−aμ²`. In `e = μt` the density is `e^{−e + ae²/2}`
+    /// up to its turning point `1/a`, and the raised law's is `e^{−e − ae²/2}`. Their means differ by
+    /// `4a + 148a³ + …`, which is what the fit's note says.
+    #[test]
+    fn a_raised_curvature_moves_the_mean_by_four_times_its_size_4638() {
+        let multiplier = 3.0_f64;
+        for size in [0.005_f64, 0.01, 0.02] {
+            let raised = raised_precision(
+                &array![[1.0]],
+                &array![0.0],
+                &array![0.0],
+                &array![multiplier],
+                &array![[-size * multiplier * multiplier]],
+            )
+            .expect("the multiplier holds the row")
+            .expect("the curvature is negative");
+            let curvature = raised.precision[[0, 0]] / (multiplier * multiplier);
+            assert!((curvature - size).abs() <= 1e-13 && (raised.lowest + size).abs() <= 1e-13, "{raised:?}");
+            let rate = curvature.sqrt().recip();
+            let mean = rate / (2..60).rev().fold(rate, |inner, k| rate + f64::from(k) / inner);
+            let (steps, end) = (400_000, 1.0 / size);
+            let (mut mass, mut first) = (0.0, 0.0);
+            for k in 0..=steps {
+                let e = end * f64::from(k) / f64::from(steps);
+                let weight = if k == 0 || k == steps { 1.0 } else if k % 2 == 1 { 4.0 } else { 2.0 };
+                let density = weight * (-e + 0.5 * size * e * e).exp();
+                mass += density;
+                first += density * e;
+            }
+            let moved = first / mass - mean;
+            assert!((moved / (4.0 * size) - 1.0).abs() <= 45.0 * size * size, "at {size} the mean moves by {moved}");
+        }
+    }
+
     #[test]
     fn negative_curvature_on_the_face_is_refused_by_name_2765() {
         let m = array![[1.0, 0.0], [0.0, -0.1]];

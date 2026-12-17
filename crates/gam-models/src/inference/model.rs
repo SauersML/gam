@@ -73,7 +73,10 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// * the influence columns of a survival marginal-slope fit are no longer stored;
 /// * the pooled `floor` of a local latent law is stored beside its `bandwidth`,
 ///   without a choice of rule.
-pub const MODEL_PAYLOAD_VERSION: u32 = 46;
+///
+/// 47 stores the curvature a constrained posterior was given across its bounds
+/// (`added_curvature`), and no boundary-mode approximation.
+pub const MODEL_PAYLOAD_VERSION: u32 = 47;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.

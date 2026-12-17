@@ -1396,8 +1396,8 @@ pub struct SummaryPayload {
     /// The notes the fit recorded, advisories (`inference_notes`: the model
     /// differs from the literal request) first, then informational notes
     /// (`informational_notes`: defaults chosen on the user's behalf), then
-    /// what is known about the intervals of a flexible link. Empty when there
-    /// is nothing to say.
+    /// what is known about the intervals of a flexible link and about a posterior
+    /// that was given curvature. Empty when there is nothing to say.
     pub notes: Vec<String>,
 }
 
@@ -1413,12 +1413,17 @@ fn summary_notes(model: &FittedModel) -> Vec<String> {
     let payload = model.payload();
     let learns_its_link =
         model.predict_model_class() == PredictModelClass::Standard && model.has_link_wiggle();
+    let added_curvature = payload
+        .fit_result
+        .as_ref()
+        .and_then(|fit| fit.geometry.as_ref()?.constrained_posterior.as_ref()?.added_curvature_note());
     payload
         .inference_notes
         .iter()
         .chain(&payload.informational_notes)
         .cloned()
         .chain(learns_its_link.then(|| FLEXIBLE_LINK_INTERVALS.to_string()))
+        .chain(added_curvature)
         .collect()
 }
 
