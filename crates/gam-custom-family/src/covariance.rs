@@ -2287,7 +2287,9 @@ impl OuterOptimum<'_> {
 ///
 /// Every strength is averaged over, with the others and `ψ` at their optimum
 /// ([`gam_solve::strength_average`]). A strength without an average, and `ψ`, keep their part of
-/// the first-order correction `J·V_θ·Jᵀ`, `J = −Σ·∂_θ∇_βF` (#2346).
+/// the first-order correction `J·V_θ·Jᵀ`, `J = −Σ·∂_θ∇_βF` (#2346). So does every strength of a fit
+/// whose draws meet a constraint
+/// ([`gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::averaged_correction`]).
 ///
 /// `Σ` is always the inverse of the penalized Hessian, which a constrained fit's reported
 /// covariance is not: that one is already truncated, and both the coefficients' response and the
@@ -2380,14 +2382,20 @@ pub(crate) fn smoothing_corrected(
         let shifts = slopes.dot(&deviations);
         own = shifts.dot(&shifts.t());
     }
-    let averaged = QuadraticFit {
-        gram: &gram,
-        response: &response,
-        penalties: &penalties,
-        strengths: &strengths,
-        noise: NoiseVariance::Known(1.0),
+    let average = || {
+        QuadraticFit {
+            gram: &gram,
+            response: &response,
+            penalties: &penalties,
+            strengths: &strengths,
+            noise: NoiseVariance::Known(1.0),
+        }
+        .averaged_correction(&ambient, &rho_covariance)
+    };
+    let averaged = match posterior {
+        Some(posterior) => posterior.averaged_correction(&ambient, average),
+        None => average(),
     }
-    .averaged_correction(&ambient, &rho_covariance)
     .map_err(CustomFamilyError::trial_point)?;
     let (mut correction, method, first_order) = match averaged {
         Some(averaged) if count > 0 => (
