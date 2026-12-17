@@ -853,6 +853,13 @@ pub(crate) fn smoothing_corrected(
         let shifts = slopes.dot(&deviations);
         own = shifts.dot(&shifts.t());
     }
+    let inverse_root = gam_linalg::utils::certified_spd_factorize(
+        geometry.penalized_hessian.as_array(),
+        gam_linalg::roundoff::SymmetricAssembly::Mirrored,
+        "penalized Hessian of the averaged strengths",
+    )
+    .map_err(|error| CustomFamilyError::trial_point(error.to_string()))?
+    .inverse_root();
     let average = |walls: Option<&Walls>| {
         QuadraticFit {
             gram: &gram,
@@ -861,7 +868,7 @@ pub(crate) fn smoothing_corrected(
             strengths: &strengths,
             noise: NoiseVariance::Known(1.0),
         }
-        .averaged_correction(&ambient, &rho_covariance, &slopes, walls)
+        .averaged_correction(&inverse_root, &rho_covariance, &slopes, walls)
     };
     let averaged = match posterior {
         Some(posterior) => posterior.averaged_correction(&ambient, average),
