@@ -696,6 +696,7 @@ fn published_evidence_2954(
             lambda: 0.5f64.exp(),
             block_quadratic: 0.0,
             rank: 1,
+            penalty_share: None,
             dim: 1,
             fixed_beta: gradient,
             logdet_h: 0.0,

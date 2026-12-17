@@ -85,7 +85,8 @@ fn group_intercepts_have_a_corrected_covariance_below_and_above_the_sparse_thres
 
 /// All groups have the same mean, so their precision grows without a limit. No interval could be
 /// had from such a fit. What the unknown precision adds to the error of a group stays below that
-/// of the group's own mean, which has 50 of the 300 rows.
+/// of the group's own mean, which has 50 of the 300 rows. The estimated effects are zero at every
+/// precision, so the first-order correction, which follows their change, is zero here.
 #[test]
 fn groups_without_an_effect_have_a_corrected_covariance() {
     let mut rng = TestRng::new(6);
@@ -97,7 +98,15 @@ fn groups_without_an_effect_have_a_corrected_covariance() {
     let group = (0..300).map(|i| format!("g{}", i % 6)).collect();
     let data = table(&[("g", group), ("y", numbers(&y))]);
     let fit = fit_standard("y ~ group(g)", &data, &config("gaussian")).fit;
-    assert_corrected(&fit);
+    assert_covariance(&fit);
+    let averaged = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1 };
+    assert_eq!(fit.smoothing_correction_method(), Some(averaged));
+    let size = |correction: Option<&Array2<f64>>| {
+        correction.expect("a correction").iter().fold(0.0_f64, |most, v| most.max(v.abs()))
+    };
+    let first_order = size(fit.smoothing_correction_first_order());
+    let average = size(fit.smoothing_correction());
+    assert!(first_order < 1e-12 && average > 1e-6, "{first_order:e} and {average:e}");
     let [conditional, corrected] = [fit.beta_covariance(), fit.beta_covariance_corrected()]
         .map(|matrix| matrix.expect("checked above"));
     for i in 1..7 {

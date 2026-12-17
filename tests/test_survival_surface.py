@@ -94,5 +94,10 @@ def test_a_latent_score_does_not_move_the_blocks_of_the_terms() -> None:
         slope_formula="w",
     )
     blocks = {block.name: (block.kind, block.start, block.end) for block in model.term_blocks}
-    assert blocks["intercept"] == ("intercept", 0, 1)
-    assert (blocks["x"], blocks["w"]) == (("linear", 1, 2), ("linear", 2, 3))
+    names = [row["name"] for row in model.summary().coefficients]
+    kinds = {"Intercept": "intercept", "x": "linear", "w": "linear"}
+    start = names.index("Intercept")  # behind the coefficients of time
+    assert names[start : start + 3] == list(kinds)
+    assert {name: blocks[name] for name in kinds} == {
+        name: (kind, start + place, start + place + 1) for place, (name, kind) in enumerate(kinds.items())
+    }

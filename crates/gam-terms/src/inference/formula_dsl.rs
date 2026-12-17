@@ -1678,10 +1678,16 @@ fn parse_term(raw: &str) -> Result<FormulaPart, String> {
             })
         }
         _ => {
+            // As a column of the data, an offset would get a coefficient.
+            let advice = if name == "offset" {
+                "An offset is an option of the fit that names a column, not a term"
+            } else {
+                "A formula has no functions of a column such as log(x) or I(x^2): compute the \
+                 column in the data and use its name, or use s(x)"
+            };
             return Err(format!(
-                "unknown term function `{name}` in '{raw}'. A formula has no functions of a \
-                 column such as log(x) or I(x^2): compute the column in the data and use its \
-                 name, or use s(x). Supported: s(), te(), t2(), ti(), fs(), sz(), tps(), \
+                "unknown term function `{name}` in '{raw}'. {advice}. \
+                 Supported: s(), te(), t2(), ti(), fs(), sz(), tps(), \
                  cyclic(), matern(), duchon(), sphere(), mjs(), curv(), pca(), linear(), \
                  nonnegative(), nonpositive(), bounded(), group(), factor(), slope(), \
                  linkwiggle(), timewiggle(), link(), survmodel()"

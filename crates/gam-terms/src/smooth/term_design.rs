@@ -6,7 +6,7 @@ use super::structure_analysis::smooth_has_frozen_identifiability;
 use crate::basis::{
     BSplineBoundaryConditions, ConstantCurvatureIdentifiability, FixedRowSpaceProjector,
     MaternIdentifiability, MeasureJetIdentifiability, OneDimensionalBoundary,
-    SphericalSplineIdentifiability, design_constraint_cross, orthogonality_transform_for_design,
+    SphericalSplineIdentifiability, coefficients_orthogonal_to, design_constraint_cross,
     positive_spectral_frame_from_gram,
 };
 use ndarray::ArrayView1;
@@ -1032,24 +1032,26 @@ fn new_collection_frame(
     // directions deleted in their favour.
     let block_is_owned = by_level || (delete && !owner_terms.is_empty());
     let frame = if delete {
-        orthogonality_transform_for_design(&local.design, block.view())
+        coefficients_orthogonal_to(&local.design, block.view())
     } else {
-        positive_spectral_frame_from_gram(&projector.complement_gram(&local.design)?)
+        Ok(Array2::eye(local.design.ncols()))
     };
-    let frame = match frame {
+    let chart = frame.and_then(|frame| {
+        penalty_balanced_collection_chart(
+            &local.design,
+            &projector,
+            block_is_owned,
+            frame,
+            &local.active_penalties,
+            &termspec.name,
+        )
+    });
+    let coefficient_transform = match chart {
         Err(BasisError::ConstraintNullspaceCollapsed { .. }) if block_is_owned => {
             Array2::zeros((local.design.ncols(), 0))
         }
-        frame => frame?,
+        chart => chart?,
     };
-    let coefficient_transform = penalty_balanced_collection_chart(
-        &local.design,
-        &projector,
-        block_is_owned,
-        frame,
-        &local.active_penalties,
-        &termspec.name,
-    )?;
     let correction = Array2::zeros((block.ncols(), coefficient_transform.ncols()));
     let chart = ParametricResidualizationChart {
         owner_terms,
@@ -1061,7 +1063,14 @@ fn new_collection_frame(
     Ok(Some((block, chart)))
 }
 
-/// Choose the collection chart's coordinates inside the span `frame` keeps.
+/// Choose the collection chart: the directions of the span of `frame` that the rows see or a
+/// penalty charges, and their coordinates.
+///
+/// A direction that neither sees is nothing the fit can tell from zero, and it goes. One that
+/// only a penalty charges stays: a spline whose support lies in a gap of the data, or outside
+/// the range of one level of a factor. The penalty says how the curve runs there. Without that
+/// spline its coefficient is zero, the curve falls towards zero in the gap, and the span has no
+/// straight line any more, so the roughness charges the line the data show.
 ///
 /// The chart is frozen at the reference realization and every later trial of
 /// the term's basis parameters is read in it: the penalties are re-evaluated
@@ -1072,7 +1081,7 @@ fn new_collection_frame(
 /// absolute coefficient size. With
 ///
 /// `G = (P_C X F)ᵀ(P_C X F)`, `P_k = Fᵀ S_k F`, `M = G + ‖G‖₂ Σ_k P_k/‖P_k‖₂`,
-/// `M = VΛVᵀ`, `T = F V Λ^{-1/2}` (so `TᵀMT = I`):
+/// `M = VΛVᵀ`, `T = F V Λ^{-1/2}` (so `TᵀMT = I`), over the `Λ` above the rounding of `M`:
 ///
 /// * **Design scale.** `TᵀGT ≤ TᵀMT = I`, so no realized column carries more
 ///   than unit energy on the fit rows. A direction the rows barely see but a
@@ -1097,7 +1106,7 @@ fn new_collection_frame(
 /// `T` is invariant to rescaling the design and to rescaling each penalty
 /// independently, and to the choice of orthonormal basis for the span, so no
 /// constant here is a tuning choice. With no penalty there is nothing to
-/// balance and the frame is kept.
+/// balance, and `T` is an orthonormal frame of what the rows see.
 ///
 /// When `G` is the rounding of `P_C X F` alone, terms of the model already fit
 /// everything this one can (the smooth of a factor level with one row), and an
@@ -1112,7 +1121,7 @@ fn penalty_balanced_collection_chart(
 ) -> Result<Array2<f64>, BasisError> {
     use gam_linalg::faer_ndarray::{FaerEigh, fast_ab, fast_atb};
     let p = design_local.ncols();
-    if frame.ncols() == 0 || active_penalties.is_empty() {
+    if frame.ncols() == 0 {
         return Ok(frame);
     }
     let top_eigenvalue = |matrix: &Array2<f64>| -> Result<f64, BasisError> {
@@ -1157,18 +1166,13 @@ fn penalty_balanced_collection_chart(
         return Ok(Array2::zeros((p, 0)));
     }
     let metric = &gram + &(penalty_sum * design_scale);
-    let (eigenvalues, eigenvectors) =
-        FaerEigh::eigh(&metric, faer::Side::Lower).map_err(BasisError::LinalgError)?;
-    // `M ⪰ FᵀGF`, which the arm kept strictly above its rank tolerance, so a
-    // non-positive eigenvalue here means the inputs are not what they claim.
-    if let Some(bad) = eigenvalues.iter().find(|value| !(value.is_finite() && **value > 0.0)) {
-        crate::bail_invalid_basis!(
-            "collection chart for term '{termname}': the balanced metric on the kept span has eigenvalue {bad:e}"
-        );
-    }
-    let mut balance = eigenvectors;
-    for (mut column, &value) in balance.columns_mut().into_iter().zip(eigenvalues.iter()) {
-        column /= value.sqrt();
+    let mut balance = positive_spectral_frame_from_gram(&metric)?;
+    if !active_penalties.is_empty() {
+        let image = fast_ab(&metric, &balance);
+        for (mut column, image) in balance.columns_mut().into_iter().zip(image.columns()) {
+            let eigenvalue = column.dot(&image);
+            column /= eigenvalue.sqrt();
+        }
     }
     Ok(fast_ab(&frame, &balance))
 }
