@@ -22,16 +22,14 @@ use crate::model_types::result_types::UnifiedFitResult;
 use gam_linalg::faer_ndarray::{
     FaerArrayView, col_piv_qr_solve_lstsq, rrqr_nullspace_basis, rrqr_with_permutation,
 };
-use gam_terms::basis::{
-    ActivePenalty, BasisMetadata, PenaltySource, minimal_embedding_order, penalized_resolution_rank,
-};
+use gam_terms::basis::{ActivePenalty, BasisMetadata, PenaltySource};
 use gam_terms::inference::smooth_score_test::{
     EffectPrior, KeptPrior, NeighbourSmooth, PriorUncertainty, ScoreTestScale,
     SmoothScoreTestInput, SmoothTestResult, WorkingModel, smooth_score_test,
 };
 use gam_terms::smooth::{
     BOUNDED_SHRINKAGE_PENALTY_SOURCE, PenaltyStructureHint, ShapeSpec, SmoothTerm,
-    TermCollectionDesign,
+    TermCollectionDesign, starting_bends,
 };
 use ndarray::{Array1, Array2, Axis, s};
 use std::borrow::Cow;
@@ -70,31 +68,72 @@ impl SummaryBlockOffset {
         self.coefficients + columns.saturating_sub(design.smooth.total_smooth_cols())
     }
 
-    /// The smooths of this block that keep a prior beside a tested term, for a fit to `rows` rows:
-    /// those with one penalty on shape and more bends than an optimal fit to these rows can keep
-    /// ([`penalized_resolution_rank`]). A curve held to a shape is projected out whole.
-    fn neighbours(self, design: &TermCollectionDesign, rows: usize) -> Vec<NeighbourSmooth> {
+    /// The first penalty of the random effects of this block, past those of its linear terms.
+    fn first_random_effect_penalty(self, design: &TermCollectionDesign) -> usize {
+        let linear = design.penaltyinfo.iter().filter(|info| {
+            matches!(
+                &info.penalty.source,
+                PenaltySource::Other(s)
+                    if s == "LinearTermRidge" || s == BOUNDED_SHRINKAGE_PENALTY_SOURCE
+            )
+        });
+        self.penalties + linear.count()
+    }
+
+    /// The smooths of this block that keep a prior beside a tested term, in `fit`, which has
+    /// `rows` rows: those with more functions than [`starting_bends`] says. A curve held to a shape
+    /// is projected out whole.
+    fn neighbours(
+        self,
+        design: &TermCollectionDesign,
+        fit: &UnifiedFitResult,
+        rows: usize,
+    ) -> Vec<NeighbourSmooth> {
         let first = self.first_smooth(design);
+        let mut penalty =
+            self.first_random_effect_penalty(design) + design.random_effect_ranges.len();
         let neighbour = |term: &SmoothTerm| {
-            let covariates = match &term.metadata {
-                BasisMetadata::BSpline1D { .. } | BasisMetadata::CubicRegression1D { .. } => 1,
-                BasisMetadata::ThinPlate { centers, .. }
-                | BasisMetadata::Duchon { centers, .. } => centers.ncols(),
-                _ => return None,
-            };
-            let order = minimal_embedding_order(covariates);
-            let projected = penalized_resolution_rank(rows, covariates, order);
-            let bends = |penalty: &&ActivePenalty| penalty.info.effective_rank > projected;
-            let mut shapes = term.active_penalties.iter().filter(bends);
-            let (Some(shape), None) = (shapes.next(), shapes.next()) else {
-                return None;
-            };
+            let penalties = &term.active_penalties;
+            let strengths = term_lambdas(fit, penalty, penalties.len());
+            penalty += penalties.len();
+            let projected = starting_bends(&term.metadata, rows)?;
             let columns = first + term.coeff_range.start..first + term.coeff_range.end;
-            let shape = shape.matrix.clone();
-            (term.shape.is_none() && shape.dim() == (columns.len(), columns.len()))
-                .then_some(NeighbourSmooth { columns, shape, projected })
+            if !term.shape.is_none()
+                || columns.len() <= projected
+                || strengths.len() != penalties.len()
+            {
+                return None;
+            }
+            let shapes: Vec<(&ActivePenalty, f64)> = penalties
+                .iter()
+                .zip(strengths)
+                .filter(|(penalty, _)| !ridges_null_functions(penalty, &term.metadata))
+                .collect();
+            // In units of the largest, so that a single penalty enters as it is.
+            let largest = shapes.iter().map(|(_, strength)| *strength).fold(0.0_f64, f64::max);
+            let mut shape = Array2::<f64>::zeros((columns.len(), columns.len()));
+            for (penalty, strength) in shapes {
+                if penalty.matrix.dim() != shape.dim() || !(largest > 0.0 && largest.is_finite()) {
+                    return None;
+                }
+                shape.scaled_add(strength / largest, &penalty.matrix);
+            }
+            Some(NeighbourSmooth { columns, shape, projected })
         };
         design.smooth.terms.iter().filter_map(neighbour).collect()
+    }
+}
+
+/// Whether `penalty` is a ridge on functions that the penalties on shape leave free. In a factor
+/// smooth each of those functions has one of its own, with a rank for each level.
+fn ridges_null_functions(penalty: &ActivePenalty, metadata: &BasisMetadata) -> bool {
+    let info = &penalty.info;
+    match (&info.source, metadata) {
+        (PenaltySource::DoublePenaltyNullspace | PenaltySource::TensorGlobalRidge, _) => true,
+        (_, BasisMetadata::FactorSmooth { group_levels, .. }) => {
+            info.effective_rank <= group_levels.len()
+        }
+        _ => false,
     }
 }
 
@@ -119,19 +158,7 @@ pub fn smooth_term_summary_rows(
 
     let mut rows = Vec::<SmoothTermSummary>::new();
 
-    // Past the blocks of the penalized linear terms.
-    let mut penalty_cursor = offset.penalties
-        + design
-            .penaltyinfo
-            .iter()
-            .filter(|info| {
-                matches!(
-                    &info.penalty.source,
-                    PenaltySource::Other(s)
-                        if s == "LinearTermRidge" || s == BOUNDED_SHRINKAGE_PENALTY_SOURCE
-                )
-            })
-            .count();
+    let mut penalty_cursor = offset.first_random_effect_penalty(design);
 
     for (name, local_range) in design.random_effect_ranges.iter() {
         let range = offset.global(local_range);
@@ -304,7 +331,7 @@ impl<'a> ScoreTestFit<'a> {
         else {
             let mut inputs = Self::of(fit, random_effects)?;
             if let Some(working) = &fit.artifacts.working_model {
-                inputs.neighbours = offset.neighbours(design, working.rows);
+                inputs.neighbours = offset.neighbours(design, fit, working.rows);
             }
             return Ok(inputs);
         };
@@ -331,7 +358,7 @@ impl<'a> ScoreTestFit<'a> {
             origin: None,
             random_effects,
             prior_uncertainty: working.prior_uncertainty.as_ref().map(Cow::Borrowed),
-            neighbours: offset.neighbours(design, working.rows),
+            neighbours: offset.neighbours(design, fit, working.rows),
             mode: fit.beta.clone(),
             residual,
             scale,
