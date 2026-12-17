@@ -171,8 +171,8 @@ fn enrichment_target(realized_width: usize) -> usize {
 /// Flop budget, in multiply-adds per term, for the conditional reference of a
 /// canonical binomial/Poisson fit. Its third-order terms cost
 /// `O(m·(q·p²/2 + q²·p))` — the `H ∘ H` coupling of the enrichment's rows
-/// through the design's leverage, which no identity reduces below `p²` per
-/// row — against the `O(m·q²)` of the Gaussian reference. The budget is ten
+/// through the design's leverage, or `O(m²·(p + 2q))` over pairs of rows where
+/// that is less — against the `O(m·q²)` of the Gaussian reference. The budget is ten
 /// times [`ENRICHMENT_FLOP_BUDGET`] because this sweep is the whole of the
 /// canonical test's cost, where the Gaussian one pays the enrichment Gram
 /// several times over.

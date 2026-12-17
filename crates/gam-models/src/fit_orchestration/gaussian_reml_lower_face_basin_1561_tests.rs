@@ -163,6 +163,38 @@ fn a_face_above_the_certified_optimum_changes_nothing_1561() {
     assert_eq!(probe.second_search, FaceSearch::NotRun);
 }
 
+/// In a yes/no fit of a smooth curve the expansion at the optimum already puts the face above
+/// it. The inner solve there, which separates rows, is not run (#4595).
+#[test]
+fn a_binomial_face_far_above_the_optimum_is_not_solved_for_4595() {
+    let n = 1000;
+    let mut rng = StdRng::seed_from_u64(4595);
+    let noise = Normal::new(0.0, 1.0).expect("normal");
+    let rows = (0..n)
+        .map(|i| {
+            let x = (i as f64 + 0.5) / n as f64;
+            let yes = 1.5 * one_period(x) + noise.sample(&mut rng) > 0.0;
+            StringRecord::from(vec![x.to_string(), u8::from(yes).to_string()])
+        })
+        .collect();
+    let headers = ["x", "y"].into_iter().map(String::from).collect();
+    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+    let cfg = FitConfig {
+        family: Some("binomial".to_string()),
+        ..FitConfig::default()
+    };
+    let FitResult::Standard(standard) = fit_from_formula("y ~ s(x, k=40)", &ds, &cfg).expect("fit")
+    else {
+        panic!("a yes/no smooth is a standard fit");
+    };
+    let probe = standard.fit.artifacts.lower_face_probe.expect("the first search looks at the face");
+    assert_eq!(probe.second_search, FaceSearch::NotRun);
+    let FaceValue::Modelled { rise } = probe.face else {
+        panic!("the face was solved for: {:?}", probe.face);
+    };
+    assert!(rise > 0.0 && rise.is_finite(), "{rise}");
+}
+
 /// `n` evenly spaced `x` and `truth` with a fixed low-discrepancy sequence of standard
 /// deviation `noise_sd` as noise, so the data do not depend on a random generator.
 fn fixed_noise(n: usize, truth: fn(f64) -> f64, noise_sd: f64) -> (Vec<f64>, Vec<f64>) {

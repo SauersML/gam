@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Yes/no and count fits no longer solve for a model without penalties** (gam#4595). After its
+  search every fit looked for a second, lower optimum where all smoothing is gone. There a yes/no
+  fit separates some of its rows, and the attempt took hundreds of steps, often longer than the rest
+  of the fit. A second-order expansion at the optimum now rules that point out first. The check for
+  too small a basis also runs once per fit instead of twice, and several times faster for wide models.
+
 - **`gam-geometry` no longer has a trust region.** Nothing in gam minimized over a manifold with it
   any more. `RiemannianTrustRegion`, `RiemannianObjective`, `TrustRegionTermination` and the
   methods of `RiemannianManifold` that served only them (`retract`, `retraction_is_second_order`,

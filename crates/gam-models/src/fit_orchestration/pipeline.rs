@@ -358,17 +358,25 @@ fn fit_standard(
         Some(fit) => fit,
         None => fit_standard_past_exact_gaussian_boundary(request, realized_design)?,
     };
-    fit.basis_adequacy = drivers::basis_adequacy_report(
-        frame,
-        &fit.design,
-        &fit.resolvedspec,
-        &fit.fit,
-        &drivers::BasisAdequacyResponse {
-            y: y.view(),
-            prior_weights: prior_weights.view(),
-            canonical_family,
-        },
-    );
+    // A fit that only weighs a size is made again before anyone reads its report. In between
+    // only the growth of a spherical harmonic basis asks it for the directions still missing.
+    let grows_by_the_report = fit.adaptive_bases.iter().flatten().any(|basis| {
+        let resolution = gam_terms::smooth::adaptive_resolution_of(basis);
+        matches!(resolution, Some(gam_terms::smooth::AdaptiveResolution::HarmonicDegree(_)))
+    });
+    if !fit.evidence_only || grows_by_the_report {
+        fit.basis_adequacy = drivers::basis_adequacy_report(
+            frame,
+            &fit.design,
+            &fit.resolvedspec,
+            &fit.fit,
+            &drivers::BasisAdequacyResponse {
+                y: y.view(),
+                prior_weights: prior_weights.view(),
+                canonical_family,
+            },
+        );
+    }
     notes
         .advisories
         .extend(drivers::basis_adequacy_notes(&fit.basis_adequacy));

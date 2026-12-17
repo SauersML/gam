@@ -1983,7 +1983,9 @@ impl CovarianceDeclined {
 ///
 /// A certified optimum is a local minimum of its criterion. The criterion is
 /// read once, one inner solve, at a face of the search box: the standard REML
-/// path's least-penalized face, or the face opposite a railed curvature κ̂. A
+/// path's least-penalized face, or the face opposite a railed curvature κ̂. For
+/// binomial and Poisson fits an expansion at the optimum is asked first, and the
+/// face is solved for only where that does not put it above the optimum. A
 /// face value strictly below the certified optimum's is a point of the same
 /// criterion lower than a local minimum, so a lower basin exists, and a second
 /// certified search then runs from the face. The two certified optima are
@@ -2004,6 +2006,9 @@ pub struct FaceProbe {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FaceValue {
     Evaluated { criterion: f64 },
+    /// Not solved for: with the log-likelihood expanded to second order at the certified
+    /// optimum, the criterion at the face lies `rise ≥ 0` above it.
+    Modelled { rise: f64 },
     /// The inner solve at the face refused; nothing is compared.
     Refused { reason: String },
 }
