@@ -621,7 +621,7 @@ fn the_outer_derivatives_match_differences_3201() {
         point
     };
     let bound = family.warp.never_falling();
-    for (warp_strength, on_the_bound) in [(-1.2, false), (-5.0, true)] {
+    for (warp_strength, on_the_bound) in [(5.0, false), (-1.2, true)] {
         let theta = Array1::from_vec(vec![-0.7, warp_strength, 0.0, 0.0]);
         let point = evaluate(&theta, EvalMode::ValueGradientHessian);
         let warp = point.warm_start.block_beta_view(1).expect("the warp's coefficients");
