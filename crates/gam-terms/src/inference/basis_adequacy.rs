@@ -661,21 +661,24 @@ mod tests {
     }
 
     /// At a heavily penalized fit the p-value is that of the classical `F` test of added
-    /// variables, computed from two unpenalized regressions.
+    /// variables, computed from two unpenalized regressions. The larger table has more rows than
+    /// one block of [`add_product`].
     #[test]
     fn an_estimated_scale_gives_the_added_variable_f_test() {
-        let n = 60;
-        let mut rng = StdRng::seed_from_u64(0xf);
-        let design = columns(n, &[|_| 1.0, |x| x]);
-        let finer = columns(n, &[|x| x * x, |x| x.powi(3), |x| (6.0 * x).sin()]);
-        let y = noisy(n, |x| 0.5 + 2.0 * x + 0.4 * x * x, 0.3, &mut rng);
-        let with = residual_sum(&concatenate![Axis(1), design, finer], &y);
-        let f = (residual_sum(&design, &y) - with) / 3.0 / (with / 55.0);
+        for n in [60, 1100] {
+            let mut rng = StdRng::seed_from_u64(0xf);
+            let design = columns(n, &[|_| 1.0, |x| x]);
+            let finer = columns(n, &[|x| x * x, |x| x.powi(3), |x| (6.0 * x).sin()]);
+            let y = noisy(n, |x| 0.5 + 2.0 * x + 0.4 * x * x, 0.3, &mut rng);
+            let with = residual_sum(&concatenate![Axis(1), design, finer], &y);
+            let left = n as f64 - 5.0;
+            let f = (residual_sum(&design, &y) - with) / 3.0 / (with / left);
 
-        let result = gaussian(&design, &y, 25.0, None).expect("a residual").test(finer);
-        let result = result.expect("three new directions");
-        assert!((result.statistic / (3.0 * f) - 1.0).abs() < 1e-8, "{result:?} against F = {f}");
-        assert!((result.p_value / fisher_snedecor_sf(f, 3.0, 55.0) - 1.0).abs() < 1e-8);
+            let result = gaussian(&design, &y, 25.0, None).expect("a residual").test(finer);
+            let result = result.expect("three new directions");
+            assert!((result.statistic / (3.0 * f) - 1.0).abs() < 1e-8, "{result:?} against F = {f}");
+            assert!((result.p_value / fisher_snedecor_sf(f, 3.0, left) - 1.0).abs() < 1e-8);
+        }
     }
 
     /// Neither columns of the design in the enrichment nor the strength of the penalty move
