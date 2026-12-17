@@ -1512,10 +1512,8 @@ mod tests {
     ///   z_u   = −(a_u + [u==g]·z) / b
     ///   z_uv  = −(a_uv + [u==g]·z_v + [v==g]·z_u) / b
     /// A hand-coded boundary jet once dropped `z_uv`; that channel is exactly
-    /// `∂²` of this tower. The live moving-edge witness in gam-models is
-    /// `moving_edge_leibniz_tracks_boundary_flux_932`. K=3 reduced frame:
-    /// slot 0 = a-axis carrier (an arbitrary smooth
-    /// a(θ) with nonzero a_u/a_uv), slot 1 = g (the slope), slot 2 unused.
+    /// `∂²` of this tower. K=3 reduced frame: slot 0 = a-axis carrier (an
+    /// arbitrary smooth a(θ) with nonzero a_u/a_uv), slot 1 = g (the slope), slot 2 unused.
     #[test]
     fn crossing_edge_tower_matches_handpath_velocity_formulas() {
         const TAU: f64 = 1.3; // the link-knot crossing threshold τ

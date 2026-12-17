@@ -812,8 +812,8 @@ impl Gam784BlockTarget<'_> {
         if !with_band {
             return Some((excess, 0.0));
         }
-        let rows = 0..moved.len();
-        displacement_into(&self.block_design.absolute, rows, t.mapv(f64::abs).view(), moved);
+        let t = t.mapv(f64::abs);
+        displacement_into(&self.block_design.absolute, 0..moved.len(), t.view(), moved);
         Some((excess, rows.excess_band(s, weights, moved, self.displacement_growth())))
     }
 

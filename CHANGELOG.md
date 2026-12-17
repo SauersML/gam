@@ -8,6 +8,17 @@
   reports the mean and the covariance of that average. Fits that already worked do not change.
   Weibull fits and fits of several causes still need a best fit.
 
+- **One strong penalty no longer takes other terms out of a Gaussian fit.** With two equal columns in
+  the model the solver decides which directions the data and the penalties determine. It did so on
+  the scale of the largest penalty, so with penalties of very different size it could drop
+  coefficients that the data determine well. It now decides on each column's own scale.
+
+- **Two fits of the same problem agree closely.** The search for the smoothing parameters stops
+  once the criterion can fall by no more than `1/(2n)`, and two searches could stop at different
+  points inside that. A row of weight 3 and three copies of it, or two starting points, gave
+  predictions that differed in the fourth digit. A certified point now takes the Newton steps it
+  still has, down to the rounding of the criterion. A resumed fit keeps the point it was given.
+
 - **One kernel for the exact tension and stiffness penalties of a Duchon smooth.** Smooths with a
   length scale use the exact integral where it exists. gam had several routes to it: per-axis
   metrics, smooths without a length scale and an operator form, none of which a fit could reach.
@@ -149,6 +160,11 @@
   coefficients. It is `.matrix` for every other fit; for these its mean columns carry the slope of the
   link. `coefficient_start`, `coefficient_stop` and `coefficient_slice` of that class are gone: they
   always covered all coefficients. Saved models have to be fitted again.
+- **The learned link of a Gaussian or binomial location-scale fit has no corner any more** (gam#2921).
+  The slope of its correction jumped at both ends of the range that the linear predictor covered in
+  the first fit. The linear predictor moves during the search, and whenever a row crossed an end the
+  smoothing criterion had a corner there. The correction now runs on smoothly past both ends and has
+  at least degree 4, as in survival location-scale fits. Results of these fits change.
 - **The summary of a survival location-scale fit gives p-values for its smooth terms** (gam#3568).
   They were missing before. A coefficient that the fit holds at a bound now counts as fixed in the
   test. Where the curvature at the fit does not allow a test, the row says so and has no p-value: 17
@@ -193,7 +209,6 @@
   lost put 1/2 on the gradient. The check meant to catch this allowed for more the worse the sum
   was. In `te(x, z)` on 3,000 rows the gradient read 0.500 where the criterion was flat, and the
   search kept stepping there.
-  search kept stepping there. (That fit is still slow for another reason.)
 
 - **`GAMRegressor` and `GAMClassifier` take every argument of `gamfit.fit`, in `options`.** It replaces
   `config`, which refused `link`, `noise_formula`, `firth` and every other setting that has a keyword
@@ -749,7 +764,7 @@
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
   not affected.
   In the tails their 95% intervals still cover the truth less often than stated, in simulations
-  71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
+  76% to 87% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
 
 - **Binary marginal-slope fits with `linkwiggle()` are many times faster when the score's
   distribution is taken from the data** (gam#3290, gam#4564). Every row built derivatives of the
@@ -1172,21 +1187,24 @@
   best smoothing parameter is infinite and the curve is a straight line. The standard error then
   treated the line as certain. On simulated tables of 150 rows with a wavy truth, the 95 % band of
   such a curve held the truth in 32 % of cases with a Gaussian response and in 29 % with heavily
-  censored Weibull times; where the smooth kept a bend it was 93 %. The covariance of a standard fit
-  and of a single-cause survival fit is now averaged over each smoothing parameter by an integral
-  along one line, without a refit. Beforehand every number of degrees of freedom of the term is
-  equally likely. The curve stays where it was, and its distance from the average counts as variance.
+  censored Weibull times; where the smooth kept a bend it was 93 %. The covariance of a fit is now
+  averaged over each smoothing parameter by an integral along one line, without a refit. Beforehand
+  every number of degrees of freedom of the term is equally likely. The curve stays where it was, and
+  its distance from the average counts as variance.
   With several smoothing parameters each is averaged with the others at their best values.
   An interval can also become narrower, where the chosen parameter smooths less than most of those
   the data allow, so a corrected standard error can lie below the conditional one. For a response
   that is not Gaussian the average rests on the quadratic approximation of the likelihood at the fit.
   The corrected AIC counts the first-order correction everywhere.
 
-  **Not covered yet:** other survival models, models with several predictors (location-scale,
-  flexible-link and marginal-slope models) and fits too large for a dense covariance keep the
-  first-order correction. Their intervals are still too narrow where the data hardly support a term.
-  In a Gaussian location-scale fit with thirty weak groups the 95 % intervals hold the truth in 88 %
-  of cases, and in 63 % where the group variance is estimated at zero, exactly as before.
+  This holds for models with one predictor and with several: location-scale, flexible-link,
+  marginal-slope, multinomial and all survival models, and fits with `bounded()` coefficients.
+  In a Gaussian location-scale fit with thirty weak groups the 95 % intervals held the truth in 88 %
+  of cases before, and in 63 % where the group variance was estimated at zero.
+
+  **Not covered:** fits too large for a dense covariance keep the first-order correction, and so
+  does what a fit learns besides its smoothing parameters, such as a length scale or the shape of
+  a link.
 
   What the 95 % band covers now, in simulations of 150 rows with Gaussian noise at three levels,
   each 1.4 times the one before:
@@ -1203,6 +1221,19 @@
   Averaged over curves as rough as the average itself expects them, the band covers 95 %; this wave is
   rare among those, and a better band for it needs another prior. Where there is nothing to find, the
   band is wider than it need be: with no effect at all it covers about 99 % instead of 96 %.
+
+  Bands are wider than before in general. In 200 simulated tables each of a Gaussian, a binary and a
+  count response with three smooths (200, 400 and 200 rows), the 95 % band covered, and was wider by:
+
+  | Truth | Gaussian | binary | counts | wider by |
+  |---|---|---|---|---|
+  | the mean | 96.0 → 97.6 % | 95.2 → 96.7 % | 95.5 → 97.4 % | 9 to 10 % |
+  | a clear wave | 96.6 → 97.3 % | 97.6 → 98.1 % | 96.8 → 97.2 % | 2 to 3 % |
+  | a weak wave | 92.8 → 94.2 % | 90.4 → 92.6 % | 91.7 → 94.4 % | 8 to 10 % |
+  | no effect | 98.5 → 99.7 % | 99.4 → 99.8 % | 99.0 → 99.7 % | 87 to 101 % |
+
+  So the band of the mean and of a clear wave is a little too wide, that of a term without an effect
+  about twice as wide as before, and that of a weak wave still a little short.
 
 - **One smoothing-corrected covariance for constrained and free fits, truncated once to the
   constraints** (gam#3229). A constrained fit published the average of its truncated laws at two

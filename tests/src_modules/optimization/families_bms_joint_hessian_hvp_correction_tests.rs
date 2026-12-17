@@ -1,8 +1,5 @@
-// ── Phase 7: joint-Hessian directional-derivative subsample tests ──
-
 #[test]
 fn rigid_psi_all_beta_axes_matches_directional_and_finite_difference_979() {
-    use crate::outer_subsample::OuterScoreSubsample;
     // Unequal block widths and nonuniform weights exercise all coefficient
     // permutations, including repeated indices and both moving designs.
     for empirical in [false, true] {
@@ -51,63 +48,55 @@ fn rigid_psi_all_beta_axes_matches_directional_and_finite_difference_979() {
                 )]
             })
             .collect();
-        for subsampled in [false, true] {
-            let mut options = BlockwiseFitOptions::default();
-            if subsampled {
-                options.outer_score_subsample =
-                    Some(Arc::new(OuterScoreSubsample::from_uniform_inclusion_mask(
-                        (0..n).step_by(3).collect(),
-                        n,
-                        979,
-                    )));
-            }
-            let cache = family.build_exact_eval_cache(&states).unwrap();
-            for psi in 0..2 {
-                let batch = family
-                    .rigid_psi_hessian_all_beta_axes(&states, &blocks, psi, &cache, &options)
+        let cache = family.build_exact_eval_cache(&states).unwrap();
+        for psi in 0..2 {
+            let batch = family
+                .rigid_psi_hessian_all_beta_axes(&states, &blocks, psi, &cache)
+                .unwrap()
+                .unwrap();
+            for axis in 0..5 {
+                let mut direction = Array1::zeros(5);
+                direction[axis] = 1.0;
+                let old = family
+                    .joint_psi_hessian_derivative(
+                        &states, &blocks, psi, &direction, &cache,
+                    )
                     .unwrap()
-                    .unwrap();
-                for axis in 0..5 {
-                    let mut direction = Array1::zeros(5);
-                    direction[axis] = 1.0;
-                    let old = family.exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
-                        &states, &blocks, psi, &direction, &cache, &options,
-                    ).unwrap().unwrap().to_dense();
-                    let rel = rel_diff_array2(&batch[axis], &old);
-                    assert!(
-                        rel < 2e-12,
-                        "empirical={empirical} subsample={subsampled} psi={psi} axis={axis} directional error={rel}"
-                    );
-                    let h = 2e-5;
-                    let evaluate = |step: f64| {
-                        let mut perturbed = states.clone();
-                        let block = usize::from(axis >= widths[0]);
-                        let local = axis - if block == 0 { 0 } else { widths[0] };
-                        perturbed[block].beta[local] += step;
-                        perturbed[block].eta = designs[block].dot(&perturbed[block].beta);
-                        let perturbed_cache = family.build_exact_eval_cache(&perturbed).unwrap();
-                        let terms = family
-                            .exact_newton_joint_psi_terms_from_cache_with_options(
-                                &perturbed,
-                                &blocks,
-                                psi,
-                                &perturbed_cache,
-                                &options,
-                            )
-                            .unwrap()
-                            .unwrap();
-                        match terms.hessian_psi_operator {
-                            Some(op) => op.to_dense(),
-                            None => terms.hessian_psi,
-                        }
-                    };
-                    let fd = (evaluate(h) - evaluate(-h)) / (2.0 * h);
-                    let rel = rel_diff_array2(&batch[axis], &fd);
-                    assert!(
-                        rel < 2e-7,
-                        "empirical={empirical} subsample={subsampled} psi={psi} axis={axis} FD error={rel}"
-                    );
-                }
+                    .unwrap()
+                    .to_dense(&cache.slices);
+                let rel = rel_diff_array2(&batch[axis], &old);
+                assert!(
+                    rel < 2e-12,
+                    "empirical={empirical} psi={psi} axis={axis} directional error={rel}"
+                );
+                let h = 2e-5;
+                let evaluate = |step: f64| {
+                    let mut perturbed = states.clone();
+                    let block = usize::from(axis >= widths[0]);
+                    let local = axis - if block == 0 { 0 } else { widths[0] };
+                    perturbed[block].beta[local] += step;
+                    perturbed[block].eta = designs[block].dot(&perturbed[block].beta);
+                    let perturbed_cache = family.build_exact_eval_cache(&perturbed).unwrap();
+                    let terms = family
+                        .exact_newton_joint_psi_terms_from_cache(
+                            &perturbed,
+                            &blocks,
+                            psi,
+                            &perturbed_cache,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    match terms.hessian_psi_operator {
+                        Some(op) => op.to_dense(),
+                        None => terms.hessian_psi,
+                    }
+                };
+                let fd = (evaluate(h) - evaluate(-h)) / (2.0 * h);
+                let rel = rel_diff_array2(&batch[axis], &fd);
+                assert!(
+                    rel < 2e-7,
+                    "empirical={empirical} psi={psi} axis={axis} FD error={rel}"
+                );
             }
         }
     }
@@ -144,13 +133,9 @@ fn rigid_psi_all_beta_axes_wide_timing_979() {
         Vec::new(),
     ];
     let cache = family.build_exact_eval_cache(&states).unwrap();
-    let options = BlockwiseFitOptions::default();
-    // Both measurements reuse the exact same warm row tensors.
-    family.rigid_third_full_cached(&states, &cache, 0).unwrap();
-    family.rigid_fourth_full_cached(&states, &cache, 0).unwrap();
     let start = std::time::Instant::now();
     let batch = family
-        .rigid_psi_hessian_all_beta_axes(&states, &blocks, 0, &cache, &options)
+        .rigid_psi_hessian_all_beta_axes(&states, &blocks, 0, &cache)
         .unwrap()
         .unwrap();
     let batched = start.elapsed();
@@ -159,12 +144,10 @@ fn rigid_psi_all_beta_axes_wide_timing_979() {
         let mut direction = Array1::zeros(2 * width);
         direction[axis] = 1.0;
         let old = family
-            .exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
-                &states, &blocks, 0, &direction, &cache, &options,
-            )
+            .joint_psi_hessian_derivative(&states, &blocks, 0, &direction, &cache)
             .unwrap()
             .unwrap()
-            .to_dense();
+            .to_dense(&cache.slices);
         assert!(rel_diff_array2(&batch[axis], &old) < 2e-12);
     }
     eprintln!(
@@ -177,7 +160,7 @@ fn rigid_psi_all_beta_axes_wide_timing_979() {
     let start = std::time::Instant::now();
     let third_axes = family
         .rigid_hyper_information_third_axes(
-            &states, &layout, 0, None, Some(&direction), &options,
+            &states, &layout, 0, None, Some(&direction),
         )
         .unwrap()
         .unwrap();
@@ -189,147 +172,94 @@ fn rigid_psi_all_beta_axes_wide_timing_979() {
     );
 }
 
-/// #979: the ψ third-information object assembled from per-axis weighted Grams equals
-/// the explicit sum of every coefficient triple's design-row products over the same
-/// per-row data, for a β direction on either design block and for a ψ pair, under
-/// both latent measures and unequal block widths.
+/// #979: the weighted Grams of the derivatives along every coefficient equal the explicit
+/// sum over every coefficient triple of the third derivative of a row's cubic form along
+/// its moving design row, for one moved design and for a pair in one or two surfaces.
 #[test]
-fn rigid_hyper_third_information_grams_match_triple_sum_979() {
-    for empirical in [false, true] {
-        let n = 29;
-        let mut family = make_block_psi_test_family(n);
-        if empirical {
-            family.latent_measure = empirical_rigid_fd_fixture().0.latent_measure;
-            family.gaussian_frailty_sd = Some(0.82);
-        }
-        family.marginal_design = DesignMatrix::Dense(
-            Array2::from_shape_fn((n, 3), |(i, j)| {
-                0.2 + 0.3 * (0.17 * (i + 5 * j) as f64).sin()
+fn rigid_axis_derivatives_match_the_triple_sum_979() {
+    let (n, pm, p) = (290, 3, 5);
+    let mut family = make_block_psi_test_family(n);
+    let wave = |columns: usize, phase: f64| {
+        Array2::from_shape_fn((n, columns), |(i, j)| {
+            0.2 + 0.3 * (0.17 * (i + 5 * j) as f64 + phase).sin()
+        })
+    };
+    let surfaces = [wave(pm, 0.0), wave(p - pm, 1.0)];
+    family.marginal_design = DesignMatrix::Dense(surfaces[0].clone().into());
+    family.slope_design = DesignMatrix::Dense(surfaces[1].clone().into());
+    let motions = [wave(pm, 2.0), wave(pm, 3.0), wave(p - pm, 4.0)];
+    let derivative = |motion: &Array2<f64>| {
+        let width = motion.ncols();
+        crate::custom_family::CustomFamilyBlockPsiDerivative::new(
+            None,
+            motion.clone(),
+            Array2::zeros((width, width)),
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    let blocks =
+        vec![vec![derivative(&motions[0]), derivative(&motions[1])], vec![derivative(&motions[2])]];
+    let axes = family.psi_axes(&blocks, 3).expect("moving designs").expect("each axis moves one");
+    // Symmetric tensors: each entry depends on the number of slope primaries alone.
+    let tensors = |row: usize| -> super::axis_rows::AxisTensors {
+        std::array::from_fn(|k| {
+            std::array::from_fn(|a| {
+                std::array::from_fn(|b| {
+                    std::array::from_fn(|c| (0.3 * row as f64 + (4 * k + a + b + c) as f64).cos())
+                })
             })
-            .into(),
-        );
-        family.slope_design = DesignMatrix::Dense(
-            Array2::from_shape_fn((n, 2), |(i, j)| 0.4 * (0.13 * (i + 3 * j) as f64).cos())
-                .into(),
-        );
-        let blocks = vec![
-            vec![crate::custom_family::CustomFamilyBlockPsiDerivative::new(
-                None,
-                Array2::from_shape_fn((n, 3), |(i, j)| 0.2 * (0.11 * (i + 7 * j) as f64).cos()),
-                Array2::zeros((3, 3)),
-                None,
-                None,
-                None,
-                None,
-            )],
-            vec![crate::custom_family::CustomFamilyBlockPsiDerivative::new(
-                None,
-                Array2::from_shape_fn((n, 2), |(i, j)| 0.3 * (0.23 * (i + 2 * j) as f64).cos()),
-                Array2::zeros((2, 2)),
-                None,
-                None,
-                None,
-                None,
-            )],
-        ];
-        let layout = bms_test_design_hyper_layout(blocks, array![0.0, 0.0]);
-        let (pm, p) = (3, 5);
-        let beta = array![0.15, -0.1, 0.05, 0.25, -0.12];
-        let marginal = beta.slice(s![..pm]).to_owned();
-        let slope = beta.slice(s![pm..]).to_owned();
-        let states = vec![
-            ParameterBlockState {
-                eta: family.marginal_design.to_dense().dot(&marginal),
-                beta: marginal,
-            },
-            ParameterBlockState {
-                eta: family.slope_design.to_dense().dot(&slope),
-                beta: slope,
-            },
-        ];
-        let direction = array![0.3, 0.1, -0.2, 0.05, 0.4];
-        let options = BlockwiseFitOptions::default();
-        let mut row_weights = vec![0.0; n];
-        for row in crate::marginal_slope_shared::outer_weighted_rows(&options, n) {
-            row_weights[row.index] = row.weight;
-        }
-        let block = |a: usize| usize::from(a >= pm);
-        for (psi_i, psi_j) in [(0, None), (1, None), (0, Some(1))] {
-            let beta_direction = psi_j.is_none().then_some(&direction);
-            let assembled = family
-                .rigid_hyper_information_third_axes(&states, &layout, psi_i, psi_j, beta_direction, &options)
-                .expect("Gram-assembled psi third information")
-                .expect("the rigid path assembles psi third information");
-            let axis_i = family
-                .resolve_psi_axis_spec(layout.design_derivative_blocks(), psi_i, 0)
-                .expect("first moving design axis");
-            let axis_j = psi_j.map(|j| {
-                family
-                    .resolve_psi_axis_spec(layout.design_derivative_blocks(), j, 0)
-                    .expect("second moving design axis")
-            });
-            let axes = super::information_third::HyperThirdInformationAxes {
-                axis_i: &axis_i,
-                block_i: psi_i,
-                axis_j: axis_j.as_ref(),
-                map_ij: None,
-                beta_direction,
+        })
+    };
+    // The motions behind `∂₁X`, `∂₂X` and `∂₁₂X`.
+    for chosen in [[Some(0), None, None], [Some(0), Some(1), Some(1)], [Some(2), Some(0), None]] {
+        let designs = chosen.map(|motion| motion.map(|k: usize| (axes[k].block_idx, &axes[k].psi_map)));
+        let assembled = family
+            .rigid_axis_derivatives(designs, |row, _| Ok(tensors(row)))
+            .expect("derivatives along every coefficient");
+        let mut expected = vec![Array2::<f64>::zeros((p, p)); p];
+        for row in 0..n {
+            let full = |surface: usize, design: &Array2<f64>| -> [f64; 5] {
+                let offset = if surface == 0 { 0 } else { pm };
+                std::array::from_fn(|a| {
+                    if (offset..offset + design.ncols()).contains(&a) { design[[row, a - offset]] } else { 0.0 }
+                })
             };
-            let rows = family
-                .rigid_hyper_third_information_rows(&states, &axes, &row_weights, 0..n)
-                .expect("psi third information rows");
-            let mut expected = vec![Array2::<f64>::zeros((p, p)); p];
-            for local in 0..n {
-                let (x, xu, xv, xuv) = (
-                    rows.x.row(local),
-                    rows.xu.row(local),
-                    rows.xv.row(local),
-                    rows.xuv.row(local),
-                );
-                for c in 0..p {
-                    for a in 0..p {
-                        for b in 0..p {
-                            let r = rows.coefficients[local][block(a)][block(b)][block(c)];
-                            let first_u =
-                                xu[a] * x[b] * x[c] + x[a] * xu[b] * x[c] + x[a] * x[b] * xu[c];
-                            let first_v =
-                                xv[a] * x[b] * x[c] + x[a] * xv[b] * x[c] + x[a] * x[b] * xv[c];
-                            let mixed = xuv[a] * x[b] * x[c]
-                                + x[a] * xuv[b] * x[c]
-                                + x[a] * x[b] * xuv[c]
-                                + xu[a] * xv[b] * x[c]
-                                + xu[a] * x[b] * xv[c]
-                                + xv[a] * xu[b] * x[c]
-                                + x[a] * xu[b] * xv[c]
-                                + xv[a] * x[b] * xu[c]
-                                + x[a] * xv[b] * xu[c];
-                            expected[c][[a, b]] += x[a] * x[b] * x[c] * r[0]
-                                + first_u * r[2]
-                                + first_v * r[1]
-                                + mixed * r[3];
-                        }
+            let (marginal, slope) = (full(0, &surfaces[0]), full(1, &surfaces[1]));
+            let x: [f64; 5] = std::array::from_fn(|a| marginal[a] + slope[a]);
+            let [xu, xv, xuv] = chosen.map(|motion| {
+                motion.map_or([0.0; 5], |k: usize| full(axes[k].block_idx, &motions[k]))
+            });
+            let row_tensors = tensors(row);
+            for c in 0..p {
+                for a in 0..p {
+                    for b in 0..p {
+                        let [still, first, second, both] = row_tensors.map(|tensor| {
+                            tensor[usize::from(a >= pm)][usize::from(b >= pm)][usize::from(c >= pm)]
+                        });
+                        let one = |y: &[f64; 5]| y[a] * x[b] * x[c] + x[a] * y[b] * x[c] + x[a] * x[b] * y[c];
+                        let two = xu[a] * (xv[b] * x[c] + x[b] * xv[c])
+                            + xu[b] * (xv[a] * x[c] + x[a] * xv[c])
+                            + xu[c] * (xv[a] * x[b] + x[a] * xv[b]);
+                        expected[c][[a, b]] += still * x[a] * x[b] * x[c]
+                            + first * one(&xu)
+                            + second * one(&xv)
+                            + both * (one(&xuv) + two);
                     }
                 }
             }
-            for axis in 0..p {
-                assert!(
-                    expected[axis].iter().any(|value| *value != 0.0),
-                    "empirical={empirical} psi=({psi_i},{psi_j:?}) axis={axis}: the fixture must exercise a nonzero tensor"
-                );
-                let rel = rel_diff_array2(&assembled[axis], &expected[axis]);
-                assert!(
-                    rel < 1e-12,
-                    "empirical={empirical} psi=({psi_i},{psi_j:?}) axis={axis}: Gram assembly differs from the triple sum by {rel}"
-                );
-            }
+        }
+        for (axis, (assembled, expected)) in assembled.iter().zip(&expected).enumerate() {
+            let rel = rel_diff_array2(assembled, expected);
+            assert!(rel < 1e-12, "motions {chosen:?} axis {axis}: Grams differ from the triple sum by {rel}");
         }
     }
 }
 
 #[test]
 fn rigid_third_information_axes_match_mixed_drift_finite_difference_979() {
-    use crate::outer_subsample::OuterScoreSubsample;
-
     for empirical in [false, true] {
         let n = 41;
         let mut family = make_block_psi_test_family(n);
@@ -378,17 +308,11 @@ fn rigid_third_information_axes_match_mixed_drift_finite_difference_979() {
             ]
         };
         let states = states_for(&family, &beta);
-        let mut options = BlockwiseFitOptions::default();
-        options.outer_score_subsample = Some(Arc::new(
-            OuterScoreSubsample::from_uniform_inclusion_mask(
-                (0..n).step_by(2).collect(), n, 979,
-            ),
-        ));
         let h = 2e-5;
         for psi in 0..2 {
             let analytic = family
                 .rigid_hyper_information_third_axes(
-                    &states, &layout, psi, None, Some(&direction), &options,
+                    &states, &layout, psi, None, Some(&direction),
                 )
                 .unwrap()
                 .unwrap();
@@ -396,9 +320,7 @@ fn rigid_third_information_axes_match_mixed_drift_finite_difference_979() {
                 let perturbed = states_for(&family, &(&beta + &(&direction * step)));
                 let cache = family.build_exact_eval_cache(&perturbed).unwrap();
                 family
-                    .rigid_psi_hessian_all_beta_axes(
-                        &perturbed, &blocks, psi, &cache, &options,
-                    )
+                    .rigid_psi_hessian_all_beta_axes(&perturbed, &blocks, psi, &cache)
                     .unwrap()
                     .unwrap()
             };
@@ -416,9 +338,7 @@ fn rigid_third_information_axes_match_mixed_drift_finite_difference_979() {
         // Different design blocks have zero explicit cross-design derivative.
         // Moving the slope design isolates the psi_0/psi_1 fifth-order tensor.
         let analytic = family
-            .rigid_hyper_information_third_axes(
-                &states, &layout, 0, Some(1), None, &options,
-            )
+            .rigid_hyper_information_third_axes(&states, &layout, 0, Some(1), None)
             .unwrap()
             .unwrap();
         let slope = family.slope_design.to_dense().to_owned();
@@ -429,9 +349,7 @@ fn rigid_third_information_axes_match_mixed_drift_finite_difference_979() {
             let perturbed_states = states_for(&perturbed_family, &beta);
             let cache = perturbed_family.build_exact_eval_cache(&perturbed_states).unwrap();
             perturbed_family
-                .rigid_psi_hessian_all_beta_axes(
-                    &perturbed_states, &blocks, 0, &cache, &options,
-                )
+                .rigid_psi_hessian_all_beta_axes(&perturbed_states, &blocks, 0, &cache)
                 .unwrap()
                 .unwrap()
         };
@@ -456,47 +374,20 @@ fn bms_test_design_hyper_layout(
         .expect("BMS test hyper layout must satisfy the typed axis contract")
 }
 
-#[test]
-fn bernoulli_jointhessian_directional_derivative_from_cache_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("exact eval cache");
-    let slices = &cache.slices;
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let baseline = family
-        .exact_newton_joint_hessian_directional_derivative_from_cache(&states, &d_beta_flat, &cache)
-        .expect("baseline")
-        .expect("some");
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .exact_newton_joint_hessian_directional_derivative_from_cache_with_options(
-            &states,
-            &d_beta_flat,
-            &cache,
-            &opts_full,
-        )
-        .expect("with full")
-        .expect("some");
-
-    let rel = rel_diff_array2(&with_full, &baseline);
-    assert!(rel < 1e-12, "joint Hessian dH drift rel {}", rel);
+fn dense_hessian_derivative(
+    family: &BernoulliMarginalSlopeFamily,
+    states: &[ParameterBlockState],
+    direction: &Array1<f64>,
+    cache: &BernoulliMarginalSlopeExactEvalCache,
+) -> Array2<f64> {
+    family
+        .joint_hessian_derivatives(states, std::slice::from_ref(direction), cache)
+        .expect("Hessian derivative")[0]
+        .to_dense(&cache.slices)
 }
 
 #[test]
-fn bernoulli_jointhessian_batched_directional_operators_match_single_direction_path() {
-    use crate::outer_subsample::OuterScoreSubsample;
-
+fn bernoulli_jointhessian_batched_derivatives_match_single_directions() {
     let n = 200usize;
     let family = make_block_psi_test_family(n);
     let states = block_psi_test_block_states(&family, 0.15, 0.25);
@@ -513,36 +404,15 @@ fn bernoulli_jointhessian_batched_directional_operators_match_single_direction_p
         })
         .collect();
 
-    let mut opts = BlockwiseFitOptions::default();
-    opts.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::from_uniform_inclusion_mask(
-        (0..n).step_by(2).collect(),
-        n,
-        0xB47C,
-    )));
     let batched = family
-        .exact_newton_joint_hessian_directional_derivative_operators_from_cache_with_options(
-            &states,
-            &directions,
-            &cache,
-            &opts,
-        )
-        .expect("batched operators");
+        .joint_hessian_derivatives(&states, &directions, &cache)
+        .expect("batched derivatives");
     assert_eq!(batched.len(), directions.len());
 
     for (idx, direction) in directions.iter().enumerate() {
-        let single = family
-            .exact_newton_joint_hessian_directional_derivative_operator_from_cache_with_options(
-                &states, direction, &cache, &opts,
-            )
-            .expect("single operator")
-            .expect("single operator some")
-            .to_dense();
-        let batched_dense = batched[idx]
-            .as_ref()
-            .expect("batched operator some")
-            .to_dense();
-        let rel = rel_diff_array2(&batched_dense, &single);
-        assert!(rel < 1e-12, "batched operator {idx} drift rel {rel}");
+        let single = dense_hessian_derivative(&family, &states, direction, &cache);
+        let rel = rel_diff_array2(&batched[idx].to_dense(slices), &single);
+        assert!(rel < 1e-12, "batched derivative {idx} drift rel {rel}");
     }
 }
 
@@ -632,120 +502,45 @@ fn make_flex_hvp_cache_test_family(
     (family, states)
 }
 
-/// gam#683: the axis-projected fast path inside
-/// `row_primary_{third,fourth}_contracted` must reproduce the
-/// slow per-(row, direction) cell-walk workers it replaces, for the
-/// single-axis directions every outer-derivative consumer builds. Equality
-/// holds by (bi)linearity of the contraction; the tolerance only absorbs
-/// the float reassociation of pulling the scalar outside the cell sum.
+/// gam#683: a row's `T3` and `T4` tables along the marginal and the slope primary hold
+/// the contractions along those directions, to rounding of the scale that they leave out.
 #[test]
-fn bernoulli_flex_axis_tensor_cache_matches_slow_recompute() {
+fn surface_derivative_tables_match_the_row_contractions() {
     let (family, states) = make_flex_hvp_cache_test_family(24);
     let cache = family
         .build_exact_eval_cache(&states)
         .expect("flex exact eval cache");
     let r = cache.primary.total;
-    let q = cache.primary.q;
-    let g = cache.primary.slope;
-    let mut max_rel_third = 0.0_f64;
-    let mut max_rel_fourth = 0.0_f64;
+    let along = |b: usize, scale: f64| Array1::from_shape_fn(r, |axis| if axis == b { scale } else { 0.0 });
+    let mut drift = 0.0_f64;
+    let mut compare = |table: Array2<f64>, direct: &Array2<f64>| {
+        for (a, b) in table.iter().zip(direct) {
+            drift = drift.max((a - b).abs() / a.abs().max(b.abs()).max(1.0));
+        }
+    };
     for row in 0..family.y.len() {
-        let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, row);
-        let zero_dir = Array1::<f64>::zeros(r);
-        let zero_third = family
-            .row_primary_third_contracted(row, &states, &cache, row_ctx, &zero_dir)
-            .expect("zero third fast path");
-        assert!(
-            zero_third.iter().all(|&value| value == 0.0),
-            "zero third direction must return exact zeros"
-        );
-        let mut q_dir = Array1::<f64>::zeros(r);
-        q_dir[q] = 1.25;
-        let zero_fourth = family
-            .row_primary_fourth_contracted(row, &states, &cache, row_ctx, &zero_dir, &q_dir)
-            .expect("zero fourth fast path");
-        assert!(
-            zero_fourth.iter().all(|&value| value == 0.0),
-            "zero fourth direction must return exact zeros"
-        );
-        let batched = family
-            .row_primary_third_contracted_many_with_moments(
-                row,
-                &states,
-                &cache,
-                row_ctx,
-                &[zero_dir.clone(), q_dir.clone()],
-            )
-            .expect("batched zero/single-axis third fast path");
-        assert_eq!(batched.len(), 2);
-        assert!(
-            batched[0].iter().all(|&value| value == 0.0),
-            "batched zero third direction must return exact zeros"
-        );
-        let q_single = family
-            .row_primary_third_contracted(row, &states, &cache, row_ctx, &q_dir)
-            .expect("single q third fast path");
-        for (a, b) in batched[1].iter().zip(q_single.iter()) {
-            assert!(
-                (a - b).abs() <= 1e-12,
-                "batched q third differs from single q third: batched={a:.3e} single={b:.3e}"
-            );
-        }
-        // Third: each primary axis, several scalars including negative.
-        for &axis in &[q, g] {
-            for &s in &[1.0_f64, -0.7, 2.3] {
-                let mut dir = Array1::<f64>::zeros(r);
-                dir[axis] = s;
-                let fast = family
-                    .row_primary_third_contracted(row, &states, &cache, row_ctx, &dir)
-                    .expect("fast third");
-                let slow = family
-                    .row_primary_third_contracted_with_moments(row, &states, &cache, row_ctx, &dir)
-                    .expect("slow third");
-                assert_eq!(fast.dim(), (r, r));
-                for (a, b) in fast.iter().zip(slow.iter()) {
-                    let denom = a.abs().max(b.abs()).max(1.0);
-                    max_rel_third = max_rel_third.max((a - b).abs() / denom);
-                }
-            }
-        }
-        // Fourth: every ordered pair of single axes, distinct scalars. The
-        // slow reference symmetrizes `ordered` exactly as `_recompute` does.
-        for &(au, su) in &[(q, 1.3_f64), (g, -0.9)] {
-            for &(av, sv) in &[(q, 0.8_f64), (g, 1.7)] {
-                let mut du = Array1::<f64>::zeros(r);
-                du[au] = su;
-                let mut dv = Array1::<f64>::zeros(r);
-                dv[av] = sv;
-                let fast = family
-                    .row_primary_fourth_contracted(row, &states, &cache, row_ctx, &du, &dv)
-                    .expect("fast fourth");
-                let ordered = family
-                    .row_primary_fourth_contracted_ordered(row, &states, &cache, row_ctx, &du, &dv)
-                    .expect("slow fourth ordered");
-                let swapped = family
-                    .row_primary_fourth_contracted_ordered(row, &states, &cache, row_ctx, &dv, &du)
-                    .expect("slow fourth swapped");
-                for ((f, o), w) in fast.iter().zip(ordered.iter()).zip(swapped.iter()) {
-                    let slow = 0.5 * (o + w);
-                    let denom = f.abs().max(slow.abs()).max(1.0);
-                    max_rel_fourth = max_rel_fourth.max((f - slow).abs() / denom);
-                }
+        let thirds = family.surface_thirds(row, &states, &cache).expect("surface thirds");
+        let fourths = family.surface_fourths(row, &states, &cache).expect("surface fourths");
+        for (b, scale_u) in [(0usize, 1.3_f64), (1, -0.9)] {
+            let u = along(b, scale_u);
+            let direct = family
+                .row_thirds(row, &states, &cache, std::slice::from_ref(&u))
+                .expect("third contraction");
+            compare(scale_u * &thirds[b], &direct[0]);
+            for (c, scale_v) in [(0usize, 0.8_f64), (1, 1.7)] {
+                let v = along(c, scale_v);
+                let direct = family
+                    .row_fourths(row, &states, &cache, &[(&u, &v)])
+                    .expect("fourth contraction");
+                compare((scale_u * scale_v) * &fourths[b + c], &direct[0]);
             }
         }
     }
-    assert!(
-        max_rel_third <= 1e-9,
-        "third axis-cache vs slow recompute drift too large: {max_rel_third:.3e}"
-    );
-    assert!(
-        max_rel_fourth <= 1e-9,
-        "fourth axis-cache vs slow recompute drift too large: {max_rel_fourth:.3e}"
-    );
+    assert!(drift <= 1e-9, "tables against contractions: {drift:.3e}");
 }
 
 #[test]
-fn bernoulli_row_cell_moment_upgrade_reuses_base_partitions_without_lru() {
+fn bernoulli_row_cell_moment_upgrade_reuses_base_partitions() {
     let (family, states) = make_flex_hvp_cache_test_family(12);
     let cache = family
         .build_exact_eval_cache(&states)
@@ -755,22 +550,14 @@ fn bernoulli_row_cell_moment_upgrade_reuses_base_partitions_without_lru() {
         .as_ref()
         .expect("degree-9 base row-cell bundle");
     assert_eq!(base.max_degree, 9);
-    assert!(base.covers_all_rows());
-    assert_eq!(base.selected_rows, family.y.len());
+    assert_eq!(base.rows.len(), family.y.len());
 
-    let stats_before = family.cell_moment_cache_stats.snapshot();
     let d15 = family
         .bundle_for_degree(&states, &cache, 15)
         .expect("degree-15 bundle result")
         .expect("degree-15 bundle");
-    let stats_after_d15 = family.cell_moment_cache_stats.snapshot();
-    assert_eq!(
-        stats_before, stats_after_d15,
-        "high-degree bundle upgrade must not probe the row-unique fit-lifetime LRU"
-    );
     assert_eq!(d15.max_degree, 15);
-    assert!(d15.covers_all_rows());
-    assert_eq!(d15.selected_rows, base.selected_rows);
+    assert_eq!(d15.rows.len(), base.rows.len());
 
     for row in 0..family.y.len() {
         let base_row = base.row(row, 9).expect("base row moments");
@@ -794,111 +581,8 @@ fn bernoulli_row_cell_moment_upgrade_reuses_base_partitions_without_lru() {
         .bundle_for_degree(&states, &cache, 21)
         .expect("degree-21 bundle result")
         .expect("degree-21 bundle");
-    assert_eq!(family.cell_moment_cache_stats.snapshot(), stats_after_d15);
     assert_eq!(d21.max_degree, 21);
-    assert!(d21.covers_all_rows());
-}
-
-#[test]
-fn bernoulli_value_cell_moments_use_shared_lru() {
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        cell_moment_lru: Arc::new(exact_kernel::CellMomentLruCache::new(16 * 1024 * 1024)),
-        cell_moment_cache_stats: Arc::new(exact_kernel::CellMomentCacheStats::default()),
-        ..default_test_family()
-    };
-    let cell = exact_kernel::DenestedCubicCell {
-        left: -1.25,
-        right: 0.75,
-        c0: 0.15,
-        c1: -0.35,
-        c2: 0.08,
-        c3: -0.015,
-    };
-
-    let before = family.cell_moment_cache_stats.snapshot();
-    let first = family
-        .evaluate_cell_moments_lru(cell, 4)
-        .expect("cold value moments");
-    let (hits, misses, _) = family.cell_moment_cache_stats.hit_rate_delta(before);
-    assert_eq!(hits, 0, "first value-moment call should be cold");
-    assert_eq!(misses, 1, "first value-moment call should record one miss");
-
-    let second = family
-        .evaluate_cell_moments_lru(cell, 4)
-        .expect("warm value moments");
-    assert_eq!(second, first);
-    let (hits, misses, _) = family.cell_moment_cache_stats.hit_rate_delta(before);
-    assert_eq!(hits, 1, "second value-moment call should hit the LRU");
-    assert_eq!(
-        misses, 1,
-        "warm value-moment call must not record another miss"
-    );
-
-    let derivative = family
-        .evaluate_cell_derivative_moments_lru(cell, 4)
-        .expect("cold derivative moments after value moments");
-    let derivative_again = family
-        .evaluate_cell_derivative_moments_lru(cell, 4)
-        .expect("warm derivative moments");
-    assert_eq!(derivative_again, derivative);
-
-    let third = family
-        .evaluate_cell_moments_lru(cell, 4)
-        .expect("value moments preserved beside derivative moments");
-    assert_eq!(third, first);
-    let (hits, misses, _) = family.cell_moment_cache_stats.hit_rate_delta(before);
-    assert_eq!(
-        (hits, misses),
-        (3, 2),
-        "value and derivative moments should share one LRU entry without evicting each other"
-    );
-}
-
-#[test]
-fn bernoulli_flex_paired_subsample_ll_delta_sign_matches_full_ll() {
-    use crate::outer_subsample::OuterScoreSubsample;
-
-    let (family, old_states) = make_flex_hvp_cache_test_family(96);
-    let mut trial_states = old_states.clone();
-    trial_states[0].beta[0] += 0.015;
-    trial_states[0].eta += 0.015;
-    trial_states[1].beta[1] -= 0.01;
-    let slope_col =
-        Array1::from_iter((0..96).map(|i| 0.3 - 0.6 * ((i * 23 + 11) % 96) as f64 / 96.0));
-    trial_states[1].eta.scaled_add(-0.01, &slope_col);
-
-    let full_old = family
-        .log_likelihood_only(&old_states)
-        .expect("full old ll");
-    let full_trial = family
-        .log_likelihood_only(&trial_states)
-        .expect("full trial ll");
-
-    let mut opts = BlockwiseFitOptions::default();
-    opts.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::from_uniform_inclusion_mask(
-        (0..96).step_by(2).collect(),
-        96,
-        0x5EED5EED,
-    )));
-    let sub_old = family
-        .log_likelihood_only_with_options(&old_states, &opts)
-        .expect("subsample old ll");
-    let sub_trial = family
-        .log_likelihood_only_with_options(&trial_states, &opts)
-        .expect("subsample trial ll");
-
-    let full_delta = full_trial - full_old;
-    let sub_delta = sub_trial - sub_old;
-    assert!(
-        full_delta.abs() > 1e-8,
-        "synthetic beta-pair should produce a non-degenerate full-LL delta: {full_delta}"
-    );
-    assert_eq!(
-        full_delta.is_sign_positive(),
-        sub_delta.is_sign_positive(),
-        "paired subsample LL delta sign ({sub_delta}) should match full LL delta sign ({full_delta})"
-    );
+    assert_eq!(d21.rows.len(), base.rows.len());
 }
 
 #[test]
@@ -912,7 +596,6 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_materializes_aou_shape() {
     let plan = decide_row_primary_hessian_cache(
         195_780,
         20,
-        BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES,
         16 * 1024 * 1024 * 1024,
         16 * 1024 * 1024 * 1024,
         0,
@@ -921,7 +604,7 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_materializes_aou_shape() {
     assert!(plan.materialize);
     assert_eq!(
         plan.reason,
-        RowPrimaryHessianCacheReason::ReuseAmortizesBuild
+        RowPrimaryHessianCacheReason::Fits
     );
 }
 
@@ -932,7 +615,6 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_streams_when_single_cache_exc
     let plan = decide_row_primary_hessian_cache(
         195_780,
         20,
-        BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES,
         2 * 1024 * 1024 * 1024,
         2 * 1024 * 1024 * 1024,
         0,
@@ -951,7 +633,6 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_streams_when_global_pin_exhau
     let plan = decide_row_primary_hessian_cache(
         195_780,
         20,
-        BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES,
         16 * 1024 * 1024 * 1024,
         16 * 1024 * 1024 * 1024,
         (15 * 1024 * 1024 * 1024) / 2,
@@ -961,20 +642,6 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_streams_when_global_pin_exhau
         plan.reason,
         RowPrimaryHessianCacheReason::GlobalPinExceedsRamFraction
     );
-}
-
-#[test]
-fn bernoulli_flex_row_primary_hessian_cache_policy_streams_low_reuse() {
-    let plan = decide_row_primary_hessian_cache(
-        100,
-        4,
-        1,
-        16 * 1024 * 1024 * 1024,
-        16 * 1024 * 1024 * 1024,
-        0,
-    );
-    assert!(!plan.materialize);
-    assert_eq!(plan.reason, RowPrimaryHessianCacheReason::ReuseTooLow);
 }
 
 #[test]
@@ -994,7 +661,6 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_no_flip_under_memory_pressure
     let plan_hot = decide_row_primary_hessian_cache(
         n,
         r,
-        BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES,
         plentiful,
         plentiful,
         0,
@@ -1002,7 +668,7 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_no_flip_under_memory_pressure
     assert!(plan_hot.materialize);
     assert_eq!(
         plan_hot.reason,
-        RowPrimaryHessianCacheReason::ReuseAmortizesBuild
+        RowPrimaryHessianCacheReason::Fits
     );
 
     // Later in the same fit, live available RAM has dropped to 3.18 GiB but
@@ -1013,7 +679,6 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_no_flip_under_memory_pressure
     let plan_cold = decide_row_primary_hessian_cache(
         n,
         r,
-        BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES,
         plentiful,
         pressured,
         0,
@@ -1024,7 +689,7 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_no_flip_under_memory_pressure
     );
     assert_eq!(
         plan_cold.reason,
-        RowPrimaryHessianCacheReason::ReuseAmortizesBuild
+        RowPrimaryHessianCacheReason::Fits
     );
 
     // Sanity: feeding the pressured value as BOTH the stable floor and the
@@ -1033,7 +698,6 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_no_flip_under_memory_pressure
     let plan_prefix = decide_row_primary_hessian_cache(
         n,
         r,
-        BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES,
         pressured,
         pressured,
         0,
@@ -1063,28 +727,28 @@ fn bernoulli_flex_hvp_cache_matches_uncached_path_small_case() {
         row_cell_moments_d15: gam_runtime::resource::RayonSafeOnce::new(),
         row_cell_moments_d21: gam_runtime::resource::RayonSafeOnce::new(),
         row_primary_hessians: RowPrimaryEvalCache::Empty,
-        rigid_third_full: gam_runtime::resource::RayonSafeOnce::new(),
-        rigid_fourth_full: gam_runtime::resource::RayonSafeOnce::new(),
-        flex_row_program_derivatives: gam_runtime::resource::RayonSafeOnce::new(),
-        full_data_outer_rows: gam_runtime::resource::RayonSafeOnce::new(),
+        surface_thirds: RowTensors::new(family.y.len()),
+        surface_fourths: RowTensors::new(family.y.len()),
     };
     let direction =
         Array1::from_iter((0..cached.slices.total).map(|idx| 0.02 * ((idx % 5) as f64 - 2.0)));
     let hv_cached = family
-        .exact_newton_joint_hessian_matvec_from_cache(&direction, &states, &cached)
+        .joint_hessian_product(&direction, &states, &cached)
         .expect("cached Hv");
     let hv_uncached = family
-        .exact_newton_joint_hessian_matvec_from_cache(&direction, &states, &uncached)
+        .joint_hessian_product(&direction, &states, &uncached)
         .expect("uncached Hv");
     let rel = rel_diff_array1(&hv_cached, &hv_uncached);
     assert!(rel < 5e-11, "cached Hv drift rel {rel}");
 
     let dense_cached = family
-        .exact_newton_joint_hessian_dense_from_cache(&states, &cached)
-        .expect("cached dense Hessian");
+        .flex_joint_gradient_hessian(&states, &cached)
+        .expect("cached dense Hessian")
+        .hessian;
     let dense_uncached = family
-        .exact_newton_joint_hessian_dense_from_cache(&states, &uncached)
-        .expect("uncached dense Hessian");
+        .flex_joint_gradient_hessian(&states, &uncached)
+        .expect("uncached dense Hessian")
+        .hessian;
     let rel_dense = rel_diff_array2(&dense_cached, &dense_uncached);
     assert!(
         rel_dense < 5e-11,
@@ -1092,10 +756,10 @@ fn bernoulli_flex_hvp_cache_matches_uncached_path_small_case() {
     );
 
     let diag_cached = family
-        .exact_newton_joint_hessian_diagonal_from_cache(&states, &cached)
+        .joint_hessian_diagonal(&states, &cached)
         .expect("cached diag");
     let diag_uncached = family
-        .exact_newton_joint_hessian_diagonal_from_cache(&states, &uncached)
+        .joint_hessian_diagonal(&states, &uncached)
         .expect("uncached diag");
     let rel_diag = rel_diff_array1(&diag_cached, &diag_uncached);
     assert!(rel_diag < 5e-11, "cached diag drift rel {rel_diag}");
@@ -1114,7 +778,6 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
         .row_primary_hessians
         .host_pin()
         .expect("host row-primary cache");
-    let r = host_cache.primary.total;
     let mut tiles = Vec::new();
     for rows in [0..5, 5..10, 10..14] {
         tiles.push(RowPrimaryEvalTile {
@@ -1123,7 +786,6 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
                 host_pin.neglog().slice(s![rows.clone()]).to_owned(),
                 host_pin.grad().slice(s![rows.clone(), ..]).to_owned(),
                 host_pin.hess().slice(s![rows, ..]).to_owned(),
-                0,
                 None,
             ),
         });
@@ -1136,211 +798,73 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
         cell_family_forest: None,
         row_cell_moments_d15: gam_runtime::resource::RayonSafeOnce::new(),
         row_cell_moments_d21: gam_runtime::resource::RayonSafeOnce::new(),
-        row_primary_hessians: RowPrimaryEvalCache::Tiled(RowPrimaryEvalTiles::new(
-            family.y.len(),
-            r,
-            5,
+        row_primary_hessians: RowPrimaryEvalCache::Tiled(RowPrimaryEvalTiles {
+            tile_rows: 5,
             tiles,
-        )),
-        rigid_third_full: gam_runtime::resource::RayonSafeOnce::new(),
-        rigid_fourth_full: gam_runtime::resource::RayonSafeOnce::new(),
-        flex_row_program_derivatives: gam_runtime::resource::RayonSafeOnce::new(),
-        full_data_outer_rows: gam_runtime::resource::RayonSafeOnce::new(),
+        }),
+        surface_thirds: RowTensors::new(family.y.len()),
+        surface_fourths: RowTensors::new(family.y.len()),
     };
     let direction =
         Array1::from_iter((0..host_cache.slices.total).map(|idx| 0.015 * ((idx % 7) as f64 - 3.0)));
     let hv_host = family
-        .exact_newton_joint_hessian_matvec_from_cache(&direction, &states, &host_cache)
+        .joint_hessian_product(&direction, &states, &host_cache)
         .expect("host Hv");
     let hv_tiled = family
-        .exact_newton_joint_hessian_matvec_from_cache(&direction, &states, &tiled_cache)
+        .joint_hessian_product(&direction, &states, &tiled_cache)
         .expect("tiled Hv");
     let rel_hv = rel_diff_array1(&hv_host, &hv_tiled);
     assert!(rel_hv < 5e-11, "tiled Hv drift rel {rel_hv}");
 
     let diag_host = family
-        .exact_newton_joint_hessian_diagonal_from_cache(&states, &host_cache)
+        .joint_hessian_diagonal(&states, &host_cache)
         .expect("host diag");
     let diag_tiled = family
-        .exact_newton_joint_hessian_diagonal_from_cache(&states, &tiled_cache)
+        .joint_hessian_diagonal(&states, &tiled_cache)
         .expect("tiled diag");
     let rel_diag = rel_diff_array1(&diag_host, &diag_tiled);
     assert!(rel_diag < 5e-11, "tiled diag drift rel {rel_diag}");
 
-    // Batched multi-RHS apply over the tiled cache must reproduce, column
-    // for column, the single-vector HVP applied to each column. Build a
-    // small (total x n_rhs) block of distinct directions, apply it both
-    // ways, and require exact agreement.
-    let total = tiled_cache.slices.total;
-    let n_rhs = 3usize;
-    let mut v_cols = Array2::<f64>::zeros((total, n_rhs));
-    for col in 0..n_rhs {
-        for idx in 0..total {
-            v_cols[[idx, col]] = 0.013 * ((idx % (5 + col)) as f64 - 2.0) + 0.001 * col as f64;
-        }
-    }
-    let mut batched = Array2::<f64>::zeros((total, n_rhs));
-    family
-        .exact_newton_joint_hessian_matvec_mat_from_cache_into(
-            &v_cols,
-            &states,
-            &tiled_cache,
-            &mut batched,
-        )
-        .expect("tiled batched Hv");
-    for col in 0..n_rhs {
-        let col_dir = v_cols.column(col).to_owned();
-        let hv_col = family
-            .exact_newton_joint_hessian_matvec_from_cache(&col_dir, &states, &tiled_cache)
-            .expect("tiled per-column Hv");
-        let rel_col = rel_diff_array1(&hv_col, &batched.column(col).to_owned());
-        assert!(
-            rel_col < 5e-11,
-            "tiled batched apply column {col} drift rel {rel_col}"
-        );
-    }
+    let dense_tiled = family
+        .flex_joint_gradient_hessian(&states, &tiled_cache)
+        .expect("tiled dense Hessian")
+        .hessian;
+    let rel_dense = rel_diff_array1(&dense_tiled.dot(&direction), &hv_tiled);
+    assert!(rel_dense < 5e-11, "tiled Hv against the dense Hessian, rel {rel_dense}");
 }
 
-/// The per-row primary-Hessian cache is taken exactly when the planner's own
-/// work ledger says building it amortizes, and at a large-scale flex shape it
-/// does.
-///
-/// #2425/#2487: this test used to run two `Instant::elapsed()` loops and assert
-/// `cached_elapsed < uncached_elapsed` with no margin at all. That is a
-/// wall-clock gate (SPEC rule 19) and a coin flip under fleet co-tenancy — the
-/// same defect that retired four GPU ratio gates in `4fa4012b4`. The claim
-/// worth keeping never needed a clock, because the planner already *counts* the
-/// work each route does:
-///
-///   * materialize → each row's primary Hessian is lowered once, `n` in total;
-///   * stream → `exact_newton_joint_hessian_matvec_from_cache` finds
-///     `row_primary_hessians` `Empty` and re-runs
-///     `lower_bms_flex_row_order2_with_moments` for every row on every reuse
-///     pass, `n · expected_reuse_passes` in total.
-///
-/// So the saving is `(passes − 1) · n` row lowerings — an integer, identical on
-/// every box, and the quantity `decide_row_primary_hessian_cache` actually
-/// branches on. This test owns that decision and the crossover on both of its
-/// gates; that the two routes compute the *same* numbers is
-/// `bernoulli_flex_hvp_cache_matches_uncached_path_small_case`.
+/// The row-primary Hessian cache of a small flex fit is built, and at one shape
+/// the plan turns exactly at its single-cache budget.
 #[test]
-fn bernoulli_flex_hvp_cache_materializes_when_reuse_amortizes_the_row_lowering() {
+fn bernoulli_flex_row_primary_hessian_cache_turns_at_its_memory_budget() {
     let (family, states) = make_flex_hvp_cache_test_family(96);
     let cache = family
         .build_exact_eval_cache(&states)
         .expect("exact eval cache");
     let n = family.y.len();
     let r = cache.primary.total;
-    assert!(
-        r > 0,
-        "the flex fixture must carry a non-empty primary block, got r={r}"
-    );
-
-    // Budgets are supplied explicitly rather than read from the host so the
-    // decision under test is a function of the shape alone. `capacity` is far
-    // above the `n · (r² + r + 1) · 8 B` this shape needs, so the two memory
-    // gates are slack here and the reuse gate is the only thing deciding.
     let capacity: u64 = 64 << 30;
-    let passes = BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES;
-    let min_passes = BMS_ROW_PRIMARY_HESSIAN_MIN_REUSE_PASSES;
-    let plan = decide_row_primary_hessian_cache(n, r, passes, capacity, capacity, 0);
-    assert!(
-        plan.materialize,
-        "at n={n} r={r} with the production reuse count {passes} and a slack memory budget, the \
-         row-primary Hessian cache declined to materialize — reason={}",
-        plan.reason.as_str()
-    );
-    assert_eq!(
-        plan.reason,
-        RowPrimaryHessianCacheReason::ReuseAmortizesBuild,
-        "materializing here must be justified by reuse, not by a memory gate falling through"
-    );
+    let plan = decide_row_primary_hessian_cache(n, r, capacity, capacity, 0);
+    assert!(plan.materialize, "n={n} r={r}: {plan:?}");
 
-    // The work ledger itself: the whole point of the cache, stated as counts.
-    assert_eq!(
-        plan.materialized_row_hessian_evals, n,
-        "materializing must lower each of the {n} rows exactly once"
-    );
-    assert_eq!(
-        plan.streamed_row_hessian_evals,
-        n * passes,
-        "streaming must re-lower all {n} rows on each of the {passes} reuse passes"
-    );
-    assert!(
-        plan.streamed_row_hessian_evals > plan.materialized_row_hessian_evals,
-        "the ledger the decision is made on says streaming costs no more than materializing: \
-         streamed={} materialized={}",
-        plan.streamed_row_hessian_evals,
-        plan.materialized_row_hessian_evals
-    );
-
-    // Crossover on the reuse gate, pinned by the adjacent pair. Without the
-    // negative arm the positive one proves nothing — a planner that
-    // materialized unconditionally would pass it.
-    let at_min = decide_row_primary_hessian_cache(n, r, min_passes, capacity, capacity, 0);
-    assert!(
-        at_min.materialize,
-        "{min_passes} reuse passes is the documented minimum that amortizes the build, yet the \
-         plan declined — reason={}",
-        at_min.reason.as_str()
-    );
-    let below_min = decide_row_primary_hessian_cache(n, r, min_passes - 1, capacity, capacity, 0);
-    assert!(
-        !below_min.materialize,
-        "one pass below the minimum the build cannot be amortized — a single pass lowers every row \
-         once either way — yet the plan materialized: reason={}",
-        below_min.reason.as_str()
-    );
-    assert_eq!(
-        below_min.reason,
-        RowPrimaryHessianCacheReason::ReuseTooLow,
-        "below the reuse minimum the refusal must name the reuse gate"
-    );
-
-    // Crossover on the single-cache memory gate, at the same shape: the budget
-    // is derived from `plan.bytes` so the pair straddles `bytes >= budget`
-    // exactly, whatever `r` the fixture produces.
     let exact_fit_capacity = plan
         .bytes
         .saturating_mul(BMS_ROW_PRIMARY_HESSIAN_SINGLE_FRACTION_DEN)
         / BMS_ROW_PRIMARY_HESSIAN_SINGLE_FRACTION_NUM;
-    let too_small = decide_row_primary_hessian_cache(n, r, passes, exact_fit_capacity, capacity, 0);
-    assert!(
-        !too_small.materialize,
-        "a cache needing {} B against a single-cache budget of exactly {} B must decline, \
-         yet the plan materialized: reason={}",
-        plan.bytes,
-        too_small.single_cache_budget_bytes,
-        too_small.reason.as_str()
-    );
+    let too_small = decide_row_primary_hessian_cache(n, r, exact_fit_capacity, capacity, 0);
     assert_eq!(
         too_small.reason,
-        RowPrimaryHessianCacheReason::SingleCacheExceedsRamFraction,
-        "at the memory crossover the refusal must name the single-cache gate"
+        RowPrimaryHessianCacheReason::SingleCacheExceedsRamFraction
     );
-    // One budget-unit above that crossover the same shape must be admitted, so
-    // the refusal above is attributable to the gate and not to the shape.
     let just_fits = decide_row_primary_hessian_cache(
         n,
         r,
-        passes,
         exact_fit_capacity + BMS_ROW_PRIMARY_HESSIAN_SINGLE_FRACTION_DEN,
         capacity,
         0,
     );
-    assert!(
-        just_fits.materialize,
-        "one budget unit above the crossover the single-cache gate must admit {} B against {} B, \
-         yet the plan declined: reason={}",
-        plan.bytes,
-        just_fits.single_cache_budget_bytes,
-        just_fits.reason.as_str()
-    );
+    assert!(just_fits.materialize, "{just_fits:?}");
 
-    // Reachability: the production builder must actually take the materialized
-    // route at this shape, or the counts above describe a path this test never
-    // reaches. `n · (r² + r + 1) · 8 B` is well under a megabyte here, so a
-    // refusal means the host could not spare that — which is worth failing on.
     let built = family
         .build_row_primary_hessian_cache(&states, &cache)
         .expect("row Hessian cache");
@@ -1350,42 +874,6 @@ fn bernoulli_flex_hvp_cache_materializes_when_reuse_amortizes_the_row_lowering()
          on every pass; the plan for this shape says materialize",
         plan.bytes
     );
-}
-
-#[test]
-fn bernoulli_jointhessian_directional_operator_matches_dense_small_case() {
-    let n = 17usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("exact eval cache");
-    let slices = &cache.slices;
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let dense = family
-        .exact_newton_joint_hessian_directional_derivative_from_cache_with_options(
-            &states,
-            &d_beta_flat,
-            &cache,
-            &BlockwiseFitOptions::default(),
-        )
-        .expect("dense dH")
-        .expect("dH present");
-    let operator = family
-        .exact_newton_joint_hessian_directional_derivative_operator_from_cache_with_options(
-            &states,
-            &d_beta_flat,
-            &cache,
-            &BlockwiseFitOptions::default(),
-        )
-        .expect("operator dH")
-        .expect("dH operator present");
-
-    let rel = rel_diff_array2(&operator.to_dense(), &dense);
-    assert!(rel < 1e-12, "operator dH rel {}", rel);
 }
 
 #[test]
@@ -1404,26 +892,16 @@ fn bernoulli_jointhessian_second_directional_operator_matches_dense_small_case()
     d_beta_v[slices.marginal.start] = -0.03;
     d_beta_v[slices.slope.start] = 0.02;
 
-    let dense = family
-        .exact_newton_joint_hessiansecond_directional_derivative_from_cache_with_options(
+    let derivative = family
+        .joint_hessian_second_derivatives(
             &states,
-            &d_beta_u,
-            &d_beta_v,
+            &[(&d_beta_u, &d_beta_v)],
             &cache,
-            &BlockwiseFitOptions::default(),
         )
-        .expect("dense d2H")
-        .expect("d2H present");
-    let operator = family
-        .exact_newton_joint_hessiansecond_directional_derivative_operator_from_cache_with_options(
-            &states,
-            &d_beta_u,
-            &d_beta_v,
-            &cache,
-            &BlockwiseFitOptions::default(),
-        )
-        .expect("operator d2H")
-        .expect("d2H operator present");
+        .expect("d2H")
+        .remove(0);
+    let dense = derivative.to_dense(slices);
+    let operator = derivative.into_operator(slices);
 
     let rel = rel_diff_array2(&operator.to_dense(), &dense);
     assert!(rel < 1e-12, "operator d2H rel {}", rel);
@@ -1441,57 +919,6 @@ fn bernoulli_large_scale_outer_derivatives_keep_analytic_hessian_route() {
 
     assert_eq!(gradient, gam_problem::Derivative::Analytic);
     assert_eq!(hessian, gam_problem::DeclaredHessianForm::Either);
-}
-
-#[test]
-fn bernoulli_jointhessian_directional_derivative_from_cache_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("exact eval cache");
-    let slices = &cache.slices;
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .exact_newton_joint_hessian_directional_derivative_from_cache_with_options(
-            &states,
-            &d_beta_flat,
-            &cache,
-            &opts_half,
-        )
-        .expect("scaled")
-        .expect("some");
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .exact_newton_joint_hessian_directional_derivative_from_cache_with_options(
-            &states,
-            &d_beta_flat,
-            &cache,
-            &opts_raw,
-        )
-        .expect("raw")
-        .expect("some");
-
-    let factor = n as f64 / m as f64;
-    let exp = &raw * factor;
-    let rel = rel_diff_array2(&scaled, &exp);
-    assert!(rel < 1e-12, "joint Hessian dH HT rel {}", rel);
 }
 
 /// #740: the direction-contracted ψψ second-order kernel must reproduce the
@@ -1584,10 +1011,9 @@ fn bernoulli_contracted_psi_second_order_matches_per_pair_contraction() {
         Array1::zeros(2),
     );
 
-    let opts = BlockwiseFitOptions::default();
     let ws = family
-        .exact_newton_joint_psi_workspace_with_options(&states, &specs, &hyper_layout, &opts)
-        .expect("psi workspace with options")
+        .exact_newton_joint_psi_workspace(&states, &specs, &hyper_layout)
+        .expect("psi workspace")
         .expect("psi workspace some");
 
     let psi_dim = hyper_layout.len();
@@ -1729,9 +1155,10 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
     let s_pen = array![[1.4_f64, 0.2], [0.2, 1.1]];
     let mut marginal_spec = dummy_blockspec(2, n);
     marginal_spec.penalties = vec![crate::custom_family::PenaltyMatrix::Dense(s_pen.clone())];
+    let rho = array![0.15_f64]; // one ρ on the marginal block penalty
+    marginal_spec.initial_log_lambdas = rho.clone();
     let specs = vec![marginal_spec, dummy_blockspec(1, n)];
     let penalty_counts = vec![1usize, 0usize];
-    let rho = array![0.15_f64]; // one ρ on the marginal block penalty
 
     // Two ψ axes on the marginal block: each carries a distinct likelihood
     // design-derivative `x_psi` AND moves the penalty (`s_psi` + `s_psi_psi`),
@@ -1784,9 +1211,8 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
         Array1::zeros(2),
     ));
 
-    let opts = BlockwiseFitOptions::default();
     let psi_workspace = family
-        .exact_newton_joint_psi_workspace_with_options(&states, &specs, &hyper_layout, &opts)
+        .exact_newton_joint_psi_workspace(&states, &specs, &hyper_layout)
         .expect("psi workspace")
         .expect("psi workspace some");
 
@@ -2116,9 +1542,8 @@ fn bernoulli_isotropic_matern_psi_psi_joint_hessian_matches_fd_of_first() {
         l_spec.nullspace_dims = design.nullspace_dims.clone();
         l_spec.penalties = penalties;
         let specs = vec![m_spec, l_spec];
-        let opts = BlockwiseFitOptions::default();
         let ws = family
-            .exact_newton_joint_psi_workspace_with_options(&states, &specs, &hyper_layout, &opts)
+            .exact_newton_joint_psi_workspace(&states, &specs, &hyper_layout)
             .expect("ws")
             .expect("ws some");
         let total = p_log + 2;

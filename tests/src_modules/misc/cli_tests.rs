@@ -4630,7 +4630,6 @@ fn bernoulli_marginal_slope_saved_model_fixture(
     resolved_marginalspec: TermCollectionSpec,
     resolved_slopespec: TermCollectionSpec,
     fit_result: gam::estimate::UnifiedFitResult,
-    p_marginal: usize,
     baseline_marginal: f64,
     baseline_slope: f64,
     latent_z_normalization: SavedLatentZNormalization,
@@ -4651,7 +4650,6 @@ fn bernoulli_marginal_slope_saved_model_fixture(
             resolved_marginalspec,
             resolved_slopespec,
             fit_result,
-            p_marginal,
             baseline_marginal,
             baseline_slope,
             latent_z_normalization,
@@ -4693,9 +4691,6 @@ fn bernoulli_marginal_slope_saved_model_persists_exact_kernel_metadata_only() {
             None,
             saved_fit_summary_fixture(),
         ).expect("saved fit reconstruction"),
-        // Single marginal coefficient, no influence absorber → truncation
-        // is a no-op (p_marginal == block-0 width).
-        1,
         0.0,
         0.0,
         SavedLatentZNormalization { mean: 0.2, sd: 1.3 },
@@ -4776,9 +4771,6 @@ fn cli_and_ffi_bernoulli_marginal_slope_payloads_have_one_contract() {
             None,
             saved_fit_summary_fixture(),
         ).expect("saved fit reconstruction"),
-        // Single marginal coefficient, no influence absorber ⇒ truncation
-        // is a no-op (p_marginal == block-0 width).
-        p_marginal: 1,
         baseline_marginal: -0.2,
         baseline_slope: 0.7,
         latent_z_normalization: SavedLatentZNormalization { mean: 1.1, sd: 2.2 },
@@ -4915,9 +4907,6 @@ fn saved_bernoulli_marginal_slope_prediction_replays_latent_z_normalization() {
         empty_termspec(),
         empty_termspec(),
         fit_result,
-        // Block-0 ("Mean") has a single coefficient — no influence absorber
-        // is present in the fixture, so p_marginal == block-0 width = 1.
-        1,
         0.0,
         1.0,
         SavedLatentZNormalization { mean: 1.0, sd: 2.0 },
@@ -5013,9 +5002,6 @@ fn saved_marginal_slope_models_require_latent_z_normalization() {
             None,
             saved_fit_summary_fixture(),
         ).expect("saved fit reconstruction"),
-        // Single marginal coefficient, no influence absorber → truncation
-        // is a no-op (p_marginal == block-0 width).
-        1,
         0.0,
         0.0,
         SavedLatentZNormalization { mean: 0.0, sd: 1.0 },

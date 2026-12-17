@@ -431,7 +431,7 @@ mod tests {
     /// at moved coefficients.
     #[test]
     fn a_learned_links_standard_errors_follow_its_own_predictor_4630() {
-        let knots = array![-5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let knots = array![-5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         let warp = [0.3, -0.2, 0.25, 0.1, -0.15];
         let x = Array2::from_shape_fn((7, 2), |(i, j)| [1.0, -1.5 + 0.5 * i as f64][j]);
         let input = simple_input(x, Array1::from_elem(7, 0.1));

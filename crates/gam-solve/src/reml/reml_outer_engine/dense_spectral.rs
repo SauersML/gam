@@ -100,8 +100,7 @@ impl DenseSpectralOperator {
     /// Rank of `H`'s numerically identified subspace (#2901 V22).
     ///
     /// An eigenvalue is resolved when it exceeds `H`'s rounding band
-    /// `p·ε·‖H‖₂`, the band the PIRLS minimum-norm solve identifies
-    /// coefficients at. `H = XᵀWX + S_λ` with both terms PSD has
+    /// `p·ε·‖H‖₂`. `H = XᵀWX + S_λ` with both terms PSD has
     /// `null(H) ⊆ null(S_λ)`, so the rank never falls below `rank(S_λ)`: where
     /// the band claims more nullity than the penalty has, the largest positive
     /// eigenvalues count too (#2748).

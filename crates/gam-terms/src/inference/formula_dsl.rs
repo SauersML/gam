@@ -766,7 +766,7 @@ fn unquote_column(raw: &str) -> String {
 
 /// The reference a formula names the column `name` by: the bare name where it is
 /// an identifier, the backtick-quoted name otherwise. The inverse of
-/// [`unquote_column`]; a name no reference can denote (empty, or holding a
+/// `unquote_column`; a name no reference can denote (empty, or holding a
 /// backtick) is an error.
 pub fn column_reference(name: &str) -> Result<String, String> {
     if is_exact_ident(name) {

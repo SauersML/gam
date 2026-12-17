@@ -588,7 +588,7 @@ pub struct ParametricResidualizationChart {
     /// Whether `correction` has stopped being the value of the fixed projection
     /// on this term's design: set when an outer search moves, on a frozen spec,
     /// the basis parameters of the term or of a smooth whose columns are in `C`
-    /// ([`TermCollectionSpec::basis_moved`]).
+    /// (`TermCollectionSpec::basis_moved`).
     ///
     /// `R` is a function of the realized design and of `C`, so it moves with
     /// those parameters while `T` does not (the gauge's own contract,

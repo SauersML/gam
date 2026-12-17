@@ -22,7 +22,7 @@ fn a_transformation_normal_model_predicts_its_posterior_mean_and_its_quantiles()
     let table: String = (0..256).map(|_| format!("{}\n", rng.standard_normal().exp())).collect();
     std::fs::write(dir.path().join("train.csv"), format!("y\n{table}")).expect("write the data");
     std::fs::write(dir.path().join("new.csv"), "y\n1.0\n").expect("write the new row");
-    gam(&["fit", "train.csv", "y ~ 1", "--transformation-normal", "--out", "fit.gam"]).expect("fit");
+    gam(&["fit", "train.csv", "y ~ 1", "--family", "transformation-normal", "--out", "fit.gam"]).expect("fit");
     let predict = |flags: &[&str]| {
         let mut args = vec!["predict", "fit.gam", "new.csv", "--out", "out.csv"];
         args.extend(flags);

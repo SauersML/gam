@@ -929,7 +929,7 @@ pub struct ByteLruCache<K: Eq + Hash + Clone, V> {
     /// on distinct keys contends `1/shard_count` as often and each shard's
     /// recency `VecDeque` is `1/shard_count` as long (the hit-path rescan is a
     /// linear `position` lookup, so shrinking the per-shard order also cuts
-    /// per-access cost). Sharding is opt-in (`new_sharded`) precisely because
+    /// per-access cost). Sharding is opt-in (`with_max_entries_sharded`) precisely because
     /// the byte budget is split across shards — that is correct for caches of
     /// many small entries (e.g. cell-moment memos) but wrong for caches of a
     /// few multi-GiB entries (distance matrices), which keep `shard_count == 1`.
@@ -959,16 +959,10 @@ impl<K: Eq + Hash + Clone, V: Clone + ResidentBytes> ByteLruCache<K, V> {
         Self::build(max_bytes, Some(max_entries), 1)
     }
 
-    /// Like [`new`](Self::new) but partitions the cache across `shard_count`
-    /// independently-locked LRU shards to cut lock contention under heavy
+    /// Like [`with_max_entries`](Self::with_max_entries) but partitions the cache across
+    /// `shard_count` independently-locked LRU shards to cut lock contention under heavy
     /// concurrent access. The byte budget is divided evenly across shards, so
     /// this is only appropriate for caches holding many small entries.
-    pub fn new_sharded(max_bytes: usize, shard_count: usize) -> Self {
-        Self::build(max_bytes, None, shard_count)
-    }
-
-    /// Like [`with_max_entries`](Self::with_max_entries) but sharded; see
-    /// [`new_sharded`](Self::new_sharded).
     pub fn with_max_entries_sharded(
         max_bytes: usize,
         max_entries: usize,

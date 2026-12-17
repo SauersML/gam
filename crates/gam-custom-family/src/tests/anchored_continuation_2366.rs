@@ -548,6 +548,41 @@ fn double_well_options() -> BlockwiseFitOptions {
     }
 }
 
+/// A penalty over all coefficients takes part in the solve of a family with one block and no
+/// Hessian workspace: the mode is the stationary point with that penalty, and the reported penalty
+/// counts it. With both penalties the tilted wells have a single minimum.
+#[test]
+fn a_joint_penalty_takes_part_in_the_solve_of_a_single_block() {
+    let strength = 6.0_f64;
+    let penalty = gam_problem::JointPenaltySpec {
+        label: None,
+        matrix: array![[1.0]],
+        initial_log_lambda: strength.ln(),
+        nullspace_dim: 0,
+        group: None,
+    };
+    let bundle = gam_problem::JointPenaltyBundle::new(Arc::new(vec![penalty]), vec![strength.ln()], 1)
+        .expect("a penalty on one coefficient");
+    let options = BlockwiseFitOptions {
+        joint_penalties: Some(Arc::new(bundle)),
+        ..double_well_options()
+    };
+    let inner = inner_blockwise_fit(
+        &TiltedDoubleWellFamily::new(TILT),
+        &[double_well_spec(-2.0)],
+        &[array![0.0]],
+        &options,
+        None,
+    )
+    .expect("one minimum");
+    assert!(inner.converged);
+    let beta = inner.block_states[0].beta[0];
+    let slope = 4.0 * beta * (beta * beta - 1.0) + TILT + (1.0 + strength) * beta;
+    assert!(slope.abs() < 1e-7, "at {beta} the objective with both penalties still has slope {slope}");
+    let expected = 0.5 * (1.0 + strength) * beta * beta;
+    assert!((inner.penalty_value - expected).abs() < 1e-9, "{} against {expected}", inner.penalty_value);
+}
+
 /// The continuation corrector and the ordinary inner solve must return the
 /// identical coefficient mode, while the corrector constructs zero of the two
 /// determinant artifacts. Feeding that owned mode to the endpoint evaluator

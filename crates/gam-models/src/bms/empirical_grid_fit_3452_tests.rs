@@ -151,7 +151,6 @@ fn check_fit(law: Law) {
         score_warp: None,
         link_dev: None,
         latent_z_policy: LatentZPolicy::default(),
-        score_influence_jacobian: None,
         residual: None,
         outer_start_levels: None,
         declared_latent_law: None,

@@ -16,7 +16,7 @@ use super::family::{
 };
 use super::forecast::{ForecastRequest, FutureSegment, PopulationForecastRequest, SpellPit, pit_uniform_distance};
 use super::posterior::CoefficientPosterior;
-use super::predictor::EventHistoryPredictor;
+use super::predictor::{EVENT_HISTORY_MODEL_KIND, EVENT_HISTORY_MODEL_VERSION, EventHistoryPredictor};
 use super::marginal::{
     Coefficients, Evaluation, SubjectInputs, SubjectOutput, forward_filter, subject_marginal,
 };
@@ -3825,9 +3825,12 @@ fn a_saved_predictor_refuses_a_payload_it_cannot_rebuild_2966() {
     );
     // The envelope names the kind and the version first, so both are one
     // substring each.
+    let version = |number: u64| format!("\"version\":{number}");
+    let kind = |name: &str| format!("\"kind\":\"{name}\"");
+    let (current, next) = (EVENT_HISTORY_MODEL_VERSION, EVENT_HISTORY_MODEL_VERSION + 1);
     for (what, damaged) in [
-        ("another version", text.replace("\"version\":2", "\"version\":3")),
-        ("another kind", text.replace("\"kind\":\"event-history\"", "\"kind\":\"joint\"")),
+        ("another version", text.replace(&version(current), &version(next))),
+        ("another kind", text.replace(&kind(EVENT_HISTORY_MODEL_KIND), &kind("another"))),
     ] {
         assert_ne!(damaged, text, "the fixture must actually rewrite {what}");
         let refusal = EventHistoryPredictor::from_saved_bytes(damaged.as_bytes())

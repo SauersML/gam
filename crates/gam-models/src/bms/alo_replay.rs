@@ -2,9 +2,7 @@ use std::sync::Arc;
 
 use super::deviation_runtime::{AnchorComponentTag, InstalledFlexBlock};
 use super::family::BernoulliMarginalSlopeFamily;
-use super::hessian_paths::{
-    block_slices, new_cell_moment_cache_stats, new_cell_moment_lru_cache, primary_slices,
-};
+use super::hessian_paths::{block_slices, primary_slices};
 use super::{DeviationRuntime, LatentMeasureKind};
 use crate::inference::model::{SavedAnchorKind, SavedCompiledFlexBlock};
 use gam_linalg::matrix::DesignMatrix;
@@ -409,8 +407,6 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
         score_warp,
         link_dev,
         policy: policy.clone(),
-        cell_moment_lru: new_cell_moment_lru_cache(&policy),
-        cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     };
@@ -494,7 +490,7 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
 
     let mut rows = Vec::with_capacity(n);
     for row in 0..n {
-        let row_context = family.build_row_exact_context(row, &block_states, None)?;
+        let row_context = family.build_row_exact_context(row, &block_states)?;
         let (negative_log_likelihood, nll_score, observed_hessian) = family
             .compute_row_primary_gradient_hessian(row, &block_states, &primary, &row_context)?;
         if nll_score.len() != primary.total
