@@ -340,38 +340,19 @@ pub(crate) fn fit_survival_location_scale_terms_with_selected_wiggle(
 /// Whether this term fit removes the I-spline time warp and carries `−log t` on
 /// the location channel (#892).
 ///
-/// This is the time-block identification [`prepare_survival_location_scale_model`]
-/// runs, on the two facts it reads: a constant scale (the log-σ design carries no
-/// penalty) and no time wiggle. The collapsed block reads none of the time
-/// block's offsets, so a baseline target's parameters do not enter the fit.
+/// A model without a warp reads none of the time block's offsets, so a baseline target's
+/// parameters do not enter the fit.
 pub(crate) fn survival_location_scale_terms_collapse_time_warp(
     data: ndarray::ArrayView2<'_, f64>,
     spec: &SurvivalLocationScaleTermSpec,
 ) -> Result<bool, FitFailure> {
-    let protected_timewiggle_cols = spec.timewiggle_block.as_ref().map_or(0, |w| w.ncols);
-    if protected_timewiggle_cols != 0
-        || !build_term_collection_design(data, &spec.log_sigmaspec)?
-            .penalties
-            .is_empty()
-    {
-        return Ok(false);
-    }
-    let log_time = |times: &Array1<f64>| {
-        times.mapv(|t| {
-            t.max(crate::survival::construction::SURVIVAL_TIME_FLOOR)
-                .ln()
-        })
-    };
-    let time_block = prepare_identified_time_block(
-        &spec.time_block,
-        spec.derivative_guard,
-        protected_timewiggle_cols,
-        true,
-        log_time(&spec.age_entry).view(),
-        log_time(&spec.age_exit).view(),
-    )
-    .map_err(SurvivalLocationScaleError::from)?;
-    Ok(time_block.location_log_time_offset)
+    let constant_scale =
+        build_term_collection_design(data, &spec.log_sigmaspec)?.penalties.is_empty();
+    Ok(log_time_rides_the_location(
+        constant_scale,
+        spec.timewiggle_block.as_ref().map_or(0, |w| w.ncols),
+        spec.time_block.design_exit.ncols(),
+    ))
 }
 
 pub(crate) fn fit_survival_location_scale_terms(
@@ -448,33 +429,19 @@ pub(crate) fn fit_survival_location_scale_terms(
             }
         },
     };
-    // Outer time-warp ρ count. In the reduced constant-scale-AFT regime the
-    // time block collapses to its unpenalized affine null space (see
-    // `prepare_identified_time_block`), so it carries NO smoothing parameter and
-    // must contribute no ρ coordinate to the outer REML search — otherwise the
-    // outer optimizer spends a full inner blockwise fit per step crawling a
-    // dead-flat time-smoothing dimension until `outer_max_iter` (issue
-    // #736/#735/#721). `survival_time_rho_count` is the single source of truth
-    // shared with the inner block preparation so the two layouts always agree.
+    // Without a warp the time block has no smoothing parameter, here as in
+    // `prepare_survival_location_scale_model` (#736).
     let constant_scale = log_sigma_boot_design.penalties.is_empty();
     let protected_timewiggle_cols = spec.timewiggle_block.as_ref().map_or(0, |w| w.ncols);
-    // Full warp exit design + log-t at exit (same `SURVIVAL_TIME_FLOOR` map the
-    // inner `prepare_survival_location_scale_model` uses), so the OUTER ρ count
-    // and the reduced-parametric dispatch consult the SAME log-t-baseline
-    // collapse predicate as the inner block preparation and stay in lock-step.
-    let time_design_exit = spec.time_block.design_exit.to_dense();
-    let log_time_exit = spec.age_exit.mapv(|t| {
-        t.max(crate::survival::construction::SURVIVAL_TIME_FLOOR)
-            .ln()
-    });
-    let k_time = survival_time_rho_count(
-        &spec.time_block.penalties,
-        spec.time_block.design_exit.ncols(),
+    let k_time = if log_time_rides_the_location(
         constant_scale,
         protected_timewiggle_cols,
-        &time_design_exit,
-        log_time_exit.view(),
-    );
+        spec.time_block.design_exit.ncols(),
+    ) {
+        0
+    } else {
+        spec.time_block.penalties.len()
+    };
     let time_rho0 = if k_time == 0 {
         // Reduced parametric AFT: the time block is unpenalized, so any caller-
         // supplied per-penalty time seed is irrelevant and the outer search
@@ -498,17 +465,13 @@ pub(crate) fn fit_survival_location_scale_terms(
     // (`fit_parametric_aft_direct_mle`) — milliseconds, and numerically the
     // `survreg`/`lifelines` MLE — instead of crawling a flat, vacuous ρ surface.
     let drop_parametric_ridges = survival_reduced_parametric_aft_regime(
-        &spec.time_block.penalties,
-        spec.time_block.design_exit.ncols(),
-        constant_scale,
+        k_time,
         protected_timewiggle_cols,
         &threshold_boot_design.nullspace_dims,
         threshold_boot_design.penalties.len(),
         &log_sigma_boot_design.nullspace_dims,
         log_sigma_boot_design.penalties.len(),
         spec.linkwiggle_block.is_some(),
-        &time_design_exit,
-        log_time_exit.view(),
     );
     let layout = SurvivalLambdaLayout::new(
         k_time,
@@ -608,13 +571,8 @@ pub(crate) fn fit_survival_location_scale_terms(
         // Smooth-mean penalties on the threshold block are still selected
         // normally — only the TIME-WARP block's seed changes here.
         //
-        // NOTE: reaching here with `constant_scale == true` already implies the
-        // affine reduction did NOT fire (otherwise `k_time == 0` and this whole
-        // `if layout.k_time > 0` arm is skipped — the reduced block is
-        // unpenalized and carries no ρ at all). This seed therefore only covers
-        // the residual constant-scale case where the time penalty has no affine
-        // null space to collapse onto (or a timewiggle keeps the flexibility),
-        // pinning that surviving time ρ at the strong-smoothing limit.
+        // A constant scale gets here only beside a time wiggle; without one the time block
+        // has no smoothing parameter at all.
         if constant_scale {
             // Seed AT the custom-family outer box ceiling (not interior, as the
             // prior ρ = 8 seed was) so the box constraint is active from
@@ -791,19 +749,9 @@ pub(crate) fn fit_survival_location_scale_terms(
                 // (still un-reduced) `penalties`, validated against that list's
                 // length by `validate_time_block`. In the flexible regime the
                 // outer layout carries one time ρ per penalty, so `time_from`
-                // returns exactly `penalties.len()` entries. In the reduced
-                // constant-scale-AFT regime (`layout.k_time == 0`) the outer
-                // search carries NO time coordinate, so `time_from` is empty —
-                // but `penalties` here is the un-reduced length-`k` list (the
-                // collapse to the unpenalized affine null space happens later,
-                // inside `prepare_identified_time_block`). Emitting the empty
-                // outer slice against the un-reduced penalties would make
-                // `initial_log_lambdas.len() (0) != penalties.len() (k)` and
-                // trip the block's length-consistency check. The downstream
-                // reduction re-derives (and drops) this seed for the collapsed
-                // block, so any length-`k` value is fine here; carry the
-                // caller's original per-penalty seed to stay length-consistent
-                // with the un-reduced penalty list (issue #736/#735/#721).
+                // returns exactly `penalties.len()` entries. Without a warp the search has
+                // no time coordinate, while `penalties` is still the raw list, so the
+                // caller's own seed keeps the lengths equal; the preparation drops both.
                 initial_log_lambdas: if layout.k_time > 0 {
                     Some(layout.time_from(rho))
                 } else {

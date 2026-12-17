@@ -94,13 +94,14 @@ fn time_block_feasible_step_stays_inside_derivative_guard() {
 
 #[test]
 fn latent_time_constraints_use_exact_derivative_guard_rows() {
-    let constraints = time_derivative_guard_constraints(
+    let constraints = time_derivative_guard_rows(
         &DesignMatrix::from(array![[1.0, 1.0], [2.0, -1.0]]),
         &array![0.25, 0.75],
         1.0,
     )
     .expect("exact derivative guard constraints")
-    .expect("nonzero derivative rows");
+    .expect("nonzero derivative rows")
+    .constraints;
 
     let scale0 = 2.0_f64.sqrt();
     let scale1 = 5.0_f64.sqrt();
@@ -409,9 +410,6 @@ fn identified_time_block_preserves_input_designs() {
         &time_block,
         1e-6,
         0,
-        false,
-        array![-1.0_f64, -0.5, 0.0].view(),
-        array![0.0_f64, 0.5, 1.0].view(),
     )
     .expect("prepare time block");
     assert_eq!(prepared.design_entry, design_entry);
@@ -441,9 +439,6 @@ fn identified_time_block_preserves_expected_nullspace_dimension() {
         &time_block,
         1e-6,
         0,
-        false,
-        array![-1.0_f64, -0.5, 0.0].view(),
-        array![0.0_f64, 0.5, 1.0].view(),
     )
     .expect("prepare time block");
     let p = time_block.design_entry.ncols();
@@ -478,234 +473,47 @@ fn identified_time_block_preserves_expected_nullspace_dimension() {
     );
 }
 
+/// One scale for every row makes the model the parametric AFT whatever the time basis or its
+/// penalty look like. Here the columns do not move with time, and no direction of the penalty
+/// is free. Only a model without a time basis keeps its baseline's own clock.
 #[test]
-fn identified_time_block_can_reduce_to_parametric_penalty_nullspace() {
-    let design_entry = array![[1.0, 0.0, 0.2], [1.0, 1.0, 0.5], [1.0, 2.0, 1.0]];
-    let design_exit = array![[1.0, 0.5, 0.3], [1.0, 1.5, 0.8], [1.0, 2.5, 1.4]];
-    let design_derivative_exit = array![[0.0, 1.0, 0.2], [0.0, 1.0, 0.3], [0.0, 1.0, 0.4]];
-    let time_block = TimeBlockInput {
-        design_entry: DesignMatrix::from(design_entry.clone()),
-        design_exit: DesignMatrix::from(design_exit.clone()),
-        design_derivative_exit: DesignMatrix::from(design_derivative_exit.clone()),
-        offset_entry: Array1::zeros(3),
-        offset_exit: Array1::zeros(3),
-        derivative_offset_exit: Array1::from_elem(3, 1e-6),
-        penalties: vec![array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]],
-        nullspace_dims: vec![],
-        initial_log_lambdas: None,
-        initial_beta: Some(array![0.5, 0.2, 9.0]),
-    };
+fn a_constant_scale_puts_log_time_on_the_location_for_every_time_basis() {
+    let (age_exit, event, _) = reduced_aft_lognormal_sample(40, 1.4, 0.5, 5);
+    let n = age_exit.len();
+    let mut spec = reduced_aft_lognormal_spec(&age_exit, &event, 1.0);
+    let p = spec.time_block.design_exit.ncols();
+    spec.time_block.design_exit = DesignMatrix::from(Array2::<f64>::ones((n, p)));
+    spec.time_block.penalties = vec![Array2::eye(p)];
+    let prepared = prepare_survival_location_scale_model(&spec).expect("prepare");
+    let clock = prepared.family.location_log_time.as_ref().expect("log t on the location");
+    for (value, &t) in clock.value_exit.iter().zip(&age_exit) {
+        assert_eq!(*value, -t.ln());
+    }
+    assert!(prepared.is_reduced_parametric_aft());
+    assert_eq!(prepared.blockspecs[SurvivalLocationScaleFamily::BLOCK_TIME].design.ncols(), 0);
+    assert_eq!(prepared.time_transform.gauge.raw_total(), p);
 
-    // log(t_exit) for the unit-log-t warp-slope pin (issue #892).
-    let log_time_entry = array![-1.0_f64, -0.5, 0.0];
-    let log_time_exit = array![0.0_f64, 0.405_465_108, 0.916_290_731];
-    let prepared = prepare_identified_time_block(
-        &time_block,
-        1e-6,
-        0,
-        true,
-        log_time_entry.view(),
-        log_time_exit.view(),
-    )
-    .expect("prepare time block");
-    // Canonical gauge pin (#892): the warp slope is folded into the offset,
-    // so the FREE time block collapses to the single row-constant direction.
-    // The Gauge map is now p×1 (was p×2), with the pinned unit-log-t
-    // warp carried by `Gauge::affine_shift` rather than a free column.
-    assert_eq!(prepared.transform.gauge.raw_total(), 3);
-    assert_eq!(prepared.transform.gauge.reduced_total(), 1);
-    assert_eq!(prepared.transform.gauge.affine_shift.len(), 3);
-    assert!(
-        prepared
-            .transform
-            .gauge
-            .affine_shift
-            .iter()
-            .any(|&v| v.abs() > 1e-9),
-        "pinned warp must contribute a non-zero Gauge affine_shift"
-    );
-    assert_eq!(prepared.design_entry.ncols(), 1);
-    assert_eq!(prepared.design_exit.ncols(), 1);
-    assert_eq!(prepared.design_derivative_exit.ncols(), 1);
-    assert!(prepared.coefficient_lower_bounds.is_none());
-    // The reduced block lives on the penalty null space, so `zᵀ S z` is
-    // exactly zero: there is no curvature left to penalize. An unpenalized
-    // parametric block has no smoothing parameter, so the projected-to-zero
-    // penalties are dropped entirely — the block carries ZERO penalties and
-    // therefore contributes no ρ coordinate to the outer REML search
-    // (issue #736/#735/#721).
-    assert!(
-        prepared.penalties.is_empty(),
-        "reduced parametric time block must be unpenalized (no smoothing parameter), got {} penalties",
-        prepared.penalties.len()
-    );
-    assert!(
-        prepared.nullspace_dims.is_empty(),
-        "reduced parametric time block carries no penalty null-space bookkeeping"
-    );
+    assert!(log_time_rides_the_location(true, 0, p));
+    assert!(!log_time_rides_the_location(true, 0, 0));
+    assert!(!log_time_rides_the_location(true, 1, p));
+    assert!(!log_time_rides_the_location(false, 0, p));
 }
 
-#[test]
-fn pinned_time_warp_affine_lift_round_trips() {
-    // Golden round-trip (issue #892): on a rank-clean pinned reduced fit the
-    // raw time coefficients must be reconstructed EXACTLY through the
-    // Gauge-owned affine section `β_raw = T · θ + a`. A wrong lift silently
-    // corrupts every reported survival time-coefficient, so this guards the
-    // finalize math directly. Choose a known reduced free coefficient `θ` and
-    // verify the lifted raw coefficient reproduces both the free constant
-    // direction (`θ · z_c`) and the pinned unit-log-t warp (`a`),
-    // and that the design image `X · β_raw` equals
-    // `(X · z_c) θ + X · a` (the free design plus the folded
-    // offset), which is what the geometry actually consumes.
-    let design_entry = array![[1.0, 0.0, 0.2], [1.0, 1.0, 0.5], [1.0, 2.0, 1.0]];
-    let design_exit = array![[1.0, 0.5, 0.3], [1.0, 1.5, 0.8], [1.0, 2.5, 1.4]];
-    let design_derivative_exit = array![[0.0, 1.0, 0.2], [0.0, 1.0, 0.3], [0.0, 1.0, 0.4]];
-    let time_block = TimeBlockInput {
-        design_entry: DesignMatrix::from(design_entry.clone()),
-        design_exit: DesignMatrix::from(design_exit.clone()),
-        design_derivative_exit: DesignMatrix::from(design_derivative_exit.clone()),
-        offset_entry: Array1::zeros(3),
-        offset_exit: Array1::zeros(3),
-        derivative_offset_exit: Array1::from_elem(3, 1e-6),
-        penalties: vec![array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]],
-        nullspace_dims: vec![],
+/// A scale that varies along a penalized slope, so that the model keeps its time warp.
+fn varying_log_sigma_block(n: usize) -> CovariateBlockKind {
+    let mut design = Array2::<f64>::ones((n, 2));
+    design.column_mut(1).assign(&Array1::linspace(-0.5, 0.5, n));
+    CovariateBlockKind::Static(ParameterBlockInput {
+        design: DesignMatrix::from(design),
+        offset: Array1::zeros(n),
+        penalties: vec![gam_terms::penalty_spec::PenaltySpec::Dense(array![
+            [0.0, 0.0],
+            [0.0, 1.0]
+        ])],
+        nullspace_dims: vec![1],
         initial_log_lambdas: None,
         initial_beta: None,
-    };
-    let log_time_entry = array![-1.0_f64, -0.5, 0.0];
-    let log_time_exit = array![0.0_f64, 0.405_465_108, 0.916_290_731];
-    let prepared = prepare_identified_time_block(
-        &time_block,
-        1e-6,
-        0,
-        true,
-        log_time_entry.view(),
-        log_time_exit.view(),
-    )
-    .expect("prepare time block");
-    // Pin fired: single free column + non-zero pinned warp.
-    assert_eq!(prepared.transform.gauge.reduced_total(), 1);
-    let theta = array![0.731_f64];
-    let beta_raw = prepared
-        .transform
-        .gauge
-        .lift_block_betas(&[theta.clone()])
-        .remove(0);
-    // β_raw equals the free contribution plus the pinned warp, exactly.
-    let z_c = prepared.transform.gauge.block_transform(0);
-    let expected_raw =
-        &(&z_c.column(0).to_owned() * theta[0]) + &prepared.transform.gauge.affine_shift;
-    for (got, want) in beta_raw.iter().zip(expected_raw.iter()) {
-        assert!(
-            (got - want).abs() <= 1e-12,
-            "affine lift must reconstruct raw coefficients exactly: got {got}, want {want}"
-        );
-    }
-    // The raw design image matches free-design·θ + augmented offset delta,
-    // i.e. what the solver geometry sees: X·β_raw = (X·z_c)·θ + X·z_t.
-    let raw_image = design_exit.dot(&beta_raw);
-    let folded = &prepared.design_exit.column(0).to_owned() * theta[0]
-        + &(&prepared.offset_exit - &time_block.offset_exit);
-    for (got, want) in raw_image.iter().zip(folded.iter()) {
-        assert!(
-            (got - want).abs() <= 1e-9,
-            "raw design image must equal free image plus folded offset: got {got}, want {want}"
-        );
-    }
-    // The folded exit offset has unit slope vs log t (the canonical gauge).
-    let delta = &prepared.offset_exit - &time_block.offset_exit;
-    let log_mean = log_time_exit.sum() / 3.0;
-    let mut sxx = 0.0_f64;
-    let mut sxy = 0.0_f64;
-    for i in 0..3 {
-        let xc = log_time_exit[i] - log_mean;
-        sxx += xc * xc;
-        sxy += xc * (delta[i] - delta.sum() / 3.0);
-    }
-    assert!(
-        (sxy / sxx - 1.0).abs() <= 1e-9,
-        "pinned warp must have unit data-scale slope vs log t, got {}",
-        sxy / sxx
-    );
-}
-
-#[test]
-fn rank1_reduced_time_warp_removes_warp_and_flags_location_log_time() {
-    // The real survival regime (issue #892): a 1st-difference time penalty
-    // gives a DIMENSION-1 null space — a single monotone log-t column. The
-    // reduce must REMOVE the time warp entirely (zero free columns, empty
-    // designs + p×0 transform, zero value/derivative offsets so `h ≡ 0`, no
-    // constraint, no penalties) and instead FLAG `location_log_time_offset`,
-    // so the caller carries the σ-scaled `log t` baseline on the location `q`
-    // channel (u = inv_sigma·(log t − η_t)). The threshold keeps its intercept
-    // (`pinned_free_row_constant == false`). A penalty `diag(0,1,1)` has the
-    // 1-D null space {e0}; design column 0 is monotone in log t.
-    let design_entry = array![
-        [0.0, 1.0, 0.2],
-        [0.405_465_108, 1.0, 0.5],
-        [0.916_290_731, 1.0, 1.0]
-    ];
-    let design_exit = array![
-        [0.0, 0.5, 0.3],
-        [0.405_465_108, 1.5, 0.8],
-        [0.916_290_731, 2.5, 1.4]
-    ];
-    let design_derivative_exit = array![[1.0, 1.0, 0.2], [0.5, 1.0, 0.3], [0.3, 1.0, 0.4]];
-    let time_block = TimeBlockInput {
-        design_entry: DesignMatrix::from(design_entry.clone()),
-        design_exit: DesignMatrix::from(design_exit.clone()),
-        design_derivative_exit: DesignMatrix::from(design_derivative_exit.clone()),
-        offset_entry: Array1::zeros(3),
-        offset_exit: Array1::zeros(3),
-        derivative_offset_exit: Array1::from_elem(3, 1e-6),
-        penalties: vec![array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]],
-        nullspace_dims: vec![],
-        initial_log_lambdas: None,
-        initial_beta: None,
-    };
-    let log_time_entry = array![-1.0_f64, -0.5, 0.0];
-    let log_time_exit = array![0.0_f64, 0.405_465_108, 0.916_290_731];
-    let prepared = prepare_identified_time_block(
-        &time_block,
-        1e-6,
-        0,
-        true,
-        log_time_entry.view(),
-        log_time_exit.view(),
-    )
-    .expect("prepare time block");
-
-    // Warp removed: zero free columns, empty designs + p×0 transform.
-    assert_eq!(prepared.transform.gauge.reduced_total(), 0);
-    assert_eq!(prepared.transform.gauge.raw_total(), 3);
-    assert_eq!(prepared.design_exit.ncols(), 0);
-    assert_eq!(prepared.design_entry.ncols(), 0);
-    assert_eq!(prepared.design_derivative_exit.ncols(), 0);
-    assert_eq!(prepared.design_exit.nrows(), 3);
-    assert_eq!(prepared.initial_beta, Some(Array1::<f64>::zeros(0)));
-    // No free coefficients → no derivative-guard constraint, no penalties.
-    assert!(prepared.linear_constraints.is_none());
-    assert!(prepared.penalties.is_empty());
-    // `h ≡ 0`: zero value offsets and zero derivative offset (the warp is gone;
-    // the log-t baseline lives on the location channel, not here).
-    assert_eq!(prepared.offset_exit, Array1::<f64>::zeros(3));
-    assert_eq!(prepared.offset_entry, Array1::<f64>::zeros(3));
-    assert_eq!(prepared.derivative_offset_exit, Array1::<f64>::zeros(3));
-    // No affine shift; the location-log-time flag is set.
-    assert!(
-        prepared
-            .transform
-            .gauge
-            .affine_shift
-            .iter()
-            .all(|&v| v.abs() <= 1e-12)
-    );
-    assert!(
-        prepared.location_log_time_offset,
-        "rank-1 reduce must flag the σ-scaled log-t location baseline"
-    );
-    // No free time column → threshold keeps its intercept.
-    assert!(!prepared.pinned_free_row_constant);
+    })
 }
 
 #[test]
@@ -727,9 +535,6 @@ fn identified_time_block_uses_structural_coefficient_constraints() {
         &time_block,
         1e-6,
         0,
-        false,
-        array![-1.0_f64, -0.5, 0.0].view(),
-        array![0.0_f64, 0.5, 1.0].view(),
     )
     .expect("prepare time block");
     assert_eq!(
@@ -779,9 +584,6 @@ fn identified_time_block_constrains_monotone_timewiggle_tail_coefficients() {
         &time_block,
         1e-6,
         1,
-        false,
-        array![-1.0_f64, -0.5, 0.0].view(),
-        array![0.0_f64, 0.5, 1.0].view(),
     )
     .expect("prepare time block");
     assert_eq!(
@@ -901,9 +703,6 @@ fn identified_time_block_rejects_offsets_below_derivative_guard() {
         &time_block,
         1e-6,
         0,
-        false,
-        array![-1.0_f64, -0.5, 0.0].view(),
-        array![0.0_f64, 0.5, 1.0].view(),
     ) {
         Ok(_) => panic!("offsets below the guard must be rejected"),
         Err(err) => err,
@@ -946,14 +745,7 @@ fn prepare_model_accepts_time_initializer_when_offset_completes_guard() {
             initial_log_lambdas: None,
             initial_beta: None,
         }),
-        log_sigma_block: CovariateBlockKind::Static(ParameterBlockInput {
-            design: DesignMatrix::from(Array2::ones((n, 1))),
-            offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: None,
-            initial_beta: None,
-        }),
+        log_sigma_block: varying_log_sigma_block(n),
         timewiggle_block: None,
         linkwiggle_block: None,
         baseline_theta_tangents: None,
@@ -1017,14 +809,7 @@ fn prepare_model_seeds_structural_time_initializer_when_offset_equals_guard() {
             initial_log_lambdas: None,
             initial_beta: None,
         }),
-        log_sigma_block: CovariateBlockKind::Static(ParameterBlockInput {
-            design: DesignMatrix::from(Array2::ones((n, 1))),
-            offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: None,
-            initial_beta: None,
-        }),
+        log_sigma_block: varying_log_sigma_block(n),
         timewiggle_block: None,
         linkwiggle_block: None,
         baseline_theta_tangents: None,
@@ -1085,14 +870,7 @@ fn prepare_model_assigns_distinct_descending_gauge_priorities() {
             initial_log_lambdas: None,
             initial_beta: None,
         }),
-        log_sigma_block: CovariateBlockKind::Static(ParameterBlockInput {
-            design: DesignMatrix::from(Array2::ones((n, 1))),
-            offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: None,
-            initial_beta: None,
-        }),
+        log_sigma_block: varying_log_sigma_block(n),
         timewiggle_block: None,
         linkwiggle_block: None,
         baseline_theta_tangents: None,
@@ -1166,22 +944,15 @@ fn prepare_model_fixes_the_constant_log_sigma_the_threshold_scale_aliases() {
             initial_log_lambdas: None,
             initial_beta: None,
         }),
-        log_sigma_block: CovariateBlockKind::Static(ParameterBlockInput {
-            design: DesignMatrix::from(Array2::ones((n, 1))),
-            offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: None,
-            initial_beta: None,
-        }),
+        log_sigma_block: varying_log_sigma_block(n),
         timewiggle_block: None,
         linkwiggle_block: None,
         baseline_theta_tangents: None,
     };
 
     // Outside the σ-scaled log-t baseline every row depends on `η_t·e^{−η_σ}`
-    // only, so the constant log-σ is exactly the `(η_t, η_σ) → (c·η_t, η_σ + log c)`
-    // ray: it is fixed and the log-σ block keeps no column.
+    // only, so the constant of log-σ is exactly the `(η_t, η_σ) → (c·η_t, η_σ + log c)`
+    // ray: it is fixed and the log-σ block keeps its slope alone.
     let prepared =
         prepare_survival_location_scale_model(&spec).expect("location-scale model prepares");
     assert!(
@@ -1192,14 +963,14 @@ fn prepare_model_fixes_the_constant_log_sigma_the_threshold_scale_aliases() {
         prepared.log_sigma_fixed_cols, 1,
         "the constant log-sigma is aliased with the threshold's scale and must be fixed"
     );
-    assert_eq!(prepared.log_sigma_full_ncols, 1);
+    assert_eq!(prepared.log_sigma_full_ncols, 2);
     assert_eq!(prepared.threshold_fixed_cols, 0, "no time column supplies the level");
     let log_sigma = prepared
         .blockspecs
         .iter()
         .find(|block| block.name == "log_sigma")
         .expect("prepared model should contain log_sigma block");
-    assert_eq!(log_sigma.design.ncols(), 0);
+    assert_eq!(log_sigma.design.ncols(), 1);
 
     // A learned baseline that can shift the time transform by a constant owns the level, by
     // one coordinate or, like the two rates of a Gompertz–Makeham baseline, by several.
@@ -1234,7 +1005,7 @@ fn prepare_model_fixes_the_constant_log_sigma_the_threshold_scale_aliases() {
         .iter()
         .find(|block| block.name == "log_sigma")
         .expect("prepared model should contain log_sigma block");
-    assert_eq!(log_sigma.design.ncols(), 1);
+    assert_eq!(log_sigma.design.ncols(), 2);
 }
 
 #[test]
@@ -1258,9 +1029,6 @@ fn identified_time_block_degenerate_entry_preserves_full_dimension() {
         &time_block,
         1e-6,
         0,
-        false,
-        array![-1.0_f64, -0.5, 0.0].view(),
-        array![0.0_f64, 0.5, 1.0].view(),
     )
     .expect("prepare time block");
     assert_eq!(prepared.design_entry, design_entry);
@@ -1446,9 +1214,6 @@ fn flexible_time_block_declares_its_coordinate_cone_once_3037() {
         &time_block,
         guard,
         0,
-        false,
-        age_entry.mapv(f64::ln).view(),
-        age_exit.mapv(f64::ln).view(),
     )
     .expect("prepare the flexible time block");
 

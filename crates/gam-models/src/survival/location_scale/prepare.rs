@@ -223,24 +223,12 @@ pub(crate) fn prepare_survival_location_scale_model(
     validate_survival_location_scale_spec(spec)?;
     let n = spec.event_target.len();
     let protected_timewiggle_cols = spec.timewiggle_block.as_ref().map_or(0, |w| w.ncols);
-    // Constant-scale AFT regime: a single global σ identifies the time baseline
-    // only through its affine `1 + log t` transform (the parametric AFT), so the
-    // flexible I-spline time-warp's non-affine deviation is statistically
-    // unidentified (issue #736/#735/#721). When there is also no monotone
-    // timewiggle reintroducing flexibility, reduce the time block to its
-    // identifiable parametric (affine null-space) rank so the inner coupled
-    // exact-joint solve has no unconstrained free direction to choke on. A
-    // genuinely flexible scale (`noise_formula = s(...)`, log_sigma penalties
-    // present) or an active timewiggle keeps the full monotone I-spline because
-    // the varying σ / wiggle DOES identify the non-affine baseline shape.
-    let reduce_time_to_parametric = survival_constant_scale(spec) && protected_timewiggle_cols == 0;
-    // Log entry/exit times for the canonical unit-log-t warp pin (issue #892).
-    // The reduced AFT warp is folded into the geometry offsets as the EXACT
-    // `log t` transform built straight from the event times — `log t` value at
-    // entry/exit and `1/t` derivative at exit — bypassing the I-spline's curved
-    // image of log t (the residual curvature was what kept σ miscalibrated). The
-    // floor matches `checked_log_survival_times` (survival_construction.rs), the
-    // same map under which the I-spline time basis is built over `log t`.
+    let log_time_on_location = log_time_rides_the_location(
+        survival_constant_scale(spec),
+        protected_timewiggle_cols,
+        spec.time_block.design_exit.ncols(),
+    );
+    // The floor is the one of `checked_log_survival_times`, under which the time basis is built.
     let log_time_entry = spec.age_entry.mapv(|t| {
         t.max(crate::survival::construction::SURVIVAL_TIME_FLOOR)
             .ln()
@@ -249,20 +237,17 @@ pub(crate) fn prepare_survival_location_scale_model(
         t.max(crate::survival::construction::SURVIVAL_TIME_FLOOR)
             .ln()
     });
-    let mut time_prepared = prepare_identified_time_block(
-        &spec.time_block,
-        spec.derivative_guard,
-        protected_timewiggle_cols,
-        reduce_time_to_parametric,
-        log_time_entry.view(),
-        log_time_exit.view(),
-    )?;
+    let mut time_prepared = if log_time_on_location {
+        log_time_location_block(n, spec.time_block.design_exit.ncols())
+    } else {
+        prepare_identified_time_block(
+            &spec.time_block,
+            spec.derivative_guard,
+            protected_timewiggle_cols,
+        )?
+    };
 
     if time_prepared.initial_beta.is_none() {
-        // Use the AUGMENTED derivative offset (issue #892): on the pinned-warp
-        // path the guard `(X' z_c) β_c + offset' ≥ guard` is built against the
-        // folded offset, so the seed must satisfy the same offset to land
-        // feasible.
         time_prepared.initial_beta = structural_time_initial_beta_guess(
             &time_prepared.design_derivative_exit,
             &time_prepared.derivative_offset_exit,
@@ -285,9 +270,6 @@ pub(crate) fn prepare_survival_location_scale_model(
             ))),
         ])?,
     )));
-    // Augmented offsets (issue #892): on the pinned-warp reduce path these carry
-    // the folded unit-log-t value/derivative contributions; on every other path
-    // they equal `spec.time_block.offset_*` verbatim.
     let time_stacked_offset = gam_linalg::utils::stack_offsets(&[
         &time_prepared.offset_entry,
         &time_prepared.offset_exit,
@@ -314,12 +296,8 @@ pub(crate) fn prepare_survival_location_scale_model(
             .map(PenaltyMatrix::Dense)
             .collect(),
         nullspace_dims: time_prepared.nullspace_dims.clone(),
-        // A caller-supplied per-penalty time seed is indexed by the ORIGINAL
-        // (un-reduced) penalty set. When the constant-scale-AFT reduction
-        // dropped those penalties (`time_prepared.penalties` empty / shorter
-        // than the original), that seed no longer matches and is irrelevant —
-        // the reduced affine block is unpenalized — so fall back to the empty
-        // seed for the (zero) retained penalties.
+        // The caller's seed has one entry per penalty of the raw block, so it applies only
+        // where the block keeps them.
         initial_log_lambdas: initial_log_lambdas(
             &time_prepared.penalties,
             if time_prepared.penalties.len() == spec.time_block.penalties.len() {
@@ -344,12 +322,11 @@ pub(crate) fn prepare_survival_location_scale_model(
     // and their coefficients are nonnegative, so they cannot supply one: without the
     // intercept `h(t) ≥ 0` holds the survival of a row with a zero location at or below one
     // half from the anchor on. The intercept is repeated, and dropped, only where another
-    // free coordinate shifts `h` by a constant: the pinned log-time warp's one column (#892)
-    // or a learned baseline whose tangents span the constant. Scaling the hazard does that,
-    // through one coordinate for a Weibull or Gompertz baseline and through both rates
-    // together for a Gompertz–Makeham one.
+    // free coordinate shifts `h` by a constant: a learned baseline whose tangents span the
+    // constant. Scaling the hazard does that, through one coordinate for a Weibull or Gompertz
+    // baseline and through both rates together for a Gompertz–Makeham one.
     let level_is_owned = match spec.baseline_theta_tangents.as_ref() {
-        Some(tangents) if !time_prepared.pinned_free_row_constant => {
+        Some(tangents) => {
             let rows: Vec<usize> = (0..n).filter(|&row| spec.weights[row] > 0.0).collect();
             let mut tangents = tangents.exit.select(Axis(0), &rows);
             // The rank is judged against the largest column, so every column is brought to the
@@ -368,7 +345,7 @@ pub(crate) fn prepare_survival_location_scale_model(
             };
             rank(&ndarray::concatenate![Axis(1), tangents, level])? == rank(&tangents)?
         }
-        _ => time_prepared.pinned_free_row_constant,
+        None => false,
     };
     let threshold_fixed_cols = if level_is_owned {
         infer_non_intercept_start_design(&threshold_prep.design_exit, &spec.weights)?
@@ -463,10 +440,8 @@ pub(crate) fn prepare_survival_location_scale_model(
     // opposing the step). The constant column of the log-σ design is the ray's
     // only coordinate, so it is fixed at zero and the time transform owns the
     // scale. It stays free wherever the clock's scale is fixed rather than free,
-    // since then no `c ≠ 1` is a symmetry: the σ-scaled log-t baseline
-    // (`location_log_time_offset`, #892) and the pinned unit-log-t warp
-    // (`pinned_free_row_constant`), whose `log t` rides a fixed offset the free
-    // columns cannot rescale, and a threshold with a nonzero offset. A flexible
+    // since then no `c ≠ 1` is a symmetry: `log t` on the location
+    // (`log_time_rides_the_location`) and a threshold with a nonzero offset. A flexible
     // warp's own offsets do not fix the clock: a baseline in its affine span is
     // rescaled by its own columns, and a derivative guard sits orders of magnitude
     // below the rate it guards, so the gauge stands (exactly, or to the guard's
@@ -476,10 +451,7 @@ pub(crate) fn prepare_survival_location_scale_model(
     // on the same covariates stay separately identifiable, so residualizing one
     // against the other would erase real scale effects.
     let threshold_scale_is_free = threshold_prep.offset.iter().all(|&value| value == 0.0);
-    let log_sigma_fixed_cols = if time_prepared.location_log_time_offset
-        || time_prepared.pinned_free_row_constant
-        || !threshold_scale_is_free
-    {
+    let log_sigma_fixed_cols = if log_time_on_location || !threshold_scale_is_free {
         0
     } else {
         non_intercept_start.min(log_sigma_full_ncols)
@@ -551,18 +523,15 @@ pub(crate) fn prepare_survival_location_scale_model(
     // sides guarantees the inner and outer ρ counts are computed from identical
     // penalty/null-space metadata, so they can never diverge (a divergence would
     // desynchronise `k_threshold` between the layout and the prepared model).
+    let k_time = if log_time_on_location { 0 } else { spec.time_block.penalties.len() };
     let drop_parametric_ridges = survival_reduced_parametric_aft_regime(
-        &spec.time_block.penalties,
-        spec.time_block.design_exit.ncols(),
-        survival_constant_scale(spec),
+        k_time,
         protected_timewiggle_cols,
         &threshold_prep.nullspace_dims,
         threshold_prep.penalties.len(),
         &log_sigma_prep.nullspace_dims,
         log_sigma_prep.penalties.len(),
         spec.linkwiggle_block.is_some(),
-        &spec.time_block.design_exit.to_dense(),
-        log_time_exit.view(),
     );
     let (threshold_penalties, threshold_nullspace_dims, threshold_initial_log_lambdas) =
         if drop_parametric_ridges {
@@ -660,15 +629,10 @@ pub(crate) fn prepare_survival_location_scale_model(
         None
     };
 
-    // σ-scaled log-t AFT location baseline (issue #892). When the rank-1 reduced
-    // parametric-AFT regime fired, the time warp was removed (`h ≡ 0`); the `log t`
-    // baseline is instead applied here as a per-row shift of the effective
-    // location predictor on the σ-scaled `q` channel: value `−log t` at entry/exit
-    // and derivative `−1/t` at exit. Then `u = inv_sigma·(log t − η_t)` and the
-    // event Jacobian gains `log_g = −η_ls − log t`, the `−log σ` term that
-    // identifies σ. `log_time_*` already carry the `SURVIVAL_TIME_FLOOR` floor, so
+    // `log t` on the location (#892): the predictor is shifted by `−log t` at entry and exit
+    // and by `−1/t` in time at exit, so that `u = (log t − μ)/σ`. The times are floored, so
     // `1/t_exit = exp(−log t_exit)` is finite and positive.
-    let location_log_time = if time_prepared.location_log_time_offset {
+    let location_log_time = if log_time_on_location {
         Some(LocationLogTimeOffset {
             value_exit: log_time_exit.mapv(|lt| -lt),
             value_entry: log_time_entry.mapv(|lt| -lt),
@@ -733,36 +697,7 @@ pub(crate) fn prepare_survival_location_scale_model(
         threshold_full_ncols,
         log_sigma_fixed_cols,
         log_sigma_full_ncols,
-        // Time-warp smoothing-parameter count. The reduced constant-scale-AFT
-        // time block is unpenalized (`k_time == 0`); the flexible regime keeps
-        // one ρ per time penalty. This MUST be the same value the OUTER ρ layout
-        // (`fit_survival_location_scale_terms`) computes, otherwise the inner
-        // blockwise λ slicing, the outer REML search, and the reduced-parametric
-        // dispatch (`is_reduced_parametric_aft`) disagree on whether the time
-        // block carries a ρ.
-        //
-        // Source it from `survival_time_rho_count` — the single source of truth
-        // for that decision — evaluated on the SAME un-reduced inputs the outer
-        // layout uses (`spec.time_block.penalties`, the original time width, the
-        // constant-scale/timewiggle regime). Deriving it here from
-        // `time_prepared.penalties.len()` instead made `k_time` depend on whether
-        // the inner reduction branch inside `prepare_identified_time_block`
-        // happened to fire and clear the projected-to-zero penalties; when that
-        // inner collapse did not align with the regime predicate the dispatch saw
-        // a stray `k_time == 1` and routed a genuinely unpenalized parametric AFT
-        // (#736: constant scale, linear mean, loglogistic) down the coupled
-        // exact-joint REML path it cannot certify, instead of the direct MLE
-        // bypass. Tying `k_time` to `survival_time_rho_count` makes the inner and
-        // outer counts provably identical (same function, same arguments) and the
-        // bypass fire exactly when the regime is fully reduced (#736 #735 #721).
-        k_time: survival_time_rho_count(
-            &spec.time_block.penalties,
-            spec.time_block.design_exit.ncols(),
-            survival_constant_scale(spec),
-            protected_timewiggle_cols,
-            &spec.time_block.design_exit.to_dense(),
-            log_time_exit.view(),
-        ),
+        k_time,
         k_threshold: threshold_penalties.len(),
         k_log_sigma: log_sigma_penalties.len(),
         k_wiggle: spec
@@ -779,9 +714,6 @@ pub(crate) fn finalize_survival_location_scale_fit(
     let beta_time_reduced = fit.block_states[SurvivalLocationScaleFamily::BLOCK_TIME]
         .beta
         .clone();
-    // Gauge-owned affine lift (issue #892): `β_time_raw = T · θ + a`. The
-    // pinned unit-log-t warp coefficient lives in `Gauge::affine_shift`; linear
-    // paths carry the zero shift.
     let beta_time = prepared
         .time_transform
         .gauge

@@ -176,22 +176,3 @@ fn reduced_parametric_aft_converges_from_indefinite_start_3090() {
         "sigma {sigma:.9} != closed-form sigma {sigma_hat:.9}"
     );
 }
-
-/// The log-t collapse check projects `log t` onto the null-space warp images.
-/// A null direction with a zero warp image makes `GᵀG` singular; the minimum-norm
-/// projection drops it (it used to be ridged by `1e-10·max diag`) and still
-/// recognizes the log-t baseline in the other direction.
-#[test]
-fn reduced_warp_logt_projection_drops_zero_image_direction_3090() {
-    let log_t = array![-0.4, 0.1, 0.7, 1.2, 1.9];
-    let n = log_t.len();
-    let mut design_exit = Array2::<f64>::zeros((n, 2));
-    for i in 0..n {
-        design_exit[[i, 0]] = 2.0 * log_t[i] + 0.3;
-    }
-    let z = Array2::<f64>::eye(2);
-    assert!(reduced_warp_logt_baseline_usable(&z, &design_exit, log_t.view()));
-    // Nothing but a zero warp image: no log-t slope to find.
-    let zero_image = Array2::<f64>::zeros((n, 2));
-    assert!(!reduced_warp_logt_baseline_usable(&z, &zero_image, log_t.view()));
-}
