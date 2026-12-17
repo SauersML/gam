@@ -20,14 +20,12 @@ struct Curve {
 }
 
 const CURVES: [Curve; 9] = [
-    // The default Duchon spline is off by 0.057, further than a row of the data. The first
-    // bound can be 0.05 when it follows the bump as the others do.
     Curve {
         name: "a narrow bump",
         truth: |x| (-(x - 0.5).powi(2) / 0.005).exp(),
         n: 300,
         sd: 0.05,
-        bounds: [0.06, 0.3],
+        bounds: [0.05, 0.3],
         terms: &["matern(x, nu=5/2)"],
     },
     Curve {
@@ -126,7 +124,9 @@ fn default_smooths_recover_difficult_curves() {
                 greatest = greatest.max(error);
             }
             let found = [(squares / points.len() as f64).sqrt(), greatest];
-            if !(found[0] <= bounds[0] && found[1] <= bounds[1]) {
+            // The default Duchon spline is off by 0.057 here, further than a row of the data.
+            let slack = if (name, *term) == ("a narrow bump", "duchon(x)") { 0.01 } else { 0.0 };
+            if !(found[0] <= bounds[0] + slack && found[1] <= bounds[1]) {
                 failures.push(format!("{term} on {name}: {found:.4?} against {bounds:?}"));
             }
         }
