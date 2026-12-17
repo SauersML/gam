@@ -779,6 +779,7 @@ impl<'d> SpatialJointContext<'d> {
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
+                design.linear_constraints.as_ref(),
                 theta,
                 rho_dim,
                 warm_beta.as_ref().map(|b: &Array1<f64>| b.view()),
@@ -1179,11 +1180,11 @@ fn exact_joint_spatial_inputs(
     let mut offset = baseline_design
         .compose_offset(offset, "spatial joint fit")
         .map_err(EstimationError::BasisError)?;
-    let external_opts = external_opts_for_design(family, baseline_design, options);
+    let mut external_opts = external_opts_for_design(family, baseline_design, options);
     let conditioned_y = gam_solve::estimate::gaussian_identity_outer_response_conditioning(
         &baseline_design.design,
         &baseline_design.penalties,
-        &external_opts,
+        &mut external_opts,
         y,
         weights,
         &mut offset,
