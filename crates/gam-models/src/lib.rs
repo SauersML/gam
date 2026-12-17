@@ -42,7 +42,6 @@ pub(crate) mod exact_mode_branch;
 pub mod family_runtime;
 pub(crate) mod fnv1a;
 pub mod gamlss;
-pub mod inverse_link;
 pub(crate) mod latent_anchor;
 pub(crate) mod latent_law_compression;
 pub(crate) mod location_scale_engine;

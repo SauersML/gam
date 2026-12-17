@@ -4,9 +4,9 @@
 use csv::StringRecord;
 use gam::data::EncodedDataset;
 use gam::estimate::FittedLinkState;
-use gam::families::inverse_link::apply_inverse_link_spec_vec;
 use gam::families::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
 use gam::matrix::LinearOperator;
+use gam::mixture_link::inverse_link_mu_d1_for_inverse_link;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
 use gam::types::{InverseLink, StandardLink};
@@ -49,9 +49,11 @@ fn fitted(data: &EncodedDataset, x: &[f64], config: &FitConfig) -> (Vec<f64>, bo
     });
     let design = build_term_collection_design(points.view(), &fit.resolvedspec)
         .expect("the design at the data");
-    let eta = design.design.apply(&fit.fit.beta).to_vec();
-    let probabilities = apply_inverse_link_spec_vec(&eta, &link).expect("the probabilities");
-    (probabilities, latent)
+    let eta = design.design.apply(&fit.fit.beta);
+    let probability = |&eta: &f64| {
+        inverse_link_mu_d1_for_inverse_link(&link, eta).expect("a probability").0
+    };
+    (eta.iter().map(probability).collect(), latent)
 }
 
 #[test]
