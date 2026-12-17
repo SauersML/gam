@@ -50,7 +50,8 @@ print(data.y.mean(), np.quantile(replicates.mean(axis=1), [0.025, 0.975]))
 
 `iter_replicates(..., chunk_size=100)` returns the same draws in pieces. An
 expectile model has no distribution to draw from and raises an error. A
-multinomial model has `posterior_predict` instead.
+multinomial model draws classes with `sample_replicates` and has no
+`iter_replicates`.
 
 ```bash
 gam sample model.gam train.csv --out posterior.csv
