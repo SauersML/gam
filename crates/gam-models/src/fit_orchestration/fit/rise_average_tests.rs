@@ -71,25 +71,31 @@ fn average(copies: u32) -> RiseAverage {
         .expect("every row enters late")
 }
 
-/// The criterion, the means and the standard deviations by summing the posterior on a grid. The
+/// The criterion, the means and the standard deviations of the three coefficients.
+type Law = (f64, [f64; 3], [f64; 3]);
+
+/// The law by summing the posterior on a grid. The
 /// level is integrated in closed form: given the time coefficients, `e^b` has a gamma law with the
 /// number of events as its shape and the exposure as its rate.
-fn by_grid(strength: f64, copies: u32) -> (f64, [f64; 3], [f64; 3]) {
+fn by_grid(strength: f64, copies: u32) -> Law {
     let events = copies * ROWS.iter().map(|row| u32::from(row.2)).sum::<u32>();
     let below = || (1..events).map(f64::from);
     let log_gamma: f64 = below().map(f64::ln).sum();
     let digamma = below().map(f64::recip).sum::<f64>() - 0.577_215_664_901_532_9;
     let trigamma = std::f64::consts::PI.powi(2) / 6.0 - below().map(|k| (k * k).recip()).sum::<f64>();
     let (events, copies) = (f64::from(events), f64::from(copies));
+    // The share is the squared sine of an even angle, so a law on a bound is resolved too.
     let (across, along) = (400, 0.02);
+    let turn = std::f64::consts::FRAC_PI_2 / f64::from(across);
     let mut points = Vec::new();
     for step in 0..1100 {
         let place = -16.0 + along * f64::from(step);
-        for share in 0..across {
-            let share = (f64::from(share) + 0.5) / f64::from(across);
+        for angle in 0..across {
+            let angle = turn * (f64::from(angle) + 0.5);
+            let share = angle.sin().powi(2);
             let time = [place.exp() * share, place.exp() * (1.0 - share)];
             let mut exposure = 0.0;
-            let mut log_density = -0.5 * strength * (time[0] - time[1]).powi(2) + 2.0 * place;
+            let mut log_density = -0.5 * strength * (time[0] - time[1]).powi(2) + 2.0 * place + (2.0 * angle).sin().ln();
             for (from, to, event) in ROWS {
                 let at = |t: f64| curves(t)[0] * time[0] + curves(t)[1] * time[1];
                 exposure += copies * at(from).exp() * (at(to) - at(from)).exp_m1();
@@ -110,44 +116,65 @@ fn by_grid(strength: f64, copies: u32) -> (f64, [f64; 3], [f64; 3]) {
         let spread = points.iter().map(|point| (point.0 - top).exp() * (point.1[j] - means[j]).powi(2)).sum::<f64>();
         (spread / total + if j == 2 { trigamma } else { 0.0 }).sqrt()
     };
-    let integral = top + (total * along / f64::from(across)).ln();
+    let integral = top + (total * along * turn).ln();
     let cost = -integral + 1.5 * std::f64::consts::TAU.ln() - 0.5 * (2.0 * strength).ln();
     (cost, means, [deviation(0), deviation(1), deviation(2)])
 }
 
-/// How far the average is from the posterior: the criterion's error, and the largest error of a mean
-/// and of a standard deviation, both in posterior standard deviations.
-fn errors(rho: f64, copies: u32) -> [f64; 3] {
-    let fit = average(copies).fit(&array![rho]).expect("the average exists");
-    let (cost, means, deviations) = by_grid(rho.exp(), copies);
+/// The law by the average, with the line summed to `resolution` or, without one, as a fit sums it.
+fn by_average(rho: f64, copies: u32, resolution: Option<f64>) -> Law {
+    let mut averaged = average(copies);
+    averaged.resolution = resolution.unwrap_or(averaged.resolution);
+    let fit = averaged.fit(&array![rho]).expect("the average exists");
     let covariance = survival_conditional_covariance_from_penalized_hessian(&fit.state.hessian.to_dense())
         .expect("the law has a covariance");
-    let mut worst = [(fit.reml_score - cost).abs(), 0.0, 0.0];
+    (fit.reml_score, [0, 1, 2].map(|j| fit.beta[j]), [0, 1, 2].map(|j| covariance[[j, j]].sqrt()))
+}
+
+/// How far `law` is from `truth`: the criterion's error, the largest error of a mean in standard
+/// deviations, and the largest relative error of a standard deviation.
+fn errors(law: &Law, truth: &Law) -> [f64; 3] {
+    let mut worst = [(law.0 - truth.0).abs(), 0.0, 0.0];
     for j in 0..3 {
-        let deviation = covariance[[j, j]].sqrt();
-        worst[1] = f64::max(worst[1], (fit.beta[j] - means[j]).abs() / deviations[j]);
-        worst[2] = f64::max(worst[2], (deviation / deviations[j] - 1.0).abs());
-        println!(
-            "rho {rho}, {copies} copies, {j}: mean {:.4} by grid {:.4}, deviation {deviation:.4} by grid {:.4}",
-            fit.beta[j], means[j], deviations[j]
-        );
+        worst[1] = f64::max(worst[1], (law.1[j] - truth.1[j]).abs() / truth.2[j]);
+        worst[2] = f64::max(worst[2], (law.2[j] / truth.2[j] - 1.0).abs());
     }
-    println!("rho {rho}, {copies} copies: errors {worst:.4?}");
     worst
 }
 
 /// The six rows have no best fit: their likelihood grows as the baseline stops rising. The average
-/// has the integral, the means and the spreads of the posterior. What is left is the error of the
-/// normal law at each place, which six rows hardly determine; it must vanish as the rows count more.
+/// has the integral, the means and the spreads of the posterior, but for the error of the normal
+/// law at each place. With `n` times the rows that error is of order `1/n` in the criterion and in
+/// the deviations and `1/√n` in the means, counted in deviations. An error of any other origin
+/// stays or falls at another rate.
 #[test]
 fn average_over_the_total_rise_is_the_posterior_4593() {
+    const FINE: f64 = 1e-3;
     for rho in [-2.0_f64, 0.0, 3.0] {
-        let [one, some, many] = [1, 10, 100].map(|copies| errors(rho, copies));
-        assert!(one[0] < 0.1 && one[1] < 0.3 && one[2] < 0.2, "rho {rho}, the rows once: {one:?}");
-        for (few, more) in one.iter().zip(&some).chain(some.iter().zip(&many)) {
-            assert!(*more < f64::max(0.7 * few, 0.01), "rho {rho}: {one:?}, {some:?}, {many:?}");
+        let found = [1, 10, 100, 1000].map(|copies| {
+            let truth = by_grid(rho.exp(), copies);
+            let fine = by_average(rho, copies, Some(FINE));
+            let error = errors(&fine, &truth);
+            println!("rho {rho}, {copies} copies: {error:.5?}\n  average {fine:.4?}\n  grid    {truth:.4?}");
+            error
+        });
+        assert!(found[0][0] < 0.1 && found[0][1] < 0.3 && found[0][2] < 0.2, "rho {rho}, the rows once: {found:?}");
+        for pair in found[1..].windows(2) {
+            for (kind, rate) in [0.1, 0.1_f64.sqrt(), 0.1].into_iter().enumerate() {
+                assert!(pair[1][kind] < 1.5 * rate * pair[0][kind] + 2.0 * FINE, "rho {rho}, error {kind}: {found:?}");
+            }
         }
-        assert!(many.iter().all(|error| *error < 0.05), "rho {rho}, the rows a hundred times: {many:?}");
+    }
+}
+
+/// Six rows resolve the criterion to a twelfth. A fit sums its line no finer, and is off by no more.
+#[test]
+fn average_over_the_total_rise_is_as_exact_as_its_rows_4593() {
+    for rho in [-2.0_f64, 0.0, 3.0] {
+        let (fit, fine) = (by_average(rho, 1, None), by_average(rho, 1, Some(1e-3)));
+        let error = errors(&fit, &fine);
+        println!("rho {rho}: {error:.5?}\n  fit  {fit:.4?}\n  fine {fine:.4?}");
+        assert!(error.iter().all(|error| *error < 1.0 / 12.0), "rho {rho}: {error:?}");
     }
 }
 
