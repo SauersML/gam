@@ -1039,6 +1039,26 @@ fn apply_householder_on_the_left(basis: MatRef<'_, f64>, coeff: MatRef<'_, f64>,
     );
 }
 
+/// `target ← Qᵀ target` for the reflector sequence `Q` of a Householder factorization, at
+/// [`decomposition_parallelism`].
+fn apply_householder_transpose_on_the_left(basis: MatRef<'_, f64>, coeff: MatRef<'_, f64>, target: MatMut<'_, f64>) {
+    let columns = target.ncols();
+    faer::linalg::householder::apply_block_householder_sequence_transpose_on_the_left_in_place_with_conj(
+        basis,
+        coeff,
+        Conj::No,
+        target,
+        decomposition_parallelism(),
+        MemStack::new(&mut MemBuffer::new(
+            faer::linalg::householder::apply_block_householder_sequence_transpose_on_the_left_in_place_scratch::<f64>(
+                basis.nrows(),
+                coeff.nrows(),
+                columns,
+            ),
+        )),
+    );
+}
+
 /// Householder QR `A = Q R` at [`decomposition_parallelism`], keeping the
 /// reflectors so `Qᵀ` applies to a right-hand side without `Q` being formed.
 pub struct HouseholderQr {
@@ -1060,21 +1080,7 @@ impl HouseholderQr {
 
     /// `target ← Qᵀ target`, at [`decomposition_parallelism`].
     pub fn apply_transpose_on_the_left(&self, target: MatMut<'_, f64>) {
-        let columns = target.ncols();
-        faer::linalg::householder::apply_block_householder_sequence_transpose_on_the_left_in_place_with_conj(
-            self.basis.as_ref(),
-            self.coeff.as_ref(),
-            Conj::No,
-            target,
-            decomposition_parallelism(),
-            MemStack::new(&mut MemBuffer::new(
-                faer::linalg::householder::apply_block_householder_sequence_transpose_on_the_left_in_place_scratch::<f64>(
-                    self.basis.nrows(),
-                    self.coeff.nrows(),
-                    columns,
-                ),
-            )),
-        );
+        apply_householder_transpose_on_the_left(self.basis.as_ref(), self.coeff.as_ref(), target);
     }
 }
 
@@ -1176,6 +1182,108 @@ pub fn col_piv_qr_solve_lstsq(a: MatRef<'_, f64>, rhs: MatRef<'_, f64>) -> Mat<f
     );
     out.truncate(n, columns);
     out
+}
+
+/// The shortest `x` among those that minimize `‖A x − b‖`, and the factors of `A` it came from:
+/// column `order[j]` of `A`, divided by its size, is `range · factor[.., j]`.
+pub struct ShortestLeastSquares {
+    pub solution: Array1<f64>,
+    /// Orthonormal columns that span the range of `A`, one for each unit of its rank.
+    pub range: Array2<f64>,
+    /// Upper trapezoidal, one row for each unit of the rank.
+    pub factor: Array2<f64>,
+    /// The columns of `A` in the order of the pivots.
+    pub order: Vec<usize>,
+}
+
+/// [`ShortestLeastSquares`] by column-pivoted Householder QR of `A` itself. `size` is the length
+/// each column is measured by.
+///
+/// The rows are taken in the order of their length. With the pivoting, each then carries rounding
+/// of its own size (Cox and Higham, 1998): a row of weight `1e12` leaves one of weight one its
+/// digits. The heavy rows are used up by the first pivots, so a later pivot counts towards the rank
+/// when it is above `max(m, n)·ε` times the length of the rows that are left.
+pub fn shortest_least_squares(
+    a: &Array2<f64>,
+    b: &Array1<f64>,
+    size: &Array1<f64>,
+) -> Result<ShortestLeastSquares, FaerLinalgError> {
+    let (m, n) = a.dim();
+    if b.len() != m
+        || size.len() != n
+        || size.iter().any(|&length| !(length > 0.0))
+        || a.iter().chain(b).chain(size).any(|value| !value.is_finite())
+    {
+        return Err(FaerLinalgError::FactorizationFailed {
+            context: "shortest_least_squares: a non-finite input, or a row or column without its number",
+        });
+    }
+    if a.iter().all(|&value| value == 0.0) {
+        return Ok(ShortestLeastSquares {
+            solution: Array1::zeros(n),
+            range: Array2::zeros((m, 0)),
+            factor: Array2::zeros((0, n)),
+            order: (0..n).collect(),
+        });
+    }
+    let scaled = a / size;
+    let lengths = scaled.map_axis(ndarray::Axis(1), |row| row.dot(&row).sqrt());
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&one, &other| lengths[other].total_cmp(&lengths[one]));
+
+    let sorted = Mat::<f64>::from_fn(m, n, |i, j| scaled[[order[i], j]]);
+    let qr = ColumnPivotedQr::new(sorted.as_ref());
+    let r = qr.thin_r();
+    let mut left = vec![0.0_f64; m + 1];
+    for k in (0..m).rev() {
+        left[k] = left[k + 1].hypot(lengths[order[k]]);
+    }
+    let growth = m.max(n) as f64 * f64::EPSILON;
+    let rank = (0..m.min(n)).take_while(|&k| r[(k, k)].abs() > growth * left[k]).count();
+    let mut turned = Mat::<f64>::from_fn(m, 1, |i, _| b[order[i]]);
+    apply_householder_transpose_on_the_left(qr.basis.as_ref(), qr.coeff.as_ref(), turned.as_mut());
+    // `R = [T U]` over the kept rows. The first column of `T⁻¹[c U]` solves for the pivots with
+    // the other columns at zero, the rest say what those columns are made of.
+    let free = n - rank;
+    let mut solved = Mat::<f64>::from_fn(rank, 1 + free, |i, j| {
+        if j == 0 { turned[(i, 0)] } else { r[(i, rank + j - 1)] }
+    });
+    faer::linalg::triangular_solve::solve_upper_triangular_in_place(
+        r.submatrix(0, 0, rank, rank),
+        solved.as_mut(),
+        decomposition_parallelism(),
+    );
+    let mut solution = Array1::<f64>::zeros(n);
+    let mut unseen = Array2::<f64>::zeros((n, free));
+    for (i, &column) in qr.forward[..rank].iter().enumerate() {
+        solution[column] = solved[(i, 0)] / size[column];
+        for j in 0..free {
+            unseen[[column, j]] = -solved[(i, 1 + j)] / size[column];
+        }
+    }
+    for (j, &column) in qr.forward[rank..].iter().enumerate() {
+        unseen[[column, j]] = size[column].recip();
+    }
+    if free > 0 {
+        let (basis, _) = unseen.qr()?;
+        solution -= &basis.dot(&basis.t().dot(&solution));
+    }
+    if solution.iter().any(|value| !value.is_finite()) {
+        return Err(FaerLinalgError::FactorizationFailed {
+            context: "shortest_least_squares: non-finite solution",
+        });
+    }
+
+    let mut span = Mat::<f64>::identity(m, rank);
+    apply_householder_on_the_left(qr.basis.as_ref(), qr.coeff.as_ref(), span.as_mut());
+    let mut range = Array2::<f64>::zeros((m, rank));
+    for (i, &row) in order.iter().enumerate() {
+        for j in 0..rank {
+            range[[row, j]] = span[(i, j)];
+        }
+    }
+    let factor = Array2::from_shape_fn((rank, n), |(i, j)| r[(i, j)]);
+    Ok(ShortestLeastSquares { solution, range, factor, order: qr.forward })
 }
 
 pub enum FaerSymmetricFactor {
@@ -2383,6 +2491,47 @@ mod tests {
 
         let singular = Mat::from_fn(2, 2, |i, j| [[1.0, 2.0], [2.0, 4.0]][i][j]);
         assert_eq!(FaerLu::new(singular.as_ref()).err(), Some(1));
+    }
+
+    /// Two equal columns share their coefficient, and a row of weight `1e12` leaves the fit of the
+    /// light rows its digits, wherever it stands.
+    #[test]
+    fn the_shortest_least_squares_solution_keeps_the_light_rows() {
+        let light = array![
+            [1.0, 1.0, 0.0, 2.0],
+            [1.0, 1.0, 1.0, -1.0],
+            [1.0, 1.0, 2.0, 0.5],
+            [1.0, 1.0, 3.0, 3.0],
+        ];
+        let expected = array![1.5, 1.5, -2.0, 0.25];
+        for heavy_first in [false, true] {
+            let mut a = Array2::<f64>::zeros((5, 4));
+            let mut b = Array1::<f64>::zeros(5);
+            let (at, tie) = if heavy_first { (1, 0) } else { (0, 4) };
+            a.slice_mut(s![at..at + 4, ..]).assign(&light);
+            b.slice_mut(s![at..at + 4]).assign(&light.dot(&expected));
+            // `x_2 + 8 x_3 = 0` holds for the expected solution, so its weight changes nothing.
+            a[[tie, 2]] = 1e12;
+            a[[tie, 3]] = 8e12;
+            let fit = shortest_least_squares(&a, &b, &Array1::ones(4)).expect("a finite system");
+            assert_eq!(fit.range.ncols(), 3, "rank with the heavy row first: {heavy_first}");
+            for (found, wanted) in fit.solution.iter().zip(&expected) {
+                assert!(
+                    (found - wanted).abs() < 1e-12,
+                    "{} with the heavy row first: {heavy_first}",
+                    fit.solution
+                );
+            }
+            let gram = fit.range.t().dot(&fit.range);
+            for ((i, j), value) in gram.indexed_iter() {
+                assert!((value - f64::from(u8::from(i == j))).abs() < 1e-14, "{gram}");
+            }
+            for ((row, j), value) in fit.range.dot(&fit.factor).indexed_iter() {
+                let wanted = a[[row, fit.order[j]]];
+                let size = if row == tie { 1e13 } else { 1.0 };
+                assert!((value - wanted).abs() < 1e-13 * size, "{value} for {wanted} in row {row}");
+            }
+        }
     }
 
     #[test]
