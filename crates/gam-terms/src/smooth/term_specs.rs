@@ -2822,7 +2822,8 @@ fn spatial_term_realized_input_scale(
 /// it does not survive being squared into a Gram and inverted back out. Outside
 /// the window the criterion is flat to working precision, so a search that ends
 /// on an edge has hit a resolution limit of the data. The data window has not
-/// cut it short. Both edges move with the cloud (`r → c·r` shifts both by
+/// cut it short. A Matérn fit loses its digits well before the long edge, and the joint
+/// search ends where that shows in its criterion (#2668). Both edges move with the cloud (`r → c·r` shifts both by
 /// `−ln c`), and neither is a chosen number.
 ///
 /// `(r_min, r_max)` are the pairwise-distance extrema of the term's resolved
