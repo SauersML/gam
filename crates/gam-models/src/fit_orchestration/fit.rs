@@ -2918,9 +2918,22 @@ fn survival_unified_fit_result(
                             strengths: &lambdas,
                             noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                         }
-                        .smoothing_correction(&ambient_conditional, &rho_covariance)
-                        .map_err(failed)?;
-                        (Some((averaged, first_order, active_rank)), None)
+                        .averaged_correction(&ambient_conditional, &rho_covariance);
+                        let first_order_method =
+                            gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
+                                active_rank,
+                                rho_dimension: lambdas.len(),
+                            };
+                        let (correction, method) = match averaged {
+                            Some(averaged) => (
+                                averaged,
+                                gam_solve::model_types::SmoothingCorrectionMethod::AveragedOverStrengths {
+                                    rho_dimension: lambdas.len(),
+                                },
+                            ),
+                            None => (first_order.clone(), first_order_method),
+                        };
+                        (Some((correction, method, first_order, first_order_method)), None)
                     }
                     Err(absence) => (None, Some(absence)),
                 }
@@ -2982,23 +2995,14 @@ fn survival_unified_fit_result(
         penalty_block_trace,
         edf_rank_bound,
         edf_total,
-        smoothing_correction: smoothing_corrected.as_ref().map(|(averaged, ..)| averaged.clone()),
-        smoothing_correction_method: smoothing_corrected.as_ref().map(|_| {
-            gam_solve::model_types::SmoothingCorrectionMethod::AveragedOverStrengths {
-                rho_dimension: lambdas.len(),
-            }
-        }),
+        smoothing_correction: smoothing_corrected.as_ref().map(|(correction, ..)| correction.clone()),
+        smoothing_correction_method: smoothing_corrected.as_ref().map(|&(_, method, ..)| method),
         smoothing_correction_first_order: smoothing_corrected
             .as_ref()
-            .map(|(_, first_order, _)| first_order.clone()),
-        smoothing_correction_method_first_order: smoothing_corrected.as_ref().map(
-            |&(.., active_rank)| {
-                gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                    active_rank,
-                    rho_dimension: lambdas.len(),
-                }
-            },
-        ),
+            .map(|(_, _, first_order, _)| first_order.clone()),
+        smoothing_correction_method_first_order: smoothing_corrected
+            .as_ref()
+            .map(|&(.., method)| method),
         smoothing_correction_absence,
         penalized_hessian: penalized_hessian.clone(),
         reparam_qs: None,
