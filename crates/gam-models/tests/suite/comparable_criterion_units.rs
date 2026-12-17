@@ -94,6 +94,37 @@ fn a_difference_of_comparable_scores_does_not_depend_on_units() {
     }
 }
 
+/// Each fit estimates its own scale, so the score must hold what the scale does to the density:
+/// without that the noisier fit ranks first. A density per unit is `n·ln c` further for a
+/// response in units of `1/c`.
+#[test]
+fn a_fit_that_explains_more_scores_better_where_the_scale_is_estimated() {
+    for family in ["gamma", "inverse-gaussian(log)", "tweedie(1.5)"] {
+        let scored = |formula: &str, unit: f64| {
+            score(&fit_family(family, formula, 1.0, |y| unit * y.exp()))
+        };
+        let (curve, line) = (scored(SMALL, 1.0), scored("y ~ linear(x)", 1.0));
+        assert!(curve < line, "{family}: {curve} with the signal, {line} without");
+        let (moved, expected) = (scored(SMALL, 1e3) - curve, ROWS as f64 * 1e3_f64.ln());
+        assert!((moved - expected).abs() < 1e-3, "{family}: {moved} instead of {expected}");
+    }
+}
+
+/// The ridge of a penalized slope is its covariate's mean square, 1e16 for a position in base
+/// pairs. The penalties of a smooth beside it count all the same: this score sizes its basis.
+#[test]
+fn a_ridge_in_large_units_hides_no_other_penalty() {
+    let formula = "y ~ linear(x) + s(z)";
+    let reference = fit(formula, 1.0, 1.0);
+    for unit in [1e4, 1e8] {
+        let other = fit(formula, unit, 1.0);
+        assert_eq!(other.artifacts.null_space_dim, Some(1), "unit {unit}");
+        assert_eq!(other.beta.len(), reference.beta.len(), "unit {unit}");
+        let (found, expected) = (score(&other), score(&reference));
+        assert!((found - expected).abs() <= 1e-5, "unit {unit}: {found}, and {expected} in ones");
+    }
+}
+
 /// A smooth that estimates its length scale is searched and scored on another route.
 #[test]
 fn an_estimated_length_scale_keeps_the_score_in_the_units_of_the_response() {
@@ -231,20 +262,23 @@ fn the_summary_says_where_intervals_have_only_the_first_order_correction() {
     });
     let mut payload = fit_formula_to_payload("y ~ s(z)".to_string(), &encode(rows), &config("gaussian"))
         .expect("the fit certifies");
-    for averaged in [true, false] {
-        if !averaged {
-            let fit = payload.fit_result.as_mut().expect("a standard payload carries its fit");
-            let inference = fit.inference.as_mut().expect("the inference");
+    let averaged = |first_order| SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order };
+    let first_order = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { active_rank: 1, rho_dimension: 2 };
+    for (method, which) in [
+        (averaged(0), None),
+        (averaged(1), Some("for 1 of 2 smoothing parameters.")),
+        (first_order, Some("for the smoothing parameters.")),
+    ] {
+        let fit = payload.fit_result.as_mut().expect("a standard payload carries its fit");
+        let inference = fit.inference.as_mut().expect("the inference");
+        inference.smoothing_correction_method = Some(method);
+        if method == first_order {
             inference.smoothing_correction = inference.smoothing_correction_first_order.take();
-            inference.smoothing_correction_method =
-                Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                    active_rank: 1,
-                    rho_dimension: 1,
-                });
         }
         let model = FittedModel::from_payload(payload.clone());
         let notes = saved_model_summary(&model).expect("summary").notes;
-        let said = notes.iter().any(|note| note.contains("only the first-order correction"));
-        assert_eq!(said, !averaged, "{notes:?}");
+        let said = notes.iter().find(|note| note.contains("only the first-order correction"));
+        assert_eq!(said.is_some(), which.is_some(), "{notes:?}");
+        assert!(said.zip(which).is_none_or(|(said, which)| said.contains(which)), "{notes:?}");
     }
 }

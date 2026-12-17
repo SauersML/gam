@@ -135,6 +135,8 @@ mod link_ext_hessian_2665_tests;
 #[cfg(test)]
 mod many_smoothing_parameter_correction_tests;
 #[cfg(test)]
+mod row_variance_tests;
+#[cfg(test)]
 mod ridge_continuity_tests;
 #[cfg(test)]
 mod likelihood_parameter_laml_tests;

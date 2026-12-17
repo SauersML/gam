@@ -2037,6 +2037,30 @@ pub enum PosteriorCenter {
     NotFound(String),
 }
 
+/// `R` with `R·Rᵀ = V` for the covariances `V` of a fit, one row a coefficient.
+///
+/// Where the columns of a design are nearly collinear, the entries of `V` are so large that the
+/// variance `x'Vx` of a row is a small difference of them, and its digits are lost. `|Rᵀx|²` is a
+/// sum of squares. A root is taken from the fit's own factors, because one of the rounded `V` has
+/// lost the same digits.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CovarianceRoots {
+    /// Of [`UnifiedFitResult::covariance_conditional`]. `None` where inequality constraints
+    /// truncate it, and for a family that states only the matrix.
+    pub conditional: Option<Array2<f64>>,
+    /// Of [`UnifiedFitResult::covariance_corrected`], as above.
+    pub corrected: Option<Array2<f64>>,
+}
+
+impl CovarianceRoots {
+    /// Moves both to other coordinates of the coefficients, `R → J·R`.
+    pub fn carry(&mut self, step: impl Fn(&Array2<f64>) -> Array2<f64>) {
+        for root in [&mut self.conditional, &mut self.corrected].into_iter().flatten() {
+            *root = step(root);
+        }
+    }
+}
+
 /// Post-fit artifacts needed by downstream diagnostics/inference without
 /// re-running PIRLS.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -2045,6 +2069,9 @@ pub struct FitArtifacts {
     pub pirls: Option<crate::pirls::PirlsResult>,
     /// Read through [`UnifiedFitResult::posterior_shift`].
     pub posterior_center: PosteriorCenter,
+    /// Read through [`UnifiedFitResult::beta_covariance_root`] and
+    /// [`UnifiedFitResult::beta_covariance_corrected_root`].
+    pub covariance_roots: CovarianceRoots,
     #[serde(default)]
     pub null_space_logdet: Option<f64>,
     #[serde(default)]
@@ -2255,9 +2282,15 @@ pub struct FitArtifacts {
     /// [`CoefficientModeSelection::NotRecorded`], which claims nothing.
     #[serde(default)]
     pub coefficient_mode_selection: CoefficientModeSelection,
-    /// The working linear model a standard fit's score tests read
-    /// (`gam_terms::inference::smooth_score_test`), in the frame of `beta`: a
-    /// saved fit keeps no rows to rebuild it from. `None` for a family that
+    /// `tr(G·C)`, with `C` the first-order smoothing correction, where the criterion reads another
+    /// likelihood curvature `G` than `H − S(λ)`
+    /// (`CustomFamily::criterion_curvature_family`, gam#2748). The corrected degrees of freedom
+    /// need a `G` that is never negative, and the observed curvature of a learned link can be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criterion_correction_trace: Option<f64>,
+    /// The working linear model that the score tests of a standard fit and of a Gaussian
+    /// location-scale fit read (`gam_terms::inference::smooth_score_test`), in the frame of
+    /// `beta`: a saved fit keeps no rows to rebuild it from. `None` for a family that
     /// records none, whose tests read its stationarity instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_model: Option<WorkingModel>,
@@ -2378,6 +2411,11 @@ impl std::fmt::Debug for FitArtifacts {
         f.debug_struct("FitArtifacts")
             .field("pirls", &self.pirls.as_ref().map(|_| "..."))
             .field("posterior_center", &self.posterior_center)
+            .field(
+                "covariance_roots",
+                &[&self.covariance_roots.conditional, &self.covariance_roots.corrected]
+                    .map(|root| root.as_ref().map(|root| root.dim())),
+            )
             .field("null_space_logdet", &self.null_space_logdet)
             .field("null_space_dim", &self.null_space_dim)
             .field("null_deviance", &self.null_deviance)
@@ -2409,6 +2447,7 @@ impl std::fmt::Debug for FitArtifacts {
                 &self.coefficient_mode_selection,
             )
             .field("jeffreys_arming_evidence", &self.jeffreys_arming_evidence)
+            .field("criterion_correction_trace", &self.criterion_correction_trace)
             .field(
                 "improper_penalty_null_posterior",
                 &self.improper_penalty_null_posterior,
@@ -2478,8 +2517,8 @@ pub enum SmoothingCorrectionMethod {
         rho_dimension: usize,
     },
     /// The first-order correction with each parameter's own part exchanged for the average over it
-    /// ([`crate::strength_average`]).
-    AveragedOverStrengths { rho_dimension: usize },
+    /// ([`crate::strength_average`]). `first_order` of them have no average and keep their part.
+    AveragedOverStrengths { rho_dimension: usize, first_order: usize },
 }
 
 /// Why a fit that selected smoothing parameters retains no smoothing-uncertainty correction.
@@ -2650,9 +2689,9 @@ pub struct FitInference {
     ///
     /// A blockwise custom-family fit publishes its likelihood curvature `H − S(λ)` here, the
     /// observed information of an arbitrary likelihood, which is PSD only at a likelihood
-    /// maximum. Such a fit has no scalar covariance scale, so the corrected-EDF correction
-    /// never reads it; the smooth score test refuses a term whose score covariance it leaves
-    /// indefinite.
+    /// maximum. The smooth score test refuses a term whose score covariance it leaves indefinite.
+    /// The corrected-EDF correction of a fit whose criterion reads another curvature takes that
+    /// one ([`FitArtifacts::criterion_correction_trace`]).
     pub weighted_gram: Option<Array2<f64>>,
     /// The penalized Hessian's identified coefficient subspace at the fitted
     /// smoothing parameters (#2901 V22): its rank, the directions no observation
@@ -5173,6 +5212,23 @@ impl UnifiedFitResult {
                 );
             }
         }
+        let roots = &artifacts.covariance_roots;
+        for (label, root, covariance) in [
+            ("conditional", &roots.conditional, &covariance_conditional),
+            ("corrected", &roots.corrected, &covariance_corrected),
+        ] {
+            let Some(root) = root else { continue };
+            validate_all_finite_estimation("fit_result.covariance_roots", root.iter().copied())?;
+            if covariance.is_none() || root.nrows() != beta.len() {
+                bail_fit_result_invariant!(
+                    "UnifiedFitResult has a root of its {label} covariance with {} rows for {} \
+                     coefficients, and the covariance itself is {}",
+                    root.nrows(),
+                    beta.len(),
+                    if covariance.is_some() { "there" } else { "missing" }
+                );
+            }
+        }
         let block_lambdas = flatten_block_lambdas(&blocks);
         if block_lambdas != lambdas {
             bail_fit_result_invariant!("UnifiedFitResult top-level lambdas must match block lambdas concatenated in block order"
@@ -5603,6 +5659,22 @@ impl UnifiedFitResult {
         self.covariance_conditional.as_ref()
     }
 
+    /// `R` with `R·Rᵀ` the covariance of [`Self::beta_covariance`], where the fit has one
+    /// ([`CovarianceRoots`]).
+    pub fn beta_covariance_root(&self) -> Option<&Array2<f64>> {
+        self.artifacts.covariance_roots.conditional.as_ref()
+    }
+
+    /// `R` with `R·Rᵀ` the covariance of [`Self::beta_covariance_corrected`], where the fit has one.
+    pub fn beta_covariance_corrected_root(&self) -> Option<&Array2<f64>> {
+        match self.covariance_corrected {
+            Some(_) => self.artifacts.covariance_roots.corrected.as_ref(),
+            None => has_no_smoothing_coordinate(&self.log_lambdas, &self.artifacts)
+                .then(|| self.beta_covariance_root())
+                .flatten(),
+        }
+    }
+
     /// Get the frequentist sandwich covariance (`Ve`) if available.
     ///
     /// Wood/mgcv `Ve = H⁻¹ X'WX H⁻¹ * φ̂`.
@@ -5936,6 +6008,7 @@ impl UnifiedFitResult {
         }
         self.covariance_conditional = conditional;
         self.covariance_corrected = corrected;
+        self.artifacts.covariance_roots = CovarianceRoots::default();
         Ok(())
     }
 
@@ -6027,6 +6100,7 @@ impl UnifiedFitResult {
         if let PosteriorCenter::Shifted(shift) = &mut lifted.artifacts.posterior_center {
             *shift = frame.t_full.dot(shift);
         }
+        lifted.artifacts.covariance_roots.carry(|root| frame.t_full.dot(root));
         lifted.covariance_conditional = self
             .covariance_conditional
             .as_ref()

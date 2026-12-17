@@ -1247,9 +1247,10 @@ mod tests {
         };
         let before = solves();
         assert!(
-            !state
+            state
                 .decide_block_correction_admission(&rho, None)
-                .expect("decision"),
+                .expect("decision")
+                .is_none(),
             "the correction never applies to a Gaussian-identity fit"
         );
         assert_eq!(solves(), before, "the decision must not run an inner solve");
@@ -3444,20 +3445,12 @@ pub(crate) enum DerivativeMatrixStorage {
 }
 
 /// Mechanical surface every `DerivativeMatrixStorage` variant must expose so
-/// the `HyperDesignDerivative` / `HyperPenaltyDerivative` wrappers can dispatch
-/// with a single per-call `storage_dispatch!`. Each backend owns its variant's
-/// substantive math; the wrappers contain only one-line routing.
-///
-/// `design_*` variants treat the backend as an X-style operator (rows index
-/// data, columns index coefficients); `penalty_*` variants treat the backend
-/// as a square `p×p` penalty in the global coefficient frame. The Embedded
-/// case is the only variant whose two views genuinely differ (local rows vs
-/// total_dim square), which is why the two role-specific methods both live in
-/// one trait rather than two parallel traits.
+/// `HyperDesignDerivative` can dispatch with a single per-call
+/// `storage_dispatch!`. Each backend owns its variant's substantive math; the
+/// wrapper contains only one-line routing.
 trait DerivativeStorageBackend {
     fn design_nrows(&self) -> usize;
     fn design_ncols(&self) -> usize;
-    fn penalty_dim(&self) -> usize;
     fn any_nonzero(&self) -> bool;
     fn materialize(&self) -> Array2<f64>;
     fn implicit_axis_count_hint(&self) -> Option<usize>;
@@ -3466,22 +3459,6 @@ trait DerivativeStorageBackend {
         &self,
         v: &Array1<f64>,
     ) -> Result<Array1<f64>, EstimationError>;
-    fn penalty_scaled_add_to(
-        &self,
-        target: &mut Array2<f64>,
-        amp: f64,
-    ) -> Result<(), EstimationError> {
-        let dense = self.materialize();
-        if target.raw_dim() != dense.raw_dim() {
-            crate::bail_invalid_estim!(
-                "hyper penalty derivative shape mismatch: target={:?}, matrix={:?}",
-                target.dim(),
-                dense.dim()
-            );
-        }
-        target.scaled_add(amp, &dense);
-        Ok(())
-    }
 }
 
 /// Fans `expr` over the four `DerivativeMatrixStorage` variants in one place
@@ -3629,9 +3606,6 @@ impl DerivativeStorageBackend for Array2<f64> {
     fn design_ncols(&self) -> usize {
         Array2::ncols(self)
     }
-    fn penalty_dim(&self) -> usize {
-        Array2::nrows(self)
-    }
     fn any_nonzero(&self) -> bool {
         self.iter().any(|v| *v != 0.0)
     }
@@ -3668,24 +3642,6 @@ impl DerivativeStorageBackend for Array2<f64> {
         }
         Ok(self.t().dot(v))
     }
-
-    fn penalty_scaled_add_to(
-        &self,
-        target: &mut Array2<f64>,
-        amp: f64,
-    ) -> Result<(), EstimationError> {
-        if target.raw_dim() != self.raw_dim() {
-            crate::bail_invalid_estim!(
-                "dense hyper penalty derivative shape mismatch: target={}x{}, matrix={}x{}",
-                target.nrows(),
-                target.ncols(),
-                Array2::nrows(self),
-                Array2::ncols(self)
-            );
-        }
-        target.scaled_add(amp, self);
-        Ok(())
-    }
 }
 
 impl DerivativeStorageBackend for EmbeddedDerivativeMatrix {
@@ -3693,9 +3649,6 @@ impl DerivativeStorageBackend for EmbeddedDerivativeMatrix {
         self.local.nrows()
     }
     fn design_ncols(&self) -> usize {
-        self.total_dim
-    }
-    fn penalty_dim(&self) -> usize {
         self.total_dim
     }
     fn any_nonzero(&self) -> bool {
@@ -3740,26 +3693,6 @@ impl DerivativeStorageBackend for EmbeddedDerivativeMatrix {
         out.slice_mut(s![self.global_range.clone()]).assign(&pulled);
         Ok(out)
     }
-
-    fn penalty_scaled_add_to(
-        &self,
-        target: &mut Array2<f64>,
-        amp: f64,
-    ) -> Result<(), EstimationError> {
-        if target.nrows() != self.total_dim || target.ncols() != self.total_dim {
-            crate::bail_invalid_estim!(
-                "embedded hyper penalty derivative shape mismatch: target={}x{}, expected {}x{}",
-                target.nrows(),
-                target.ncols(),
-                self.total_dim,
-                self.total_dim
-            );
-        }
-        target
-            .slice_mut(s![self.global_range.clone(), self.global_range.clone()])
-            .scaled_add(amp, &self.local);
-        Ok(())
-    }
 }
 
 impl DerivativeStorageBackend for ImplicitDerivativeOp {
@@ -3768,9 +3701,6 @@ impl DerivativeStorageBackend for ImplicitDerivativeOp {
     }
     fn design_ncols(&self) -> usize {
         self.ncols()
-    }
-    fn penalty_dim(&self) -> usize {
-        self.nrows()
     }
     fn any_nonzero(&self) -> bool {
         true
@@ -3805,25 +3735,6 @@ impl DerivativeStorageBackend for ImplicitDerivativeOp {
             );
         }
         Ok(self.transpose_mul(v))
-    }
-
-    fn penalty_scaled_add_to(
-        &self,
-        target: &mut Array2<f64>,
-        amp: f64,
-    ) -> Result<(), EstimationError> {
-        let dense = self.materialize_dense();
-        if target.raw_dim() != dense.raw_dim() {
-            crate::bail_invalid_estim!(
-                "implicit hyper penalty derivative shape mismatch: target={}x{}, matrix={}x{}",
-                target.nrows(),
-                target.ncols(),
-                dense.nrows(),
-                dense.ncols()
-            );
-        }
-        target.scaled_add(amp, dense);
-        Ok(())
     }
 }
 
@@ -3958,28 +3869,29 @@ impl From<Array2<f64>> for HyperDesignDerivative {
     }
 }
 
+/// The derivative of one penalty, on the coefficients `global_range` it is on.
 #[derive(Clone)]
 pub struct HyperPenaltyDerivative {
-    pub(crate) storage: DerivativeMatrixStorage,
+    local: gam_terms::basis::PenaltyPsiDerivative,
+    global_range: Range<usize>,
+    total_dim: usize,
 }
 
 impl HyperPenaltyDerivative {
-    pub fn from_embedded(local: Array2<f64>, global_range: Range<usize>, total_dim: usize) -> Self {
-        Self {
-            storage: DerivativeMatrixStorage::Embedded(EmbeddedDerivativeMatrix::new(
-                local,
-                global_range,
-                total_dim,
-            )),
-        }
+    pub fn from_embedded(
+        local: impl Into<gam_terms::basis::PenaltyPsiDerivative>,
+        global_range: Range<usize>,
+        total_dim: usize,
+    ) -> Self {
+        Self { local: local.into(), global_range, total_dim }
     }
 
     pub(crate) fn nrows(&self) -> usize {
-        storage_dispatch!(&self.storage, b => b.penalty_dim())
+        self.total_dim
     }
 
     pub(crate) fn ncols(&self) -> usize {
-        self.nrows()
+        self.total_dim
     }
 
     pub(crate) fn scaled_materialize(&self, amp: f64) -> Array2<f64> {
@@ -3994,15 +3906,39 @@ impl HyperPenaltyDerivative {
         target: &mut Array2<f64>,
         amp: f64,
     ) -> Result<(), EstimationError> {
-        storage_dispatch!(&self.storage, b => b.penalty_scaled_add_to(target, amp))
+        let (range, matrix) = (&self.global_range, &self.local.matrix);
+        if target.dim() != (self.total_dim, self.total_dim)
+            || matrix.dim() != (range.len(), range.len())
+        {
+            crate::bail_invalid_estim!(
+                "penalty derivative of shape {:?} on coefficients {range:?} of {} does not fit a \
+                 target of shape {:?}",
+                matrix.dim(),
+                self.total_dim,
+                target.dim()
+            );
+        }
+        target
+            .slice_mut(s![range.clone(), range.clone()])
+            .scaled_add(amp, matrix);
+        Ok(())
+    }
+
+    /// `tr(WᵀS'W)`, from the factors of the penalty where its basis has them.
+    pub(crate) fn trace_within(&self, w: &Array2<f64>) -> f64 {
+        use gam_linalg::faer_ndarray::fast_ab;
+        let w = w.slice(s![self.global_range.clone(), ..]);
+        match &self.local.factors {
+            Some((factor, moved)) => 2.0 * (fast_ab(&**factor, &w) * fast_ab(&**moved, &w)).sum(),
+            None => (&fast_ab(&self.local.matrix, &w) * &w).sum(),
+        }
     }
 }
 
 impl From<Array2<f64>> for HyperPenaltyDerivative {
     fn from(value: Array2<f64>) -> Self {
-        Self {
-            storage: DerivativeMatrixStorage::Dense(value),
-        }
+        let total_dim = value.nrows();
+        Self::from_embedded(value, 0..total_dim, total_dim)
     }
 }
 
@@ -4213,6 +4149,7 @@ pub(crate) struct SparseExactEvalData {
     pub(crate) hessian: Arc<faer::sparse::SparseColMat<usize, f64>>,
     pub(crate) logdet_h: f64,
     pub(crate) logdet_s_pos: f64,
+    pub(crate) logdet_s_error: f64,
     pub(crate) penalty_rank: usize,
     pub(crate) det1_values: Arc<Array1<f64>>,
 }
@@ -5483,14 +5420,15 @@ pub(crate) struct RemlState<'a> {
     /// rayon inside `get_or_init` (no deadlock trap).
     pub(crate) gaussian_weight_log_sum_half_cache: std::sync::OnceLock<f64>,
     pub(crate) gaussian_dp_floor_scale_cache: std::sync::OnceLock<f64>,
+    /// The log scale `RemlState::scale_log_normalizer` was last asked at, as bits, and its value.
+    pub(crate) scale_log_normalizer_cache: std::sync::Mutex<Option<(u64, f64)>>,
     pub(crate) positive_weight_observation_count_cache: std::sync::OnceLock<usize>,
     pub(crate) rho_weight_anchor_cache: std::sync::OnceLock<f64>,
     /// The data half `R_G` (`R_GᵀR_G = XᵀWX`) of the root-scale Hessian
     /// operator, kept for the weights it was formed at. Keyed to `x`, so
     /// `reset_surface` clears it.
     pub(crate) data_root_cache: laml_logdet::DataRootCache,
-    /// The λ-free half of every evaluation's `log|Sλ|₊` factorization — each
-    /// penalty's unit root and each block's structural rank — for the penalty
-    /// list in `canonical_penalties`. See [`Self::penalty_unit_spectra`].
+    /// Each penalty block's structural rank, which every evaluation's `log|Sλ|₊`
+    /// reads, for the list in `canonical_penalties`. See [`Self::penalty_unit_spectra`].
     pub(crate) penalty_unit_spectra: RwLock<Option<Arc<penalty_logdet::PenaltyUnitSpectra>>>,
 }

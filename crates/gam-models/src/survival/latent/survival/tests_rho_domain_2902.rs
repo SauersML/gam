@@ -103,6 +103,8 @@ fn latent_rho_domain_is_its_realized_blocks_domain_and_rails_at_switch_off_2902(
     let time_prepared = prepare_latent_time_block(
         &seed_spec.time_block,
         seed_spec.time_design_right.as_ref(),
+        &Array1::zeros(seed_spec.event_target.len()),
+        &seed_spec.event_target,
         seed_spec.derivative_guard,
     )
     .expect("prepared time block");

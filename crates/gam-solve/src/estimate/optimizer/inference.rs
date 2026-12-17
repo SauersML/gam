@@ -14,11 +14,13 @@ use crate::estimate::smoothing_correction::{
     smoothing_correction_gram,
 };
 use crate::model_types::{
-    FactorizedSmoothingCorrection, OuterCriterionCertificate, SmoothingCorrectionAbsence,
-    SmoothingCorrectionMethod,
+    CovarianceRoots, FactorizedSmoothingCorrection, OuterCriterionCertificate,
+    SmoothingCorrectionAbsence, SmoothingCorrectionMethod,
 };
 use crate::rho_optimizer::OuterResult;
+use crate::strength_average::{AveragedCorrection, root_of_the_sum};
 use gam_linalg::curvature_resolution::MeasuredHessianError;
+use gam_linalg::faer_ndarray::inverse_of_upper;
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::dispersion_cov::se_from_covariance;
 use gam_runtime::resource::{MemoryGovernor, MemoryReservation, ProblemHints, ResourcePolicy};
@@ -38,11 +40,11 @@ const SMOOTHING_WORKSPACES: usize = 8;
 /// factors alone, if even they were admitted.
 ///
 /// The whole peak is charged at once: matrices that fit one at a time may not fit
-/// together. Ten can survive into the fit, six are factorization and product
+/// together. Twelve can survive into the fit, six are factorization and product
 /// workspaces, and four belong to a truncated covariance assembled as a sum of
 /// Grams (#2705, #2724).
 pub(super) fn reserve_inference_memory(p: usize) -> (bool, Option<MemoryReservation>) {
-    const DENSE_BUNDLE: usize = 10 + 6 + 4 + SMOOTHING_WORKSPACES;
+    const DENSE_BUNDLE: usize = 12 + 6 + 4 + SMOOTHING_WORKSPACES;
     // Two PIRLS Hessians, the reparameterization and its copy, the factor, the
     // exported precision and the transformed penalty.
     const FACTORIZED_STATE: usize = 7;
@@ -279,6 +281,46 @@ impl<'h> ModeFactors<'h> {
     }
 }
 
+/// `Z` with `Z·Zᵀ = H⁻¹`.
+///
+/// The rounding of `H` changes the variance of a row by up to `p·ε·‖H‖·‖H⁻¹‖` of itself. Beyond
+/// `√ε` the root comes from the rows of the design and of the penalties, whose squares sum to `H`:
+/// their condition number is the square root of `H`'s. With a negative weight or a Firth term `H`
+/// is no such sum, and an `H` that is singular has no triangle.
+fn inverse_root(
+    fit: &AcceptedFit<'_, '_>,
+    factor: &OriginalBasisHessianFactor<'_>,
+) -> Result<Array2<f64>, EstimationError> {
+    let weights = &fit.pirls.finalweights;
+    let p = fit.hessian.nrows();
+    let size = fit.hessian.columns().into_iter().map(|column| column.mapv(f64::abs).sum());
+    let condition = size.fold(0.0, f64::max) * factor.inverse_one_norm_estimate(p).map_err(uncertified)?;
+    if p as f64 * f64::EPSILON * condition <= f64::EPSILON.sqrt()
+        || fit.state.config.firth_bias_reduction
+        || weights.iter().any(|&weight| !(weight >= 0.0))
+        || matches!(factor, OriginalBasisHessianFactor::Identified { .. })
+    {
+        return Ok(factor.inverse_root());
+    }
+    let penalties = crate::estimate::reml::applied_canonical_penalties_for(
+        &fit.pirls.reparam_result,
+        &fit.state.canonical_penalties,
+    )?;
+    let lambdas = fit.lambdas.to_vec();
+    let inputs = crate::estimate::reml::laml_logdet::HessianRootInputs {
+        design: fit.state.x(),
+        weights: weights.view(),
+        penalties: &penalties,
+        lambdas: &lambdas,
+        data_root: Some(&fit.state.data_root_cache),
+    };
+    let triangle = crate::estimate::reml::laml_logdet::hessian_triangle(&inputs).map_err(failed)?;
+    if triangle.nrows() < triangle.ncols() || triangle.diag().iter().any(|&pivot| pivot == 0.0) {
+        return Ok(factor.inverse_root());
+    }
+    Ok(inverse_of_upper(&triangle))
+}
+
 fn uncertified(error: gam_linalg::utils::CertifiedSymmetricSolveError) -> EstimationError {
     failed(format!(
         "posterior covariance requires an exact SPD Hessian factorization: {error}"
@@ -406,6 +448,8 @@ pub(super) struct CoefficientCovariance {
     pub(super) conditional: Option<Array2<f64>>,
     /// `Vp = Vb + C`, truncated to the feasible set under constraints.
     pub(super) corrected: Option<Array2<f64>>,
+    /// Of both, where no constraint truncates them.
+    pub(super) roots: CovarianceRoots,
     pub(super) frequentist: Option<Array2<f64>>,
     pub(super) influence: Option<Array2<f64>>,
     pub(super) weighted_gram: Option<Array2<f64>>,
@@ -417,6 +461,8 @@ pub(super) struct CoefficientCovariance {
     pub(super) factorized_correction: Option<FactorizedSmoothingCorrection>,
     pub(super) correction_absence: Option<SmoothingCorrectionAbsence>,
     pub(super) rho_covariance: Option<Array2<f64>>,
+    /// How the coefficients follow the smoothing parameters, up to the sign.
+    slopes: Option<Array2<f64>>,
 }
 
 impl CoefficientCovariance {
@@ -432,7 +478,20 @@ impl CoefficientCovariance {
                 covariance.form_conditional(fit, factors, factor, dispersion, posterior)?;
             let correction = covariance.smoothing_correction(fit)?;
             covariance.correction = correction.as_ref().map(smoothing_correction_gram);
-            covariance.average_over_strengths(fit, dispersion, posterior.zip(untruncated.as_ref()))?;
+            let averaged = covariance.average_over_strengths(
+                fit,
+                dispersion,
+                posterior.zip(untruncated.as_ref()),
+            )?;
+            if posterior.is_none() {
+                let inverse_root = inverse_root(fit, factor)?;
+                let conditional = &inverse_root * dispersion.covariance_scale.sqrt();
+                covariance.roots.corrected = match averaged {
+                    Some(averaged) => Some(averaged.covariance_root(&inverse_root)),
+                    None => correction.map(|factor| root_of_the_sum(conditional.clone(), &factor)),
+                };
+                covariance.roots.conditional = Some(conditional);
+            }
             let slope = posterior
                 .map(|law| law.slope_at_mode(fit.hessian, dispersion.covariance_scale))
                 .transpose()
@@ -586,6 +645,7 @@ impl CoefficientCovariance {
             ))
         })?;
         self.rho_covariance = Some(correction.rho_covariance);
+        self.slopes = Some(correction.slopes);
         self.correction_method = Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
             active_rank: correction.factor.ncols(),
             rho_dimension: fit.rho.len(),
@@ -595,25 +655,28 @@ impl CoefficientCovariance {
 
     /// Exchanges each smoothing parameter's own part of the correction for the average over it
     /// ([`crate::strength_average`]). A fit without noise has no density to average with and keeps
-    /// the first-order correction, and so does one whose average misses its precision.
+    /// the first-order correction.
     ///
     /// `constrained` is the conditional posterior and the `s·H⁻¹` it truncates. Where its draws meet
-    /// a constraint the first-order correction stays
+    /// a constraint, the parameters of the constrained coefficients keep their part
     /// ([`ConstrainedPosteriorGeometry::averaged_correction`]).
+    ///
+    /// Returns the averaged correction.
     fn average_over_strengths(
         &mut self,
         fit: &AcceptedFit<'_, '_>,
         dispersion: &FittedDispersion,
         constrained: Option<(&ConstrainedPosteriorGeometry, &Array2<f64>)>,
-    ) -> Result<(), EstimationError> {
-        let (Some(ambient), Some(rho_covariance), false) = (
+    ) -> Result<Option<AveragedCorrection>, EstimationError> {
+        let (Some(ambient), Some(rho_covariance), Some(slopes), false) = (
             constrained.map(|(_, untruncated)| untruncated).or(self.conditional.as_ref()),
             &self.rho_covariance,
+            &self.slopes,
             dispersion.is_zero,
         ) else {
-            return Ok(());
+            return Ok(None);
         };
-        let average = || {
+        let average = |walls: Option<&crate::strength_average::Walls>| {
             averaged_smoothing_correction(
                 fit.state,
                 fit.pirls,
@@ -622,19 +685,21 @@ impl CoefficientCovariance {
                 fit.hessian,
                 &(ambient / dispersion.covariance_scale),
                 rho_covariance,
+                slopes,
+                walls,
             )
+            .map_err(|error| error.to_string())
         };
         let averaged = match constrained {
-            Some((posterior, _)) => posterior.averaged_correction(ambient, average)?,
-            None => average()?,
-        };
-        if averaged.is_some() {
-            self.first_order_correction = std::mem::replace(&mut self.correction, averaged);
-            self.correction_method = Some(SmoothingCorrectionMethod::AveragedOverStrengths {
-                rho_dimension: fit.rho.len(),
-            });
+            Some((posterior, _)) => posterior.averaged_correction(ambient, average),
+            None => average(None),
         }
-        Ok(())
+        .map_err(failed)?;
+        if let Some(averaged) = &averaged {
+            self.first_order_correction = self.correction.replace(averaged.matrix.clone());
+            self.correction_method = Some(averaged.method);
+        }
+        Ok(averaged)
     }
 
     /// `Vp` where `Vb` is a matrix.

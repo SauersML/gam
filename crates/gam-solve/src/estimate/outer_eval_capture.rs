@@ -42,14 +42,12 @@ pub enum OuterSeedOrder {
 ///
 /// The layout is published from inside the runner's search frame, so on a route
 /// whose structural keys permute ρ (#1538/#1539) `seed`, `lower`, `upper` and the
-/// θ a probe evaluates are in canonical order, not the caller's. That is inert
-/// today: keys come only from standard REML (estimate/optimizer.rs:1349) and
-/// exact block Gaussian REML (gaussian_reml.rs:778), and no observer is installed
-/// on either. The first keyed consumer maps the layout through the same
-/// permutation that `outer_result_to_native` uses (#2902).
+/// θ a probe evaluates are in canonical order, not the caller's. `native_seed` is
+/// `seed` in the caller's order (#2902).
 #[derive(Clone, Debug)]
 pub struct OuterSeedLayout {
     pub seed: Array1<f64>,
+    pub native_seed: Array1<f64>,
     pub lower: Array1<f64>,
     pub upper: Array1<f64>,
     pub rho_dim: usize,
@@ -291,14 +289,18 @@ pub struct RhoGradientParts {
     /// `rank(S_k)` as the outer penalty coordinate represents it (rows of its
     /// root), and the ambient dimension it acts on.
     pub rank: usize,
+    /// `λ_k·tr(S_λ⁺S_k)`: how much of its rank this penalty holds against the others on the same
+    /// directions, from none where they dominate to `rank` where it does. `None` where the
+    /// criterion prices no `log|S_λ|₊`.
+    pub penalty_share: Option<f64>,
     pub dim: usize,
     pub fixed_beta: f64,
     pub logdet_h: f64,
     /// `logdet_h` split at the drift: `½ tr(K · λ_k S_k)`, the half that does
     /// not read the coefficient mode response. Both `K` and `S_k` are PSD, so a
-    /// NEGATIVE value here is a defect with no oracle required.
+    /// NEGATIVE value here is a defect with no oracle required. Formed only under the audit.
     pub frozen_logdet_h: f64,
-    /// The other half, `½ tr(K · D_β H[v_k])`.
+    /// The other half, `½ tr(K · D_β H[v_k])`, of either sign.
     pub mode_response_logdet_h: f64,
     pub logdet_s: f64,
     pub total: f64,
@@ -622,11 +624,14 @@ pub enum InnerResidualSource {
     NormalEquations,
 }
 
-/// The inner Hessian factor behind an evaluation's `log|H_β|` (#2954): the
-/// first-order forward error its own backward error carries into `log|H_β|`.
+/// The factors behind an evaluation's two log-determinants (#2954): the first-order
+/// forward error each one's own backward error carries into its log-determinant.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InnerFactorCondition {
+    /// Of the inner Hessian's `log|H_β|`.
     pub logdet_forward_error: f64,
+    /// Of the penalty's `log|S_λ|₊`.
+    pub penalty_forward_error: f64,
 }
 
 thread_local! {
@@ -714,6 +719,7 @@ pub fn fold_certificate_parts(to_outer: &[Option<usize>], coordinates: usize) {
             };
             sum.block_quadratic += part.block_quadratic;
             sum.rank += part.rank;
+            sum.penalty_share = sum.penalty_share.zip(part.penalty_share).map(|(a, b)| a + b);
             sum.dim = sum.dim.max(part.dim);
             sum.fixed_beta += part.fixed_beta;
             sum.logdet_h += part.logdet_h;
@@ -807,6 +813,7 @@ mod tests {
             lambda: 2.0,
             block_quadratic: 2.0 * fixed_beta,
             rank,
+            penalty_share: Some(rank as f64),
             dim: 9,
             fixed_beta,
             logdet_h: 0.25,
@@ -823,6 +830,7 @@ mod tests {
             panic!("one coordinate, got {:?}", evidence.parts);
         };
         assert_eq!((sum.index, sum.rank, sum.dim), (0, 8, 9));
+        assert_eq!(sum.penalty_share, Some(8.0));
         assert_eq!((sum.fixed_beta, sum.logdet_h, sum.logdet_s), (5.0, 0.5, -4.0));
         assert_eq!(sum.total, 1.5);
     }

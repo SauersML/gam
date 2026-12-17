@@ -233,6 +233,7 @@ impl PsiModel {
         self.face.then(|| {
             Arc::new(ActiveLinearConstraintBlock {
                 a: array![[1.0, 0.0, 0.0]],
+                sources: None,
             })
         })
     }
@@ -259,6 +260,7 @@ impl PsiModel {
             beta: self.beta_at(psi),
             penalty_coords: vec![PenaltyCoordinate::from_dense_root(self.s_root.clone())],
             penalty_logdet: PenaltyLogdetDerivs {
+                value_error: 0.0,
                 value: 0.0,
                 first: array![0.4],
                 second: Some(array![[0.13]]),

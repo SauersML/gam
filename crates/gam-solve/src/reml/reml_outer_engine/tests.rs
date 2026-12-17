@@ -1023,6 +1023,7 @@ fn a_mode_lost_in_the_assembled_penalty_stays_in_the_smoothing_gradient() {
             PenaltyCoordinate::from_dense_root(second),
         ],
         penalty_logdet: PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: 20.0 * rho[0] + 280.0 * rho[1] + 1e-4_f64.ln(),
             first: array![20.0, 280.0],
             second: None,
@@ -2246,6 +2247,7 @@ pub(crate) fn build_sentinel_tripwire_solution(
         beta: array![0.5, -0.25],
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(Array2::eye(2))],
         penalty_logdet: PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: 0.0,
             first: array![1.0e20],
             second: Some(array![[0.0]]),
@@ -2272,7 +2274,7 @@ fn sparse_operator(h: &Array2<f64>, with_hessian: bool) -> SparseCholeskyOperato
 fn assembled_outer_hessian(
     solution: &InnerSolution<'_>,
     lambdas: &[f64],
-) -> Result<Array2<f64>, String> {
+) -> Result<Array2<f64>, RemlLamlError> {
     let curvature_lambdas: Vec<f64> =
         lambdas.iter().map(|&lambda| rho_curvature_lambda(solution, lambda)).collect();
     let profiled = solution.profiled_scale()?;
@@ -2645,7 +2647,7 @@ fn the_residual_correction_of_a_design_coordinate_is_exact_to_third_order() {
         solution.hessian_op = hessian;
         solution.penalty_coords = Vec::new();
         solution.penalty_logdet =
-            PenaltyLogdetDerivs { value: 0.0, first: Array1::zeros(0), second: None };
+            PenaltyLogdetDerivs { value_error: 0.0, value: 0.0, first: Array1::zeros(0), second: None };
         solution.deriv_provider = Box::new(SinglePredictorGlmDerivatives {
             c_array: slope,
             d_array: None,
@@ -2762,7 +2764,7 @@ pub(crate) fn envelope_gradient_uses_constraint_tangent_projection() {
     let beta_hat = array![xty[0] / h_mat[[0, 0]], xty[1] / h_mat[[1, 1]], 0.5];
 
     let a_act = array![[0.0, 0.0, 1.0]];
-    let active = ActiveLinearConstraintBlock { a: a_act };
+    let active = ActiveLinearConstraintBlock { a: a_act, sources: None };
 
     let mut sol = build_gaussian_solution_at_beta(&rho, beta_hat.clone(), true);
     sol.dispersion = DispersionHandling::Fixed {
@@ -3433,6 +3435,7 @@ pub(crate) fn outer_hessian_with_operator_drifts_and_glm_corrections_matches_its
         beta,
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(penalty_root)],
         penalty_logdet: PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: 0.0,
             first: array![0.4],
             second: Some(array![[0.13]]),
@@ -3488,7 +3491,7 @@ pub(crate) fn outer_hessian_with_operator_drifts_and_glm_corrections_matches_its
         Err(format!("pair-workspace-refusal ({ii}, {jj})"))
     }));
     assert_eq!(
-        assembled_outer_hessian(&solution, &lambdas).unwrap_err(),
+        assembled_outer_hessian(&solution, &lambdas).unwrap_err().to_string(),
         "pair-workspace-refusal (0, 0)"
     );
 }
@@ -3560,6 +3563,7 @@ pub(crate) fn outer_hessian_from_the_contracted_psi_hook_matches_the_pair_callba
             beta: beta.clone(),
             penalty_coords: vec![PenaltyCoordinate::from_dense_root(penalty_root.clone())],
             penalty_logdet: PenaltyLogdetDerivs {
+                value_error: 0.0,
                 value: 0.0,
                 first: array![0.4],
                 second: Some(array![[0.13]]),
@@ -3770,6 +3774,7 @@ pub(crate) fn outer_hessian_on_a_rank_two_penalty_subspace_matches_its_definitio
             PenaltyCoordinate::from_dense_root(penalty_root_1),
         ],
         penalty_logdet: PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: 0.0,
             first: array![0.4, -0.2],
             second: Some(array![[0.13, 0.02], [0.02, 0.09]]),
@@ -3821,6 +3826,7 @@ pub(crate) fn outer_hessian_on_a_penalty_subspace_with_an_extended_coordinate_ma
         beta,
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(penalty_root)],
         penalty_logdet: PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: 0.0,
             first: array![0.4],
             second: Some(array![[0.13]]),
@@ -4061,6 +4067,7 @@ pub(crate) fn profiled_gaussian_outer_hessian_matches_its_definition_on_every_ba
             PenaltyCoordinate::from_block_root(Array2::eye(20) * 0.9, 50, 70, dim),
         ],
         penalty_logdet: PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: 0.0,
             first: array![0.8, 0.6],
             second: Some(array![[0.11, 0.03], [0.03, 0.17]]),
@@ -4137,6 +4144,7 @@ pub(crate) fn efs_step_is_zero_at_scalar_optimum() {
         beta: array![beta_hat],
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(penalty_root)],
         penalty_logdet: PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: 0.0,
             first: array![1.0],
             second: None,
@@ -4304,6 +4312,7 @@ pub(crate) fn test_reml_laml_evaluate_gaussian_basic() {
             Array2::eye(2), // S₁ = I (penalty root for param 1)
         )],
         penalty_logdet: PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: 0.0,
             first: array![1.0],
             second: None,
@@ -4340,6 +4349,7 @@ pub(crate) fn fixed_dispersion_firth_cost_subtracts_jeffreys_term() {
         beta: Array1::zeros(2),
         penalty_coords: Vec::new(),
         penalty_logdet: PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: 0.0,
             first: Array1::zeros(0),
             second: None,
@@ -4392,6 +4402,7 @@ pub(crate) fn build_projected_rho_gradient_solution(rho: f64) -> InnerSolution<'
         beta: Array1::zeros(2),
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(array![[0.0, 1.0]])],
         penalty_logdet: PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: 0.0,
             first: array![0.0],
             second: None,
@@ -4550,6 +4561,7 @@ pub(crate) fn gaussian_penalty_logdet_fd(
     }
 
     PenaltyLogdetDerivs {
+        value_error: 0.0,
         value: log_det_s,
         first: det1,
         second: Some(det2),
@@ -4566,6 +4578,7 @@ pub(crate) fn plain_solution<'dp>() -> InnerSolution<'dp> {
         Arc::new(DenseSpectralOperator::from_symmetric(&Array2::eye(1)).unwrap()),
         Vec::new(),
         PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: 0.0,
             first: Array1::zeros(0),
             second: None,
@@ -4665,6 +4678,7 @@ pub(crate) fn build_large_dense_spectral_gaussian_solution(rho: f64) -> InnerSol
         beta,
         penalty_coords: vec![PenaltyCoordinate::from_dense_root(Array2::<f64>::eye(p))],
         penalty_logdet: PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: (p as f64) * rho,
             first: array![p as f64],
             second: None,
@@ -6067,6 +6081,7 @@ pub(crate) fn build_leak_proof_solution(
             PenaltyCoordinate::from_dense_root(r2),
         ],
         penalty_logdet: PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: log_det_s,
             first: det1,
             second: None,
@@ -7237,6 +7252,7 @@ fn mode_response_solution(
             [0.0, 1.0]
         ])],
         penalty_logdet: PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: 0.0,
             first: array![0.0],
             second: None,
@@ -7363,8 +7379,8 @@ fn second_mode_response_uses_stationarity_inverse_and_logdet_trace_979() {
 /// went from 5 rows to 6.
 ///
 /// The invariant is stated on the criterion VALUE because that is what the
-/// outer line search compares. `ActiveLinearConstraintBlock` carries only the
-/// normals `A` — not the bounds, not the multipliers — so a criterion that
+/// outer line search compares. `ActiveLinearConstraintBlock` names the rows and
+/// their normals `A` — not the bounds, not the multipliers — so a criterion that
 /// depends on it at all cannot tell a binding row from a non-binding one, and
 /// the value it returns is a statement about a subspace rather than about a
 /// model.
@@ -7404,7 +7420,7 @@ pub(crate) fn criterion_value_is_invariant_to_listing_a_zero_multiplier_active_r
             include_logdet_s: true,
         };
         sol.active_constraints =
-            active.map(|a| std::sync::Arc::new(ActiveLinearConstraintBlock { a }));
+            active.map(|a| std::sync::Arc::new(ActiveLinearConstraintBlock { a, sources: None }));
         reml_laml_evaluate(&sol, &rho, EvalMode::ValueOnly, None)
             .expect("the criterion must evaluate in both descriptions")
             .cost
@@ -7572,6 +7588,7 @@ fn fold_fixture_solution(
             [0.0, 1.0]
         ])],
         penalty_logdet: PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: 0.0,
             first: array![0.0],
             second: None,
@@ -7701,6 +7718,7 @@ fn a_penalty_pulling_along_an_unresolved_face_direction_is_refused() {
         solution.penalty_coords = vec![PenaltyCoordinate::from_dense_root(penalty_root)];
         solution.active_constraints = Some(Arc::new(ActiveLinearConstraintBlock {
             a: array![[1.0, 0.0]],
+            sources: None,
         }));
         reml_laml_evaluate(&solution, &[0.0], mode, None)
     };
@@ -7853,6 +7871,7 @@ impl ConeFaceSwitchFixture {
         // disjoint coefficients, so `log|S|₊` is `Σ_k rank(S_k)·ρ_k` plus a constant: its first
         // derivatives are the ranks and its second derivatives vanish.
         solution.penalty_logdet = PenaltyLogdetDerivs {
+            value_error: 0.0,
             value: solution.penalty_logdet.value,
             first: solution
                 .penalty_coords
@@ -7864,6 +7883,7 @@ impl ConeFaceSwitchFixture {
         if !active.is_empty() {
             solution.active_constraints = Some(Arc::new(ActiveLinearConstraintBlock {
                 a: self.rows.select(ndarray::Axis(0), &active),
+                sources: None,
             }));
         }
         if priced {
@@ -7881,14 +7901,13 @@ impl ConeFaceSwitchFixture {
                 .expect("the fixture leaves residual degrees of freedom")
                 .scale
             });
-            let input = ConeNormalizerInput {
+            let input = Arc::new(ConeNormalizerInput {
                 rows: self.rows.clone(),
                 bounds: self.bounds.clone(),
                 gradient,
-                gradient_motion: ConeGradientMotion::Stationary,
                 constraint_motion: None,
                 profiled_scale,
-            };
+            });
             let first = self.rows.slice(ndarray::s![0..1, ..]);
             let precision = self.precision(rho) - &(first.t().dot(&first) * self.dent);
             let (term, lambda) = ConeNormalizerTerm::price(&input, &solution.beta, &precision)
@@ -7945,7 +7964,7 @@ impl ConeFaceSwitchFixture {
 
 /// The slope of `f` at zero from central differences at steps `h` and `h/2`, Richardson-combined,
 /// with a bar of the two estimates' disagreement plus the rounding the coarse one amplifies.
-fn richardson(f: &dyn Fn(f64) -> f64, h: f64) -> (f64, f64) {
+pub(super) fn richardson(f: &dyn Fn(f64) -> f64, h: f64) -> (f64, f64) {
     let (plus, minus) = (f(h), f(-h));
     let coarse = (plus - minus) / (2.0 * h);
     let fine = (f(0.5 * h) - f(-0.5 * h)) / h;

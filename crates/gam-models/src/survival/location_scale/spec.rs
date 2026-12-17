@@ -824,11 +824,13 @@ pub fn survival_fit_from_parts(
             covariance_declined: None,
             jeffreys_arming_evidence: None,
             improper_penalty_null_posterior: None,
+            criterion_correction_trace: None,
             // Assembled outside the custom-family outer search, so it records no
             // point `warm_start_from` could resume.
             outer_warm_start: None,
             coefficient_mode_selection,
             posterior_center: Default::default(),
+            covariance_roots: Default::default(),
             working_model: None,
         },
         inner_cycles: 0,

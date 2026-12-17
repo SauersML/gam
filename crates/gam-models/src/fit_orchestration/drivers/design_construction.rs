@@ -3846,9 +3846,7 @@ fn try_build_spatial_term_log_kappa_derivativeinfo(
         global_range,
         total_p,
         x_psi_local,
-        s_psi_local_check,
         x_psi_psi_local,
-        s_psi_psi_local,
         s_psi_components_local,
         s_psi_psi_components_local,
         implicit_operator,
@@ -3873,9 +3871,6 @@ fn try_build_spatial_term_log_kappa_derivativeinfo(
         .map(|j| penalty_start + j)
         .collect::<Vec<_>>();
     let penalty_index = penalty_indices[0];
-    if s_psi_local_check.nrows() == 0 || s_psi_psi_local.nrows() == 0 {
-        return Ok(None);
-    }
     Ok(Some(SpatialPsiDerivative {
         penalty_index,
         penalty_indices,
@@ -4202,8 +4197,8 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
     let penalties_cross_provider = aniso_result.penalties_cross_provider.clone();
     /// Take the emitted per-candidate blocks and keep only the fitted ones, in
     /// fitted order. Consumes the source so no `(n × p)` block is cloned.
-    fn select_fitted(blocks: Vec<Array2<f64>>, keep: &[usize]) -> Vec<Array2<f64>> {
-        let mut slots: Vec<Option<Array2<f64>>> = blocks.into_iter().map(Some).collect();
+    fn select_fitted<T>(blocks: Vec<T>, keep: &[usize]) -> Vec<T> {
+        let mut slots: Vec<Option<T>> = blocks.into_iter().map(Some).collect();
         keep.iter()
             .filter_map(|&index| slots.get_mut(index).and_then(Option::take))
             .collect()
@@ -4871,12 +4866,16 @@ mod refit_seed_2902_tests {
             level: Default::default(),
         };
         let design = build_term_collection_design(data.view(), &spec).expect("a Matérn design");
+        // Every penalty has a start of its own, so none can take another's unnoticed.
+        let own = |place: usize| 1.0 / (place + 1) as f64;
         let strengths: Vec<f64> = design
             .penaltyinfo
             .iter()
-            .map(|block| 1.0 - block.penalty.normalization_scale.ln())
+            .enumerate()
+            .map(|(place, block)| own(place) - block.penalty.normalization_scale.ln())
             .collect();
         assert!(strengths.contains(&f64::INFINITY), "a scale must be zero here: {strengths:?}");
+        assert!(strengths.iter().any(|value| value.is_finite()), "none is known: {strengths:?}");
         let start_of = |start_log_strengths: Option<Vec<f64>>| {
             let seen: Arc<Mutex<Option<OuterSeedLayout>>> = Arc::new(Mutex::new(None));
             let sink = Arc::clone(&seen);
@@ -4905,13 +4904,14 @@ mod refit_seed_2902_tests {
                 .lock().expect("the observer sink lock is not poisoned")
                 .take()
                 .expect("the outer search entered a seed");
-            (layout.seed.to_vec(), fitted.is_ok())
+            (layout.native_seed.to_vec(), fitted.is_ok())
         };
         let ((cold, cold_ends), (carried, ends)) = (start_of(None), start_of(Some(strengths.clone())));
-        assert_eq!(ends, cold_ends);
-        for ((carried, cold), strength) in carried.iter().zip(&cold).zip(&strengths) {
-            let expected = if strength.is_finite() { 1.0 } else { *cold };
-            assert!((carried - expected).abs() < 1e-9, "{carried} instead of {expected}");
+        assert_eq!((ends, carried.len()), (cold_ends, strengths.len()));
+        for (place, strength) in strengths.iter().enumerate() {
+            let expected = if strength.is_finite() { own(place) } else { cold[place] };
+            let start = carried[place];
+            assert!((start - expected).abs() < 1e-9, "{place}: {start} instead of {expected}");
         }
     }
 

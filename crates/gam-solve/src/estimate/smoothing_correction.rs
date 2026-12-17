@@ -91,6 +91,8 @@ pub(crate) struct FirstOrderCorrection {
     /// fit that can't hold a `p × p` matrix keeps the correction in this form (#3283).
     pub factor: Array2<f64>,
     pub rho_covariance: Array2<f64>,
+    /// `−J`.
+    pub slopes: Array2<f64>,
 }
 
 /// The inverse `V_ρ = R·Rᵀ` of the outer Hessian on the directions whose curvature it resolves.
@@ -397,15 +399,17 @@ pub(crate) fn first_order_correction(
     let response = sensitivity
         .mode_response(slopes.view())
         .ok_or("the response of the mode to the smoothing parameters has no finite solution")?;
+    let slopes = fit.reparam_result.qs.dot(&response);
     Ok(FirstOrderCorrection {
-        factor: fit.reparam_result.qs.dot(&response.dot(&inverted.root)),
+        factor: slopes.dot(&inverted.root),
         rho_covariance: inverted.inverse(),
+        slopes,
     })
 }
 
-/// The smoothing correction of a covariance that is averaged over every smoothing parameter, on the
-/// variance scale, `None` where an average misses its precision ([`crate::strength_average`]).
-/// `scale` is the coefficients' covariance scale.
+/// The smoothing correction of a covariance that is averaged over every smoothing parameter whose
+/// coefficients have no constraint, on the variance scale. `None` where there is none
+/// ([`crate::strength_average`]). `scale` is the coefficients' covariance scale.
 pub(crate) fn averaged_smoothing_correction(
     reml_state: &RemlState<'_>,
     fit: &pirls::PirlsResult,
@@ -414,7 +418,9 @@ pub(crate) fn averaged_smoothing_correction(
     hessian: &Array2<f64>,
     inverse: &Array2<f64>,
     rho_covariance: &Array2<f64>,
-) -> Result<Option<Array2<f64>>, EstimationError> {
+    slopes: &Array2<f64>,
+    walls: Option<&crate::strength_average::Walls>,
+) -> Result<Option<crate::strength_average::AveragedCorrection>, EstimationError> {
     use crate::strength_average::{NoiseVariance, QuadraticFit};
     let failed = |reason: String| {
         EstimationError::RemlOptimizationFailed(format!(
@@ -457,11 +463,16 @@ pub(crate) fn averaged_smoothing_correction(
     let noise = if matches!(fit.likelihood.scale, LikelihoodScaleMetadata::ProfiledGaussian) {
         let nullity = reml_state.p - fit.reparam_result.e_transformed.nrows();
         let rows = crate::model_types::weighted_row_count(reml_state.weights);
+        // The penalized deviance is a parabola around the coefficients without the constraints. It
+        // is read at the constrained mode, where the lines meet.
+        let step = inverse.dot(&gradient);
+        let above = walls.map_or(0.0, |walls| {
+            let away = &walls.mode - &beta + &step;
+            away.dot(&hessian.dot(&away))
+        });
         NoiseVariance::Profiled {
             estimate: scale,
-            // At the coefficients the constraints leave out, where the gradient is zero.
-            deviance: fit.deviance + fit.stable_penalty_term
-                - gradient.dot(&inverse.dot(&gradient)),
+            deviance: fit.deviance + fit.stable_penalty_term - gradient.dot(&step) + above,
             degrees: rows as f64 - nullity as f64,
             floor: reml_state.gaussian_dp_floor_scale(),
         }
@@ -475,7 +486,7 @@ pub(crate) fn averaged_smoothing_correction(
         strengths,
         noise,
     }
-    .averaged_correction(inverse, rho_covariance)
+    .averaged_correction(inverse, rho_covariance, slopes, walls)
     .map_err(failed)
 }
 

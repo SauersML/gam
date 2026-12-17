@@ -137,8 +137,8 @@ pub(crate) fn reml_laml_evaluate(
     let total = first.scores.len();
     let logdet_rates = first.logdet_rates();
     let mut gradient = Array1::from_shape_fn(total, |idx| {
-        let (logdet_h, logdet_s) = logdet_rates[idx];
-        first.data_fit_rate(idx) + 0.5 * logdet_h - 0.5 * logdet_s
+        let rates = &logdet_rates[idx];
+        first.data_fit_rate(idx) + 0.5 * rates.curvature - 0.5 * rates.penalty
     });
     let firth_laplace = solution
         .firth
@@ -161,7 +161,7 @@ pub(crate) fn reml_laml_evaluate(
             let log_strengths: Vec<bool> = (0..total).map(|idx| idx < k).collect();
             Some(compute_kkt_residual_theta_corrections(
                 mode_kernel,
-                &first.scores,
+                &first.face_scores(),
                 |idx, v| first.drift(idx).apply(v),
                 residual,
                 with_hessian,
@@ -302,10 +302,15 @@ fn grade_inner_mode(
     if let Some(unresolved) = mode_kernel.unresolved_tangent() {
         let energies =
             PenaltyEnergies::new(curvature_lambdas, &solution.penalty_coords, &solution.beta)?;
-        let mut pulls =
-            energies.scores.iter().chain(solution.ext_coords.iter().map(|coord| &coord.g));
+        let mut pulls = energies.scores;
+        pulls.extend(solution.ext_coords.iter().map(|coord| coord.g.clone()));
+        if let Some(face) = FaceMotion::new(solution)? {
+            for (ext, pull) in pulls[curvature_lambdas.len()..].iter_mut().enumerate() {
+                face.shift_score(ext, pull);
+            }
+        }
         if let Some(fold) =
-            pulls.find_map(|pull| unresolved.exposed_by(pull, &mode_kernel.solve(pull)))
+            pulls.iter().find_map(|pull| unresolved.exposed_by(pull, &mode_kernel.solve(pull)))
         {
             return refuse(fold);
         }
@@ -390,7 +395,10 @@ fn record_certificate_inputs(
         None => operator_error,
     };
     if let Some(logdet_forward_error) = forward_error {
-        record_certificate_inner_factor(InnerFactorCondition { logdet_forward_error });
+        record_certificate_inner_factor(InnerFactorCondition {
+            logdet_forward_error,
+            penalty_forward_error: solution.penalty_logdet.value_error,
+        });
     }
     let handed = take_certificate_band_residual();
     let source =

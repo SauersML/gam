@@ -100,6 +100,7 @@
 
 use gam_math::probability::{normal_logsf, standard_normal_quantile_from_log_cdf};
 use crate::estimate::ParametricColumnConditioning;
+use crate::strength_average::{AveragedCorrection, Walls};
 use gam_problem::LinearInequalityConstraints;
 
 /// `ln(1 − e^d)` for `d`, the log of the fraction of a half-line's mass that an
@@ -137,13 +138,14 @@ pub use cone_laplace::{
 /// to how the constraint rows happen to be scaled.
 ///
 /// The target is set by what the number is FOR. The cubature resolves `Δ`, the
-/// variance the truncation removes, and the reported variance is `Σ − GΔGᵀ`
-/// with the removed part never exceeding the total. A relative error `ε` in `Δ`
-/// therefore moves a reported variance by at most `ε` relative, and a reported
-/// standard error by at most `ε/2`. At `1e-3` no reported interval half-width
-/// can move in its fourth significant digit — far below the Laplace
-/// approximation's own error, and far below any resolution a credible interval
-/// carries. Demanding more is not free: the orthant integrand is unbounded at
+/// variance the truncation removes, on the scale of the variance before it, and
+/// the reported variance is `Σ − GΔGᵀ`. Where the share `v` of a variance is
+/// left, an error `ε` moves the reported variance by `ε/v` of itself and the
+/// reported standard error by half of that. At `3e-3` that is 0.15 % of an
+/// interval's width where the constraints remove little, and 1.5 % where they
+/// leave a tenth of the variance. A credible interval is not known to that
+/// resolution. Demanding more is not free: at `1e-3` a rising smooth with 101
+/// functions took 14 times as long. The orthant integrand is unbounded at
 /// the cube boundary (the second moment grows like `log 1/(1−x)`), so the
 /// quasi-Monte-Carlo rate is closer to `N⁻¹` than the `N⁻²` a bounded
 /// integrand would give, and every extra digit costs two decades of nodes.
@@ -154,7 +156,7 @@ pub use cone_laplace::{
 /// pooled estimate, measured in the same metric. That is the estimator's own
 /// error at the node count it stopped at, which is what an accuracy claim about
 /// a cubature is a statement about.
-const ORTHANT_MOMENT_RELATIVE_TOLERANCE: f64 = 1e-3;
+const ORTHANT_MOMENT_RELATIVE_TOLERANCE: f64 = 3e-3;
 
 /// Nodes per replicate lattice at the first pass. Each later pass EXTENDS every
 /// replicate, reusing every node already evaluated, until the replicate standard
@@ -184,7 +186,7 @@ const JOINT_RULE_REPLICATES: usize = 8;
 /// efficiency, because that is what this bound is about: a proposal whose
 /// effective sample size is `e` of its nodes reaches a standard error of
 /// `ORTHANT_MOMENT_RELATIVE_TOLERANCE` in about `1/(e·ε²)` nodes, so `2^25`
-/// is where a proposal at roughly 3% efficiency certifies. The ordered,
+/// is where a proposal at roughly 0.3% efficiency certifies. The ordered,
 /// saddle-point-tilted rule runs at 25% on the hardest production face
 /// measured (#979); a face that needs `2^25` is one whose proposal has
 /// collapsed, and a collapsed proposal is reported, not run to exhaustion. Silently reporting
@@ -914,28 +916,50 @@ impl ConstrainedPosteriorGeometry {
         Ok((ambient, law))
     }
 
-    /// What averaging over the smoothing parameters ([`crate::strength_average`]) adds to
-    /// `conditional`, the covariance of this conditional law's Gaussian. `None` where a draw, of this
-    /// law or of the widened one, meets a constraint.
-    ///
-    /// `average` is over fits without constraints. Where draws meet one, a weaker penalty would let
-    /// the free fit run further across it, and the average would take that distance for an uncertainty
-    /// of the constrained fit: its intervals could then miss their own estimate. The first-order
-    /// correction reads only how the coefficients move at `ρ̂`, so it holds there.
-    pub fn averaged_correction<E>(
+    /// What averaging over the smoothing parameters adds to `conditional`, the covariance of this
+    /// conditional law's Gaussian. `average` is given the constraints as [`Walls`], or nothing where
+    /// no draw meets one, neither of this law nor of the one that the average widens.
+    pub fn averaged_correction(
         &self,
         conditional: &Array2<f64>,
-        average: impl FnOnce() -> Result<Option<Array2<f64>>, E>,
-    ) -> Result<Option<Array2<f64>>, E> {
+        average: impl Fn(Option<&Walls>) -> Result<Option<AveragedCorrection>, String>,
+    ) -> Result<Option<AveragedCorrection>, String> {
         let out_of_reach = |law: &Self| matches!(law.correction(), Ok(None));
-        if !out_of_reach(self) {
-            return Ok(None);
+        if out_of_reach(self) {
+            let Some(added) = average(None)? else {
+                return Ok(None);
+            };
+            let unmoved = Array1::zeros(conditional.nrows());
+            let widened = self.smoothing_corrected(conditional, &added.matrix, &unmoved);
+            if widened.is_ok_and(|(_, law)| out_of_reach(&law)) {
+                return Ok(Some(added));
+            }
         }
-        let unmoved = Array1::zeros(conditional.nrows());
-        Ok(average()?.filter(|added| {
-            self.smoothing_corrected(conditional, added, &unmoved)
-                .is_ok_and(|(_, widened)| out_of_reach(&widened))
-        }))
+        average(Some(&self.walls()?))
+    }
+
+    fn walls(&self) -> Result<Walls, String> {
+        let acts_on = |column: ArrayView1<'_, f64>| column.iter().any(|entry| *entry != 0.0);
+        let constrained: Vec<bool> =
+            self.constraints.a.columns().into_iter().map(acts_on).collect();
+        let (touched, others): (Vec<usize>, Vec<usize>) =
+            (0..constrained.len()).partition(|&column| constrained[column]);
+        let face = crate::active_set::active_face(&self.mode, &self.constraints)
+            .ok_or("the constraints and their mode have different lengths")?;
+        let along = crate::active_set::free_basis_of_rows(&face.a_active.select(Axis(1), &touched))
+            .map_err(|error| error.to_string())?
+            .unwrap_or_else(|| Array2::eye(touched.len()));
+        let moving = along.ncols();
+        let mut free = Array2::<f64>::zeros((constrained.len(), moving + others.len()));
+        for (row, &column) in along.rows().into_iter().zip(&touched) {
+            for (place, &entry) in row.iter().enumerate() {
+                free[[column, place]] = entry;
+            }
+        }
+        for (place, &column) in others.iter().enumerate() {
+            free[[column, moving + place]] = 1.0;
+        }
+        Ok(Walls { mode: self.mode.clone(), constrained, free })
     }
 
     /// The covariance of this posterior, `ambient` being that of its Gaussian. It is a sum of
@@ -1390,10 +1414,10 @@ struct RetainedFace {
 /// The other rows are then combinations of the retained ones with coefficients of order one.
 /// Taken by distance alone, the first rows of a dense grid are neighbours, the coefficients
 /// reach 3e5 on 40 rows over 5 coefficients (1.1 by pivots), and moments right to
-/// 1e-3 in the retained rows say nothing about the others.
+/// 3e-3 in the retained rows say nothing about the others.
 ///
 /// The lift is solved through the factor and loses `ε / share` of its accuracy, which ends the
-/// walk where a row is within `5e-7` radians of the span of the others. The face can be worse
+/// walk where a row is within `3e-7` radians of the span of the others. The face can be worse
 /// conditioned than its last row, which then leaves until `A G = I` holds (#2714). The lift of
 /// a single row is exact.
 fn retained_face(
@@ -3079,12 +3103,12 @@ mod tests {
         );
         for i in 0..2 {
             assert!(
-                (cubature_mean[i] - reference_mean).abs() < 1e-3,
+                (cubature_mean[i] - reference_mean).abs() < ORTHANT_MOMENT_RELATIVE_TOLERANCE,
                 "coordinate {i} mean {} against the Simpson reference {reference_mean}",
                 cubature_mean[i]
             );
             assert!(
-                (cubature_covariance[[i, i]] - reference_variance).abs() < 1e-3,
+                (cubature_covariance[[i, i]] - reference_variance).abs() < ORTHANT_MOMENT_RELATIVE_TOLERANCE,
                 "coordinate {i} variance {} against the Simpson reference {reference_variance}",
                 cubature_covariance[[i, i]]
             );

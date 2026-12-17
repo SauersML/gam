@@ -1310,29 +1310,10 @@ pub(crate) fn gram_and_psi_derivatives_from_operator(
     d_psi: &Array2<f64>,
     d_psi_psi: &Array2<f64>,
 ) -> (Array2<f64>, Array2<f64>, Array2<f64>) {
-    // Raw Gram derivatives from operator-collocation matrix D(psi):
-    //   S_raw(psi) = D(psi)^T D(psi)
-    //   S_raw'     = D'^T D + D^T D'
-    //   S_raw''    = D''^T D + 2 D'^T D' + D^T D''.
-    //
-    // These are exactly the product-rule formulas requested in the math spec.
-    let s_raw = symmetrize(&fast_ata(d));
-    let s_raw_psi = symmetrize(&(d_psi.t().dot(d) + d.t().dot(d_psi)));
-    let s_raw_psi_psi =
-        symmetrize(&(d_psi_psi.t().dot(d) + d.t().dot(d_psi_psi) + 2.0 * d_psi.t().dot(d_psi)));
-    (s_raw, s_raw_psi, s_raw_psi_psi)
-}
-
-/// Cross second derivative of the Gram penalty w.r.t. two different axes a and b:
-///   S_raw_{ab} = D_{ab}'^T D + D'^T D_b + D_a'^T D_b + D^T D_{ab}
-/// where D_a = ∂D/∂ψ_a, D_b = ∂D/∂ψ_b, D_{ab} = ∂²D/∂ψ_a∂ψ_b.
-pub(crate) fn gram_cross_psi_derivative_from_operator(
-    d: &Array2<f64>,
-    d_a: &Array2<f64>,
-    d_b: &Array2<f64>,
-    d_ab: &Array2<f64>,
-) -> Array2<f64> {
-    symmetrize(&(d_ab.t().dot(d) + d.t().dot(d_ab) + d_a.t().dot(d_b) + d_b.t().dot(d_a)))
+    //   S = DᵀD,  S' = DᵀD' + (DᵀD')ᵀ,  S'' = P + Pᵀ with P = DᵀD'' + D'ᵀD'.
+    let first = fast_atb(d, d_psi);
+    let second = fast_atb(d, d_psi_psi) + fast_ata(d_psi);
+    (fast_ata(d), &first + &first.t(), &second + &second.t())
 }
 
 /// `∂²(S/‖S‖_F)/∂ψ_a∂ψ_b` from the raw penalty `S` and its raw derivatives.
@@ -1388,194 +1369,93 @@ pub fn build_matern_operator_penalty_psi_derivatives(
     include_intercept: bool,
     z_opt: Option<&Array2<f64>>,
     aniso_log_scales: Option<&[f64]>,
-) -> Result<(Vec<Array2<f64>>, Vec<Array2<f64>>), BasisError> {
-    // Full operator-to-penalty derivative pipeline in constrained coordinates:
-    //
-    // 1. Build D0, D1, D2 and their psi-derivatives from analytic radial forms.
-    // 2. Apply identifiability transform Z at operator level:
-    //      D_con = D Z, D_con' = D' Z, D_con'' = D'' Z
-    //    (valid because Z is psi-independent).
-    // 3. Build raw Gram derivatives per operator block:
-    //      S_raw = D_con^T D_con, etc.
-    // 4. Normalize each block by constrained Frobenius norm and propagate
-    //    derivatives with exact quotient rules.
-    //
-    // Returned vectors correspond to [S0, S1, S2] derivatives, followed by S3
-    // when the kernel carries the third-order operator, after constrained-space
-    // normalization.
-    let p = centers.nrows();
-    let d = centers.ncols();
-    let mut d0_raw = Array2::<f64>::zeros((p, p));
-    let mut d1_raw = Array2::<f64>::zeros((p * d, p));
-    let mut d2_raw = Array2::<f64>::zeros((p * d * d, p));
-    let mut d0_raw_psi = Array2::<f64>::zeros((p, p));
-    let mut d1_raw_psi = Array2::<f64>::zeros((p * d, p));
-    let mut d2_raw_psi = Array2::<f64>::zeros((p * d * d, p));
-    let mut d0_raw_psi_psi = Array2::<f64>::zeros((p, p));
-    let mut d1_raw_psi_psi = Array2::<f64>::zeros((p * d, p));
-    let mut d2_raw_psi_psi = Array2::<f64>::zeros((p * d * d, p));
-    // The third-order operator, gated exactly as the forward collocation builder
-    // (`build_matern_collocation_operator_matrices`) gates it, on (ν, d) alone,
-    // so the derivative list stays aligned with the forward penalties at every η.
-    let third_order = nu.admits_third_order_operator() && d > 0;
+) -> Result<(Vec<PenaltyPsiDerivative>, Vec<Array2<f64>>), BasisError> {
+    let (p, d) = centers.dim();
+    if d == 0 {
+        crate::bail_invalid_basis!("a Matérn smooth needs at least one covariate");
+    }
     let metric_weights = aniso_log_scales
         .map(centered_aniso_metric_weights)
         .unwrap_or_else(|| vec![1.0; d]);
     let decay = nearest_decay(centers, aniso_log_scales, length_scale, nu);
 
-    for k in 0..p {
-        for j in 0..p {
-            let r = center_distance(centers, k, j, aniso_log_scales);
-            let (
-                phi,
-                phi_psi,
-                phi_psi_psi,
-                ratio,
-                ratio_psi,
-                ratio_psi_psi,
-                _lap,
-                lap_psi,
-                lap_psi_psi,
-            ) = matern_operator_psi_triplet(r, length_scale, nu, d)?;
-            let (_, _q_shape, t, _t_r, _t_rr) =
-                matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)?;
-            let q = ratio;
-            let q_psi = ratio_psi;
-            let q_psi_psi = ratio_psi_psi;
-            // Mixed-curvature Hessian scalar t = (φ''(r) − φ'(r)/r)/r² and its
-            // ψ-derivatives (ψ = log κ = −log ℓ, with r held fixed). The earlier
-            // `4t + r·t_r` / `16t + 9 r·t_r + r²·t_rr` expressions confused the
-            // fixed-ℓ radial derivative `t_r` with the fixed-r ψ-derivative and
-            // were simply wrong (verified against finite differences, #1122):
-            // they made the operator-penalty D₂ ψ-gradient inconsistent with the
-            // penalty itself, so the isotropic-κ joint REML gradient never went
-            // to zero and the Matérn fit stalled at the 80-iteration cap while
-            // the thin-plate/Duchon siblings (different penalty path) converged.
-            //
-            // The Laplacian `lap = φ''(r) + (d−1)·φ'(r)/r` already returns exact
-            // ψ-derivatives from `matern_operator_psi_triplet`, and `r` is fixed
-            // under ψ, so the linear identity
-            //   t = (lap − d·ratio)/r²  ⇒  t_ψ = (lap_ψ − d·ratio_ψ)/r²,
-            //   t_ψψ = (lap_ψψ − d·ratio_ψψ)/r²
-            // gives the correct, FD-matching derivatives. At a center collision
-            // (r = 0) `t` and its ψ-derivatives are multiplied by displacement
-            // factors that vanish identically, so we use the same 0 convention
-            // as the value-side `t`.
-            let (t_psi, t_psi_psi) = if r == 0.0 {
-                (0.0, 0.0)
-            } else {
-                let r2 = r * r;
-                let d_f64 = d as f64;
-                (
-                    (lap_psi - d_f64 * ratio_psi) / r2,
-                    (lap_psi_psi - d_f64 * ratio_psi_psi) / r2,
-                )
-            };
-            d0_raw[[k, j]] = phi;
-            d0_raw_psi[[k, j]] = phi_psi;
-            d0_raw_psi_psi[[k, j]] = phi_psi_psi;
-            // Zero at a coincidence, and without the decay that all other entries share.
-            let (slope, slope_psi, slope_psi_psi) = if r > 0.0 {
-                matern_ratio_psi_triplet(r, length_scale, nu, decay)
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            for axis in 0..d {
-                let delta = centers[[k, axis]] - centers[[j, axis]];
-                let axis_scale = metric_weights[axis];
-                let row = k * d + axis;
-                d1_raw[[row, j]] = slope * axis_scale * delta;
-                d1_raw_psi[[row, j]] = slope_psi * axis_scale * delta;
-                d1_raw_psi_psi[[row, j]] = slope_psi_psi * axis_scale * delta;
-            }
-            for b in 0..d {
-                let h_b = centers[[k, b]] - centers[[j, b]];
-                let w_b = metric_weights[b];
-                for c in 0..d {
-                    let h_c = centers[[k, c]] - centers[[j, c]];
-                    let w_c = metric_weights[c];
-                    let row = (k * d + b) * d + c;
-                    d2_raw[[row, j]] = hessian_operator_entry(q, t, h_b, h_c, w_b, w_c, b, c);
-                    d2_raw_psi[[row, j]] =
-                        hessian_operator_entry(q_psi, t_psi, h_b, h_c, w_b, w_c, b, c);
-                    d2_raw_psi_psi[[row, j]] =
-                        hessian_operator_entry(q_psi_psi, t_psi_psi, h_b, h_c, w_b, w_c, b, c);
+    // The operators of order 0, 1 and 2 have 1, `d` and `d²` rows a center. Each row holds the
+    // operator and its first and second ψ-derivative side by side.
+    let [mut mass, mut tension, mut stiffness] =
+        [1, d, d * d].map(|rows| Array2::<f64>::zeros((p * rows, 3 * p)));
+    mass.axis_chunks_iter_mut(Axis(0), 1)
+        .into_par_iter()
+        .zip(tension.axis_chunks_iter_mut(Axis(0), d))
+        .zip(stiffness.axis_chunks_iter_mut(Axis(0), d * d))
+        .enumerate()
+        .try_for_each(|(k, ((mut mass, mut tension), mut stiffness))| -> Result<(), BasisError> {
+            for j in 0..p {
+                let r = center_distance(centers, k, j, aniso_log_scales);
+                let (phi, phi_psi, phi_psi_psi, q, q_psi, q_psi_psi, _, lap_psi, lap_psi_psi) =
+                    matern_operator_psi_triplet(r, length_scale, nu, d)?;
+                let (_, _, t, _, _) =
+                    matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)?;
+                // `t = (Δφ − d·q)/r²`, and `r` stays where it is as ψ moves. At a coincidence the
+                // displacements that `t` is multiplied with are zero.
+                let mixed = |lap: f64, q: f64| if r == 0.0 { 0.0 } else { (lap - d as f64 * q) / (r * r) };
+                // Zero at a coincidence, and without the decay that all other entries share.
+                let slope = if r > 0.0 {
+                    matern_ratio_psi_triplet(r, length_scale, nu, decay)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                let sides = [
+                    (phi, slope.0, q, t),
+                    (phi_psi, slope.1, q_psi, mixed(lap_psi, q_psi)),
+                    (phi_psi_psi, slope.2, q_psi_psi, mixed(lap_psi_psi, q_psi_psi)),
+                ];
+                for (side, (value, slope, q, t)) in sides.into_iter().enumerate() {
+                    let column = side * p + j;
+                    mass[[0, column]] = value;
+                    for b in 0..d {
+                        let h_b = centers[[k, b]] - centers[[j, b]];
+                        let w_b = metric_weights[b];
+                        tension[[b, column]] = slope * w_b * h_b;
+                        for c in 0..d {
+                            let h_c = centers[[k, c]] - centers[[j, c]];
+                            let w_c = metric_weights[c];
+                            stiffness[[b * d + c, column]] =
+                                hessian_operator_entry(q, t, h_b, h_c, w_b, w_c, b, c);
+                        }
+                    }
                 }
             }
-        }
-    }
+            Ok(())
+        })?;
 
+    // `Zᵀ(DᵀD)Z = (DZ)ᵀ(DZ)`, and `Z` does not move with ψ.
     let coefficient_gauge = z_opt.map(|z| gam_problem::Gauge::from_block_transforms(&[z.clone()]));
-    let project = |mat: Array2<f64>| {
-        if let Some(gauge) = coefficient_gauge.as_ref() {
-            gauge.restrict_design(&mat)
-        } else {
-            mat
+    let kernel_cols = z_opt.map_or(p, |z| z.ncols());
+    let in_chart = |rows: &Array2<f64>, side: usize, intercept: f64| -> Array2<f64> {
+        let raw = rows.slice(s![.., side * p..(side + 1) * p]);
+        let kernel = match &coefficient_gauge {
+            Some(gauge) => gauge.restrict_design(&raw),
+            None => raw.to_owned(),
+        };
+        if !include_intercept {
+            return kernel;
         }
+        let mut padded = Array2::<f64>::from_elem((kernel.nrows(), kernel_cols + 1), intercept);
+        padded.slice_mut(s![.., ..kernel_cols]).assign(&kernel);
+        padded
     };
-    // With psi-independent Z this is algebraically exact:
-    //   S_con = Z^T (D^T D) Z = (DZ)^T (DZ),
-    // and identically for S_con', S_con'' using D'Z, D''Z.
-    // So we can project operators first, then build Gram derivatives.
-    let d0_kernel = project(d0_raw);
-    let d0_kernel_psi = project(d0_raw_psi);
-    let d0_kernel_psi_psi = project(d0_raw_psi_psi);
-    let d1_kernel = project(d1_raw);
-    let d1_kernel_psi = project(d1_raw_psi);
-    let d1_kernel_psi_psi = project(d1_raw_psi_psi);
-    let d2_kernel = project(d2_raw);
-    let d2_kernel_psi = project(d2_raw_psi);
-    let d2_kernel_psi_psi = project(d2_raw_psi_psi);
 
-    let kernel_cols = d0_kernel.ncols();
-    let total_cols = kernel_cols + usize::from(include_intercept);
-    let mut d0 = Array2::<f64>::zeros((p, total_cols));
-    let mut d1 = Array2::<f64>::zeros((p * d, total_cols));
-    let mut d2 = Array2::<f64>::zeros((p * d * d, total_cols));
-    let mut d0_psi = Array2::<f64>::zeros((p, total_cols));
-    let mut d1_psi = Array2::<f64>::zeros((p * d, total_cols));
-    let mut d2_psi = Array2::<f64>::zeros((p * d * d, total_cols));
-    let mut d0_psi_psi = Array2::<f64>::zeros((p, total_cols));
-    let mut d1_psi_psi = Array2::<f64>::zeros((p * d, total_cols));
-    let mut d2_psi_psi = Array2::<f64>::zeros((p * d * d, total_cols));
-    d0.slice_mut(s![.., 0..kernel_cols]).assign(&d0_kernel);
-    d1.slice_mut(s![.., 0..kernel_cols]).assign(&d1_kernel);
-    d2.slice_mut(s![.., 0..kernel_cols]).assign(&d2_kernel);
-    d0_psi
-        .slice_mut(s![.., 0..kernel_cols])
-        .assign(&d0_kernel_psi);
-    d1_psi
-        .slice_mut(s![.., 0..kernel_cols])
-        .assign(&d1_kernel_psi);
-    d2_psi
-        .slice_mut(s![.., 0..kernel_cols])
-        .assign(&d2_kernel_psi);
-    d0_psi_psi
-        .slice_mut(s![.., 0..kernel_cols])
-        .assign(&d0_kernel_psi_psi);
-    d1_psi_psi
-        .slice_mut(s![.., 0..kernel_cols])
-        .assign(&d1_kernel_psi_psi);
-    d2_psi_psi
-        .slice_mut(s![.., 0..kernel_cols])
-        .assign(&d2_kernel_psi_psi);
-    if include_intercept {
-        d0.column_mut(kernel_cols).fill(1.0);
+    // The operators of the forward builder, in its order (`build_matern_operator_penalty_candidates`).
+    let gate = DuchonOperatorPenaltySpec::matern_for_smoothness(nu, d);
+    let mut operators = Vec::with_capacity(4);
+    for (dial, rows, intercept) in
+        [(gate.mass, mass, 1.0), (gate.tension, tension, 0.0), (gate.stiffness, stiffness, 0.0)]
+    {
+        if matches!(dial, OperatorPenaltySpec::Active { .. }) {
+            operators.push([(0, intercept), (1, 0.0), (2, 0.0)].map(|(side, end)| in_chart(&rows, side, end)));
+        }
     }
-    // The third-order operator as the forward builder's factor, with the Gram and its two
-    // ψ-derivatives summed over the blocks of the operator's rows.
-    let third_order_blocks = if third_order {
-        let operator = matern_third_order_operator(
-            centers,
-            &vec![1.0; p],
-            length_scale,
-            nu,
-            include_intercept,
-            z_opt.map(|z| z.view()),
-            aniso_log_scales,
-            decay,
-        )?;
-        let chart = operator_chart_scale(operator.iter().copied());
+    if nu.admits_third_order_operator() {
         let radial = |_: usize, r: f64| -> Result<[(f64, f64); 3], BasisError> {
             let ((t, t_psi, t_psi_psi), (t_r, t_r_psi, t_r_psi_psi)) =
                 matern_third_order_psi_scalars(r, length_scale, nu, decay).ok_or_else(|| {
@@ -1583,87 +1463,38 @@ pub fn build_matern_operator_penalty_psi_derivatives(
                         "Matérn nu={nu:?} admits no third-order operator"
                     ))
                 })?;
-            Ok([(t, t_r), (t_psi, t_r_psi), (t_psi_psi, t_r_psi_psi)]
-                .map(|(t, t_r)| (chart * t, chart * t_r)))
+            Ok([(t, t_r), (t_psi, t_r_psi), (t_psi_psi, t_r_psi_psi)])
         };
-        let mut grams = [(); 3].map(|()| Array2::<f64>::zeros((total_cols, total_cols)));
+        let columns = kernel_cols + usize::from(include_intercept);
+        let mut rows = Array2::<f64>::zeros((0, 3 * columns));
         third_order_operator_blocks(centers, aniso_log_scales, radial, |block| {
-            let [value, first, second] = [0, 1, 2].map(|side| {
-                project(block.slice(s![.., side * p..(side + 1) * p]).to_owned())
-            });
-            let (s3, s3_psi, s3_psi_psi) =
-                gram_and_psi_derivatives_from_operator(&value, &first, &second);
-            for (gram, part) in grams.iter_mut().zip([s3, s3_psi, s3_psi_psi]) {
-                let mut kernel = gram.slice_mut(s![..kernel_cols, ..kernel_cols]);
-                kernel += &part;
+            let kept = rows.nrows();
+            let mut stacked = Array2::<f64>::zeros((kept + block.nrows(), 3 * columns));
+            stacked.slice_mut(s![..kept, ..]).assign(&rows);
+            for side in 0..3 {
+                stacked
+                    .slice_mut(s![kept.., side * columns..(side + 1) * columns])
+                    .assign(&in_chart(&block, side, 0.0));
             }
+            // The operator has `C(d+2, 3)` rows a center. The triangle of its QR factorization
+            // stands for all rows it has had so far: every product of two sides is the same.
+            rows = if stacked.nrows() > 12 * columns { householder_r(stacked) } else { stacked };
         })?;
-        Some((operator, grams))
-    } else {
-        None
-    };
+        operators.push([0, 1, 2].map(|side| {
+            rows.slice(s![.., side * columns..(side + 1) * columns]).to_owned()
+        }));
+    }
 
-    // The forward Matérn operator-penalty path
-    // (`matern_operator_penalty_triplet_at_length_scale`) builds the Mass block
-    // as the RAW (un-centered) Gram `S0 = D0ᵀ D0`; only the Duchon runtime
-    // overlay centers the mass rows. The analytic ∂S/∂ψ must mirror the forward
-    // construction exactly, so the S0 derivative also uses the un-centered Gram
-    // — centering here desynced the derivative from the forward penalty
-    // (FD-mismatch ~3e-2, #839).
-    //
-    // The operator dials are gated on the Matérn-ν RKHS smoothness EXACTLY as in the
-    // forward builder `build_matern_operator_penalty_candidates`: a rough kernel (e.g.
-    // ν=1/2, d=1) emits only the admitted operator penalties, so the candidate list, and
-    // hence its ψ-derivative list below, stays index-aligned with the forward penalties
-    // (gam#902).
-    let matern_spec = DuchonOperatorPenaltySpec::matern_for_smoothness(nu, d);
-    let mut candidates = Vec::with_capacity(4);
-    let mut first_blocks = Vec::with_capacity(4);
-    let mut second_blocks = Vec::with_capacity(4);
-    for (gate, source, left_out, operator) in [
-        (&matern_spec.mass, PenaltySource::OperatorMass, 0.0, [&d0, &d0_psi, &d0_psi_psi]),
-        (&matern_spec.tension, PenaltySource::OperatorTension, decay, [&d1, &d1_psi, &d1_psi_psi]),
-        (&matern_spec.stiffness, PenaltySource::OperatorStiffness, 0.0, [&d2, &d2_psi, &d2_psi_psi]),
-    ] {
-        // One power of two for all three: the derivatives of `S/‖S‖_F` do not depend on it.
-        let chart = operator_chart_scale(operator[0].iter().copied());
-        let [value, first, second] = operator.map(|matrix| matrix * chart);
-        let (s, s_psi, s_psi_psi) = gram_and_psi_derivatives_from_operator(&value, &first, &second);
-        let (_, first, second, _) = normalize_penaltywith_psi_derivatives(&s, &s_psi, &s_psi_psi);
-        first_blocks.push(first);
-        second_blocks.push(second);
-        if matches!(gate, OperatorPenaltySpec::Active { .. }) {
-            // The forward builder's own candidate, so this list's surviving blocks are its.
-            candidates.push(collocation_operator_penalty_candidate(
-                operator[0],
-                source,
-                left_out,
-                "Matérn operator penalty",
-            )?);
-        }
+    let mut first = Vec::with_capacity(operators.len());
+    let mut second = Vec::with_capacity(operators.len());
+    for [operator, slope, bend] in operators {
+        // An operator that is zero throughout makes no penalty (`filter_penalty_candidates`).
+        let Some(operator) = NormalizedOperator::new(&operator) else { continue };
+        let slope = operator.slope(slope);
+        second.push(operator.second(&slope, &slope, bend));
+        first.push(operator.derivative(&slope));
     }
-    if let Some((operator, [s, s_psi, s_psi_psi])) = third_order_blocks {
-        candidates.push(collocation_operator_penalty_candidate(
-            &operator,
-            PenaltySource::OperatorThirdOrder,
-            decay,
-            "Matérn operator penalty",
-        )?);
-        let (_, first, second, _) = normalize_penaltywith_psi_derivatives(&s, &s_psi, &s_psi_psi);
-        first_blocks.push(first);
-        second_blocks.push(second);
-    }
-    // `active_operator_penalty_derivatives` selects the κ-derivative for each
-    // SURVIVING penalty by its `source` kind out of the canonical
-    // `[mass, tension, stiffness]` blocks plus the third-order block, so a
-    // gated-out (or rank-0-dropped) operator is simply never requested and the
-    // returned derivative list stays index-aligned with the forward penalty list.
-    let filtered = filter_penalty_candidates(candidates)?;
-    let penalties_derivative =
-        active_operator_penalty_derivatives(&filtered.active, &first_blocks, "Matérn")?;
-    let penaltiessecond_derivative =
-        active_operator_penalty_derivatives(&filtered.active, &second_blocks, "Matérn")?;
-    Ok((penalties_derivative, penaltiessecond_derivative))
+    Ok((first, second))
 }
 
 pub(crate) struct DuchonRawPenaltyPsiDerivativeBlocks {
@@ -3557,7 +3388,7 @@ mod matern_rough_kernel_log_kappa_alignment_tests {
         let minus = forward_penalties(&centers, log_kappa - h);
         let fd_first = (&plus[0] - &minus[0]) / (2.0 * h);
         let fd_second = (&plus[0] - &(&center[0] * 2.0) + &minus[0]) / (h * h);
-        let first_gap = max_abs(&(&first[0] - &fd_first));
+        let first_gap = max_abs(&(&first[0].matrix - &fd_first));
         let second_gap = max_abs(&(&second[0] - &fd_second));
         let first_scale = max_abs(&fd_first).max(1.0);
         let second_scale = max_abs(&fd_second).max(1.0);
@@ -3685,7 +3516,7 @@ mod penalty_normalization_tests {
             let (minus, _) = blocks(psi - h);
             assert_eq!(second.len(), 4, "all four penalties are active");
             for (block, second) in second.iter().enumerate() {
-                let difference = (&plus[block] - &minus[block]) / (2.0 * h);
+                let difference = (&plus[block].matrix - &minus[block].matrix) / (2.0 * h);
                 // The difference itself is good to about 1e-8 here.
                 let scale = difference.iter().fold(1e-3_f64, |m, v| m.max(v.abs()));
                 for (got, want) in second.iter().zip(&difference) {

@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use csv::StringRecord;
 use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
@@ -62,20 +62,15 @@ fn fit_bits() -> String {
 }
 
 /// `fit_bits` on its own thread, failing the test if it does not return
-/// within [`HANG_BOUND`], and the id of that thread.
-fn bounded_fit_bits(what: &str) -> (String, String) {
+/// within [`HANG_BOUND`].
+fn bounded_fit_bits(what: &str) -> String {
     let (sender, receiver) = mpsc::channel();
-    let fit = std::thread::spawn(move || {
-        // A link to `PID/task/TID`.
-        let own = std::fs::read_link("/proc/thread-self").expect("the thread's folder");
-        drop(sender.send((fit_bits(), own)));
-    });
-    let (bits, own) = receiver
+    let fit = std::thread::spawn(move || drop(sender.send(fit_bits())));
+    let bits = receiver
         .recv_timeout(HANG_BOUND)
         .unwrap_or_else(|err| panic!("{what}: fit did not finish in {HANG_BOUND:?}: {err}"));
     fit.join().expect("the fit thread returned");
-    let tid = own.file_name().expect("a thread id").to_string_lossy().into_owned();
-    (bits, tid)
+    bits
 }
 
 /// This process's threads, by thread id.
@@ -96,7 +91,21 @@ fn thread_names() -> BTreeMap<String, String> {
 /// global pool, a library's private pool) inherits the name of the thread that
 /// started it, so it appears under a foreign name or as a second copy of a
 /// worker's name.
+///
+/// The system can list a joined thread for a moment longer, and the test's own
+/// fit thread is one. So a thread counts only if it is still there a second later.
 fn foreign_threads_since(before: &BTreeMap<String, String>) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let foreign = foreign_threads_now(before);
+        if foreign.is_empty() || Instant::now() >= deadline {
+            return foreign;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn foreign_threads_now(before: &BTreeMap<String, String>) -> Vec<String> {
     let after = thread_names();
     let mut counts = BTreeMap::<&str, usize>::new();
     for name in after.values() {
@@ -124,10 +133,8 @@ fn a_forked_child_fits_exactly_like_its_parent() {
         .build_global()
         .expect("nothing in this process built the global pool before");
 
-    let mut before = thread_names();
-    let (parent, own) = bounded_fit_bits("parent");
-    // A joined thread stays in the list of threads for a moment.
-    before.insert(own, "the test's own thread".to_owned());
+    let before = thread_names();
+    let parent = bounded_fit_bits("parent");
     assert_eq!(
         foreign_threads_since(&before),
         Vec::<String>::new(),

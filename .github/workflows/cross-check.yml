@@ -1,49 +1,55 @@
 name: Compile gate (native Linux + non-Linux cross)
 
-# The nightly gate on main: does this commit compile, with the repository's own
-# lints enforced?
+# The gate on main: does it compile, with the repository's own lints enforced?
 #
-# Native Linux checks every target of every crate, gam-pyffi included. The
-# windows-gnu check compiles the other side of every `cfg(target_os = "linux")`,
-# which otherwise first fails in the release wheels (#2377); it cross-installs in
-# seconds. It leaves out gam-pyffi, whose PyO3 needs a target interpreter.
+# Native Linux checks every target of every crate, gam-pyffi included. It runs
+# after a push and follows main until it stands still (.github/scripts/check_main.sh).
+# The windows-gnu check runs nightly and by hand. It compiles the other side of
+# every `cfg(target_os = "linux")`, which otherwise first fails in the release
+# wheels (#2377); it cross-installs in seconds. It leaves out gam-pyffi, whose PyO3
+# needs a target interpreter.
 # The rustdoc and doctest gates run nightly (rustdoc.yml).
 
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'bench/gha_results/**'
+      - 'docs/**'
+      - '*.md'
   schedule:
     - cron: "40 4 * * *"
   workflow_dispatch:
 
 concurrency:
-  # A running gate is never cancelled, so every verdict that starts completes.
-  group: cross-check-${{ github.sha }}
+  # One run follows main, and only the newest push waits behind it. A running gate
+  # is never cancelled, so every verdict that starts completes.
+  group: cross-check-${{ github.event_name == 'push' && 'push' || github.sha }}
   cancel-in-progress: false
 
 jobs:
   linux-native-check:
     name: Native Linux — workspace --all-targets
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 350
     permissions:
       actions: write
+      checks: write
       contents: read
     steps:
       - uses: actions/checkout@v5
         with:
+          # A push that waited for a runner is outdated: take what main is now.
+          ref: ${{ github.event_name == 'push' && 'main' || github.sha }}
           fetch-depth: 2 # the root build.rs compares SPEC.md with the parent commit
-      - name: Check the rules no compiler checks
-        run: pipx run pytest --noconftest tests/test_repository_rules.py
       - uses: ./.github/actions/warm-target
         with:
           kinds: check
           same-lock: 'true'
-      # `--locked` refuses a Cargo.lock the manifests have drifted from; a plain
-      # check would rewrite it and pass, and the drift would first fail at
-      # publish time.
-      - name: Check workspace natively (deny warnings)
-        run: cargo check --locked --workspace --all-targets
-      - name: Lint (`[workspace.lints]` and clippy.toml)
-        run: cargo clippy --locked --workspace --all-targets
+      - name: Check, lint and rules, until main stands still
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/check_main.sh
       # What gha-run.yml and focused-rust-proof.yml start `cargo check` from.
       - uses: ./.github/actions/save-warm-target
         if: github.ref == 'refs/heads/main'
@@ -51,6 +57,7 @@ jobs:
           kind: check
 
   windows-gnu-check:
+    if: github.event_name != 'push'
     name: Non-Linux cross (x86_64-pc-windows-gnu)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -69,4 +76,4 @@ jobs:
           RUSTFLAGS: "-D warnings"
           CARGO_INCREMENTAL: "0"
         run: |
-          cargo check --workspace --exclude gam-pyffi --all-targets --target x86_64-pc-windows-gnu
+          cargo check --workspace --exclude gam-pyffi --all-targets --keep-going --target x86_64-pc-windows-gnu

@@ -31,6 +31,11 @@ in `covariance_source`. For a band that covers a whole curve at once, see
 narrow where the curve is flat: see
 [Shape constraints](formulas.md#shape-constrained-smooths).
 
+`predict` refuses every row when the data hardly determine the mean of one training
+row, because no posterior mean can be computed then. This happens in nearly separated
+yes/no models, and in others when one row lies far out. The fit and its summary still
+work. In a nearly separated model, fewer columns or more events help.
+
 ## Conformal intervals
 
 A conformal band covers a new observation at the stated rate even if the model is
@@ -42,7 +47,8 @@ full = model.predict(new, interval="conformal", training_data=train, conformal_l
 ```
 
 - `calibration` takes labelled rows that were not used in the fit. It works for
-  every standard family.
+  every standard family. If the model has weights, these rows and the new ones
+  both need the weight column, because a row with a larger weight has less noise.
 - `training_data` takes the training rows and needs no held-out data. It
   supports fewer models, and says so when it does not support yours. The column
   `conformal_certificate` is 0, 1 or 2 where the guarantee holds and negative

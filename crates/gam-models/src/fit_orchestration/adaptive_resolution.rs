@@ -11,13 +11,13 @@ use gam_terms::smooth::{AdaptiveResolution, NeededSizes, ScoredSize};
 /// Grow every formula-default smooth basis while the converged fits' own
 /// evidence certifies that the larger basis is better (#1689, #3078, #3331).
 ///
-/// Every open adaptive term proposes a level of its NESTED refinement chain: a
-/// one-dimensional B-spline the size that the working model of the current fit
-/// needs, chosen over every size ([`needed_sizes`]) but for what all of them may
-/// give up together ([`LOSS_PER_DEGREE_OF_FREEDOM`]), and any other basis the next one
+/// Every open adaptive term proposes a level of its NESTED refinement chain: the size
+/// that the working model of the current fit needs ([`needed_sizes`]), but for what all
+/// smooths may give up together ([`LOSS_PER_DEGREE_OF_FREEDOM`]). A smooth without a
+/// score proposes the next one
 /// ([`gam_terms::smooth::refined_adaptive_resolution`]). A tensor smooth
-/// proposes the splits whose columns the residuals follow ([`residuals_want`]):
-/// a refit takes longer than the fit in hand, and most surfaces need none. The
+/// proposes a split only where the residuals follow the columns it adds
+/// ([`residuals_want`]): a refit takes longer than the fit in hand. The
 /// refit's REML/LAML evidence decides whether to keep a size, and only through
 /// a comparison that is valid:
 ///
@@ -39,8 +39,9 @@ use gam_terms::smooth::{AdaptiveResolution, NeededSizes, ScoredSize};
 /// together, then smooth by smooth in formula order. The levels of a factor
 /// `by=` are one smooth: a factor with twenty levels is one refit and not
 /// twenty. A tensor smooth has several refinements ([`growth_directions`]) and
-/// joins no other term: its margins are compared with each other, and the one
-/// with the best criterion is split. A smooth none of whose refinements is
+/// joins no other term: all its margins are split together, and where that is
+/// certified better, a split of one of them alone takes its place unless the
+/// larger basis is worth its columns. A smooth none of whose refinements is
 /// certified better or converges, or one of whose realized refinements is not
 /// nested, is closed and never proposed again; the levels of a `by=` factor
 /// that do nest are proposed again without the one that doesn't. A number of
@@ -168,12 +169,14 @@ fn certified_refinement(
         notes.advisories.push(format!(
             "Adaptive resolution: kept {}, because this fit states no error for its criterion \
              and so cannot be compared with a larger basis. Choose a size with k= to check.",
-            refinements.iter().filter(|level| level.last).map(kept).collect::<Vec<_>>().join(", ")
+            refinements.iter().filter(|level| level.first).map(kept).collect::<Vec<_>>().join(", ")
         ));
         return Ok(None);
     };
     let term_count = current_standard.adaptive_bases.len();
     let spare_rank = spare_design_rank(current_standard, data);
+    let allowance =
+        LOSS_PER_DEGREE_OF_FREEDOM * current_standard.fit.edf_total().unwrap_or_default();
 
     while !refinements.is_empty() {
         let smooths = refined_smooths(&refinements, spare_rank, |term_index| {
@@ -187,7 +190,7 @@ fn certified_refinement(
 
         let mut best: Option<Larger> = None;
         for (attempt, one_smooth) in joint.into_iter().chain(smooths) {
-            // Only the other margins of the same tensor compete with a gain in hand.
+            // Only the other splits of the same tensor compete with a gain in hand.
             if best.as_ref().is_some_and(|best| !best.competes_with(&attempt)) {
                 break;
             }
@@ -254,13 +257,19 @@ fn certified_refinement(
             );
             log_refinements(&attempt, &verdict);
             if let Some(ceiling) = ceiling.filter(|_| improves) {
-                if best.as_ref().is_none_or(|best| ceiling < best.ceiling) {
-                    let one_margin = match attempt.as_slice() {
-                        [single] if !single.last => Some(single.term_index),
+                // The split of all margins has the most columns, so it has to be worth them.
+                let to_beat = best.as_ref().map(|best| {
+                    best.ceiling + if best.splits_several_margins { allowance } else { 0.0 }
+                });
+                if to_beat.is_none_or(|to_beat| ceiling < to_beat) {
+                    let tensor = match attempt.as_slice() {
+                        [single] if !single.only => Some(single.term_index),
                         _ => None,
                     };
+                    let splits_several_margins =
+                        attempt.iter().any(|level| level.splits_several_margins());
                     let fit = (candidate_config, candidate);
-                    best = Some(Larger { ceiling, one_margin, fit });
+                    best = Some(Larger { ceiling, tensor, splits_several_margins, fit });
                 }
             } else if one_smooth {
                 attempt.iter().for_each(|level| open[level.term_index] = level.sizes_left());
@@ -277,23 +286,57 @@ fn certified_refinement(
 /// A refinement certified better than the current fit.
 struct Larger {
     ceiling: f64,
-    /// The tensor term it splits one of several margins of.
-    one_margin: Option<usize>,
+    /// The tensor term it splits, where that term proposes more than one split.
+    tensor: Option<usize>,
+    splits_several_margins: bool,
     fit: (FitConfig, FormulaFitResult),
 }
 
 impl Larger {
-    /// Whether `attempt` splits another single margin of the same tensor.
+    /// Whether `attempt` is another split of the same tensor.
     fn competes_with(&self, attempt: &[&AdaptiveRefinement]) -> bool {
-        matches!(attempt, [single] if self.one_margin == Some(single.term_index)
-            && !single.splits_several_margins())
+        matches!(attempt, [single] if self.tensor == Some(single.term_index))
     }
+}
+
+/// The p-value of a tensor's lack-of-fit test below which it is refitted at the larger size.
+///
+/// The refit's evidence decides about the size, and this test only spares refits that would seldom
+/// be kept. So it is far above the level at which a note tells the user that a basis is too small:
+/// at that level, 0.001, 54 of 82 simulated surfaces with 400 rows that a larger basis fits better
+/// stayed at their first one.
+const REFIT_LEVEL: f64 = 0.3;
+
+/// The design of the level and of smooth `term` with this `basis` at `size`, without the model's
+/// other terms. `None` where the data do not carry it.
+fn smooth_alone(
+    result: &StandardFitResult,
+    basis: &gam_terms::smooth::SmoothBasisSpec,
+    term: usize,
+    data: &Dataset,
+    size: &AdaptiveResolution,
+) -> Option<gam_terms::smooth::TermCollectionDesign> {
+    let values = data.values.view();
+    let mut basis = basis.clone();
+    gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, size, size).ok()?;
+    let alone = TermCollectionSpec {
+        linear_terms: Vec::new(),
+        random_effect_terms: Vec::new(),
+        smooth_terms: vec![gam_terms::smooth::SmoothTermSpec {
+            basis,
+            frozen_parametric_residualization: None,
+            ..result.resolvedspec.smooth_terms[term].clone()
+        }],
+        level: result.resolvedspec.level.clone(),
+    };
+    gam_terms::smooth::build_term_collection_design(values, &alone).ok()
 }
 
 /// Whether the converged `result` gives a reason to refit smooth `term` at `proposed`: for a
 /// tensor smooth its residuals have to follow the columns that `proposed` adds, or leave no
-/// test. No such question is asked for the other kinds, nor of a basis that cannot be built: the
-/// refit then says why and `result` stands.
+/// test. No such question is asked for a smooth of another kind that has no score
+/// ([`needed_sizes`]), nor of a basis that cannot be built: the refit then says why and `result`
+/// stands.
 fn residuals_want(
     result: &StandardFitResult,
     basis: &gam_terms::smooth::SmoothBasisSpec,
@@ -304,23 +347,7 @@ fn residuals_want(
     let AdaptiveResolution::TensorIntervals(_) = proposed else {
         return true;
     };
-    let values = data.values.view();
-    let mut basis = basis.clone();
-    if gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, proposed, proposed).is_err()
-    {
-        return true;
-    }
-    let finer = TermCollectionSpec {
-        linear_terms: Vec::new(),
-        random_effect_terms: Vec::new(),
-        smooth_terms: vec![gam_terms::smooth::SmoothTermSpec {
-            basis,
-            frozen_parametric_residualization: None,
-            ..result.resolvedspec.smooth_terms[term].clone()
-        }],
-        level: result.resolvedspec.level.clone(),
-    };
-    let Ok(finer) = gam_terms::smooth::build_term_collection_design(values, &finer) else {
+    let Some(finer) = smooth_alone(result, basis, term, data, proposed) else {
         return true;
     };
     let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
@@ -328,8 +355,7 @@ fn residuals_want(
         &finer.design,
         &result.fit,
     );
-    let level = crate::fit_orchestration::drivers::BASIS_ADEQUACY_NOTE_LEVEL;
-    p_value.is_none_or(|p_value| p_value < level)
+    p_value.is_none_or(|p_value| p_value < REFIT_LEVEL)
 }
 
 fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
@@ -394,19 +420,67 @@ fn sizes_within(choices: &[Vec<ScoredSize>], allowance: f64) -> Vec<usize> {
     }
 }
 
+/// How many sizes in a row may be no better before a smooth's scores end. A wave can need a
+/// basis two steps up while the one between carries none of it.
+const SIZES_LOOKED_AHEAD: usize = 2;
+
 /// The sizes of a smooth with this `basis` up to the one it needs by the evidence of its working
-/// model ([`gam_terms::smooth::needed_internal_knots`]). `None` for a basis that score does not
-/// cover.
+/// model. An open B-spline has every size up to `limit` scored
+/// ([`gam_terms::smooth::needed_internal_knots`]). For any other smooth with one shape penalty
+/// `larger` gives the next size, until [`SIZES_LOOKED_AHEAD`] in a row are no better than the best
+/// one before them. Only sizes better than all smaller ones are choices. `None` for a smooth that
+/// has no score.
 fn needed_sizes(
     basis: &gam_terms::smooth::SmoothBasisSpec,
     data: &Dataset,
     limit: &AdaptiveResolution,
     working: &gam_terms::smooth::WorkingData<'_>,
+    alone: impl Fn(&AdaptiveResolution) -> Option<gam_terms::smooth::TermCollectionDesign>,
+    larger: impl Fn(&AdaptiveResolution) -> Option<AdaptiveResolution>,
 ) -> Result<Option<NeededSizes>, gam_terms::basis::BasisError> {
-    let AdaptiveResolution::InternalKnots(limit) = limit else {
+    if let AdaptiveResolution::InternalKnots(limit) = limit {
+        let values = data.values.view();
+        let needed = gam_terms::smooth::needed_internal_knots(basis, values, *limit, working)?;
+        if needed.is_some() {
+            return Ok(needed);
+        }
+    }
+    let Some(current) = gam_terms::smooth::adaptive_resolution_of(basis) else {
         return Ok(None);
     };
-    gam_terms::smooth::needed_internal_knots(basis, data.values.view(), *limit, working)
+    let mut scored: Vec<(AdaptiveResolution, gam_terms::smooth::SmoothScore)> = Vec::new();
+    let mut next = Some(current).filter(|size| size.scalar().is_some());
+    let mut no_better = 0;
+    while let Some(size) = next.filter(|_| no_better < SIZES_LOOKED_AHEAD) {
+        let score = match alone(&size) {
+            Some(design) => gam_terms::smooth::smooth_score(&design, working)?,
+            None => None,
+        };
+        let Some(score) = score else {
+            // Nothing is known of the next size yet, so a refit has to say.
+            if scored.len() == 1 && no_better == 0 {
+                scored.clear();
+            }
+            break;
+        };
+        next = if score.met { None } else { larger(&size) };
+        let best = scored.last().map(|(_, best)| best.value - score.resolution);
+        if best.is_none_or(|best| score.value < best) {
+            scored.push((size, score));
+            no_better = 0;
+        } else {
+            no_better += 1;
+        }
+    }
+    let Some((needed, edf)) = scored.last().map(|(_, last)| (last.value, scored[0].1.edf)) else {
+        return Ok(None);
+    };
+    let sizes = scored.into_iter().map(|(resolution, score)| ScoredSize {
+        resolution,
+        log_strength: score.log_strength,
+        loss: score.value - needed,
+    });
+    Ok(Some(NeededSizes { sizes: sizes.collect(), edf, certified: true }))
 }
 
 /// Where the minimum of a fit's comparable REML/LAML criterion lies (lower is
@@ -653,17 +727,18 @@ struct AdaptiveRefinement {
     added_width: usize,
     /// Whether the term proposes no other refinement of `current`.
     only: bool,
-    /// Whether the term's other refinements of `current` come before this one.
-    last: bool,
+    /// Whether it comes before the term's other refinements of `current`, which then only stand in
+    /// for it.
+    first: bool,
 }
 
 impl AdaptiveRefinement {
     /// What its term stays open to once a refit of its smooth declined it.
     fn sizes_left(&self) -> usize {
-        match self.proposed {
-            AdaptiveResolution::InternalKnots(size) => size,
-            _ if self.last => 0,
-            _ => usize::MAX,
+        match self.proposed.scalar() {
+            Some(size) => size,
+            None if self.first => 0,
+            None => usize::MAX,
         }
     }
 
@@ -678,10 +753,11 @@ impl AdaptiveRefinement {
 
 /// The supports the next level of a term is looked for in, in their order.
 ///
-/// Splitting every interval of a tensor smooth multiplies its coefficients by
-/// two for each margin, and a surface is often rough along one covariate only.
-/// So each margin is split alone first. All margins together come last, for a
-/// ridge across the covariates, which no margin shows alone.
+/// A tensor smooth splits the intervals of all its margins together first. That multiplies its
+/// coefficients by two for each margin, and a surface is often rough along one covariate only, so
+/// each margin alone comes next, as a smaller basis in its place. Alone margins do not start
+/// growth: a few hundred rows often rank a lopsided basis above the one in hand where the surface
+/// is rough along both covariates, and the lopsided basis is then farther from it.
 fn growth_directions(
     current: &AdaptiveResolution,
     support: AdaptiveResolution,
@@ -695,7 +771,7 @@ fn growth_directions(
         bounds[margin] = most[margin];
         TensorIntervals(bounds)
     });
-    alone.chain([support.clone()]).collect()
+    [support.clone()].into_iter().chain(alone).collect()
 }
 
 /// The furthest point of `current`'s nested refinement chain one proposal
@@ -813,12 +889,7 @@ fn adaptive_refinements(
             .ok_or_else(|| invariant("lost its adaptive provenance"))?;
         let support = gam_terms::smooth::adaptive_resolution_support(basis, values)
             .ok_or_else(|| invariant("references covariates the data does not carry"))?;
-        let support = match support {
-            AdaptiveResolution::InternalKnots(most) => {
-                AdaptiveResolution::InternalKnots(most.min(open[term_index] - 1))
-            }
-            other => other,
-        };
+        let support = support.at_most(open[term_index] - 1);
         let directions = match current {
             AdaptiveResolution::HarmonicDegree(_) => result
                 .basis_adequacy
@@ -839,9 +910,14 @@ fn adaptive_refinements(
             _ => support.clone(),
         };
         let mut levels: Vec<(AdaptiveResolution, usize)> = Vec::new();
-        let compared = working
-            .as_ref()
-            .map_or(Ok(None), |working| needed_sizes(basis, data, &limit, working));
+        let alone = |size: &AdaptiveResolution| smooth_alone(result, basis, term_index, data, size);
+        let larger = |size: &AdaptiveResolution| {
+            let spare = (spare_rank + width(&current)).saturating_sub(width(size));
+            chain_proposal(size, &support, directions, spare, width).map(|(size, _)| size)
+        };
+        let compared = working.as_ref().map_or(Ok(None), |working| {
+            needed_sizes(basis, data, &limit, working, alone, larger)
+        });
         let (needed, doubt) = match compared {
             Ok(Some(NeededSizes { mut sizes, certified: false, .. })) => {
                 let reason = "too few rows carry weight, and rounding hides how well it fits";
@@ -865,14 +941,14 @@ fn adaptive_refinements(
                 notes.push(note);
             }
         }
-        let most = needed.as_ref().and_then(|sizes| sizes.last().copied());
-        let log_strength = most.map(|size| size.log_strength);
+        let most = needed.as_ref().and_then(|sizes| sizes.last().cloned());
+        let log_strength = most.as_ref().map(|size| size.log_strength);
         if let Some(sizes) = needed {
             // The term stays open where it needs no more: another term's
             // growth can uncover what this one is short of.
             let added = |to: &AdaptiveResolution| width(to).saturating_sub(width(&current));
             let next = gam_terms::smooth::refined_adaptive_resolution(&current, &support);
-            let most = most.map(|size| AdaptiveResolution::InternalKnots(size.internal_knots));
+            let most = most.map(|size| size.resolution);
             if let Some(proposed) = most.filter(|most| most.exceeds(&current)) {
                 log::debug!("[growth] '{term_name}' {current}, evidence given up: {sizes:?}");
                 places.push(refinements.len());
@@ -892,14 +968,24 @@ fn adaptive_refinements(
                 }
             }
         } else {
-            for support in growth_directions(&current, support) {
-                let level = chain_proposal(&current, &support, directions, spare_rank, width);
-                levels.extend(level.filter(|level| !levels.contains(level)));
+            let wanted = |level: &AdaptiveResolution| {
+                residuals_want(result, basis, term_index, data, level)
+            };
+            let mut proposals = growth_directions(&current, support).into_iter().map(|support| {
+                chain_proposal(&current, &support, directions, spare_rank, width)
+            });
+            match proposals.next().flatten() {
+                None => open[term_index] = 0,
+                Some(first) if wanted(&first.0) => {
+                    levels.push(first);
+                    for level in proposals.flatten() {
+                        if !levels.contains(&level) && wanted(&level.0) {
+                            levels.push(level);
+                        }
+                    }
+                }
+                Some(_) => {}
             }
-            if levels.is_empty() {
-                open[term_index] = 0;
-            }
-            levels.retain(|(level, _)| residuals_want(result, basis, term_index, data, level));
         }
         let count = levels.len();
         let numbered = levels.into_iter().enumerate();
@@ -911,7 +997,7 @@ fn adaptive_refinements(
             log_strength,
             added_width,
             only: count == 1,
-            last: i + 1 == count,
+            first: i == 0,
         }));
     }
     let chosen = sizes_within(&choices, LOSS_PER_DEGREE_OF_FREEDOM * degrees_of_freedom);
@@ -922,7 +1008,7 @@ fn adaptive_refinements(
                 gam_terms::smooth::adaptive_resolution_width(basis, values, resolution)
             })
         };
-        let proposed = AdaptiveResolution::InternalKnots(sizes[at].internal_knots);
+        let proposed = sizes[at].resolution.clone();
         let added_width = width(&proposed).saturating_sub(width(&refinement.current));
         refinement.proposed = proposed;
         refinement.added_width = added_width;
@@ -935,10 +1021,11 @@ fn adaptive_refinements(
 #[cfg(test)]
 mod adaptive_spatial_resolution_tests {
     use super::{
-        AdaptiveRefinement, AdaptiveResolution, FitConfig, OuterCriterionCertificate,
-        OuterStationarityCertificate, ScoredSize, StandardFitResult, adaptive_refinements,
-        chain_proposal, complete_fit, criterion_bounds, fit_once, growth_directions,
-        joint_refinement_prefix, sizes_within, standard_result,
+        AdaptiveRefinement, AdaptiveResolution, Dataset, FitConfig, FormulaFitResult,
+        OuterCriterionCertificate, OuterStationarityCertificate, ScoredSize, StandardFitResult,
+        adaptive_refinements, chain_proposal, complete_fit, criterion_bounds, fit_once,
+        growth_directions, joint_refinement_prefix, partial_response, sizes_within, smooth_alone,
+        standard_result, working_data,
     };
     use csv::StringRecord;
     use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
@@ -961,7 +1048,7 @@ mod adaptive_spatial_resolution_tests {
             log_strength: None,
             added_width,
             only: true,
-            last: true,
+            first: true,
         }
     }
 
@@ -1011,8 +1098,9 @@ mod adaptive_spatial_resolution_tests {
     fn the_smooths_of_a_fit_share_one_allowance() {
         let sizes = |losses: &[f64]| -> Vec<ScoredSize> {
             let knots = [20, 41, 83].into_iter().zip(losses);
-            let size = |(internal_knots, &loss)| {
-                ScoredSize { internal_knots, log_strength: 0.0, loss }
+            let size = |(knots, &loss)| {
+                let resolution = AdaptiveResolution::InternalKnots(knots);
+                ScoredSize { resolution, log_strength: 0.0, loss }
             };
             knots.map(size).collect()
         };
@@ -1066,14 +1154,13 @@ mod adaptive_spatial_resolution_tests {
         }
     }
 
-    /// The sizes that a fit of 1,500 rows of `surface` with `noise` at the size `start` gives a
-    /// reason for, in the order they would be tried.
-    fn wanted(
+    /// 1,500 rows of `surface` with `noise`, and their fit at the size `start`.
+    fn fitted(
         formula: &str,
         start: Option<AdaptiveResolution>,
         noise: fn(f64) -> f64,
         surface: fn(f64, f64) -> f64,
-    ) -> Vec<AdaptiveResolution> {
+    ) -> (Dataset, FormulaFitResult) {
         let rows = (0..1500).map(|i| {
             let i = f64::from(i);
             let (x, z) = ((i + 0.5) / 1500.0, (0.618_033_988_749_895 * i).fract());
@@ -1088,10 +1175,87 @@ mod adaptive_spatial_resolution_tests {
             ..FitConfig::default()
         };
         let outcome = fit_once(formula, &data, &config).expect("the surface fits");
+        (data, outcome)
+    }
+
+    /// The sizes that such a fit gives a reason for, in the order they would be tried.
+    fn wanted(
+        formula: &str,
+        start: Option<AdaptiveResolution>,
+        noise: fn(f64) -> f64,
+        surface: fn(f64, f64) -> f64,
+    ) -> Vec<AdaptiveResolution> {
+        let (data, outcome) = fitted(formula, start, noise, surface);
         let fit = standard_result(&outcome).expect("a standard fit");
         let levels = adaptive_refinements(fit, &data, &mut [usize::MAX], &mut Vec::new())
             .expect("a matching term list");
         levels.into_iter().map(|level| level.proposed).collect()
+    }
+
+    /// An open B-spline has both scores, the one from its banded rows and the one from its
+    /// realized design. They give up the same evidence at every size.
+    #[test]
+    fn both_scores_of_an_open_b_spline_agree() {
+        let noise = |i: f64| if i % 2.0 == 0.0 { 0.3 } else { -0.3 };
+        let wave = |x: f64, _: f64| (std::f64::consts::TAU * 12.0 * x).sin();
+        let (data, outcome) = fitted("y ~ s(x)", None, noise, wave);
+        let fit = standard_result(&outcome).expect("a standard fit");
+        let (response, _) = partial_response(fit, 0).expect("a working response");
+        let working = working_data(fit, &response).expect("working data");
+        let basis = fit.adaptive_bases[0].as_ref().expect("a default size");
+        let values = data.values.view();
+        let banded = gam_terms::smooth::needed_internal_knots(basis, values, 400, &working)
+            .expect("a valid basis")
+            .expect("an open B-spline");
+        assert!(banded.sizes.len() > 1, "{banded:?}");
+        let realized = |size: &ScoredSize| {
+            let design = smooth_alone(fit, basis, 0, &data, &size.resolution).expect("a design");
+            let score = gam_terms::smooth::smooth_score(&design, &working).expect("finite rows");
+            score.expect("one shape penalty")
+        };
+        let needed = realized(&banded.sizes[banded.sizes.len() - 1]);
+        for size in &banded.sizes {
+            let score = realized(size);
+            let loss = score.value - needed.value;
+            assert!((loss - size.loss).abs() < 4.0 * score.resolution, "{size:?} against {loss}");
+        }
+        let edf = realized(&banded.sizes[0]).edf;
+        assert!((edf - banded.edf).abs() < 0.05, "{edf} against {}", banded.edf);
+    }
+
+    /// The ridge of a harmonic sphere holds every coefficient, so it shapes the curve. The score
+    /// leaves ridges out and would miss waves the fit finds, so there is none.
+    #[test]
+    fn a_ridge_on_every_coefficient_leaves_no_score() {
+        let noise = |i: f64| if i % 2.0 == 0.0 { 0.3 } else { -0.3 };
+        let slow = |x: f64, _: f64| 0.5 * (std::f64::consts::TAU * x).sin();
+        for (method, scored) in [("harmonic", false), ("sobolev", true)] {
+            let formula = format!("y ~ sphere(x, z, method={method})");
+            let (data, outcome) = fitted(&formula, None, noise, slow);
+            let fit = standard_result(&outcome).expect("a standard fit");
+            let (response, _) = partial_response(fit, 0).expect("a working response");
+            let working = working_data(fit, &response).expect("working data");
+            let basis = fit.adaptive_bases[0].as_ref().expect("a default size");
+            let size = gam_terms::smooth::adaptive_resolution_of(basis).expect("a size");
+            let design = smooth_alone(fit, basis, 0, &data, &size).expect("a design");
+            let score = gam_terms::smooth::smooth_score(&design, &working).expect("finite rows");
+            assert_eq!(score.is_some(), scored, "{method}: {score:?}");
+        }
+    }
+
+    /// Smooths whose rows are not banded get their size the same way: a wave their first basis
+    /// follows asks for no refit, and a faster one for the size that carries it at once.
+    #[test]
+    fn a_smooth_of_another_basis_asks_for_the_size_it_needs() {
+        let noise = |i: f64| if i % 2.0 == 0.0 { 0.3 } else { -0.3 };
+        let slow = |x: f64, _: f64| 0.5 * (std::f64::consts::TAU * x).sin();
+        let fast = |x: f64, _: f64| (std::f64::consts::TAU * 10.0 * x).sin();
+        for formula in ["y ~ cyclic(x, period=1, origin=0)", "y ~ s(x, bs=tps)"] {
+            let calm = wanted(formula, None, noise, slow);
+            assert!(calm.is_empty(), "{formula}: {calm:?}");
+            let size = wanted(formula, None, noise, fast).first().and_then(|size| size.scalar());
+            assert!(size.is_some_and(|size| (36..=130).contains(&size)), "{formula}: {size:?}");
+        }
     }
 
     /// A refit takes longer than the fit in hand, so a curve that its basis follows must not ask
@@ -1114,8 +1278,9 @@ mod adaptive_spatial_resolution_tests {
     }
 
     /// The same for a tensor smooth: one whose basis already carries its
-    /// surface must not ask for one, and a wave along `z` asks for a finer margin of `z` and not
-    /// of `x`. The question has an answer for a wide basis too, where a refit takes longest.
+    /// surface must not ask for one. A wave along `z` asks for finer margins together and for one of
+    /// `z` alone, but not of `x`. The question has an answer for a wide basis too, where a refit
+    /// takes longest.
     #[test]
     fn only_a_surface_the_tensor_cannot_follow_asks_for_a_refit() {
         let noise = |i: f64| {
@@ -1127,10 +1292,12 @@ mod adaptive_spatial_resolution_tests {
             assert!(plane.is_empty(), "{plane:?}");
         }
         let along_z = wanted("y ~ te(x, z)", None, noise, |x, z| x * (40.0 * z).sin());
-        let AdaptiveResolution::TensorIntervals(first) = &along_z[0] else {
-            panic!("a tensor proposes intervals, not {:?}", along_z[0]);
+        let along_z_only = |level: &AdaptiveResolution| match level {
+            AdaptiveResolution::TensorIntervals(m) => m[1] > m[0],
+            _ => false,
         };
-        assert!(first[1] > first[0], "the first split is along z: {first:?}");
+        assert!(along_z.iter().any(along_z_only), "{along_z:?}");
+        assert!(!along_z_only(&along_z[0]), "both margins come first: {along_z:?}");
         let along_x_only = |level: &AdaptiveResolution| match level {
             AdaptiveResolution::TensorIntervals(m) => m[0] > m[1],
             _ => false,
@@ -1199,7 +1366,7 @@ mod adaptive_spatial_resolution_tests {
     }
 
     #[test]
-    fn a_tensor_splits_each_margin_alone_and_all_together_last() {
+    fn a_tensor_splits_all_margins_together_and_then_each_alone() {
         use AdaptiveResolution::{InternalKnots, TensorIntervals};
         let current = TensorIntervals(vec![4, 8]);
         let supports = growth_directions(&current, TensorIntervals(vec![99, 99]));
@@ -1208,7 +1375,7 @@ mod adaptive_spatial_resolution_tests {
             .filter_map(|support| chain_proposal(&current, support, 0, 1000, width))
             .map(|(level, _)| level)
             .collect();
-        assert_eq!(levels, [vec![8, 8], vec![4, 16], vec![8, 16]].map(TensorIntervals));
+        assert_eq!(levels, [vec![8, 16], vec![8, 8], vec![4, 16]].map(TensorIntervals));
         let one = growth_directions(&InternalKnots(8), InternalKnots(99));
         assert_eq!(one, [InternalKnots(99)]);
     }

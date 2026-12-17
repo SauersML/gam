@@ -391,8 +391,9 @@ pub trait IndependentOuterSearch<F> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoefficientModeRefusal {
     /// The objective falls below the mode along a boundary the coefficient
-    /// space approaches without reaching, so the posterior's infimum is not a
-    /// mode and these data do not identify the fitted point (gam#3003).
+    /// space approaches without reaching, so the fitted point is not the optimum
+    /// (gam#3003). Another point may still be one: this is no verdict on the
+    /// data (gam#3209).
     NotIdentified {
         /// The family's certificate, rendered for the error message.
         reason: String,

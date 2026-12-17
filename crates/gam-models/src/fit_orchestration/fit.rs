@@ -1,7 +1,9 @@
 use super::*;
 use gam_problem::LikelihoodScaleMetadata;
 use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
-use gam_terms::inference::smooth_score_test::{PriorPrecision, PriorStrength, PriorUncertainty};
+use gam_terms::inference::smooth_score_test::{
+    ExpectedInformation, PriorPrecision, PriorStrength, PriorUncertainty, WorkingModel,
+};
 use gam_terms::smooth::PenaltyStructureHint;
 
 /// Inner-PIRLS controls shared by the survival-transformation baseline and
@@ -409,7 +411,7 @@ fn record_working_model(
         }
         let scores = pirls.likelihood_score();
         let eta = &pirls.final_eta - &offset - &design.affine_offset;
-        let mut working = gam_terms::inference::smooth_score_test::WorkingModel::new(
+        let mut working = WorkingModel::new(
             &design.design,
             eta.view(),
             pirls.finalweights.view(),
@@ -1489,8 +1491,10 @@ pub(crate) fn fit_gaussian_location_scale_model(
     // the raw offsets) are the raw ones.
     let noise_has_intercept =
         gam_terms::smooth::term_collection_has_global_intercept(&request.spec.log_sigmaspec);
-    // The random-effect score test reads the raw response against the raw
-    // fitted mean and σ the remap below publishes.
+    // The score tests read the raw response against the raw fitted mean and σ
+    // the remap below publishes.
+    let raw_y = request.spec.y.clone();
+    let prior_weights = request.spec.weights.clone();
     if response_scale != 1.0 {
         request.spec.y.mapv_inplace(|v| v / response_scale);
         // The mean (identity-link) offset rides in the same units as y.
@@ -1523,7 +1527,79 @@ pub(crate) fn fit_gaussian_location_scale_model(
     // refusals are shape disagreements inside that result (#2937).
     rescale_gaussian_location_scale_to_raw(&mut result, response_scale, &raw_offsets)
         .map_err(crate::gamlss::assembly_failure)?;
+    let working = location_scale_working_model(&result, &raw_y, &prior_weights);
+    result.fit.fit.artifacts.working_model = working;
     Ok(result)
+}
+
+/// The working linear model of a Gaussian location-scale fit with its expected information, for the
+/// score tests of its terms, in the units of the response. `None` with a link wiggle: the mean is
+/// then not linear in the coefficients of its terms.
+fn location_scale_working_model(
+    result: &GaussianLocationScaleFitResult,
+    y: &Array1<f64>,
+    prior_weights: &Array1<f64>,
+) -> Option<WorkingModel> {
+    use gam_linalg::matrix::LinearOperator;
+    use gam_problem::BlockRole;
+
+    let fit = &result.fit.fit;
+    let designs = [&result.fit.mean_design, &result.fit.noise_design];
+    let ([location, scale], [mean, log_sigma]) = (fit.blocks.as_slice(), fit.block_states.as_slice())
+    else {
+        return None;
+    };
+    if !matches!(location.role, BlockRole::Location | BlockRole::Mean)
+        || scale.role != BlockRole::Scale
+    {
+        return None;
+    }
+    let floor = result.response_scale * result.sigma_floor;
+    let sigma = log_sigma.eta.mapv(|eta| crate::sigma_link::logb_sigma_from_eta_scalar(floor, eta));
+    let precision = prior_weights / &(&sigma * &sigma);
+    let residual = y - &mean.eta;
+    // `κ = d log σ/dη`; a row's score in log σ is `w(r²/σ² − 1)`, with variance `2w`.
+    let kappa = sigma.mapv(|sigma| 1.0 - floor / sigma);
+    let information = &kappa * &kappa * prior_weights * 2.0;
+    let excess = (&precision * &residual * &residual - prior_weights) * &kappa;
+    // The smoothing parameters are those of the standardized response, which log σ only shifts.
+    let units = [result.response_scale.powi(-2), 1.0];
+    let predictors = [(location, &precision, &precision * &residual), (scale, &information, excess)];
+
+    let mean = designs[0].design.ncols();
+    let columns = mean + designs[1].design.ncols();
+    let mut gram = Array2::<f64>::zeros((columns, columns));
+    let mut penalized = gram.clone();
+    let mut models = Vec::with_capacity(2);
+    for (((design, (block, weights, scores)), unit), start) in
+        designs.into_iter().zip(predictors).zip(units).zip([0, mean])
+    {
+        if block.lambdas.len() != design.penalties.len() {
+            return None;
+        }
+        models.push(WorkingModel::new(
+            &design.design,
+            design.design.dot(&block.beta).view(),
+            weights.view(),
+            weights.view(),
+            scores.view(),
+        )?);
+        let own = start..start + design.design.ncols();
+        gram.slice_mut(s![own.clone(), own]).assign(&design.design.diag_xtw_x(weights).ok()?);
+        for (penalty, lambda) in design.penalties.iter().zip(&block.lambdas) {
+            let charged = start + penalty.col_range.start..start + penalty.col_range.end;
+            penalized
+                .slice_mut(s![charged.clone(), charged])
+                .scaled_add(lambda * unit, &penalty.local);
+        }
+    }
+    penalized += &gram;
+    let log_sigma = models.pop()?;
+    let mut working = models.pop()?;
+    working.moment.append(Axis(0), log_sigma.moment.view()).ok()?;
+    working.gradient.append(Axis(0), log_sigma.gradient.view()).ok()?;
+    working.expected = Some(ExpectedInformation { gram, penalized, mean });
+    Some(working)
 }
 
 pub(crate) fn fit_dispersion_location_scale_model(
@@ -2712,7 +2788,7 @@ fn survival_unified_fit_result(
     // range, in the identity-gauge coordinates `Vb` lives in. A
     // refused interior keeps the typed absence: handing back `Vb` under a
     // corrected request would silently under-report every interval. Where draws meet the baseline
-    // cone the first-order correction is the published one
+    // cone, the strengths of the baseline keep the first-order correction
     // (`ConstrainedPosteriorGeometry::averaged_correction`).
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
     let (smoothing_corrected, mut smoothing_correction_absence) = if lambda_is_fixed {
@@ -2749,10 +2825,11 @@ fn survival_unified_fit_result(
                     &[],
                 ) {
                     Ok(inverted) => {
-                        let factor = ambient_conditional.dot(&u_mat).dot(&inverted.root);
+                        let slopes = ambient_conditional.dot(&u_mat);
+                        let factor = slopes.dot(&inverted.root);
                         let mut first_order = factor.dot(&factor.t());
                         gam_linalg::matrix::symmetrize_in_place(&mut first_order);
-                        let average = || {
+                        let average = |walls: Option<&gam_solve::strength_average::Walls>| {
                             let penalties = survival_canonical_penalties(penalty_blocks, beta.len())?;
                             gam_solve::strength_average::QuadraticFit {
                                 gram: &weighted_gram,
@@ -2761,21 +2838,21 @@ fn survival_unified_fit_result(
                                 strengths: &lambdas,
                                 noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                             }
-                            .averaged_correction(&ambient_conditional, &inverted.inverse())
+                            .averaged_correction(
+                                &ambient_conditional,
+                                &inverted.inverse(),
+                                &slopes,
+                                walls,
+                            )
                         };
                         let averaged = match constrained_posterior.as_ref() {
                             Some(law) => law.averaged_correction(&ambient_conditional, average),
-                            None => average(),
+                            None => average(None),
                         }
                         .map_err(failed)?;
                         use gam_solve::model_types::SmoothingCorrectionMethod;
                         let corrected = match averaged {
-                            Some(averaged) => {
-                                let method = SmoothingCorrectionMethod::AveragedOverStrengths {
-                                    rho_dimension: lambdas.len(),
-                                };
-                                (averaged, (method, Some(first_order)))
-                            }
+                            Some(averaged) => (averaged.matrix, (averaged.method, Some(first_order))),
                             None => {
                                 let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
                                     active_rank: inverted.root.ncols(),

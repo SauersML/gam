@@ -12,8 +12,9 @@ models with 1,000, 10,000 and 100,000 rows. The losses come first.
   100,000 rows were not tried, and for the Poisson model with 100,000. One negative binomial fit was refused.
 - **gam is usually at least as accurate.** Its error is lower in 20 of 28 cases against mgcv's `gam`, 21 of 30
   against `bam` and 17 of 24 against pyGAM's search.
-- **Known fault:** with 4 smooths and 100,000 rows the error of the Gaussian and gamma models is more than twice
-  that of mgcv, and higher than with 10,000 rows.
+- **Known fault in this version, repaired since:** with 4 smooths and 100,000 rows the error of the Gaussian and
+  gamma models is more than twice that of mgcv, and higher than with 10,000 rows. On 17 December 2026 it was 0.020
+  and 0.016 on the first of the two data sets, against a median of 0.036 for mgcv.
 
 Each number is the median of two simulated data sets, so small differences mean nothing. The machine is a
 shared one, and absolute times vary between runs. [bench/speed](https://github.com/SauersML/gam/tree/main/bench/speed)

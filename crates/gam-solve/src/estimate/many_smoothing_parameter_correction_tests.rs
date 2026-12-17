@@ -124,13 +124,25 @@ fn ten_smoothing_parameters_carry_the_rho_correction() {
          ‖V_c − V_β‖_F = {difference:.3e}, ‖V_β‖_F = {scale:.3e}"
     );
 
+    for (covariance, root) in [
+        (conditional, fit.beta_covariance_root()),
+        (corrected, fit.beta_covariance_corrected_root()),
+    ] {
+        let root = root.expect("a fit without constraints has a root of each covariance");
+        for ((a, b), value) in root.dot(&root.t()).indexed_iter() {
+            let size = (covariance[[a, a]] * covariance[[b, b]]).sqrt();
+            assert!((value - covariance[[a, b]]).abs() <= 1e-9 * size, "entry {a}, {b}");
+        }
+    }
+
     // The first-order term is J V_ρ Jᵀ over the identified ρ subspace: exactly
     // symmetric positive semidefinite and computed at every dimension.
     let first_order = fit
         .smoothing_correction_first_order()
         .expect("first-order J V_ρ Jᵀ is retained at every rho dimension");
     let method = fit.smoothing_correction_method();
-    assert_eq!(method, Some(SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: TERMS }));
+    let averaged = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: TERMS, first_order: 0 };
+    assert_eq!(method, Some(averaged));
     let first_order_scale: f64 = first_order.iter().map(|v| v * v).sum::<f64>().sqrt();
     assert!(first_order_scale > 1e-3 * scale);
     for a in 0..p {

@@ -6,6 +6,8 @@ use crate::estimate::outer_eval_capture::{
     RhoGradientParts, certificate_parts_capture_enabled, record_certificate_parts,
     record_rho_gradient_parts, rho_outer_audit_enabled,
 };
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 /// What the criterion's derivatives read of every outer coordinate `θ = (ρ, ψ)` at one inner mode,
@@ -16,11 +18,11 @@ pub(crate) struct OuterFirstOrder<'a> {
     /// `s·λ` ([`rho_curvature_lambda`]), the weight each penalty has in the criterion's operator.
     pub(crate) curvature_lambdas: &'a [f64],
     pub(crate) profiled: Option<&'a ProfiledGaussianScale>,
-    /// `∂F/∂θ|_β`.
+    /// `∂F/∂θ|_β`, and the multipliers' share where the mode's active rows move.
     pub(crate) cost_rates: Vec<f64>,
     /// `g = ∂∇F/∂θ|_β`.
     pub(crate) scores: Vec<Array1<f64>>,
-    /// `v = K g`, so `dβ̂/dθ = −v`.
+    /// `v = −dβ̂/dθ`, which is `K g` unless the active rows move ([`FaceMotion`]).
     ///
     /// `K` inverts the inner stationarity system on the whole coefficient space (or its active
     /// face), even where the criterion prices `log|H|` on the penalty's range: an intercept lies
@@ -30,6 +32,19 @@ pub(crate) struct OuterFirstOrder<'a> {
     /// `D_βH[dβ̂/dθ]`, `None` where the curvature does not depend on `β`.
     pub(crate) corrections: Vec<Option<DriftDerivResult>>,
     drifts: Vec<OnceLock<DriftDerivResult>>,
+    /// The mode's active rows, where a coordinate moves them.
+    pub(crate) face: Option<FaceMotion<'a>>,
+    pub(crate) face_pairs: OnceLock<Result<BTreeMap<(usize, usize), FacePair>, String>>,
+}
+
+/// `∂log|H|/∂θ` and `∂log|S|₊/∂θ` of one coordinate, zero for a determinant the criterion leaves
+/// out. Where the two are formed as one difference, `curvature` is that difference.
+#[derive(Clone, Copy)]
+pub(crate) struct LogdetRates {
+    pub(crate) curvature: f64,
+    pub(crate) penalty: f64,
+    /// What the moving mode adds to `curvature`, where it was summed by itself.
+    mode_share: Option<f64>,
 }
 
 impl<'a> OuterFirstOrder<'a> {
@@ -38,10 +53,13 @@ impl<'a> OuterFirstOrder<'a> {
         lambdas: &'a [f64],
         curvature_lambdas: &'a [f64],
         profiled: Option<&'a ProfiledGaussianScale>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RemlLamlError> {
         let PenaltyEnergies { rho_rates: mut cost_rates, mut scores } =
             PenaltyEnergies::new(lambdas, &solution.penalty_coords, &solution.beta)?;
-        cost_rates.extend(solution.ext_coords.iter().map(|coord| coord.a));
+        let face = FaceMotion::new(solution)?;
+        cost_rates.extend(solution.ext_coords.iter().enumerate().map(|(ext, coord)| {
+            coord.a + face.as_ref().map_or(0.0, |face| face.cost_rate(ext))
+        }));
         scores.extend(solution.ext_coords.iter().map(|coord| coord.g.clone()));
         let total = scores.len();
         let mut first = Self {
@@ -54,16 +72,30 @@ impl<'a> OuterFirstOrder<'a> {
             mode_responses: Vec::new(),
             corrections: Vec::new(),
             drifts: (0..total).map(|_| OnceLock::new()).collect(),
+            face,
+            face_pairs: OnceLock::new(),
         };
         if total > 0 {
             let mode_kernel = solution.mode_response_operator();
             let mut right = Array2::<f64>::zeros((mode_kernel.dim(), total));
             for (idx, mut column) in right.columns_mut().into_iter().enumerate() {
-                column.assign(&first.operator_score(idx));
+                let mut score = first.operator_score(idx);
+                if let (Some(face), Some(ext)) = (&first.face, idx.checked_sub(lambdas.len())) {
+                    face.shift_score(ext, &mut score);
+                }
+                column.assign(&score);
             }
             let responses = mode_kernel.solve_multi(&right);
             first.mode_responses =
                 responses.columns().into_iter().map(|column| column.to_owned()).collect();
+            if let Some(face) = &first.face {
+                let ext_responses = first.mode_responses[lambdas.len()..].iter_mut();
+                for (ext, response) in ext_responses.enumerate() {
+                    if let Some(normal) = face.normal(ext) {
+                        *response -= normal;
+                    }
+                }
+            }
             first.corrections = drift_corrections(solution, &first.mode_responses)?;
         }
         Ok(first)
@@ -76,6 +108,16 @@ impl<'a> OuterFirstOrder<'a> {
         } else {
             self.scores[idx].clone()
         }
+    }
+
+    /// The scores whose image under `K` is the mode's motion along its face.
+    pub(crate) fn face_scores(&self) -> Cow<'_, [Array1<f64>]> {
+        let Some(face) = &self.face else { return Cow::Borrowed(&self.scores) };
+        let mut scores = self.scores.clone();
+        for (ext, score) in scores[self.lambdas.len()..].iter_mut().enumerate() {
+            face.shift_score(ext, score);
+        }
+        Cow::Owned(scores)
     }
 
     /// Passes `D_β(∂ᵢM)[β̇ⱼ]` and `D_β(∂ⱼM)[β̇ᵢ]` to `visit`, each with how often it counts. They
@@ -136,9 +178,8 @@ impl<'a> OuterFirstOrder<'a> {
         (!responses.is_empty()).then_some(columns)
     }
 
-    /// `∂log|H|/∂θ` and `∂log|S|₊/∂θ` of every coordinate, zero for a determinant the criterion
-    /// leaves out. Where the two are formed as one difference it stands in the first place.
-    pub(crate) fn logdet_rates(&self) -> Vec<(f64, f64)> {
+    /// The log-determinants' share of the gradient, for every coordinate.
+    pub(crate) fn logdet_rates(&self) -> Vec<LogdetRates> {
         let solution = self.solution;
         let (incl_logdet_h, incl_logdet_s) = solution.priced_determinants();
         let hop = &*solution.hessian_op;
@@ -150,14 +191,23 @@ impl<'a> OuterFirstOrder<'a> {
             Some(ext) => solution.ext_coords[ext].ld_s,
         };
         if !incl_logdet_h {
-            return (0..total).map(|idx| (0.0, penalty_rate(idx))).collect();
+            let rate = |idx| LogdetRates {
+                curvature: 0.0,
+                penalty: penalty_rate(idx),
+                mode_share: Some(0.0),
+            };
+            return (0..total).map(rate).collect();
         }
         if let Some(kernel) = solution.penalty_subspace_trace.as_deref() {
             let drifts = (0..total).map(|idx| self.drift(idx));
             return penalty_subspace_trace_drifts_batched(kernel, drifts)
                 .into_iter()
                 .enumerate()
-                .map(|(idx, trace)| (trace, penalty_rate(idx)))
+                .map(|(idx, curvature)| LogdetRates {
+                    curvature,
+                    penalty: penalty_rate(idx),
+                    mode_share: None,
+                })
                 .collect();
         }
         let fused = match hop.as_exact_dense_spectral().filter(|_| incl_logdet_s) {
@@ -166,16 +216,22 @@ impl<'a> OuterFirstOrder<'a> {
         };
         let rate = |idx: usize| {
             if idx >= k {
-                return (self.drift(idx).trace_logdet(hop), penalty_rate(idx));
+                return LogdetRates {
+                    curvature: self.drift(idx).trace_logdet(hop),
+                    penalty: penalty_rate(idx),
+                    mode_share: None,
+                };
             }
-            let correction =
-                self.corrections[idx].as_ref().map_or(0.0, |drift| drift.trace_logdet(hop));
-            if let Some(difference) = fused[idx] {
-                return (difference + correction, 0.0);
-            }
-            let coord = &solution.penalty_coords[idx];
-            let penalty = penalty_logdet_trace(hop, idx, coord, self.curvature_lambdas[idx]);
-            (penalty + correction, penalty_rate(idx))
+            let mode = self.corrections[idx].as_ref().map_or(0.0, |drift| drift.trace_logdet(hop));
+            let (frozen, penalty) = fused[idx].map_or_else(
+                || {
+                    let (coord, lambda) =
+                        (&solution.penalty_coords[idx], self.curvature_lambdas[idx]);
+                    (penalty_logdet_trace(hop, idx, coord, lambda), penalty_rate(idx))
+                },
+                |difference| (difference, 0.0),
+            );
+            LogdetRates { curvature: frozen + mode, penalty, mode_share: Some(mode) }
         };
         let mut rates = first_then_parallel(k, &rate);
         // A coordinate beyond the penalties is a pass over the rows, parallel inside.
@@ -241,7 +297,7 @@ impl<'a> OuterFirstOrder<'a> {
     /// criterion's Firth part, which counts to the penalized fit as it does in the value.
     pub(crate) fn record_rho_parts(
         &self,
-        logdet_rates: &[(f64, f64)],
+        logdet_rates: &[LogdetRates],
         gradient: &Array1<f64>,
         remainder: Option<&Array1<f64>>,
     ) {
@@ -249,7 +305,8 @@ impl<'a> OuterFirstOrder<'a> {
         if !audit && !certificate_parts_capture_enabled() {
             return;
         }
-        let split = audit && self.solution.priced_determinants().0;
+        let (incl_logdet_h, incl_logdet_s) = self.solution.priced_determinants();
+        let split = audit && incl_logdet_h;
         let parts: Vec<RhoGradientParts> = self
             .solution
             .penalty_coords
@@ -261,20 +318,24 @@ impl<'a> OuterFirstOrder<'a> {
                 };
                 let lambda = self.curvature_lambdas[index];
                 let frozen = split.then(|| penalty_total_drift_result(coord, lambda, None));
+                let rates = &logdet_rates[index];
                 RhoGradientParts {
                     index,
                     lambda: self.lambdas[index],
                     block_quadratic: coord.shifted_quadratic(&self.solution.beta, 1.0),
                     rank: coord.rank(),
+                    penalty_share: incl_logdet_s
+                        .then(|| self.solution.penalty_logdet.first[index]),
                     dim: coord.dim(),
                     fixed_beta: self.data_fit_rate(index)
                         + remainder.map_or(0.0, |remainder| remainder[index]),
-                    logdet_h: 0.5 * logdet_rates[index].0,
+                    logdet_h: 0.5 * rates.curvature,
                     frozen_logdet_h: half_trace(frozen.as_ref()),
-                    mode_response_logdet_h: half_trace(
-                        self.corrections[index].as_ref().filter(|_| split),
+                    mode_response_logdet_h: rates.mode_share.map_or_else(
+                        || half_trace(self.corrections[index].as_ref()),
+                        |share| 0.5 * share,
                     ),
-                    logdet_s: -0.5 * logdet_rates[index].1,
+                    logdet_s: -0.5 * rates.penalty,
                     total: gradient[index],
                 }
             })
