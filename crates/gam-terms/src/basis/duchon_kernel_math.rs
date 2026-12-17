@@ -2928,20 +2928,25 @@ mod bessel_k_accuracy_tests {
     }
 
     /// `K` obeys `K_{ν−1}(x) − K_{ν+1}(x) = −(2ν/x)·K_ν(x)` and the Wronskian
-    /// `I₀(x)K₁(x) + I₁(x)K₀(x) = 1/x`. The Wronskian ties `K` to an evaluator
-    /// it shares no code with (`gam_math`'s modified Bessel `I`), so it is a
-    /// genuine cross-check rather than a restatement of either one.
+    /// `I₀(x)K₁(x) + I₁(x)K₀(x) = 1/x`. The Wronskian ties `K` to the ascending
+    /// series of `I`, which shares no code with it, so it is a genuine
+    /// cross-check rather than a restatement of either one.
     #[test]
     fn bessel_k_satisfies_the_wronskian_against_bessel_i() {
         for x in [
             0.05_f64, 0.5, 1.0, 1.99, 2.0, 2.01, 3.0, 6.0, 12.0, 30.0, 80.0,
         ] {
-            let (centered_log_i0, ratio, _) = gam_math::special::bessel_i0_centered_terms(x);
-            // I₀ = exp(centered + x); I₁ = ratio·I₀. Both are formed here rather
-            // than cancelled against K, so the identity is checked on the values
-            // themselves.
-            let i0 = (centered_log_i0 + x).exp();
-            let i1 = ratio * i0;
+            // I₀ = Σ (x/2)^{2k}/(k!)² and I₁ = (x/2)·Σ (x/2)^{2k}/(k!(k+1)!): every
+            // term is positive, and the largest one stands near k = x/2.
+            let (mut term0, mut term1, mut i0, mut i1) = (1.0_f64, 1.0_f64, 1.0_f64, 1.0_f64);
+            for k in 1..=200 {
+                let k = f64::from(k);
+                term0 *= 0.25 * x * x / (k * k);
+                term1 *= 0.25 * x * x / (k * (k + 1.0));
+                i0 += term0;
+                i1 += term1;
+            }
+            i1 *= 0.5 * x;
             let wronskian = i0 * bessel_k1_stable(x) + i1 * bessel_k0_stable(x);
             let want = 1.0 / x;
             let error = (wronskian - want).abs() / want;
