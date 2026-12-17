@@ -180,8 +180,7 @@ fn a_default_tensor_grows_past_a_penalty_at_its_limit() {
 }
 
 /// A wave across both covariates is flat along neither, but a finer basis along one of them alone
-/// carries none of it. The refit of both together comes last, and only when the residuals show
-/// structure, so this is the surface it is there for.
+/// carries none of it. So both are refined together first.
 #[test]
 fn a_default_tensor_resolves_a_ridge_across_both_covariates() {
     let (rmse, _, ended_on) = tensor_error(800, 0, |x0, x1| (1.5 * (x0 + x1)).sin());
