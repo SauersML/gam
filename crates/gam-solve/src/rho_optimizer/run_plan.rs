@@ -601,6 +601,10 @@ pub(crate) fn run_outer_with_plan(
                 context,
                 layout: crate::estimate::outer_eval_capture::OuterSeedLayout {
                     seed: seed.clone(),
+                    native_seed: match &config.native_coordinate_order {
+                        Some(order) => permute_to_native(seed, order),
+                        None => seed.clone(),
+                    },
                     lower: bounds_template.0.clone(),
                     upper: bounds_template.1.clone(),
                     rho_dim: cap.theta_layout().rho_dim(),

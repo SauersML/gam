@@ -105,45 +105,38 @@ fn poisson_fit_certifies_its_criterion_error() {
     certified_error("poisson", &dataset(&x, &y));
 }
 
-/// #4595: growth ends where the next size is the same curve, and returns there
+/// #4595: growth ends where the next size comes no closer to the truth, and returns there
 /// what a request for that size returns.
 #[test]
-fn growth_ends_where_the_next_size_is_the_same_curve() {
+fn growth_ends_where_the_next_size_is_no_closer() {
     let mut rng = StdRng::seed_from_u64(4595);
     let x = covariate(1500, &mut rng);
     let unit = Uniform::new(0.0, 1.0).expect("unit");
-    let y: Vec<f64> = x
+    let truth: Vec<f64> = x.iter().map(|&x| 2.0 * (2.0 * PI * 6.0 * x).sin()).collect();
+    let y: Vec<f64> = truth
         .iter()
-        .map(|&x| {
-            let p = 1.0 / (1.0 + (-2.0 * (2.0 * PI * 6.0 * x).sin()).exp());
-            f64::from(u8::from(unit.sample(&mut rng) < p))
-        })
+        .map(|truth| f64::from(u8::from(unit.sample(&mut rng) < 1.0 / (1.0 + (-truth).exp()))))
         .collect();
     let data = dataset(&x, &y);
     let width = |fit: &StandardFitResult| fit.design.smooth.terms[0].coeff_range.len();
+    let curve = |fit: &StandardFitResult| fit.design.design.apply(&fit.fit.beta).to_vec();
     let sized = |columns: usize| {
         let fit = standard_fit(&format!("y ~ s(x, k={})", columns + 1), "binomial", &data);
         assert_eq!(width(&fit), columns);
-        fit
+        curve(&fit)
+    };
+    let distance = |from: &[f64], to: &[f64]| {
+        let sum: f64 = from.iter().zip(to).map(|(from, to)| (to - from).powi(2)).sum();
+        (sum / to.len() as f64).sqrt()
     };
     let grown = standard_fit("y ~ s(x)", "binomial", &data);
-    let columns = width(&grown);
-    let curve = |fit: &StandardFitResult| fit.design.design.apply(&fit.fit.beta);
-    let moved = |other: &StandardFitResult| {
-        let (from, to) = (curve(&grown), curve(other));
-        let sum: f64 = from
-            .iter()
-            .zip(&to)
-            .map(|(from, to)| (to - from).powi(2) * 0.25 / (0.5 * to).cosh().powi(2))
-            .sum();
-        sum / other.fit.edf_total().expect("degrees of freedom")
-    };
     assert!(!grown.evidence_only);
-    let same = moved(&sized(columns));
-    assert!(same < 1e-6, "a request for {columns} columns is another curve: {same:e}");
+    let (columns, ended) = (width(&grown), curve(&grown));
+    let same = distance(&ended, &sized(columns));
+    assert!(same < 2e-4, "a request for {columns} columns is another curve: {same:e}");
     // The chain takes k internal knots to 2k + 1.
-    let next = moved(&sized(2 * columns - 2));
-    assert!(next < 0.02, "growth ended at {columns} columns, {next} short of the next size");
+    let (error, next) = (distance(&ended, &truth), distance(&sized(2 * columns - 2), &truth));
+    assert!(error <= next, "growth ended at {columns} columns, {error} off; the next is {next} off");
     assert!(columns < 100, "growth went on to {columns} columns");
 }
 
