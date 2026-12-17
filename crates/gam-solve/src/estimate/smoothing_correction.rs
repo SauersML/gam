@@ -468,14 +468,15 @@ pub(crate) fn averaged_smoothing_correction(
     } else {
         NoiseVariance::Known(scale)
     };
-    Ok(QuadraticFit {
+    QuadraticFit {
         gram: &gram,
         response: &response,
         penalties: &penalties,
         strengths,
         noise,
     }
-    .averaged_correction(inverse, rho_covariance))
+    .averaged_correction(inverse, rho_covariance)
+    .map_err(failed)
 }
 
 #[cfg(test)]
