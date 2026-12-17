@@ -100,6 +100,7 @@
 
 use gam_math::probability::{normal_logsf, standard_normal_quantile_from_log_cdf};
 use crate::estimate::ParametricColumnConditioning;
+use crate::strength_average::{AveragedCorrection, Walls};
 use gam_problem::LinearInequalityConstraints;
 
 /// `ln(1 − e^d)` for `d`, the log of the fraction of a half-line's mass that an
@@ -117,8 +118,6 @@ fn log1mexp_of_log_removed_mass(d: f64) -> f64 {
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use serde::{Deserialize, Serialize};
 
-mod boundary_mode;
-pub use boundary_mode::{BoundaryModeApproximation, BoundaryModeCertificate, BoundaryModeRefusal};
 mod orthant_rule;
 use orthant_rule::{OrthantRule, holding_walls, truncated_moments};
 mod projection;
@@ -126,11 +125,14 @@ pub use projection::ConstrainedProjectionLaw;
 mod projection_mixture;
 pub use projection_mixture::NormalMixture;
 mod cone_laplace;
+#[cfg(test)]
+mod held_by_multipliers_tests;
 mod normal_lift;
 pub use cone_laplace::{
     ConeLaplace, ConeLaplaceFirstOrder, ConeLaplaceMotion, ConeLaplacePairMotion, ConeLaplaceRefusal,
-    ConeRowMotion,
+    ConeRowMotion, raised_precision,
 };
+pub use normal_lift::RaisedPrecision;
 
 /// Relative accuracy demanded of the orthant-moment cubature, measured against
 /// the PRE-TRUNCATION scale `sd_i = sqrt(W_ii)` so the criterion is invariant
@@ -502,11 +504,6 @@ pub struct ConePosteriorMomentDecline {
     /// persisted before it existed.
     #[serde(default)]
     pub active_rows: Vec<usize>,
-    /// Why no boundary-mode approximation replaced this decline, with the measured
-    /// certificate (such as its overturn tail mass) when it got that far. `None` when no
-    /// approximation was attempted, and on declines persisted before it existed.
-    #[serde(default)]
-    pub boundary_approximation_refusal: Option<boundary_mode::BoundaryModeRefusal>,
 }
 
 impl ConePosteriorMomentDecline {
@@ -544,20 +541,13 @@ impl ConePosteriorMomentDecline {
             ambient_precision_failure,
             properness,
             active_rows,
-            boundary_approximation_refusal: None,
         })
     }
 
     pub fn summary(&self) -> String {
-        let refusal = self
-            .boundary_approximation_refusal
-            .as_ref()
-            .map_or_else(String::new, |refusal| {
-                format!("; no boundary-mode approximation: {refusal}")
-            });
         format!(
             "ambient covariance route declined ({}); {}; the converged mode binds constraint \
-             row(s) {:?}{refusal}",
+             row(s) {:?}",
             self.ambient_precision_failure,
             self.properness.summary(),
             self.active_rows,
@@ -588,18 +578,6 @@ fn validate_decline(
             decline.active_rows
         ));
     }
-    if let Some(certificate) = decline
-        .boundary_approximation_refusal
-        .as_ref()
-        .and_then(|refusal| refusal.certificate.as_ref())
-        && !(0.0..=1.0).contains(&certificate.overturn_tail_mass)
-    {
-        return Err(format!(
-            "constrained posterior moment decline records a boundary-mode refusal whose overturn \
-             tail mass {:e} is not a probability",
-            certificate.overturn_tail_mass
-        ));
-    }
     decline.properness.validate(dimension, constraint_count)
 }
 
@@ -608,13 +586,6 @@ fn validate_decline(
 pub enum ConstrainedPosteriorMomentStatus {
     Available,
     Declined(ConePosteriorMomentDecline),
-    /// The quadratic model is improper on the cone and the certified boundary-mode law
-    /// supplies the moments instead (#979, ruling (c)). `decline` keeps the evidence the
-    /// ambient route was abandoned on.
-    BoundaryApproximation {
-        decline: ConePosteriorMomentDecline,
-        approximation: BoundaryModeApproximation,
-    },
 }
 
 /// The rows of `Aβ ≥ b` that hold one coefficient alone: `s·β_j ≥ b` as `(j, s, b)`.
@@ -675,10 +646,25 @@ pub struct ConstrainedPosteriorGeometry {
     /// One coefficient unit of the solve, in the units of `mode`.
     #[serde(default = "unscaled")]
     coefficient_unit: f64,
+    /// Set where the fit's own curvature is negative across its binding constraints and these
+    /// moments are those of the raised precision ([`RaisedPrecision`]).
+    #[serde(default)]
+    pub added_curvature: Option<AddedCurvature>,
 }
 
 fn unscaled() -> f64 {
     1.0
+}
+
+/// The curvature a constrained posterior was given along its binding normals (gam#4638).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AddedCurvature {
+    /// The lowest curvature there before, in units of the squared multipliers. The law has none in
+    /// its place, so its spread along that normal is short by three times this number to first
+    /// order, and by more where it is not small.
+    pub lowest: f64,
+    /// Why the fit's own curvature gives no moments.
+    pub evidence: ConePosteriorMomentDecline,
 }
 
 impl ConstrainedPosteriorGeometry {
@@ -706,6 +692,7 @@ impl ConstrainedPosteriorGeometry {
             correction,
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            added_curvature: None,
             coefficient_unit: 1.0,
         }
     }
@@ -722,56 +709,49 @@ impl ConstrainedPosteriorGeometry {
             correction: None,
             moment_status: ConstrainedPosteriorMomentStatus::Declined(decline),
             mode_log_likelihood: None,
+            added_curvature: None,
             coefficient_unit: 1.0,
         }
     }
 
-    /// The certified boundary-mode law (#979, ruling (c)). The ambient centre and the
-    /// truncation correction describe a cone-truncated Gaussian this fit does not have,
-    /// so neither is stored.
-    pub fn with_boundary_approximation(
-        constraints: LinearInequalityConstraints,
-        mode: Array1<f64>,
-        decline: ConePosteriorMomentDecline,
-        approximation: BoundaryModeApproximation,
-    ) -> Self {
-        Self {
-            constraints,
-            mode,
-            unconstrained_center: None,
-            correction: None,
-            moment_status: ConstrainedPosteriorMomentStatus::BoundaryApproximation {
-                decline,
-                approximation,
-            },
-            mode_log_likelihood: None,
-            coefficient_unit: 1.0,
-        }
+    /// What a reader of the fit has to know where curvature was added.
+    pub fn added_curvature_note(&self) -> Option<String> {
+        let lowest = self.added_curvature.as_ref()?.lowest;
+        Some(format!(
+            "Constraints hold this fit where its curvature is negative ({lowest:.2e} of the squared \
+             multipliers). Its posterior leaves that curvature out, so the distance of the estimates \
+             from those constraints, and its spread, may be too small by {:.2} of themselves or more: \
+             nearly twice that at 0.18, and near 1 they are orders of magnitude only.",
+            -3.0 * lowest
+        ))
     }
 
-    /// Why this fit reports no posterior moments, if it reports none. A certified
-    /// boundary-mode law is a reportable posterior, so it declines nothing here; its
-    /// improper-quadratic evidence stays on [`ConstrainedPosteriorMomentStatus`].
-    pub fn decline(&self) -> Option<&ConePosteriorMomentDecline> {
+    pub fn with_added_curvature(mut self, added: Option<AddedCurvature>) -> Self {
+        self.added_curvature = added;
+        self
+    }
+
+    /// Why the fit's own curvature gives no moments, whether or not a law stands in for it.
+    pub fn moment_evidence(&self) -> Option<&ConePosteriorMomentDecline> {
         match &self.moment_status {
-            ConstrainedPosteriorMomentStatus::Available
-            | ConstrainedPosteriorMomentStatus::BoundaryApproximation { .. } => None,
+            ConstrainedPosteriorMomentStatus::Available => self.added_curvature.as_ref().map(|added| &added.evidence),
             ConstrainedPosteriorMomentStatus::Declined(decline) => Some(decline),
         }
     }
 
-    /// Whether a constraint holds the mode: the fit without the constraints breaks one of them,
-    /// or has no optimum at all, as under the boundary-mode law.
-    pub fn holds_the_mode(&self) -> bool {
-        match &self.unconstrained_center {
-            Some(center) => {
-                self.constraints.a.dot(center).iter().zip(&self.constraints.b).any(|(at, b)| at < b)
-            }
-            None => matches!(
-                self.moment_status,
-                ConstrainedPosteriorMomentStatus::BoundaryApproximation { .. }
-            ),
+    /// Why this fit reports no posterior moments, if it reports none.
+    pub fn decline(&self) -> Option<&ConePosteriorMomentDecline> {
+        match &self.moment_status {
+            ConstrainedPosteriorMomentStatus::Available => None,
+            ConstrainedPosteriorMomentStatus::Declined(decline) => Some(decline),
         }
+    }
+
+    /// Whether a constraint holds the mode: the fit without the constraints breaks one of them.
+    pub fn holds_the_mode(&self) -> bool {
+        self.unconstrained_center.as_ref().is_some_and(|center| {
+            self.constraints.a.dot(center).iter().zip(&self.constraints.b).any(|(at, b)| at < b)
+        })
     }
 
     pub fn unconstrained_center(&self) -> Result<&Array1<f64>, String> {
@@ -786,12 +766,6 @@ impl ConstrainedPosteriorGeometry {
                 "constrained posterior has no ambient centre because its moments were declined: {}",
                 decline.summary(),
             )),
-            ConstrainedPosteriorMomentStatus::BoundaryApproximation { approximation, .. } => {
-                Err(format!(
-                    "constrained posterior has no ambient centre: its moments come from the {}",
-                    approximation.summary(),
-                ))
-            }
         }
     }
 
@@ -802,13 +776,6 @@ impl ConstrainedPosteriorGeometry {
                 "constrained posterior has no moment correction because its moments were declined: {}",
                 decline.summary(),
             )),
-            ConstrainedPosteriorMomentStatus::BoundaryApproximation { approximation, .. } => {
-                Err(format!(
-                    "constrained posterior has no truncation correction: its moments come from \
-                     the {}",
-                    approximation.summary(),
-                ))
-            }
         }
     }
 
@@ -842,11 +809,6 @@ impl ConstrainedPosteriorGeometry {
     }
 
     pub fn posterior_mean(&self) -> Result<Array1<f64>, String> {
-        if let ConstrainedPosteriorMomentStatus::BoundaryApproximation { approximation, .. } =
-            &self.moment_status
-        {
-            return Ok(approximation.mean.clone());
-        }
         let center = self.unconstrained_center()?;
         let mut mean = match self.correction()? {
             Some(correction) => correction.posterior_mean(center),
@@ -915,28 +877,50 @@ impl ConstrainedPosteriorGeometry {
         Ok((ambient, law))
     }
 
-    /// What averaging over the smoothing parameters ([`crate::strength_average`]) adds to
-    /// `conditional`, the covariance of this conditional law's Gaussian. `None` where a draw, of this
-    /// law or of the widened one, meets a constraint.
-    ///
-    /// `average` is over fits without constraints. Where draws meet one, a weaker penalty would let
-    /// the free fit run further across it, and the average would take that distance for an uncertainty
-    /// of the constrained fit: its intervals could then miss their own estimate. The first-order
-    /// correction reads only how the coefficients move at `ρ̂`, so it holds there.
-    pub fn averaged_correction<E>(
+    /// What averaging over the smoothing parameters adds to `conditional`, the covariance of this
+    /// conditional law's Gaussian. `average` is given the constraints as [`Walls`], or nothing where
+    /// no draw meets one, neither of this law nor of the one that the average widens.
+    pub fn averaged_correction(
         &self,
         conditional: &Array2<f64>,
-        average: impl FnOnce() -> Result<Option<Array2<f64>>, E>,
-    ) -> Result<Option<Array2<f64>>, E> {
+        average: impl Fn(Option<&Walls>) -> Result<Option<AveragedCorrection>, String>,
+    ) -> Result<Option<AveragedCorrection>, String> {
         let out_of_reach = |law: &Self| matches!(law.correction(), Ok(None));
-        if !out_of_reach(self) {
-            return Ok(None);
+        if out_of_reach(self) {
+            let Some(added) = average(None)? else {
+                return Ok(None);
+            };
+            let unmoved = Array1::zeros(conditional.nrows());
+            let widened = self.smoothing_corrected(conditional, &added.matrix, &unmoved);
+            if widened.is_ok_and(|(_, law)| out_of_reach(&law)) {
+                return Ok(Some(added));
+            }
         }
-        let unmoved = Array1::zeros(conditional.nrows());
-        Ok(average()?.filter(|added| {
-            self.smoothing_corrected(conditional, added, &unmoved)
-                .is_ok_and(|(_, widened)| out_of_reach(&widened))
-        }))
+        average(Some(&self.walls()?))
+    }
+
+    fn walls(&self) -> Result<Walls, String> {
+        let acts_on = |column: ArrayView1<'_, f64>| column.iter().any(|entry| *entry != 0.0);
+        let constrained: Vec<bool> =
+            self.constraints.a.columns().into_iter().map(acts_on).collect();
+        let (touched, others): (Vec<usize>, Vec<usize>) =
+            (0..constrained.len()).partition(|&column| constrained[column]);
+        let face = crate::active_set::active_face(&self.mode, &self.constraints)
+            .ok_or("the constraints and their mode have different lengths")?;
+        let along = crate::active_set::free_basis_of_rows(&face.a_active.select(Axis(1), &touched))
+            .map_err(|error| error.to_string())?
+            .unwrap_or_else(|| Array2::eye(touched.len()));
+        let moving = along.ncols();
+        let mut free = Array2::<f64>::zeros((constrained.len(), moving + others.len()));
+        for (row, &column) in along.rows().into_iter().zip(&touched) {
+            for (place, &entry) in row.iter().enumerate() {
+                free[[column, place]] = entry;
+            }
+        }
+        for (place, &column) in others.iter().enumerate() {
+            free[[column, moving + place]] = 1.0;
+        }
+        Ok(Walls { mode: self.mode.clone(), constrained, free })
     }
 
     /// The covariance of this posterior, `ambient` being that of its Gaussian. It is a sum of
@@ -988,6 +972,15 @@ impl ConstrainedPosteriorGeometry {
                         self.unconstrained_center.as_ref().map(Array1::len),
                     ));
                 }
+                if let Some(added) = &self.added_curvature {
+                    if !(added.lowest < 0.0 && added.lowest.is_finite()) {
+                        return Err(format!(
+                            "constrained posterior was given curvature where its own is {:e}, which is not negative",
+                            added.lowest
+                        ));
+                    }
+                    validate_decline(&added.evidence, dimension, self.constraints.a.nrows())?;
+                }
             }
             ConstrainedPosteriorMomentStatus::Declined(decline) => {
                 if self.unconstrained_center.is_some() || self.correction.is_some() {
@@ -997,27 +990,6 @@ impl ConstrainedPosteriorGeometry {
                     );
                 }
                 validate_decline(decline, dimension, self.constraints.a.nrows())?;
-            }
-            ConstrainedPosteriorMomentStatus::BoundaryApproximation {
-                decline,
-                approximation,
-            } => {
-                if self.unconstrained_center.is_some() || self.correction.is_some() {
-                    return Err(
-                        "a boundary-mode constrained posterior must not carry cone-truncated \
-                         ambient moments"
-                            .to_string(),
-                    );
-                }
-                let q = self.constraints.a.nrows();
-                validate_decline(decline, dimension, q)?;
-                approximation.validate(dimension, q)?;
-                if approximation.active_rows != decline.active_rows {
-                    return Err(format!(
-                        "boundary-mode approximation binds rows {:?} but its decline records {:?}",
-                        approximation.active_rows, decline.active_rows
-                    ));
-                }
             }
         }
         if let Some(correction) = self.correction.as_ref() {
@@ -1850,6 +1822,7 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            added_curvature: None,
             coefficient_unit: 1.0,
         };
         let (lower, upper) = equal_tailed_interval(
@@ -1914,6 +1887,7 @@ mod tests {
                 correction,
                 moment_status: ConstrainedPosteriorMomentStatus::Available,
                 mode_log_likelihood: None,
+                added_curvature: None,
                 coefficient_unit: 1.0,
             };
             let (lower, upper) = equal_tailed_interval(
@@ -2003,6 +1977,7 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            added_curvature: None,
             coefficient_unit: 1.0,
         };
         let contrasts = array![
@@ -3234,6 +3209,7 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            added_curvature: None,
             coefficient_unit: 1.0,
         };
         let (low, high) = equal_tailed_interval(

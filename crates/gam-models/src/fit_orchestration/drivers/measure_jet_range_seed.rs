@@ -109,7 +109,8 @@ fn measure_jet_range_screen_jet(
         jets.design_second_diag.first(),
         jets.penalties_first
             .first()
-            .and_then(|blocks| blocks.get(candidate)),
+            .and_then(|blocks| blocks.get(candidate))
+            .map(|penalty| &penalty.matrix),
         jets.penalties_second_diag
             .first()
             .and_then(|blocks| blocks.get(candidate)),

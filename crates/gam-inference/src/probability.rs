@@ -286,8 +286,8 @@ fn inverse_gaussian_quantile(p: f64, mu: f64, lambda: f64) -> f64 {
 /// inverse-Gaussian family, keeping its right skew.
 ///
 /// Returns `None` for degenerate inputs (non-positive or non-finite mean or
-/// variance) or a mis-ordered pair, in which case the caller keeps the
-/// symmetric edges.
+/// variance) or a mis-ordered pair, in which case the caller refuses the
+/// interval.
 pub fn inverse_gaussian_moment_matched_interval(
     mu: f64,
     total_var: f64,
@@ -592,7 +592,7 @@ pub(crate) fn poisson_quantile(p: f64, mu: f64) -> f64 {
 ///
 /// Returns `None` for degenerate inputs (non-positive mean, non-finite, or a
 /// total variance below the Poisson floor `μ`), or a numerically mis-ordered
-/// pair, in which case the caller falls back to the symmetric edges.
+/// pair, in which case the caller refuses the interval.
 pub fn poisson_moment_matched_interval(
     mu: f64,
     total_var: f64,
@@ -934,7 +934,7 @@ pub(crate) fn tweedie_quantile(q: f64, mu: f64, phi: f64, power: f64) -> f64 {
 ///
 /// Returns `None` for degenerate inputs (non-positive mean / variance,
 /// non-finite, power outside `(1, 2)`) or a mis-ordered pair, in which case the
-/// caller falls back to the symmetric edges.
+/// caller refuses the interval.
 pub fn tweedie_moment_matched_interval(
     mu: f64,
     phi: f64,

@@ -61,7 +61,7 @@ def hard(row: dict[str, str]) -> tuple[str, Model]:
     # The spline that mgcv's m = c(1, 0) stands for: it raises s from 0 to d/2 - 1/2.
     power = (d - slope) / 2 - 0.5
     gam, mgcv = {
-        "thin plate": (f"thinplate({x}, centers={k})", f's({x}, bs = "tp", k = {k})'),
+        "thin plate": (f"tps({x}, centers={k})", f's({x}, bs = "tp", k = {k})'),
         "duchon": (f"duchon({x}, rank={k}, order=0, power={power:g})", f's({x}, bs = "ds", m = c(1, 0), k = {k})'),
         "matern": (f"matern({x}, centers={k})", f's({x}, bs = "gp", m = c(-4, 1), k = {k})'),
         "default duchon": (f"s({x}, bs=duchon, centers={k})", ""),  # mgcv has no such kernel

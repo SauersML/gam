@@ -20,12 +20,11 @@ use super::marginal::{
 };
 use super::preserve::{ReferenceGrid, ReferenceStrata, stratum_normalisers};
 use super::scalar::{Jet, OneSeed, Rows, TANGENT_WIDTH, TwoSeed, add_real, recip};
-use gam_custom_family::{JeffreysArming, fit_custom_family, fit_custom_family_arming_on_evidence};
+use gam_custom_family::fit_custom_family;
 use gam_problem::custom_family::{
     BlockwiseFitOptions, CustomFamily, ExactNewtonJointGradientEvaluation, FamilyEvaluation,
     JeffreysCompletionOuterDerivatives, JeffreysThirdInformationDerivative,
 };
-use gam_problem::jeffreys_arming::JeffreysArmingEvidence;
 use gam_problem::{BlockWorkingSet, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
 use gam_math::nested_dual::JetField;
@@ -131,10 +130,9 @@ pub struct EventHistoryFamily {
     /// The reference population's grid and designs, when the baselines are
     /// the risk sets' marginal rates.
     reference: Option<Arc<ReferenceTables>>,
-    /// What penalties and events bound; Jeffreys' prior may act on its kernel
-    /// ([`Self::with_penalties`]).
+    /// What penalties and events bound, where they leave a direction open; Jeffreys'
+    /// prior acts on its kernel ([`Self::with_penalties`]).
     bounded: Option<Arc<Array2<f64>>>,
-    jeffreys_armed: bool,
     /// The last joint evaluation, keyed on the exact state it was made at.
     cache: Arc<Mutex<Option<(Vec<f64>, Arc<JointEvaluation>)>>>,
     /// The reference step the latest evaluation refused, typed. Evaluations
@@ -418,7 +416,6 @@ impl EventHistoryFamily {
             time_scale,
             reference: None,
             bounded: None,
-            jeffreys_armed: false,
             cache: Arc::new(Mutex::new(None)),
             reference_refusal: Arc::new(Mutex::new(None)),
         })
@@ -1072,20 +1069,8 @@ impl CustomFamily for EventHistoryFamily {
         true
     }
 
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        true
-    }
-
     fn inner_coefficient_objective_is_globally_convex(&self) -> bool {
         false
-    }
-
-    /// The marginal likelihood is not log-concave in the loadings: at zero
-    /// loading the profile can be locally convex (a saddle of the negative
-    /// log-likelihood), so the joint Newton needs the self-vanishing
-    /// Levenberg–Marquardt damping the sibling latent families use.
-    fn levenberg_on_ill_conditioning(&self) -> bool {
-        true
     }
 
     fn output_channel_assignment(&self, specs: &[ParameterBlockSpec]) -> Option<Vec<usize>> {
@@ -1148,7 +1133,7 @@ impl CustomFamily for EventHistoryFamily {
     }
 
     fn joint_jeffreys_term_required(&self) -> bool {
-        self.jeffreys_armed
+        self.bounded.is_some()
     }
 
     fn jeffreys_span_aggregate_penalty(&self) -> Result<Option<Array2<f64>>, String> {
@@ -1533,8 +1518,7 @@ pub(crate) fn latent_block_spec(
         initial_beta: Some(initial_beta),
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     })
 }
 
@@ -1551,8 +1535,7 @@ fn noise_block_spec(n_obs: usize, measured: usize, start: Option<&Array1<f64>>) 
         initial_beta: Some(start.cloned().unwrap_or_else(|| Array1::zeros(measured))),
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     })
 }
 
@@ -1568,8 +1551,7 @@ pub(crate) fn mark_block_spec(name: &str, design: &TermCollectionDesign) -> Para
         initial_beta: None,
         gauge_priority: 150,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -1738,8 +1720,6 @@ pub(crate) struct RankStart {
     /// Whether each of those atoms' rates is held at a limit of the mesh's
     /// resolution rather than fitted.
     pub rate_held: Vec<bool>,
-    /// Why the fit armed Jeffreys' prior, where it did.
-    pub jeffreys: Option<JeffreysArmingEvidence>,
     /// The atom the covariance score proposed, when this start grows the
     /// rank. `None` re-starts the same rank from its own converged values,
     /// which is what certifying an accepted fit needs.
@@ -1756,7 +1736,6 @@ impl RankStart {
             log_rates: fit.log_rates.clone(),
             log_lambdas: fit.atom_log_lambdas.clone(),
             rate_held: fit.rate_held.clone(),
-            jeffreys: fit.fit.artifacts.jeffreys_arming_evidence.clone(),
             atom,
         }
     }
@@ -2386,7 +2365,8 @@ pub(crate) fn fit_at_rank(
             start.map_or_else(Vec::new, RankStart::held_rates),
             spec.quadrature_tolerance,
         )?;
-        let family = family.with_reference(reference).with_penalties(&specs);
+        let family = family.with_reference(reference).with_penalties(&specs)
+            .map_err(|reason| EventHistoryError::NumericalFailure { reason })?;
         preflight(order, EvaluationSize::of(&family))?;
         Ok(Built {
             nodes,
@@ -2452,23 +2432,10 @@ pub(crate) fn fit_at_rank(
     };
     let mut built = build(order, refinement)?;
     let mut admitted = admitted.filter(|admitted| admitted.defines(&built, (order, refinement)));
-    // Whether the marks need Jeffreys' prior is settled without factors, and
-    // then kept for every order, mesh and rank: their criteria are compared, so
-    // they must be of one objective.
-    let mut jeffreys = start.and_then(|start| start.jeffreys.clone());
     loop {
-        let solved = match (admitted.take(), &jeffreys) {
-            (Some(admitted), _) => Ok(admitted.fit),
-            (None, None) if atoms == 0 => {
-                fit_custom_family_arming_on_evidence(&built.family, &built.specs, &options)
-            }
-            (None, evidence) => {
-                let family = built.family.with_jeffreys_armed(evidence.as_ref());
-                fit_custom_family(&family, &built.specs, &options).map(|mut fit| {
-                    fit.artifacts.jeffreys_arming_evidence = evidence.clone();
-                    fit
-                })
-            }
+        let solved = match admitted.take() {
+            Some(admitted) => Ok(admitted.fit),
+            None => fit_custom_family(&built.family, &built.specs, &options),
         };
         let fit = match solved {
             Ok(fit) => fit,
@@ -2485,7 +2452,6 @@ pub(crate) fn fit_at_rank(
                 ));
             }
         };
-        jeffreys = fit.artifacts.jeffreys_arming_evidence.clone();
         let (covariance, sd) = posterior_scale(&fit, built.family.total_width())?;
         let value = fit.log_likelihood;
         let current_gradient = built
@@ -2937,7 +2903,9 @@ fn propose_atom(
     for d in 0..marks {
         let scale = (atom.ridge.mode_scale.powi(2) + 1.0 / (1.0 + values[d].abs())).sqrt();
         let mut profile = DirectionProfile::at_origin();
-        probe.extend(&mut profile, vectors.column(d), scale / 4.0, 1.0 / (scale * scale))?;
+        if let Err(error) = probe.extend(&mut profile, vectors.column(d), scale / 4.0, 1.0 / (scale * scale)) {
+            return unresolved_sample(error);
+        }
         profiles.push(profile);
     }
     let evidence = |profiles: &[DirectionProfile]| {
@@ -2953,7 +2921,9 @@ fn propose_atom(
             break refined;
         }
         for d in unresolved {
-            probe.extend(&mut profiles[d], vectors.column(d), 0.0, lambda)?;
+            if let Err(error) = probe.extend(&mut profiles[d], vectors.column(d), 0.0, lambda) {
+                return unresolved_sample(error);
+            }
         }
     };
     let lambda = refined.log_lambda.exp();
@@ -2971,9 +2941,13 @@ fn propose_atom(
     };
     if turning > 0.0 {
         let next_order = 2 * order - 1;
-        let (value, slope) = probe.gain(vectors.column(0), turning)?;
-        let (next_value, next_slope) =
-            ProfileSampler::new(fit, atom.log_rate, next_order)?.gain(vectors.column(0), turning)?;
+        let next_probe = ProfileSampler::new(fit, atom.log_rate, next_order)?;
+        let read = |probe: &ProfileSampler| probe.gain(vectors.column(0), turning);
+        let ((value, slope), (next_value, next_slope)) =
+            match read(&probe).and_then(|here| Ok((here, read(&next_probe)?))) {
+                Ok(gains) => gains,
+                Err(error) => return unresolved_sample(error),
+            };
         let mut corrected = profiles.clone();
         corrected[0] = profiles[0].corrected(turning, next_value - value, next_slope - slope);
         let next = evidence(&corrected)?;
@@ -3077,6 +3051,17 @@ fn propose_atom(
         .collect();
     atom.ridge = refined;
     Ok(Proposal::Resolved(atom))
+}
+
+/// A profile sample the filter cannot integrate at this order is read at the next one. Any other
+/// failure is no matter of the order.
+fn unresolved_sample(error: EventHistoryError) -> Result<Proposal, EventHistoryError> {
+    match error {
+        EventHistoryError::NumericalFailure { reason } => {
+            Ok(Proposal::Unresolved(DecisionIntegral::DirectionalProfile, Rung::GaussHermite, reason))
+        }
+        error => Err(error),
+    }
 }
 
 /// How far under its penalised peak a sampled profile's tail must reach before
@@ -3232,6 +3217,12 @@ fn fit_event_history_on_grid(
     // growth as unresolved ([`RankOutcome::Unresolved`]).
     let mut rank_spec = spec.clone();
     let mut fit = certified_rank(cohort, &rank_spec, 0, None, None, 0, reference_refinement)?;
+    // Where nobody had an event or a reading, the likelihood rises along every loading towards
+    // its limit, with all of the rate on people nobody saw. The wider the loadings' prior, the
+    // higher its evidence: no finite prior is best, and there is no factor to find.
+    if cohort.subjects.iter().all(|subject| subject.events.is_empty() && subject.readings.is_empty()) {
+        return Ok(fit);
+    }
     let mut rank_path: Vec<RankStep> = Vec::new();
     loop {
         let rank = fit.rank();

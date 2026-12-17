@@ -1305,16 +1305,6 @@ mod active_constraint_tangent_geometry_tests {
     }
 }
 
-/// The Hessian `H = V · diag(σ) · Vᵀ` a [`DenseSpectralOperator`] decomposed, from the raw
-/// eigenvalues it keeps beside the regularized ones.
-pub(crate) fn assemble_h_raw_dense(op: &DenseSpectralOperator) -> Array2<f64> {
-    let mut scaled = op.eigenvectors.clone();
-    for (mut column, &sigma) in scaled.columns_mut().into_iter().zip(&op.raw_eigenvalues) {
-        column *= sigma;
-    }
-    gam_linalg::faer_ndarray::fast_abt(&scaled, &op.eigenvectors)
-}
-
 /// The response of a mode held on an active face, `K = Z·(Zᵀ M_true Z)⁻¹·Zᵀ` with `Z` the face's
 /// orthonormal tangent basis, over the tangent directions whose curvature is resolved. A fully
 /// pinned mode has an empty span and never moves.

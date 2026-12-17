@@ -15,7 +15,7 @@ use gam_problem::gauge::Gauge;
 use gam_problem::{EstimationError, LikelihoodSpec, ResponseFamily};
 use gam_runtime::resource::prediction_chunk_rows;
 use gam_solve::constrained_posterior::ConstrainedProjectionLaw;
-use gam_solve::model_types::UnifiedFitResult;
+use gam_solve::model_types::{PosteriorCenter, UnifiedFitResult};
 use gam_solve::quadrature::{GhqValue, QuadratureContext, normal_expectation_2d_projected_result};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -207,6 +207,18 @@ pub(crate) fn law_mean(
     Ok(Array1::from(mean))
 }
 
+/// The mean, variance and mean complement of a mixture, from each component's weight and its own
+/// three. The weights sum to one, and any of them may have rounded to zero.
+fn mixture_moments(components: &[(f64, (f64, f64, f64))]) -> (f64, f64, f64) {
+    let average = |of: &dyn Fn(&(f64, f64, f64)) -> f64| -> f64 {
+        components.iter().map(|(weight, moments)| weight * of(moments)).sum()
+    };
+    let mean = average(&|&(mean, _, _)| mean);
+    // The mean of the components' own variances and the variance of their means.
+    let variance = average(&|&(its_mean, variance, _)| variance + (its_mean - mean).powi(2));
+    (mean, variance, average(&|&(_, _, complement)| complement))
+}
+
 /// The moments of `g⁻¹(η)` over every row's posterior of `η`.
 pub(crate) fn law_moments(
     law: &ResolvedFamilyStrategy,
@@ -230,17 +242,11 @@ pub(crate) fn law_moments(
         if let &[(eta, _)] = components {
             return normal(eta, error);
         }
-        // The variance is the mean of the components' own and the variance of their means.
-        let (mut mass, mut mean, mut variance, mut complement) = (0.0, 0.0, 0.0, 0.0);
-        for &(eta, weight) in components {
-            let (its_mean, its_variance, its_complement) = normal(eta, error)?;
-            mass += weight;
-            let deviation = its_mean - mean;
-            mean += deviation * weight / mass;
-            variance += weight * (its_variance + deviation * (its_mean - mean));
-            complement += weight * its_complement;
-        }
-        Ok((mean, variance, complement))
+        let moments = components
+            .iter()
+            .map(|&(eta, weight)| Ok((weight, normal(eta, error)?)))
+            .collect::<Result<Vec<_>, EstimationError>>()?;
+        Ok(mixture_moments(&moments))
     })?;
     Ok(MeanMoments {
         mean: rows.iter().map(|row| row.0).collect(),
@@ -307,7 +313,8 @@ pub struct CredibleBand {
 pub struct PosteriorPrediction {
     pub eta: Array1<f64>,
     pub mean_plugin: Array1<f64>,
-    /// `E[μ]` under the conditional posterior, whatever bands are asked for.
+    /// `E[μ]` under the conditional posterior, whatever bands are asked for. Not a number, like
+    /// every band of the row, where the row is wider than [`PosteriorCenter::widest_predicted`].
     pub mean: Array1<f64>,
     pub score_derivative: Option<ScoreDerivative>,
     /// `None` for a point that integrates no covariance.
@@ -324,6 +331,8 @@ pub struct Posterior<'a> {
     law: ResolvedFamilyStrategy,
     /// The centre of the coefficient posterior less the published coefficients.
     shift: Option<&'a Array1<f64>>,
+    /// The largest standard deviation of a linear predictor that is given a mean.
+    widest: f64,
     /// The point's covariance first and the bands' last, one entry when they are the same. In a
     /// constrained fit each has the inequality-truncated law of the active coefficients beside it.
     covariances: Vec<(PredictionCovarianceBackend<'a>, Option<ConstrainedProjectionLaw<'a>>)>,
@@ -349,6 +358,11 @@ pub fn with_posterior<T>(
     let label = format!("{} prediction", spec.name());
     let integrates = spec.has_curved_mean();
     let shift = fit.posterior_shift()?;
+    let widest = if shift.is_some() {
+        PosteriorCenter::widest_predicted(spec)
+    } else {
+        f64::INFINITY
+    };
     let conditional = InferenceCovarianceMode::Conditional;
     let constrained = fit
         .geometry
@@ -398,6 +412,7 @@ pub fn with_posterior<T>(
         fit,
         law,
         shift,
+        widest,
         covariances,
         integrates,
         bands,
@@ -452,19 +467,48 @@ impl Posterior<'_> {
             }),
         })
         .collect();
-        let (mean, score_derivative) = match posteriors.first() {
+        // A row that is too wide has no mean. It passes the averages as if it were certain, and is
+        // blanked behind them.
+        let unknown: Vec<usize> = posteriors.first().map_or_else(Vec::new, |posterior| {
+            let spread = posterior.standard_error.iter().enumerate();
+            spread.filter(|&(_, &spread)| spread > self.widest).map(|(row, _)| row).collect()
+        });
+        let mut set_aside = Vec::new();
+        for posterior in &mut posteriors {
+            let spread = &mut posterior.standard_error;
+            set_aside = unknown.iter().map(|&row| std::mem::take(&mut spread[row])).collect();
+        }
+        let (mut mean, score_derivative) = match posteriors.first() {
             Some(posterior) if self.integrates => {
                 self.predictor.posterior_mean(posterior)?
             }
             _ => (mean_plugin.clone(), None),
         };
-        let (credible, observation) = match (&self.bands, posteriors.pop()) {
+        let (mut credible, mut observation) = match (&self.bands, posteriors.pop()) {
             (Some(bands), Some(posterior)) => {
                 let (credible, observation) = self.bands(bands, posterior, terms)?;
                 (Some(credible), observation)
             }
             _ => (None, None),
         };
+        for (&row, spread) in unknown.iter().zip(set_aside) {
+            mean[row] = f64::NAN;
+            if let Some(band) = &mut credible {
+                band.eta_standard_error[row] = spread;
+                for values in [
+                    &mut band.eta_lower,
+                    &mut band.eta_upper,
+                    &mut band.standard_error,
+                    &mut band.lower,
+                    &mut band.upper,
+                ] {
+                    values[row] = f64::NAN;
+                }
+            }
+            if let Some(band) = &mut observation {
+                (band.lower[row], band.upper[row]) = (f64::NAN, f64::NAN);
+            }
+        }
         Ok(PosteriorPrediction {
             mean_plugin,
             mean,
@@ -746,6 +790,19 @@ mod tests {
     /// The point is `E[g⁻¹(η)]` beside the linear predictor at the fitted coefficients (gam#1602). No
     /// band moves it, a saved fit reproduces it, and a fit that withheld its covariance integrates
     /// its Hessian for the point and refuses the band (gam#2985).
+    #[test]
+    fn a_component_without_weight_leaves_the_mixture_as_it_is() {
+        let parts = [(0.25, (0.2, 0.01, 0.8)), (0.75, (0.6, 0.03, 0.4))];
+        let (mean, variance, complement) = mixture_moments(&parts);
+        assert!((mean - 0.5).abs() < 1e-15 && (complement - 0.5).abs() < 1e-15);
+        assert!((variance - (0.025 + 0.1875 * 0.4_f64.powi(2))).abs() < 1e-15, "{variance}");
+        for at in 0..=2 {
+            let mut with = parts.to_vec();
+            with.insert(at, (0.0, (0.9, 0.05, 0.1)));
+            assert_eq!(mixture_moments(&with), (mean, variance, complement));
+        }
+    }
+
     #[test]
     fn a_curved_link_integrates_the_conditional_posterior() {
         let beta = array![0.4, -0.3];

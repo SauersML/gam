@@ -16,8 +16,8 @@ use std::sync::Arc;
 // carrier (`ExactNewtonJointHessianWorkspace`) stays local below.
 pub use crate::{
     CustomFamilyBlockPsiDerivative, CustomFamilyHyperAxis, CustomFamilyHyperLayout,
-    CustomFamilyPsiDerivativeOperator, JointHessianSourcePreference,
-    MaterializablePsiDerivativeOperator, MaterializationIntent, SharedCustomFamilyHyperLayout,
+    CustomFamilyPsiDerivativeOperator, MaterializablePsiDerivativeOperator,
+    SharedCustomFamilyHyperLayout,
 };
 
 /// Family-owned exact coefficient-Hessian workspace for joint Newton fitting.
@@ -74,48 +74,6 @@ pub trait ExactNewtonJointHessianWorkspace: Send + Sync {
         Ok(None)
     }
 
-    /// Preferred representation for callers that can consume either the dense
-    /// coefficient Hessian or the matrix-free HVP source.
-    fn hessian_source_preference(&self) -> JointHessianSourcePreference {
-        JointHessianSourcePreference::Dense
-    }
-
-    /// Intent-aware representation choice (#738). Given what the consumer is
-    /// about to do with the Hessian ([`MaterializationIntent`]), return the
-    /// representation the workspace prefers to hand back. The default keeps the
-    /// legacy intent-blind behaviour by delegating to
-    /// [`Self::hessian_source_preference`], so existing workspaces are
-    /// unchanged. Workspaces with a structural direct-dense build that also
-    /// expose a matrix-free HVP override this to answer `Operator` for
-    /// [`MaterializationIntent::InnerSolve`] (stream the HVP) and `Dense` for
-    /// [`MaterializationIntent::LogdetFactorization`] (the consumer factorizes,
-    /// so building the operator wrapper only to re-densify it is pure waste).
-    fn hessian_source_preference_for_intent(
-        &self,
-        intent: MaterializationIntent,
-    ) -> JointHessianSourcePreference {
-        // Intent-agnostic default: every intent maps to the single legacy
-        // preference. Implementors that benefit from per-intent representation
-        // (e.g. CTN: dense for logdet, operator for inner solve) override this.
-        match intent {
-            MaterializationIntent::InnerSolve
-            | MaterializationIntent::LogdetFactorization
-            | MaterializationIntent::OuterEvaluation
-            | MaterializationIntent::OuterGradient => self.hessian_source_preference(),
-        }
-    }
-
-    /// Forced dense materialization that bypasses any amortization gate the
-    /// workspace applies to `hessian_dense`. Callers that genuinely need a
-    /// dense matrix (logdet, factorize-based QP solves) use this so they pay
-    /// the workspace's structural direct-dense build cost rather than the
-    /// caller-side column-basis HVP fallback. Returning `None` means the
-    /// workspace has no preferred direct-dense path and the caller should
-    /// fall back to column-basis HVP via `hessian_matvec` / `apply`.
-    fn hessian_dense_forced(&self) -> Result<Option<Array2<f64>>, String> {
-        self.hessian_dense()
-    }
-
     /// Return the joint log likelihood cached at this workspace state.
     ///
     /// `Ok(None)` means it was not computed; `Err` reports evaluation failure.
@@ -142,28 +100,8 @@ pub trait ExactNewtonJointHessianWorkspace: Send + Sync {
         Ok(None)
     }
 
-    /// Return, per coefficient, the forward-error bound the row terms behind
-    /// [`Self::joint_gradient_evaluation`]'s gradient carry from forming the
-    /// predictors they are evaluated at.
-    ///
-    /// [`Self::joint_gradient_accumulation`] bands the sum of the computed terms.
-    /// Each term is itself a function of `η = Xβ`, whose computed value is off by
-    /// that product's rounding, and the term inherits the error through its
-    /// derivative in `η`. Where a term is a large multiple of a small difference,
-    /// as `(y − μ)/σ²` is at a high signal-to-noise ratio, that inherited error
-    /// exceeds the sum's. The engine adds it to the accumulation band, so it is
-    /// read only where the accumulation is measured.
-    ///
-    /// `Ok(None)` means the workspace does not measure it; `Err` reports
-    /// evaluation failure.
-    fn joint_gradient_formation_bands(&self) -> Result<Option<Array1<f64>>, String> {
-        Ok(None)
-    }
-
     /// Whether `hessian_matvec` / `hessian_matvec_into` will return `Some`.
-    /// A cheap synchronisation-free flag consulted by
-    /// `exact_newton_joint_hessian_source_from_workspace` to decide whether
-    /// to construct a matrix-free `JointHessianSource::Operator` variant.
+    /// The solve builds the Hessian from products where there is no dense build.
     /// Returning `false` is equivalent to returning `Ok(None)` from
     /// `hessian_matvec` but avoids allocating and running a full HVP sweep
     /// against a zero vector just to discover unavailability.
@@ -262,26 +200,6 @@ pub trait ExactNewtonJointHessianWorkspace: Send + Sync {
     /// `Ok(None)` means the diagonal is unavailable without materialization;
     /// `Err` reports evaluation failure.
     fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        Ok(None)
-    }
-
-    /// Exact row-local contractions for
-    /// `trace(F^T · D_beta H[d_j] · F)` over many coefficient directions.
-    ///
-    /// Workspaces that own the current row cache can implement this to avoid
-    /// rebuilding row contexts or materializing each `D_beta H[d_j]` as a
-    /// coefficient-space operator when the caller only needs its projected
-    /// trace against the fixed logdet factor `F`.
-    fn projected_directional_derivative_traces(
-        &self,
-        factor: &Array2<f64>,
-        directions: &Array2<f64>,
-    ) -> Result<Option<Array1<f64>>, String> {
-        assert_eq!(
-            factor.nrows(),
-            directions.nrows(),
-            "projected directional derivative traces require shared coefficient dimension"
-        );
         Ok(None)
     }
 

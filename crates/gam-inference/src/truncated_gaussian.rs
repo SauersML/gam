@@ -43,7 +43,6 @@ use gam_linalg::triangular::{
     back_substitution_lower_transpose_matrix, forward_substitution_lower_matrix,
 };
 use gam_runtime::resource::MemoryGovernor;
-use gam_solve::active_set::solve_quadratic_with_linear_constraints;
 use gam_solve::model_types::InferenceCovarianceMode;
 use gam_solve::pirls::LinearInequalityConstraints;
 
@@ -160,10 +159,11 @@ pub(crate) fn sample_truncated_gaussian_posterior(
 /// * `log_density` makes one evaluator per chain; `None` samples the truncated
 ///   reference itself.
 ///
-/// Each chain starts from its own draw of the reference, moved to the nearest
-/// feasible point in the metric `H`, so split R-hat sees chains that start as far
-/// apart as the posterior is wide (#3380). The chains burn in by
-/// doubling windows until they mix, and only later draws are returned.
+/// Every chain starts at `feasible_start`. A quarter period from any point ends at the
+/// velocity it began with, so the first transition already proposes a draw of the
+/// reference, and split R-hat sees chains as far apart as the posterior is wide. The
+/// chains burn in by doubling windows until they mix, and only later draws are
+/// returned (#3380).
 pub(crate) fn sample_reflective_hmc<'a>(
     reference: &GaussianReference<'_>,
     feasible_start: &Array1<f64>,
@@ -216,36 +216,13 @@ pub(crate) fn sample_reflective_hmc<'a>(
 
     let mut chains = Vec::with_capacity(NUTS_CHAINS);
     for chain in 0..NUTS_CHAINS {
-        let mut rng = StdRng::seed_from_u64(
+        let rng = StdRng::seed_from_u64(
             seed ^ ((chain as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
         );
-        let draw = Array1::from_shape_fn(p, |_| standard_normal(&mut rng));
-        let unconstrained = center + &kernel.frame.coloring.dot(&draw);
-        let start = match constraints {
-            None => unconstrained,
-            Some(constraints) => {
-                let (projected, _active) = solve_quadratic_with_linear_constraints(
-                    penalized_hessian,
-                    &penalized_hessian.dot(&unconstrained),
-                    feasible_start,
-                    constraints,
-                    None,
-                )
-                .map_err(|err| {
-                    format!(
-                        "reflective HMC: projecting a chain start onto the constraints failed: \
-                         {err}"
-                    )
-                })?;
-                check_feasible(&projected, constraints, "projected chain start")?;
-                projected
-            }
-        };
         chains.push(Chain::new(
             &kernel,
             rng,
-            &kernel.frame.whiten(&start),
-            &kernel.frame.whiten(feasible_start),
+            kernel.frame.whiten(feasible_start),
             log_density.map(|make| make()),
         )?);
     }
@@ -298,16 +275,20 @@ fn burn_in(kernel: &mut Kernel, chains: &mut [Chain<'_>]) -> Result<(usize, usiz
                 )
             })?;
         let mut window = Array3::<f64>::zeros((NUTS_CHAINS, window_len, p));
-        let (repeats, _) = kernel.run(chains, steps, window.view_mut())?;
+        let (repeats, accepted) = kernel.run(chains, steps, window.view_mut())?;
         transitions += window_len;
         steps = cheapest_steps(steps, repeats);
-        let (rhat, ess) = worst_rhat_and_ess(window.view());
+        let (mut rhat, ess) = worst_rhat_and_ess(window.view());
+        if accepted == 0 {
+            // Chains that have not left the start they share agree, and have not mixed.
+            rhat = f64::INFINITY;
+        }
         mixing = (rhat, ess);
         let mixed = mixing_converged(rhat, ess);
         if mixed && mixed_before {
             return Ok((steps, transitions));
         }
-        let fitted = if refits {
+        let fitted = if refits && accepted > 0 {
             fit_reference(&laplace, &window, ess)
         } else {
             None
@@ -500,20 +481,17 @@ impl Residual<'_> {
 }
 
 impl<'a> Chain<'a> {
-    /// A chain at `start`, or as far towards `fallback` as it takes to reach a
-    /// finite density.
     fn new(
         kernel: &Kernel,
         rng: StdRng,
-        start: &Array1<f64>,
-        fallback: &Array1<f64>,
+        start: Array1<f64>,
         log_density: Option<LogDensity<'a>>,
     ) -> Result<Self, String> {
         let p = start.len();
         let m = kernel.walls.offsets.len();
         let mut chain = Self {
             rng,
-            position: start.clone(),
+            position: start,
             velocity: Array1::zeros(p),
             beta: Array1::zeros(p),
             wall_levels: Array1::zeros(m),
@@ -528,23 +506,10 @@ impl<'a> Chain<'a> {
             }),
         };
         if let Some(residual) = chain.residual.as_mut() {
-            let mut fraction = 1.0_f64;
-            loop {
-                if let Some(value) = residual.evaluate(kernel, &chain.position, &mut chain.beta) {
-                    residual.value = value;
-                    residual.force.assign(&residual.proposal_force);
-                    break;
-                }
-                if fraction == 0.0 {
-                    return Err(
-                        "reflective HMC: the log posterior is not finite at the fitted \
-                         coefficients"
-                            .to_string(),
-                    );
-                }
-                fraction = if fraction > f64::EPSILON { 0.5 * fraction } else { 0.0 };
-                chain.position = fallback + &(fraction * &(start - fallback));
-            }
+            residual.value = residual
+                .evaluate(kernel, &chain.position, &mut chain.beta)
+                .ok_or("reflective HMC: the log posterior is not finite at the fitted coefficients")?;
+            residual.force.assign(&residual.proposal_force);
         }
         Ok(chain)
     }
@@ -1203,6 +1168,62 @@ mod tests {
              z = {z} beyond the {level} level"
         );
     }
+    /// Two bounds that hold a mode against an indefinite curvature (gam#4638). Before the cut the
+    /// Gaussian is some fifty times wider than what is left of it. The draws have the mean and the
+    /// spread of the law, integrated over the quadrant in units of `1/μ`, and keep the bounds.
+    #[test]
+    fn draws_of_a_mode_held_by_its_bounds_follow_its_law_4638() {
+        let multipliers = [2.0_f64, 3.0];
+        let own = [[-0.1_f64, 0.3], [0.3, 1.0]];
+        let c = constraints(Array2::eye(2), array![0.0, 0.0]);
+        let gradient = array![multipliers[0], multipliers[1]];
+        let precision = gam_solve::constrained_posterior::raised_precision(
+            &c.a,
+            &c.b,
+            &array![0.0, 0.0],
+            &gradient,
+            &Array2::from_shape_fn((2, 2), |(i, j)| own[i][j] * multipliers[i] * multipliers[j]),
+        )
+        .expect("the multipliers hold both bounds")
+        .expect("the curvature is indefinite")
+        .precision;
+        let determinant = precision[[0, 0]] * precision[[1, 1]] - precision[[0, 1]].powi(2);
+        let center = array![
+            -(precision[[1, 1]] * gradient[0] - precision[[0, 1]] * gradient[1]) / determinant,
+            -(precision[[0, 0]] * gradient[1] - precision[[0, 1]] * gradient[0]) / determinant
+        ];
+        let draws = sample_truncated_gaussian_posterior(&center, &array![0.5, 0.3], &precision, 1.0, &c, 4000, 7)
+            .expect("the sampler runs")
+            .into_stacked();
+        assert!(draws.iter().all(|&value| value >= 0.0), "a draw leaves the bounds");
+
+        let (steps, end) = (800_usize, 40.0);
+        let weight = |k: usize| if k == 0 || k == steps { 1.0 } else if k % 2 == 1 { 4.0 } else { 2.0 };
+        let x = |i: usize, j: usize| precision[[i, j]] / (multipliers[i] * multipliers[j]);
+        let (mut mass, mut first, mut second) = (0.0, [0.0; 2], [0.0; 2]);
+        for i in 0..=steps {
+            for j in 0..=steps {
+                let e = [end * i as f64 / steps as f64, end * j as f64 / steps as f64];
+                let quadratic = x(0, 0) * e[0] * e[0] + 2.0 * x(0, 1) * e[0] * e[1] + x(1, 1) * e[1] * e[1];
+                let density = weight(i) * weight(j) * (-e[0] - e[1] - 0.5 * quadratic).exp();
+                mass += density;
+                for k in 0..2 {
+                    first[k] += density * e[k];
+                    second[k] += density * e[k] * e[k];
+                }
+            }
+        }
+        for k in 0..2 {
+            let mean = first[k] / mass;
+            let spread = (second[k] / mass - mean * mean).sqrt();
+            let column = draws.column(k).mapv(|value| value * multipliers[k]);
+            let got = (column.mean().expect("draws"), column.std(1.0));
+            println!("bound {k}: draws {got:.4?}, law ({mean:.4}, {spread:.4})");
+            assert!((got.0 / mean - 1.0).abs() <= 0.05, "bound {k}: mean {} against {mean}", got.0);
+            assert!((got.1 / spread - 1.0).abs() <= 0.05, "bound {k}: spread {} against {spread}", got.1);
+        }
+    }
+
     /// `log G` for `G ~ Gamma(shape, 1)` has density `∝ exp(shape·u − eᵘ)`, mean
     /// `ψ(shape)` and variance `ψ′(shape)`. The coefficients are a correlated
     /// linear map of two of them, which the reference must whiten.
@@ -1325,6 +1346,48 @@ mod tests {
             "mean of the truncated G",
         );
         assert_mean(&gammas(1), free, 5.0, "mean of the free G");
+    }
+
+    /// `Gamma(3, 1)` has its mode at 2 with curvature ½, so 8 % of the reference's
+    /// draws fall below zero, where there is no density and no wall says so.
+    fn gamma_draws(support: &(dyn Fn(f64) -> bool + Sync), seed: u64) -> Result<HmcDraws, String> {
+        let evaluator = || -> LogDensity<'_> {
+            Box::new(move |beta, gradient| {
+                let x = beta[0];
+                gradient[0] = 2.0 / x - 1.0;
+                support(x).then(|| 2.0 * x.ln() - x)
+            })
+        };
+        sample_reflective_hmc(
+            &GaussianReference {
+                center: &array![2.0],
+                penalized_hessian: &array![[0.5]],
+                sqrt_scale: 1.0,
+            },
+            &array![2.0],
+            None,
+            Some(&evaluator),
+            20_000,
+            seed,
+        )
+    }
+
+    #[test]
+    fn a_support_without_walls_is_sampled_exactly() {
+        let draws = gamma_draws(&|x| x > 0.0, 13).expect("gamma draws");
+        let values = draws.chains.iter().copied().collect::<Vec<_>>();
+        assert!(values.iter().all(|&x| x > 0.0));
+        assert_mean(&values, 3.0, 5.0, "mean of G");
+        let squares = values.iter().map(|x| (x - 3.0).powi(2)).collect::<Vec<_>>();
+        assert_mean(&squares, 3.0, 5.0, "variance of G");
+    }
+
+    /// Chains that reject every proposal all stay at the mode. Their draws agree
+    /// perfectly, and are not the posterior.
+    #[test]
+    fn chains_that_never_move_are_refused() {
+        let error = gamma_draws(&|x| (x - 2.0).abs() < 1e-9, 14).expect_err("no chain moved");
+        assert!(error.contains("R-hat inf"), "{error}");
     }
 
     /// Every variance of a Gaussian whose scales differ by `10⁴` is recovered from a

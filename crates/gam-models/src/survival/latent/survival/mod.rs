@@ -1594,6 +1594,7 @@ fn build_time_blockspec(
             stacked_design,
         )))),
         stacked_offset: Some(stacked_offset),
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -1612,8 +1613,7 @@ fn build_mean_blockspec(design: &TermCollectionDesign, offset: Array1<f64>) -> P
         // the identifiability audit, as in survival location-scale (#366, #556).
         gauge_priority: 150,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -1645,8 +1645,7 @@ fn build_log_sigma_blockspec(initial_sigma: f64, n_obs: usize) -> ParameterBlock
         // yields any shared constant to the location blocks.
         gauge_priority: 120,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -4324,7 +4323,7 @@ struct LatentHessianWorkspace<F: LatentRowFamily> {
     block_states: Vec<ParameterBlockState>,
     /// One dense joint Hessian for this workspace's fixed β. A joint-Newton
     /// cycle reads it as the solve source and again for the Jeffreys term
-    /// (`hessian_dense_forced`), and each read was a full order-two row pass
+    /// (`hessian_dense`), and each read was a full order-two row pass
     /// over the same immutable states (#2714). Failures are cached too: an
     /// assembly error at fixed β is deterministic.
     dense_hessian: std::sync::OnceLock<Result<Array2<f64>, String>>,

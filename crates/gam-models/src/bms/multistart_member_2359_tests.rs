@@ -229,7 +229,7 @@ fn evaluation_bits(family: &BernoulliMarginalSlopeFamily, states: &[ParameterBlo
     .expect("flex joint Hessian workspace");
     let fused = workspace.fused_gradient_dense().expect("flex fused evaluation");
     let hessian = workspace
-        .hessian_dense_forced()
+        .hessian_dense()
         .expect("flex dense joint Hessian")
         .expect("a flex workspace assembles its dense joint Hessian");
     std::iter::once(fused.gradient.log_likelihood)

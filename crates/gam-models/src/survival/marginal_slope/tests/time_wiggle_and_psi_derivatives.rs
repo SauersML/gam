@@ -147,7 +147,6 @@ fn survival_marginal_slope_advertises_outer_hvp_at_large_psi_dim() {
         dummy_penalized_blockspec(1, 1),
     ];
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         use_outer_hessian: true,
         ..BlockwiseFitOptions::default()
     };

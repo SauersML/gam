@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use ndarray::{Array1, Array2};
 
-use crate::PenaltyMatrix;
+use crate::{LinearInequalityConstraints, PenaltyMatrix};
 use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
 
 /// β-linearization state passed to [`BlockEffectiveJacobian::effective_jacobian_at`].
@@ -462,6 +462,9 @@ pub struct ParameterBlockSpec {
     /// state as `stacked_design` (both `Some` or both `None`).
     /// Read via [`Self::solver_offset`].
     pub stacked_offset: Option<Array1<f64>>,
+    /// The rows `Aβ ≥ b` that the block's terms ask for: a coefficient's bound, a smooth's
+    /// shape. A family with rows of its own answers `block_linear_constraints` itself.
+    pub linear_constraints: Option<LinearInequalityConstraints>,
 }
 
 impl std::fmt::Debug for ParameterBlockSpec {
@@ -506,6 +509,7 @@ impl ParameterBlockSpec {
             jacobian_callback: None,
             stacked_design: None,
             stacked_offset: None,
+            linear_constraints: None,
         }
     }
 

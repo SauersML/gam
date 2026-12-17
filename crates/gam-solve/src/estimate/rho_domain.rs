@@ -425,6 +425,21 @@ fn shared_columns_resolvability<S: ndarray::Data<Elem = f64>>(
     }
 }
 
+/// The interval on which `penalty` is resolvable against `gram` beside the sum of the other
+/// penalties on its columns, and whether the data identify its unpenalized fit, which makes the
+/// lower edge that fit's limit model (#2954). `None` when it has no curvature to compare.
+pub fn term_resolvability(
+    gram: &Array2<f64>,
+    penalty: &Array2<f64>,
+    companions: Option<&Array2<f64>>,
+) -> Option<((f64, f64), bool)> {
+    let read = shared_columns_resolvability(&RangeGram::Dense(gram.clone()), penalty, companions);
+    let identified = read
+        .own_gammas
+        .is_some_and(|gammas| unpenalized_fit_is_identified(&gammas, gram.nrows()));
+    read.interval.map(|interval| (interval, identified))
+}
+
 /// The per-coordinate domain of a penalized design given as one Gram over
 /// ALL columns and one penalty block per ρ coordinate, each a local matrix on
 /// a contiguous column range. Blocks on the same range are read together

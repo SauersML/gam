@@ -12,8 +12,7 @@ use super::*;
 fn ray() -> gam_problem::RayRestoration {
     gam_problem::RayRestoration {
         block: 2,
-        rho_first: 3,
-        rho_count: 1,
+        rho_indices: vec![3],
         log_strength_ratio: 5.75,
         likelihood_slope: -4.473e-3,
         penalty_slope: 1.317e-5,
@@ -61,7 +60,7 @@ fn a_stalled_exit_carries_its_ray_to_the_restoration_2695() {
         "the residual-stall / divergence exit's ray must reach the outer restoration (gam#2695)",
     );
     assert_eq!(read.block, 2);
-    assert_eq!(read.rho_indices().collect::<Vec<_>>(), vec![3]);
+    assert_eq!(read.rho_indices, [3]);
     assert_eq!(read.log_strength_ratio, 5.75);
 
     assert!(stalled.to_string().contains("under-penalized"), "{stalled}");

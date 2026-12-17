@@ -2029,6 +2029,11 @@ impl JeffreysArming for BoundedLinearFamily {
 }
 
 impl CustomFamily for BoundedLinearFamily {
+    // The interval map bends every bounded column, whatever the likelihood.
+    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+        true
+    }
+
     // A bounded coefficient can run to its bound on separated data. The
     // self-limiting Jeffreys/Firth curvature bounds it there, but it is armed
     // only when the unarmed fit proves it is needed (#979).
@@ -2978,8 +2983,7 @@ fn fit_bounded_term_collection_with_design(
                 design: fit_design.clone(),
                 bounded_terms: bounded_terms.clone(),
             })),
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
     let fit_options = BlockwiseFitOptions {
         inner_tol: options.tol,
@@ -3846,9 +3850,7 @@ fn try_build_spatial_term_log_kappa_derivativeinfo(
         global_range,
         total_p,
         x_psi_local,
-        s_psi_local_check,
         x_psi_psi_local,
-        s_psi_psi_local,
         s_psi_components_local,
         s_psi_psi_components_local,
         implicit_operator,
@@ -3873,9 +3875,6 @@ fn try_build_spatial_term_log_kappa_derivativeinfo(
         .map(|j| penalty_start + j)
         .collect::<Vec<_>>();
     let penalty_index = penalty_indices[0];
-    if s_psi_local_check.nrows() == 0 || s_psi_psi_local.nrows() == 0 {
-        return Ok(None);
-    }
     Ok(Some(SpatialPsiDerivative {
         penalty_index,
         penalty_indices,
@@ -4202,8 +4201,8 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
     let penalties_cross_provider = aniso_result.penalties_cross_provider.clone();
     /// Take the emitted per-candidate blocks and keep only the fitted ones, in
     /// fitted order. Consumes the source so no `(n × p)` block is cloned.
-    fn select_fitted(blocks: Vec<Array2<f64>>, keep: &[usize]) -> Vec<Array2<f64>> {
-        let mut slots: Vec<Option<Array2<f64>>> = blocks.into_iter().map(Some).collect();
+    fn select_fitted<T>(blocks: Vec<T>, keep: &[usize]) -> Vec<T> {
+        let mut slots: Vec<Option<T>> = blocks.into_iter().map(Some).collect();
         keep.iter()
             .filter_map(|&index| slots.get_mut(index).and_then(Option::take))
             .collect()

@@ -110,35 +110,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         crate::custom_family::PseudoLogdetMode::HardPseudo
     }
 
-    /// #979/#1040 (binary twin of the survival-MS hang): engage the inner
-    /// self-vanishing Levenberg–Marquardt μ on a FULL-RANK-but-ILL-CONDITIONED
-    /// penalized Hessian, not only on a rank-deficient one.
-    ///
-    /// When a flex deviation block is active (`score_warp` / `link_dev`) the
-    /// joint inner solve takes the CONSTRAINED active-set QP path
-    /// (`block_linear_constraints` emits the structural monotonicity rows). The
-    /// marginal and slope surfaces share one matern PC basis, so even with
-    /// the β-independent null-space drop that lifts `σ_min(H+S)` off `ridge_floor`
-    /// (see `pseudo_logdet_mode` above), `H_pen` stays full-rank yet severely
-    /// ill-conditioned (cond ≫ 1e4) for the probit-over-2–3-PCs fits. With the
-    /// constrained Levenberg floor gated on `nullity > 0` ALONE, the near-null
-    /// mode is undamped: the active-set minimiser is unique only to round-off
-    /// along it, the proposal slides an O(1) step every cycle, `step_inf` never
-    /// exhausts, the KKT / constrained-fixed-point certificate never fires, and
-    /// the inner joint-Newton grinds its full cycle budget on EVERY literal-seed
-    /// and solver ρ evaluation — the repeated inner-solve cost behind #979.
-    /// The self-vanishing μ
-    /// (∝ projected KKT residual → 0 at the fixed point) gives the near-null
-    /// mode a tiny positive curvature so the minimiser is unique and `step_inf`
-    /// exhausts, WITHOUT moving the converged β (the link-deviation / slope
-    /// target is preserved exactly). Applied only when genuinely ill-conditioned
-    /// (`cond > LEVENBERG_ILL_CONDITIONING_THRESHOLD`); the rigid
-    /// (no-flex / unconstrained) fit keeps the EXACT undamped Newton/KKT solve
-    /// and its quadratic convergence.
-    fn levenberg_on_ill_conditioning(&self) -> bool {
-        true
-    }
-
     fn exact_outer_derivative_order(
         &self,
         specs: &[ParameterBlockSpec],
@@ -212,7 +183,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
 
     /// The dense joint Hessian at every coefficient width, built in one row pass.
     /// No width favours reconstructing it from canonical Hessian-vector products;
-    /// see `hessian_dense_forced` on the exact-Newton workspace.
+    /// see `hessian_dense` on the exact-Newton workspace.
     fn exact_newton_joint_hessian(
         &self,
         block_states: &[ParameterBlockState],
@@ -245,10 +216,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             Self::row_kernel_joint_gradient(&kernel, &cache)
         };
         Ok(Some(gradient))
-    }
-
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        true
     }
 
     fn exact_newton_joint_hessian_workspace(
@@ -1006,53 +973,10 @@ impl BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
             })
             .clone()
     }
-
-    /// Matrix-free inner-Newton/CG route for BMS flex.
-    ///
-    /// Auto-selected when the workspace's per-row primary Hessian cache is
-    /// tiled or could not be materialized (`decide_row_primary_hessian_cache`
-    /// declined it against the RAM budget). In that regime the dense joint-H
-    /// build streams all `n` rows and pays the full flex row-kernel cost per
-    /// chunk plus a BLAS-3 design-matrix gram on top; at large-scale shape
-    /// (n≈195k, p≈44) that pushes one dense build past 60s while each HVP
-    /// reuses the same row stream at ~gradient-pass cost (~3s). Serving an
-    /// operator lets the inner solve try PCG within the dense build's cost and
-    /// materialize only if CG has not converged by then
-    /// (`JointHessianWork::pcg_attempt`). Both costs scale with `n`, so the
-    /// cache plan, not a row count, chooses the representation (gam#2900).
-    pub(super) fn matrix_free_inner_route(&self) -> bool {
-        if self.cache.row_primary_hessians.is_tiled() {
-            return true;
-        }
-        if self.cache.row_primary_hessians.is_some() {
-            return false;
-        }
-        matches!(
-            self.family.effective_flex_active(&self.block_states),
-            Ok(true)
-        )
-    }
 }
 
 impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
-        if self.matrix_free_inner_route() {
-            return Ok(None);
-        }
-        self.hessian_dense_forced()
-    }
-
-    fn hessian_source_preference(&self) -> crate::custom_family::JointHessianSourcePreference {
-        if self.matrix_free_inner_route() {
-            crate::custom_family::JointHessianSourcePreference::Operator
-        } else {
-            crate::custom_family::JointHessianSourcePreference::Dense
-        }
-    }
-
-    /// One row pass, where a dense matrix rebuilt from products would take one pass
-    /// per coefficient.
-    fn hessian_dense_forced(&self) -> Result<Option<Array2<f64>>, String> {
         self.fused_gradient_dense()
             .map(|fused| Some(fused.hessian.clone()))
     }
@@ -1066,13 +990,7 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
     fn joint_gradient_evaluation(
         &self,
     ) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
-        if self.matrix_free_inner_route() {
-            return self
-                .family
-                .flex_joint_gradient(&self.block_states, &self.cache)
-                .map(Some);
-        }
-        // The dense route asks for the Hessian at the same coefficients next.
+        // The solve asks for the Hessian at the same coefficients next.
         self.fused_gradient_dense().map(|fused| {
             Some(ExactNewtonJointGradientEvaluation {
                 log_likelihood: fused.gradient.log_likelihood,
@@ -1149,8 +1067,7 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
 
     /// Every canonical axis's Hessian derivative, served from this workspace's own exact cache.
     ///
-    /// Without it, `custom_family_joint_jeffreys_term_from_workspace` declines. Each Jeffreys
-    /// term then re-forms the information and its axes through the family, which for a flex
+    /// Without it, each Jeffreys term forms its axes through the family, which for a flex
     /// fit rebuilds the exact cache at a β this workspace already holds (#979). The rigid path
     /// declines: its family route is one batched row-kernel pass and builds no flex cache. The
     /// family hook's trust gate refuses only an untrusted layout whose joint Hessian is

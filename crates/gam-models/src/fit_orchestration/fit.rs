@@ -6,6 +6,10 @@ use gam_terms::inference::smooth_score_test::{
 };
 use gam_terms::smooth::PenaltyStructureHint;
 
+mod rise_average;
+
+use rise_average::{RiseAverage, SolvedSurvival};
+
 /// Inner-PIRLS controls shared by the survival-transformation baseline and
 /// smoothing-coordinate eval closures. The baseline geometry is mildly
 /// nonlinear, so the iteration budget is generous. The convergence target is
@@ -594,9 +598,18 @@ pub(crate) fn fit_standard_model(
         )
     })?;
     if solved.fit.beta_covariance().is_none() {
+        let reason = solved
+            .fit
+            .geometry
+            .as_ref()
+            .and_then(|geometry| geometry.constrained_posterior.as_ref()?.decline())
+            .map_or_else(|| "no reason was recorded".to_string(), |decline| decline.summary());
         return Err(FitFailure::raised(
             gam_problem::FailureCategory::Invariant,
-            "link-wiggle fit reached assembly without its joint [Mean, LinkWiggle] posterior covariance; no model was minted",
+            format!(
+                "link-wiggle fit reached assembly without its joint [Mean, LinkWiggle] posterior \
+                 covariance; no model was minted: {reason}"
+            ),
         ));
     }
     // The joint link-wiggle solver is a custom block family and therefore does
@@ -1495,6 +1508,13 @@ pub(crate) fn fit_gaussian_location_scale_model(
     // the remap below publishes.
     let raw_y = request.spec.y.clone();
     let prior_weights = request.spec.weights.clone();
+    // A bound on a coefficient of the mean is in the response's units.
+    let raw_mean_terms = request.spec.meanspec.linear_terms.clone();
+    for term in &mut request.spec.meanspec.linear_terms {
+        for bound in [&mut term.coefficient_min, &mut term.coefficient_max].into_iter().flatten() {
+            *bound /= response_scale;
+        }
+    }
     if response_scale != 1.0 {
         request.spec.y.mapv_inplace(|v| v / response_scale);
         // The mean (identity-link) offset rides in the same units as y.
@@ -1521,6 +1541,16 @@ pub(crate) fn fit_gaussian_location_scale_model(
             result.fit.noise_design.intercept_range.len(),
             if noise_has_intercept { "nowhere" } else { "twice" },
         )));
+    }
+
+    for term in &mut result.fit.meanspec_resolved.linear_terms {
+        if let Some(raw) = raw_mean_terms.iter().find(|raw| raw.name == term.name) {
+            term.coefficient_min = raw.coefficient_min;
+            term.coefficient_max = raw.coefficient_max;
+        }
+    }
+    if let Some(rows) = result.fit.mean_design.linear_constraints.as_mut() {
+        rows.b *= response_scale;
     }
 
     // The raw-unit remap rewrites a fitted result the engine assembled, so its
@@ -2066,6 +2096,8 @@ fn optimize_survival_transformation_smoothing(
     beta0: &Array1<f64>,
     intercept_column: Option<usize>,
     structural_lower_bounds: Option<&Array1<f64>>,
+    // Prices the average over the baseline's total rise instead of one mode (#4593).
+    averaged: Option<&RiseAverage>,
 ) -> Result<Option<SurvivalSmoothingSelection>, FitFailure> {
     use gam_problem::{Derivative, HessianValue, OuterEval};
     use gam_solve::rho_optimizer::{OuterEvalOrder, OuterProblem};
@@ -2162,14 +2194,18 @@ fn optimize_survival_transformation_smoothing(
     // a mode the LAML values advances the seed (see below), so a refused probe
     // cannot move the chain, or the published refit that starts from it, onto a
     // branch where the criterion does not exist.
-    let (start_rho, first_inner_start) = survival_first_inner_start(
-        model,
-        beta0,
-        intercept_column,
-        structural_lower_bounds,
-        &seed_rho,
-        &upper,
-    );
+    let (start_rho, first_inner_start) = if averaged.is_some() {
+        (seed_rho.clone(), beta0.clone())
+    } else {
+        survival_first_inner_start(
+            model,
+            beta0,
+            intercept_column,
+            structural_lower_bounds,
+            &seed_rho,
+            &upper,
+        )
+    };
     let warm_beta: std::cell::RefCell<Array1<f64>> = std::cell::RefCell::new(first_inner_start);
     // Evaluate the LAML objective at a ρ proposal, its ρ-gradient when the order
     // asks for one, and its analytic ρ-Hessian when it asks for curvature: set the
@@ -2179,6 +2215,9 @@ fn optimize_survival_transformation_smoothing(
         (f64, Option<Array1<f64>>, HessianValue),
         gam_solve::estimate::EstimationError,
     > {
+        if let Some(averaged) = averaged {
+            return averaged.evaluate(rho_smooth, order);
+        }
         let physical_smoothing =
             gam_problem::checked_exp_log_strengths(rho_smooth.iter().copied())?;
         // The memory holds no Hessian, so a curvature request always evaluates: at
@@ -2788,7 +2827,7 @@ fn survival_unified_fit_result(
     // range, in the identity-gauge coordinates `Vb` lives in. A
     // refused interior keeps the typed absence: handing back `Vb` under a
     // corrected request would silently under-report every interval. Where draws meet the baseline
-    // cone the first-order correction is the published one
+    // cone, the strengths of the baseline keep the first-order correction
     // (`ConstrainedPosteriorGeometry::averaged_correction`).
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
     let (smoothing_corrected, mut smoothing_correction_absence) = if lambda_is_fixed {
@@ -2825,10 +2864,11 @@ fn survival_unified_fit_result(
                     &[],
                 ) {
                     Ok(inverted) => {
-                        let factor = ambient_conditional.dot(&u_mat).dot(&inverted.root);
+                        let slopes = ambient_conditional.dot(&u_mat);
+                        let factor = slopes.dot(&inverted.root);
                         let mut first_order = factor.dot(&factor.t());
                         gam_linalg::matrix::symmetrize_in_place(&mut first_order);
-                        let average = || {
+                        let average = |walls: Option<&gam_solve::strength_average::Walls>| {
                             let penalties = survival_canonical_penalties(penalty_blocks, beta.len())?;
                             gam_solve::strength_average::QuadraticFit {
                                 gram: &weighted_gram,
@@ -2837,22 +2877,21 @@ fn survival_unified_fit_result(
                                 strengths: &lambdas,
                                 noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                             }
-                            .averaged_correction(&ambient_conditional, &inverted.inverse())
-                            .map(|averaged| averaged.map(|averaged| averaged.matrix))
+                            .averaged_correction(
+                                &ambient_conditional,
+                                &inverted.inverse(),
+                                &slopes,
+                                walls,
+                            )
                         };
                         let averaged = match constrained_posterior.as_ref() {
                             Some(law) => law.averaged_correction(&ambient_conditional, average),
-                            None => average(),
+                            None => average(None),
                         }
                         .map_err(failed)?;
                         use gam_solve::model_types::SmoothingCorrectionMethod;
                         let corrected = match averaged {
-                            Some(averaged) => {
-                                let method = SmoothingCorrectionMethod::AveragedOverStrengths {
-                                    rho_dimension: lambdas.len(),
-                                };
-                                (averaged, (method, Some(first_order)))
-                            }
+                            Some(averaged) => (averaged.matrix, (averaged.method, Some(first_order))),
                             None => {
                                 let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
                                     active_rank: inverted.root.ncols(),
@@ -3168,8 +3207,7 @@ fn fit_cause_specific_hazards(
                 own_output: cause,
                 n_family_outputs: cause_count,
             })),
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         });
     }
 
@@ -3613,12 +3651,17 @@ fn fit_single_hazard(
     // final solve and the edf both read them. Without a smoothing
     // coordinate (a parametric Weibull fit) there is no outer search: 0 iterations and no
     // certificate, which assembly reads as a fixed-strength fit (#2301).
+    //
+    // When every row enters late, the best fit can lie at a baseline that does not rise at all,
+    // where there is no mode to price. Every such fit is averaged over the total rise (#4593).
+    let averaged = RiseAverage::of(&model, &penalty_blocks, intercept_column)?;
     let selection = optimize_survival_transformation_smoothing(
         &model,
         &penalty_blocks,
         &beta0,
         intercept_column,
         lower_bounds.as_ref(),
+        averaged.as_ref(),
     )?;
     if let Some(selection) = selection.as_ref() {
         model
@@ -3640,51 +3683,68 @@ fn fit_single_hazard(
                 Some(selection.certified_mode),
             )
         });
-    // The final solve is the inner problem at the selected strengths, which the selector
-    // has just certified. From that mode it is a re-certification, not a second cold
-    // solve. The structural seed starts it only when no selection ran.
-    let start = selected_mode.unwrap_or(beta0);
-    let summary = run_survival_pirls(&mut model, start, &options, "survival transformation final")
-        .map_err(|error| {
-            FitFailure::from(error)
-                .context(format!(
-                    "survival transformation final fixed-lambda PIRLS failed at \
-                     parameter_checkpoint={log_lambdas:?}"
-                ))
-                .annotated("no fit was minted")
-        })?;
-    let beta = summary.beta.as_ref().to_owned();
-    require_certified_survival_pirls(
-        &summary,
-        "survival transformation final fixed-lambda PIRLS",
-        &log_lambdas,
-    )
-    .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Convergence, reason))?;
-    let failed = |error: gam_solve::estimate::EstimationError| {
-        FitFailure::from(error).context("failed to evaluate survival optimum")
-    };
-    let state = model.update_state(&beta).map_err(failed)?;
-    // The fit reports the criterion the smoothing selection minimizes, read at the
-    // published mode, so fits of the same rows can be compared by their marginal
-    // likelihood. A fit with no smoothing coordinate has the same criterion. A
-    // stationary point where it has no value is a saddle, or leaves a coefficient
-    // direction unidentified, and is not a fit.
-    let (reml_score, _, _, _) = model
-        .unified_lamlobjective_and_rhogradient(
-            &beta,
-            &state,
-            &Array1::from_vec(log_lambdas.clone()),
-            gam_problem::EvalMode::ValueOnly,
-        )
-        .map_err(|error| {
-            FitFailure::from(error).context("survival criterion at the fitted mode")
-        })?;
     let strengths: Vec<f64> = penalty_blocks.iter().map(|block| block.lambda).collect();
-    model
-        .set_penalty_lambdas(&vec![0.0; strengths.len()])
-        .map_err(failed)?;
-    let likelihood = model.update_state(&beta).map_err(failed)?;
-    model.set_penalty_lambdas(&strengths).map_err(failed)?;
+    let SolvedSurvival {
+        beta,
+        summary,
+        state,
+        likelihood,
+        reml_score,
+    } = if let Some(averaged) = averaged {
+        averaged.fit(&Array1::from_vec(log_lambdas))?
+    } else {
+        // The final solve is the inner problem at the selected strengths, which the selector
+        // has just certified. From that mode it is a re-certification, not a second cold
+        // solve. The structural seed starts it only when no selection ran.
+        let start = selected_mode.unwrap_or(beta0);
+        let summary = run_survival_pirls(&mut model, start, &options, "survival transformation final")
+            .map_err(|error| {
+                FitFailure::from(error)
+                    .context(format!(
+                        "survival transformation final fixed-lambda PIRLS failed at \
+                         parameter_checkpoint={log_lambdas:?}"
+                    ))
+                    .annotated("no fit was minted")
+            })?;
+        let beta = summary.beta.as_ref().to_owned();
+        require_certified_survival_pirls(
+            &summary,
+            "survival transformation final fixed-lambda PIRLS",
+            &log_lambdas,
+        )
+        .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Convergence, reason))?;
+        let failed = |error: gam_solve::estimate::EstimationError| {
+            FitFailure::from(error).context("failed to evaluate survival optimum")
+        };
+        let state = model.update_state(&beta).map_err(failed)?;
+        // The fit reports the criterion the smoothing selection minimizes, read at the
+        // published mode, so fits of the same rows can be compared by their marginal
+        // likelihood. A fit with no smoothing coordinate has the same criterion. A
+        // stationary point where it has no value is a saddle, or leaves a coefficient
+        // direction unidentified, and is not a fit.
+        let (reml_score, _, _, _) = model
+            .unified_lamlobjective_and_rhogradient(
+                &beta,
+                &state,
+                &Array1::from_vec(log_lambdas.clone()),
+                gam_problem::EvalMode::ValueOnly,
+            )
+            .map_err(|error| {
+                FitFailure::from(error).context("survival criterion at the fitted mode")
+            })?;
+        model
+            .set_penalty_lambdas(&vec![0.0; strengths.len()])
+            .map_err(failed)?;
+        let likelihood = model.update_state(&beta).map_err(failed)?;
+        model.set_penalty_lambdas(&strengths).map_err(failed)?;
+        SolvedSurvival {
+            beta,
+            summary,
+            state,
+            likelihood,
+            reml_score,
+        }
+    };
     // The columns this fit's likelihood reads as DATA: when each row was entered
     // and left, whether it was an event, and what it weighs. The covariate
     // offset is not among them — it is a declared model term, and two models of

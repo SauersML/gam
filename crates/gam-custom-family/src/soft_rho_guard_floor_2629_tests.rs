@@ -70,14 +70,11 @@ fn gaussian_face_fixture() -> (OneBlockGaussianFamily, Vec<ParameterBlockSpec>) 
         penalty[[j, j]] = 1.0;
     }
     let specs = vec![ParameterBlockSpec {
-        name: "gaussian_face".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
-        offset: Array1::zeros(N),
         penalties: vec![PenaltyMatrix::Dense(penalty)],
         nullspace_dims: vec![1],
         initial_log_lambdas: Array1::zeros(1),
         initial_beta: Some(Array1::zeros(P)),
-        ..ParameterBlockSpec::defaults()
+        ..gam_problem::test_support::spec_from_dense("gaussian_face", design)
     }];
     (OneBlockGaussianFamily { y }, specs)
 }
@@ -88,9 +85,7 @@ fn gaussian_face_fixture() -> (OneBlockGaussianFamily, Vec<ParameterBlockSpec>) 
 fn custom_family_rho_ladder(probes: &[f64]) -> Vec<(f64, f64)> {
     let (family, specs) = gaussian_face_fixture();
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         use_outer_hessian: false,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let hyper_layout = test_design_hyper_layout(vec![vec![]]);

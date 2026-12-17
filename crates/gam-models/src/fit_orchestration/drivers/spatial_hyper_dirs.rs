@@ -9,9 +9,7 @@ fn try_build_spatial_term_log_kappa_derivative(
         usize,
         Array2<f64>,
         Array2<f64>,
-        Array2<f64>,
-        Array2<f64>,
-        Vec<Array2<f64>>,
+        Vec<gam_terms::basis::PenaltyPsiDerivative>,
         Vec<Array2<f64>>,
         Option<std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>>,
     )>,
@@ -233,17 +231,16 @@ fn try_build_spatial_term_log_kappa_derivative(
             return Ok(None);
         }
     }
-    if local_s_psi.is_empty() || local_s_psi.len() != local_s_psi_psi.len() {
-        return Ok(None);
-    }
-    if local_s_psi.iter().any(|s| {
-        s.nrows() != smooth_term.coeff_range.len() || s.ncols() != smooth_term.coeff_range.len()
-    }) {
-        return Ok(None);
-    }
-    if local_s_psi_psi.iter().any(|s| {
-        s.nrows() != smooth_term.coeff_range.len() || s.ncols() != smooth_term.coeff_range.len()
-    }) {
+    let width = smooth_term.coeff_range.len();
+    if width == 0
+        || local_s_psi.is_empty()
+        || local_s_psi.len() != local_s_psi_psi.len()
+        || local_s_psi
+            .iter()
+            .map(|penalty| &penalty.matrix)
+            .chain(&local_s_psi_psi)
+            .any(|penalty| penalty.dim() != (width, width))
+    {
         return Ok(None);
     }
 
@@ -256,15 +253,7 @@ fn try_build_spatial_term_log_kappa_derivative(
         global_range,
         p_total,
         local_x_psi,
-        local_s_psi.iter().fold(
-            Array2::<f64>::zeros((smooth_term.coeff_range.len(), smooth_term.coeff_range.len())),
-            |acc, m| acc + m,
-        ),
         local_x_psi_psi,
-        local_s_psi_psi.iter().fold(
-            Array2::<f64>::zeros((smooth_term.coeff_range.len(), smooth_term.coeff_range.len())),
-            |acc, m| acc + m,
-        ),
         local_s_psi,
         local_s_psi_psi,
         implicit_operator,

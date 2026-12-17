@@ -280,7 +280,16 @@ pub(crate) fn laplace_gaussian_fallback(
         })?;
         Ok((factor.lower_triangular(), source))
     };
-    let (coloring, covariance) = match (fit.beta_covariance_corrected(), fit.beta_covariance()) {
+    // Under a curved link the draws are those of the posterior's nearest normal.
+    let nearest = fit.nearest_normal().map(|nearest| {
+        [&nearest.corrected, &nearest.conditional]
+            .map(|root| root.as_ref().map(|root| root.dot(&root.t())))
+    });
+    let covariances = match &nearest {
+        Some([corrected, conditional]) => (corrected.as_ref(), conditional.as_ref()),
+        None => (fit.beta_covariance_corrected(), fit.beta_covariance()),
+    };
+    let (coloring, covariance) = match covariances {
         (Some(corrected), _) => published(corrected, InferenceCovarianceMode::SmoothingCorrected)?,
         (None, Some(conditional)) => published(conditional, InferenceCovarianceMode::Conditional)?,
         (None, None) => {
@@ -332,8 +341,9 @@ pub(crate) fn laplace_gaussian_fallback(
                      given the ones before it, so the posterior has no finite spread along it"
                 ));
             }
-            let inverse = back_substitution_lower_transpose_matrix(&lower, &Array2::eye(p));
-            (inverse * sqrt_cov_scale, InferenceCovarianceMode::Conditional)
+            let root =
+                back_substitution_lower_transpose_matrix(&lower, &Array2::eye(p)) * sqrt_cov_scale;
+            (root, InferenceCovarianceMode::Conditional)
         }
     };
 

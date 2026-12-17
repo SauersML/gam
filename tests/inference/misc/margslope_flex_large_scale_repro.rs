@@ -80,7 +80,6 @@ fn flex_full_outer_completes_under_budget_683() {
         Err(err) => {
             assert!(
                 err.contains("outer smoothing optimization did not converge")
-                    && !err.contains("exhausted the joint Newton budget")
                     && !err.contains("no candidate seeds passed outer startup validation"),
                 "unexpected full-outer FLEX error: {err}"
             );

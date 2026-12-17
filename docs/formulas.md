@@ -145,8 +145,8 @@ data set its size and its smoothness.
 
 ### Choosing `k` {#choosing-k}
 
-Leave it out. The fit starts small and adds basis functions for as long as they
-improve the model. An explicit `k` is a ceiling on flexibility, not the
+Leave it out. The fit starts small and adds basis functions until what is still to be
+gained is too small to matter: about what a 1% larger error would be worth. An explicit `k` is a ceiling on flexibility, not the
 flexibility itself: REML decides how much of it to use, so a `k` that is too large
 costs time, not accuracy. A `k` that is too small cannot be repaired by REML.
 `model.summary().basis_checks` tests for that:

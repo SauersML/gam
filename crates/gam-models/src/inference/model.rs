@@ -83,7 +83,16 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// has the expected information.
 ///
 /// 48 keeps a root of each covariance beside it (`FitArtifacts::covariance_roots`).
-pub const MODEL_PAYLOAD_VERSION: u32 = 48;
+///
+/// 49 stores for how many smoothing parameters the correction is only of first order.
+///
+/// 50 stores what the posterior's nearest normal adds to the covariances beside its centre.
+///
+/// 51 keeps roots of the covariances of the posterior's nearest normal instead.
+///
+/// 52 stores the curvature that a constrained posterior was given across its bounds
+/// (`added_curvature`), and no boundary-mode approximation.
+pub const MODEL_PAYLOAD_VERSION: u32 = 52;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.
@@ -5449,7 +5458,6 @@ mod tests {
                         reason: "fixture: the cone-truncated posterior is improper".to_string(),
                     },
                     active_rows: vec![0],
-                    boundary_approximation_refusal: None,
                 },
             )),
             working: None,

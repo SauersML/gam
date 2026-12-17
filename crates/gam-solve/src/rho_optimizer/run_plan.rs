@@ -250,19 +250,18 @@ fn eval_seed_restoring_rays(
             return Err(err);
         }
         let mut restored = seed.clone();
-        // A ray names a BLOCK, and a block's penalty strength is spread over
-        // `rho_count` coordinates. Raising every one of them by `ln r` closes
-        // the ray exactly; raising the subset that still has room raises the
-        // block's total strength by less, which is a step along the same
-        // direction and never the wrong way. Refusing the whole seed because
-        // ONE coordinate of the block sits at its ceiling threw away the others
-        // (gam#2695: the 1569 pair's rays span `rho[3..5]` and refuse on
-        // `rho[3]` alone), and the caller re-enters this loop, so a partial
-        // raise is re-evaluated and can be raised again — up to one restoration
-        // per rho coordinate.
+        // A block's penalty strength is spread over `rho_indices`. Raising every
+        // one of them by `ln r` closes the ray exactly; raising the subset that
+        // still has room, or that the search may move at all, raises the block's
+        // total strength by less, which is a step along the same direction and
+        // never the wrong way. Refusing the whole seed because ONE coordinate of
+        // the block sits at its ceiling threw away the others (gam#2695: the 1569
+        // pair's rays span `rho[3..5]` and refuse on `rho[3]` alone), and the
+        // caller re-enters this loop, so a partial raise is re-evaluated and can
+        // be raised again — up to one restoration per rho coordinate.
         let mut capped: Vec<(usize, f64, f64)> = Vec::new();
         let mut raised_any = false;
-        for j in ray.rho_indices() {
+        for &j in &ray.rho_indices {
             let Some(current) = restored.get(j).copied() else {
                 return Err(err);
             };
@@ -303,7 +302,7 @@ fn eval_seed_restoring_rays(
                 "[OUTER] {context}: seed {seed_idx} raises the {} coordinate(s) of this block \
                  that still have room and leaves {} at the ceiling ({}); the block gains less \
                  than the ray's full {:.4}, which is a step along it, not past it",
-                ray.rho_count - capped.len(),
+                ray.rho_indices.len() - capped.len(),
                 capped.len(),
                 capped
                     .iter()
@@ -319,12 +318,9 @@ fn eval_seed_restoring_rays(
         log::debug!(
             "[OUTER] {context}: seed {seed_idx} is under-penalized, not failed — {ray}; \
              restoring rho{:?} from {:?} to {:?} and re-evaluating",
-            native_coordinates(
-                config.native_coordinate_order.as_deref(),
-                &ray.rho_indices().collect::<Vec<_>>()
-            ),
-            ray.rho_indices().map(|j| seed[j]).collect::<Vec<_>>(),
-            ray.rho_indices().map(|j| restored[j]).collect::<Vec<_>>(),
+            native_coordinates(config.native_coordinate_order.as_deref(), &ray.rho_indices),
+            ray.rho_indices.iter().map(|&j| seed[j]).collect::<Vec<_>>(),
+            ray.rho_indices.iter().map(|&j| restored[j]).collect::<Vec<_>>(),
         );
         *seed = restored;
         restorations += 1;
@@ -2619,16 +2615,12 @@ pub(crate) fn run_outer_with_plan(
             started_seeds,
             &seed_rejections,
         );
-        let structural = uniform_structural_key(&seed_rejections, 1);
         if started_seeds == 0 {
-            let message = format_no_seeds_passed(
+            EstimationError::StartupSeedsRefused(format_no_seeds_passed(
                 context,
                 &stats,
                 &seed_rejections,
-                structural.as_ref(),
-                "",
-            );
-            EstimationError::StartupSeedsRefused(message)
+            ))
         } else {
             // The start reached the outer optimiser but did not converge. Keep
             // the structured payload so the caller sees the per-rejection
@@ -2638,13 +2630,7 @@ pub(crate) fn run_outer_with_plan(
                  exact_validated={}, solver_started={}",
                 stats.generated, stats.screened, stats.exact_validated, stats.solver_started,
             );
-            let body = format_no_seeds_passed(
-                context,
-                &stats,
-                &seed_rejections,
-                structural.as_ref(),
-                "",
-            );
+            let body = format_no_seeds_passed(context, &stats, &seed_rejections);
             EstimationError::RemlOptimizationFailed(format!("{header}\n{body}"))
         }
     })

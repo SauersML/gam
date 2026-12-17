@@ -575,8 +575,7 @@ impl OuterStationarityCertificate {
 ///
 /// Two questions are asked of the same matrix. Whether the interior sub-block is positive
 /// semidefinite as assembled is the measured fact, which reports and any consumer demanding a
-/// genuine PSD certificate (`OwnedModeCurvatureRequirement::CertifiedLocalMinimum`) receive
-/// unchanged. Whether its most negative direction is distinguishable from zero by the
+/// genuine PSD certificate receive unchanged. Whether its most negative direction is distinguishable from zero by the
 /// instrument that produced it is the verdict that may admit a minted optimum.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CurvatureFloorClearance {
@@ -724,6 +723,13 @@ pub enum CurvatureEvidence {
     /// a decrease `½|λ_min|·α_max²` under the criterion's resolution, so no trial was
     /// evaluated. Admissible, like a direction inside the gradient-residue floor.
     CriterionUnresolvable,
+    /// A Hessian existed, but the model does not publish the terms `missing` names, so the
+    /// matrix's signature settles nothing about the criterion's.
+    Incomplete {
+        // The type is stored as `Option<bool>`. Without this the derive asks for `'de: 'static`.
+        #[serde(skip)]
+        missing: &'static str,
+    },
 }
 
 impl CurvatureEvidence {
@@ -736,7 +742,8 @@ impl CurvatureEvidence {
             | Self::NotAvailable
             | Self::NoEstimand
             | Self::CriterionContradicted
-            | Self::CriterionUnresolvable => None,
+            | Self::CriterionUnresolvable
+            | Self::Incomplete { .. } => None,
         }
     }
 
@@ -748,7 +755,11 @@ impl CurvatureEvidence {
     pub fn withdrawn_by_criterion(self) -> bool {
         match self {
             Self::CriterionContradicted | Self::CriterionUnresolvable => true,
-            Self::Measured { .. } | Self::NotSpent | Self::NotAvailable | Self::NoEstimand => false,
+            Self::Measured { .. }
+            | Self::NotSpent
+            | Self::NotAvailable
+            | Self::NoEstimand
+            | Self::Incomplete { .. } => false,
         }
     }
 
@@ -787,6 +798,7 @@ impl std::fmt::Display for CurvatureEvidence {
             Self::NoEstimand => "no-estimand",
             Self::CriterionContradicted => "criterion-contradicted",
             Self::CriterionUnresolvable => "criterion-unresolvable",
+            Self::Incomplete { .. } => "not-checked",
         })
     }
 }
@@ -986,7 +998,8 @@ impl OuterCriterionCertificate {
             CurvatureEvidence::CriterionUnresolvable => CurvatureAdmissibility::Admissible,
             evidence @ (CurvatureEvidence::NotSpent
             | CurvatureEvidence::NotAvailable
-            | CurvatureEvidence::NoEstimand) => CurvatureAdmissibility::Unevaluated { evidence },
+            | CurvatureEvidence::NoEstimand
+            | CurvatureEvidence::Incomplete { .. }) => CurvatureAdmissibility::Unevaluated { evidence },
         }
     }
 
@@ -1075,7 +1088,12 @@ impl OuterCriterionCertificate {
     /// Whether every audited fact is clean (stationary, PSD-or-untracked
     /// curvature, no railed smoothing coordinate) — the report-level verdict.
     pub fn is_clean(&self) -> bool {
-        self.certifies() && self.curvature.psd() != Some(false) && self.lambdas_railed.is_empty()
+        self.certifies()
+            && !matches!(
+                self.curvature,
+                CurvatureEvidence::Measured { psd: false } | CurvatureEvidence::Incomplete { .. }
+            )
+            && self.lambdas_railed.is_empty()
     }
 
     /// One-line human-readable rendering for logs and reports.
@@ -1153,6 +1171,7 @@ impl OuterCriterionCertificate {
             // beside it carries what happened to it.
             CurvatureEvidence::CriterionContradicted => "terminal-analytic-contradicted",
             CurvatureEvidence::CriterionUnresolvable => "terminal-analytic-unresolvable",
+            CurvatureEvidence::Incomplete { .. } => "terminal-analytic-incomplete",
         };
         let verdict = match self.refusal() {
             None => "stationary".to_string(),
@@ -1172,6 +1191,7 @@ impl OuterCriterionCertificate {
                 clearance.measured_resolution,
                 clearance.decided_at_resolution,
             ),
+            (CurvatureEvidence::Incomplete { missing }, _) => format!(" (missing: {missing})"),
             _ => String::new(),
         };
         format!(
@@ -2023,18 +2043,46 @@ pub enum FaceSearch {
     NotCertified { reason: String },
 }
 
-/// Where the posterior of the coefficients is centred. The published coefficients are the mode of a
-/// fit without inequality constraints, and under a curved link the mode of a skewed posterior is
-/// not its mean.
+/// The normal law that stands for the posterior of the coefficients. The published coefficients are
+/// the mode of a fit without inequality constraints and the published covariances have its curvature.
+/// Under a curved link the mode of a skewed posterior is not its mean, and the nearest normal
+/// has another width.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum PosteriorCenter {
     /// At the published coefficients.
     #[default]
     AtCoefficients,
     /// This far from the published coefficients.
-    Shifted(Array1<f64>),
+    Shifted {
+        shift: Array1<f64>,
+        /// Of its covariances, `None` where the published ones are near enough. The corrected one is
+        /// the published one, moved by what moves the conditional one.
+        roots: Option<CovarianceRoots>,
+    },
     /// Nowhere that could be found, for this reason: the data say too little for a posterior mean.
     NotFound(String),
+}
+
+impl PosteriorCenter {
+    /// The largest posterior standard deviation of a linear predictor that is given a posterior mean,
+    /// infinite where a score grows no faster than the predictor. Beside a wall at zero the predictor
+    /// is measured in the response's units and its law ends at the wall.
+    ///
+    /// Compared with exact posteriors of groups of 5 to 1000 rows, a logistic or probit mean misses by
+    /// less than half the standard error printed beside it at any width. Under a link whose score
+    /// grows as fast as `e^η` that holds up to 2, a factor of seven either way. At 3 a complementary
+    /// log-log mean of a group without events misses by a whole standard error, and a rate beyond the
+    /// data is three times too large.
+    pub fn widest_predicted(family: &gam_problem::LikelihoodSpec) -> f64 {
+        use gam_problem::{EtaFeasibility, InverseLink, StandardLink};
+        let exponential = matches!(
+            family.link,
+            InverseLink::Standard(StandardLink::Log | StandardLink::CLogLog | StandardLink::LogLog)
+                | InverseLink::LatentCLogLog(_)
+        );
+        let walled = family.eta_feasibility() != EtaFeasibility::Unrestricted;
+        if exponential && !walled { 2.0 } else { f64::INFINITY }
+    }
 }
 
 /// `R` with `R·Rᵀ = V` for the covariances `V` of a fit, one row a coefficient.
@@ -2282,6 +2330,12 @@ pub struct FitArtifacts {
     /// [`CoefficientModeSelection::NotRecorded`], which claims nothing.
     #[serde(default)]
     pub coefficient_mode_selection: CoefficientModeSelection,
+    /// `tr(G·C)`, with `C` the first-order smoothing correction, where the criterion reads another
+    /// likelihood curvature `G` than `H − S(λ)`
+    /// (`CustomFamily::criterion_curvature_family`, gam#2748). The corrected degrees of freedom
+    /// need a `G` that is never negative, and the observed curvature of a learned link can be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criterion_correction_trace: Option<f64>,
     /// The working linear model that the score tests of a standard fit and of a Gaussian
     /// location-scale fit read (`gam_terms::inference::smooth_score_test`), in the frame of
     /// `beta`: a saved fit keeps no rows to rebuild it from. `None` for a family that
@@ -2441,6 +2495,7 @@ impl std::fmt::Debug for FitArtifacts {
                 &self.coefficient_mode_selection,
             )
             .field("jeffreys_arming_evidence", &self.jeffreys_arming_evidence)
+            .field("criterion_correction_trace", &self.criterion_correction_trace)
             .field(
                 "improper_penalty_null_posterior",
                 &self.improper_penalty_null_posterior,
@@ -2510,8 +2565,8 @@ pub enum SmoothingCorrectionMethod {
         rho_dimension: usize,
     },
     /// The first-order correction with each parameter's own part exchanged for the average over it
-    /// ([`crate::strength_average`]).
-    AveragedOverStrengths { rho_dimension: usize },
+    /// ([`crate::strength_average`]). `first_order` of them have no average and keep their part.
+    AveragedOverStrengths { rho_dimension: usize, first_order: usize },
 }
 
 /// Why a fit that selected smoothing parameters retains no smoothing-uncertainty correction.
@@ -2540,8 +2595,6 @@ pub enum SmoothingCorrectionAbsence {
 pub enum OuterHessianAbsence {
     /// The fit's options turned the outer Hessian off.
     DisabledByOptions,
-    /// The family's outer objective prices no `log|H|` term.
-    ObjectiveWithoutLogdetH,
     /// The family's derivative policy exposes first-order calculus only.
     FirstOrderCapability,
     /// The armed Jeffreys term needs a third information derivative the family does not provide.
@@ -2555,7 +2608,6 @@ impl std::fmt::Display for OuterHessianAbsence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::DisabledByOptions => "the fit's options turned the outer Hessian off",
-            Self::ObjectiveWithoutLogdetH => "the family's outer objective prices no log|H| term",
             Self::FirstOrderCapability => "the family exposes first-order outer calculus only",
             Self::ArmedJeffreysWithoutThirdInformationDerivative => {
                 "the armed Jeffreys term needs a third information derivative the family does not provide"
@@ -2682,9 +2734,9 @@ pub struct FitInference {
     ///
     /// A blockwise custom-family fit publishes its likelihood curvature `H − S(λ)` here, the
     /// observed information of an arbitrary likelihood, which is PSD only at a likelihood
-    /// maximum. Such a fit has no scalar covariance scale, so the corrected-EDF correction
-    /// never reads it; the smooth score test refuses a term whose score covariance it leaves
-    /// indefinite.
+    /// maximum. The smooth score test refuses a term whose score covariance it leaves indefinite.
+    /// The corrected-EDF correction of a fit whose criterion reads another curvature takes that
+    /// one ([`FitArtifacts::criterion_correction_trace`]).
     pub weighted_gram: Option<Array2<f64>>,
     /// The penalized Hessian's identified coefficient subspace at the fitted
     /// smoothing parameters (#2901 V22): its rank, the directions no observation
@@ -5111,10 +5163,19 @@ impl UnifiedFitResult {
     pub fn posterior_shift(&self) -> Result<Option<&Array1<f64>>, EstimationError> {
         match &self.artifacts.posterior_center {
             PosteriorCenter::AtCoefficients => Ok(None),
-            PosteriorCenter::Shifted(shift) => Ok(Some(shift)),
+            PosteriorCenter::Shifted { shift, .. } => Ok(Some(shift)),
             PosteriorCenter::NotFound(reason) => {
                 Err(EstimationError::InvalidInput(reason.clone()))
             }
+        }
+    }
+
+    /// Roots of the covariances of the posterior's nearest normal, `None` where the published ones
+    /// are its own.
+    pub fn nearest_normal(&self) -> Option<&CovarianceRoots> {
+        match &self.artifacts.posterior_center {
+            PosteriorCenter::Shifted { roots, .. } => roots.as_ref(),
+            PosteriorCenter::AtCoefficients | PosteriorCenter::NotFound(_) => None,
         }
     }
 
@@ -5195,8 +5256,28 @@ impl UnifiedFitResult {
             )?;
         }
         let beta = flatten_block_betas(&blocks);
-        if let PosteriorCenter::Shifted(shift) = &artifacts.posterior_center {
+        if let PosteriorCenter::Shifted { shift, roots } = &artifacts.posterior_center {
             validate_all_finite_estimation("fit_result.posterior_center", shift.iter().copied())?;
+            if let Some(CovarianceRoots { conditional, corrected }) = roots {
+                for root in [conditional, corrected].into_iter().flatten() {
+                    validate_all_finite_estimation(
+                        "fit_result.posterior_center",
+                        root.iter().copied(),
+                    )?;
+                    if root.nrows() != beta.len() {
+                        bail_fit_result_invariant!(
+                            "UnifiedFitResult has a nearest normal of {} coefficients for {}",
+                            root.nrows(),
+                            beta.len()
+                        );
+                    }
+                }
+                if conditional.is_none() || (covariance_corrected.is_some() && corrected.is_none()) {
+                    bail_fit_result_invariant!(
+                        "UnifiedFitResult has a nearest normal without one of its covariances"
+                    );
+                }
+            }
             if shift.len() != beta.len() {
                 bail_fit_result_invariant!(
                     "UnifiedFitResult posterior centre has {} coordinates for {} coefficients",
@@ -5977,6 +6058,11 @@ impl UnifiedFitResult {
                 "a covariance correction cannot reach standard errors published without their covariance"
             );
         }
+        if self.nearest_normal().is_some() {
+            crate::bail_invalid_estim!(
+                "a covariance correction cannot reach the posterior's nearest normal"
+            );
+        }
         // Both corrected matrices are formed and judged before either is assigned,
         // so a refused correction leaves the fit as it was (gam-2929).
         let conditional = self
@@ -6090,10 +6176,14 @@ impl UnifiedFitResult {
             state.beta = beta;
         }
         lifted.beta = flatten_block_betas(&lifted.blocks);
-        if let PosteriorCenter::Shifted(shift) = &mut lifted.artifacts.posterior_center {
+        let lift = |root: &Array2<f64>| frame.t_full.dot(root);
+        if let PosteriorCenter::Shifted { shift, roots } = &mut lifted.artifacts.posterior_center {
             *shift = frame.t_full.dot(shift);
+            if let Some(roots) = roots {
+                roots.carry(lift);
+            }
         }
-        lifted.artifacts.covariance_roots.carry(|root| frame.t_full.dot(root));
+        lifted.artifacts.covariance_roots.carry(lift);
         lifted.covariance_conditional = self
             .covariance_conditional
             .as_ref()
@@ -6534,6 +6624,7 @@ mod curvature_evidence_serialized_contract_2561_tests {
             (CurvatureEvidence::NoEstimand, "null"),
             (CurvatureEvidence::CriterionContradicted, "null"),
             (CurvatureEvidence::CriterionUnresolvable, "null"),
+            (CurvatureEvidence::Incomplete { missing: "a term" }, "null"),
         ] {
             let wire = serde_json::to_string(&evidence).expect("evidence serializes");
             assert_eq!(
@@ -6570,6 +6661,7 @@ mod curvature_evidence_serialized_contract_2561_tests {
             CurvatureEvidence::NoEstimand,
             CurvatureEvidence::CriterionContradicted,
             CurvatureEvidence::CriterionUnresolvable,
+            CurvatureEvidence::Incomplete { missing: "a term" },
         ] {
             let wire = serde_json::to_string(&lossy).expect("serializes");
             let back: CurvatureEvidence = serde_json::from_str(&wire).expect("reloads");

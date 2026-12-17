@@ -11,7 +11,7 @@ use ndarray::array;
 struct Fixture {
     specs: Vec<ParameterBlockSpec>,
     per_block: Vec<Array1<f64>>,
-    outer_of: Vec<Option<usize>>,
+    strength_of: Vec<Option<usize>>,
     rho: Array1<f64>,
     gram: Array2<f64>,
     response: Array1<f64>,
@@ -50,23 +50,36 @@ impl Fixture {
         hessian: &Array2<f64>,
     ) -> Result<Result<SmoothingCorrected, SmoothingCorrectionAbsence>, CustomFamilyError> {
         let inverse = spd_covariance_from_precision(precision, "the fixture").expect("proper");
+        let mode = inverse.dot(&self.response);
+        self.corrected_at(mode, &free(precision), &inverse, psi_scores, hessian)
+    }
+
+    /// For the fit of `geometry` with its mode at `mode`, which reports the covariance `reported`.
+    fn corrected_at(
+        &self,
+        mode: Array1<f64>,
+        geometry: &FitGeometry,
+        reported: &Array2<f64>,
+        psi_scores: Option<&Array2<f64>>,
+        hessian: &Array2<f64>,
+    ) -> Result<Result<SmoothingCorrected, SmoothingCorrectionAbsence>, CustomFamilyError> {
         let likelihood = LikelihoodQuadratic {
-            mode: inverse.dot(&self.response),
+            mode,
             gram: self.gram.clone(),
             response: self.response.clone(),
+            criterion_gram: None,
         };
         let outer = OuterOptimum {
             specs: &self.specs,
-            per_block_log_lambdas: &self.per_block,
-            joint_penalties: None,
-            outer_of: &self.outer_of,
+            penalties: &BlockPenaltyRoots::new(&self.specs, &self.per_block, None)?,
+            strength_of: &self.strength_of,
             rho: &self.rho,
             psi_scores,
             hessian,
             gradient: &Array1::zeros(0),
             excluded: &self.excluded,
         };
-        smoothing_corrected(&free(precision), &inverse, Some(likelihood), &outer)
+        smoothing_corrected(geometry, reported, likelihood, &outer)
     }
 
     fn averaged(&self, precision: &Array2<f64>, hessian: &Array2<f64>) -> SmoothingCorrected {
@@ -91,7 +104,7 @@ fn without_an_average_the_correction_is_first_order_in_every_coordinate_2677() {
     let mut fixture = Fixture {
         specs: vec![block(vec![array![[2.0, 0.0], [0.0, 1.0]]])],
         per_block: vec![array![3.0_f64.ln()]],
-        outer_of: vec![Some(0)],
+        strength_of: vec![Some(0)],
         rho: array![3.0_f64.ln()],
         gram: Array2::zeros((2, 2)),
         response: precision.dot(&array![1.0, -1.0]),
@@ -109,6 +122,8 @@ fn without_an_average_the_correction_is_first_order_in_every_coordinate_2677() {
         let expected = slopes.dot(&variance).dot(&slopes.t());
         close(corrected.first_order.as_ref().expect("beside an average"), &expected, 1e-13);
         close(&corrected.correction, &expected, 1e-13);
+        let method = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 1 };
+        assert_eq!(corrected.method, method);
     }
 
     let hessian = array![[4.0, 0.0], [0.0, 8.0]];
@@ -153,7 +168,7 @@ fn a_strength_at_its_limit_leaves_what_the_data_still_allow() {
     let fixture = Fixture {
         specs: vec![block(vec![array![[1.0]]])],
         per_block: vec![array![rho]],
-        outer_of: vec![Some(0)],
+        strength_of: vec![Some(0)],
         rho: array![rho],
         gram: array![[gram]],
         response: array![response],
@@ -164,41 +179,34 @@ fn a_strength_at_its_limit_leaves_what_the_data_still_allow() {
     assert_eq!(corrected.first_order, Some(array![[0.0]]));
     assert_eq!(
         corrected.method,
-        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1 }
+        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 0 }
     );
 
     let expected = variance_by_integral(gram, response, 0.0, response / precision[[0, 0]]);
     close(&corrected.covariance, &array![[expected]], 1e-3);
 }
 
-/// An average that misses its precision doesn't cost the fit: the correction is the first-order one,
-/// and the fit says so. Here the strength is held at a limit where it hides 1e18 standard deviations
-/// of signal, so the coefficients on its line differ by their rounding. A response whose square is no
-/// number is an error.
+/// An average that misses its precision is refused with its reason, and so is one over a response
+/// whose square is no number. The first strength is held at a limit where it hides 1e18 standard
+/// deviations of signal, which no optimum does: the coefficients on its line differ by their rounding.
 #[test]
-fn an_average_that_misses_its_precision_leaves_the_first_order_correction() {
+fn an_average_that_misses_its_precision_is_refused() {
     let rho = 25.0_f64;
     let mut fixture = Fixture {
         specs: vec![block(vec![array![[1.0]]])],
         per_block: vec![array![rho]],
-        outer_of: vec![Some(0)],
+        strength_of: vec![Some(0)],
         rho: array![rho],
         gram: array![[4.0]],
         response: array![2e18],
         excluded: vec![0],
     };
     let precision = array![[4.0 + rho.exp()]];
-    let corrected = fixture.averaged(&precision, &array![[1.0]]);
-    assert!(matches!(
-        corrected.method,
-        SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { .. }
-    ));
-    assert_eq!(corrected.correction, array![[0.0]]);
-    assert_eq!(corrected.first_order, None);
-    close(&corrected.covariance, &array![[precision[[0, 0]].recip()]], 1e-14);
-
-    fixture.response = array![1e200];
-    assert!(fixture.corrected(&precision, None, &array![[1.0]]).is_err());
+    for (response, reason) in [(2e18, "keeps an error of"), (1e200, "cannot be averaged")] {
+        fixture.response = array![response];
+        let refused = fixture.corrected(&precision, None, &array![[1.0]]).err().expect("refused");
+        assert!(refused.to_string().contains(reason), "{refused}");
+    }
 }
 
 /// Two blocks tied to one strength are one penalty: the correction is that of a single block
@@ -211,7 +219,7 @@ fn penalties_tied_to_one_strength_are_averaged_as_one() {
     let single = Fixture {
         specs: vec![block(vec![Array2::eye(2)])],
         per_block: vec![array![rho]],
-        outer_of: vec![Some(0)],
+        strength_of: vec![Some(0)],
         rho: array![rho],
         gram,
         response: array![3.0, -2.0],
@@ -221,7 +229,7 @@ fn penalties_tied_to_one_strength_are_averaged_as_one() {
     let mut tied = Fixture {
         specs: vec![block(vec![array![[1.0]]]), block(vec![array![[1.0]]])],
         per_block: vec![array![rho], array![rho]],
-        outer_of: vec![Some(0), Some(0)],
+        strength_of: vec![Some(0), Some(0)],
         ..single
     };
     let two = tied.averaged(&precision, &array![[2.0]]);
@@ -230,7 +238,7 @@ fn penalties_tied_to_one_strength_are_averaged_as_one() {
     let whole = one.correction.clone();
     close(&first_order(two), &first_order(one), 1e-13);
 
-    tied.outer_of = vec![Some(0), Some(1)];
+    tied.strength_of = vec![Some(0), Some(1)];
     tied.rho = array![rho, rho];
     let apart = tied.averaged(&precision, &array![[2.0, 0.0], [0.0, 2.0]]);
     assert!((apart.correction[[0, 1]] - whole[[0, 1]]).abs() > 1e-6);
@@ -245,7 +253,7 @@ fn a_fixed_strength_is_held_while_the_other_is_averaged() {
     let fixture = Fixture {
         specs: vec![block(vec![array![[1.0]], array![[1.0]]])],
         per_block: vec![array![fixed, rho]],
-        outer_of: vec![None, Some(0)],
+        strength_of: vec![None, Some(0)],
         rho: array![rho],
         gram: array![[gram]],
         response: array![response],
@@ -271,7 +279,7 @@ fn overlapping_penalties_of_one_strength_are_their_sum() {
     let whole = Fixture {
         specs: vec![block(vec![sum])],
         per_block: vec![array![rho]],
-        outer_of: vec![Some(0)],
+        strength_of: vec![Some(0)],
         rho: array![rho],
         gram,
         response: array![3.0, -2.0],
@@ -281,7 +289,7 @@ fn overlapping_penalties_of_one_strength_are_their_sum() {
     let parts = Fixture {
         specs: vec![block(vec![one, other])],
         per_block: vec![array![rho, rho]],
-        outer_of: vec![Some(0), Some(0)],
+        strength_of: vec![Some(0), Some(0)],
         ..whole
     };
     close(&parts.averaged(&precision, &array![[2.0]]).correction, &expected, 1e-12);
@@ -301,62 +309,174 @@ impl CustomFamily for Ridge {
     }
 }
 
-/// The likelihood's quadratic at a free mode comes from the mode's own stationarity.
+/// The likelihood's quadratic is the same from its minimum under the ridge, `½`, and from a point
+/// beside it, where the gradient `(4 + 2)·β − 3` is not zero.
 #[test]
-fn the_likelihood_at_a_free_mode_is_its_own_quadratic() {
-    let states = [ParameterBlockState { beta: array![0.5], eta: array![0.0] }];
-    let likelihood = compute_joint_posterior(
-        &Ridge,
-        &[block(vec![array![[1.0]]])],
-        &states,
-        &[array![2.0_f64.ln()]],
-        &BlockwiseFitOptions { compute_covariance: true, ..BlockwiseFitOptions::default() },
-        Some(&array![[4.0]]),
-        None,
-        None,
-        None,
-    )
-    .expect("a proper posterior")
-    .likelihood
-    .expect("beside the covariance");
-    assert_eq!(likelihood.gram, array![[4.0]]);
-    assert!((likelihood.response[0] - 3.0).abs() <= 1e-15, "{}", likelihood.response[0]);
+fn the_likelihood_is_the_same_quadratic_from_every_point() {
+    for beta in [0.5, 0.25] {
+        let likelihood = required_covariance_tests::posterior_at(
+            &Ridge,
+            &[block(vec![array![[1.0]]])],
+            &[ParameterBlockState { beta: array![beta], eta: array![0.0] }],
+            &[array![2.0_f64.ln()]],
+            &array![[4.0]],
+            array![6.0 * beta - 3.0],
+            true,
+        )
+        .expect("a proper posterior")
+        .likelihood;
+        assert_eq!(likelihood.gram, array![[4.0]]);
+        assert!((likelihood.response[0] - 3.0).abs() <= 1e-15, "{}", likelihood.response[0]);
+    }
+}
+
+/// A fit with this precision and centre whose first coefficient can't be negative: its mode, its
+/// geometry and the covariance it reports.
+fn nonnegative(
+    precision: &Array2<f64>,
+    center: &Array1<f64>,
+) -> (Array1<f64>, FitGeometry, Array2<f64>) {
+    let mut row = Array2::<f64>::zeros((1, center.len()));
+    row[[0, 0]] = 1.0;
+    let constraints = gam_problem::LinearInequalityConstraints::new(row, array![0.0])
+        .expect("one nonnegativity row");
+    let ambient = spd_covariance_from_precision(precision, "the fixture").expect("proper");
+    let truncation = constrained_posterior_correction_from_covariance(&ambient, center, &constraints)
+        .expect("the truncation at the mode");
+    let pushed = (-center[0]).max(0.0) / ambient[[0, 0]];
+    let mode = center + &(&ambient.column(0) * pushed);
+    let posterior = ConstrainedPosteriorGeometry::with_moments(
+        constraints,
+        mode.clone(),
+        center.clone(),
+        truncation,
+    );
+    let reported = posterior.covariance(&ambient).expect("the reported covariance");
+    let geometry = FitGeometry { constrained_posterior: Some(posterior), ..free(precision) };
+    (mode, geometry, reported)
+}
+
+/// A strength is averaged over fits without the constraint, so only a fit it leaves alone has
+/// that average. With data `G = 4` and `r` under a ridge of strength `e^ρ`, the bound is 30
+/// standard deviations away in the first fit. In the second, too smooth for its data, the average
+/// would bring it within three. Draws of the third meet it, and the fourth is held by it, where its
+/// strength moves nothing.
+#[test]
+fn a_strength_is_averaged_over_only_out_of_reach_of_the_constraints() {
+    let gram = 4.0;
+    for (response, rho, averaged) in
+        [(60.0, -5.4_f64, true), (60.0, 0.3, false), (1.0, 0.3, false), (-3.0, 0.3, false)]
+    {
+        let fixture = Fixture {
+            specs: vec![block(vec![array![[1.0]]])],
+            per_block: vec![array![rho]],
+            strength_of: vec![Some(0)],
+            rho: array![rho],
+            gram: array![[gram]],
+            response: array![response],
+            excluded: Vec::new(),
+        };
+        let precision = gram + rho.exp();
+        let (mode, geometry, reported) =
+            nonnegative(&array![[precision]], &array![response / precision]);
+        let slope = rho.exp() * mode[0] / precision;
+        let corrected = fixture
+            .corrected_at(mode, &geometry, &reported, None, &array![[2.0]])
+            .expect("well formed")
+            .expect("a proper posterior is corrected");
+        let first_order = 0.5 * slope * slope;
+        if averaged {
+            let every =
+                SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 0 };
+            assert_eq!(corrected.method, every);
+            assert!(corrected.correction[[0, 0]] > 5.0 * first_order, "{corrected:?}");
+        } else {
+            assert!(corrected.first_order.is_none(), "the correction is the first-order one itself");
+            close(&corrected.correction, &array![[first_order]], 1e-13);
+        }
+        if response < 0.0 {
+            close(&corrected.covariance, &reported, 1e-13);
+        }
+    }
+}
+
+/// A free coefficient beside a constrained one keeps the average over its own strength, also where
+/// the data tie the two together and the free strength moves both. The constrained coefficient's
+/// conditional mean then stays within the 90 % limits of its corrected law, which is a normal law
+/// cut at zero.
+#[test]
+fn a_free_strength_beside_a_constraint_keeps_its_average() {
+    for cross in [0.0, 3.0, -3.0, 5.5, -5.5] {
+        for response in [array![-3.0, 1.0], array![-30.0, 1.0], array![1.0, 0.2], array![0.0, 12.0]] {
+            let gram = array![[4.0, cross], [cross, 9.0]];
+            let rho = array![0.3_f64, 4.0];
+            let precision = &gram + &Array2::from_diag(&rho.mapv(f64::exp));
+            let ambient = spd_covariance_from_precision(&precision, "the fixture").expect("proper");
+            let (mode, geometry, reported) = nonnegative(&precision, &ambient.dot(&response));
+            let fixture = Fixture {
+                specs: vec![block(vec![array![[1.0]]]), block(vec![array![[1.0]]])],
+                per_block: vec![array![rho[0]], array![rho[1]]],
+                strength_of: vec![Some(0), Some(1)],
+                rho: rho.clone(),
+                gram,
+                response,
+                excluded: Vec::new(),
+            };
+            let corrected = fixture
+                .corrected_at(mode.clone(), &geometry, &reported, None, &array![[2.0, 0.0], [0.0, 2.0]])
+                .expect("well formed")
+                .expect("a proper posterior is corrected");
+            let one_of_two =
+                SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order: 1 };
+            assert_eq!(corrected.method, one_of_two);
+            let first_order = corrected.first_order.as_ref().expect("beside an average");
+            let grown = corrected.correction[[1, 1]] / first_order[[1, 1]];
+            assert!(grown > 2.0, "tie {cross}: only {grown} times the first-order part");
+
+            let posterior = geometry.constrained_posterior.as_ref().expect("a constraint");
+            let slope = posterior.slope_at_mode(&precision, 1.0).expect("a slope");
+            let (wide, law) = posterior
+                .smoothing_corrected(&ambient, &corrected.correction, &slope)
+                .expect("the corrected law");
+            let center = law.unconstrained_center().expect("a centre")[0];
+            let spread = wide[[0, 0]].sqrt();
+            let point = posterior.posterior_mean().expect("a mean")[0];
+            let step = (center.max(0.0) + 10.0 * spread) / 1e5;
+            let (mut above, mut whole) = (0.0, 0.0);
+            for place in 0..100_000 {
+                let value = (f64::from(place) + 0.5) * step;
+                let mass = (value * (center - 0.5 * value) / (spread * spread)).exp();
+                whole += mass;
+                above += if value > point { mass } else { 0.0 };
+            }
+            above /= whole;
+            assert!((0.05..=0.95).contains(&above), "tie {cross}: {above} of the law lies above");
+        }
+    }
 }
 
 /// Precision 2 and centre `center` on `β ≥ 0`, corrected by `C = (Σ·u)²·V_ψ` with `u = 1` and
 /// `V_ψ = 1/2`: beside the reported covariance, the pair the fit publishes.
 fn constrained(center: f64) -> (Array2<f64>, SmoothingCorrected) {
-    let constraints = gam_problem::LinearInequalityConstraints::new(array![[1.0]], array![0.0])
-        .expect("one nonnegativity row");
-    let ambient = array![[0.5]];
-    let truncation =
-        constrained_posterior_correction_from_covariance(&ambient, &array![center], &constraints)
-            .expect("the truncation at the mode");
-    let mode = array![center.max(0.0)];
-    let posterior = ConstrainedPosteriorGeometry::with_moments(
-        constraints,
-        mode.clone(),
-        array![center],
-        truncation,
-    );
-    let reported = posterior.covariance(&ambient).expect("the reported covariance");
-    let geometry =
-        FitGeometry { constrained_posterior: Some(posterior), ..free(&array![[2.0]]) };
-    let likelihood =
-        LikelihoodQuadratic { mode, gram: array![[2.0]], response: array![2.0 * center] };
+    let (mode, geometry, reported) = nonnegative(&array![[2.0]], &array![center]);
+    let likelihood = LikelihoodQuadratic {
+        mode,
+        gram: array![[2.0]],
+        response: array![2.0 * center],
+        criterion_gram: None,
+    };
     let psi_scores = array![[1.0]];
     let outer = OuterOptimum {
         specs: &[],
-        per_block_log_lambdas: &[],
-        joint_penalties: None,
-        outer_of: &[],
+        penalties: &BlockPenaltyRoots::default(),
+        strength_of: &[],
         rho: &Array1::zeros(0),
         psi_scores: Some(&psi_scores),
         hessian: &array![[2.0]],
         gradient: &Array1::zeros(0),
         excluded: &[],
     };
-    let corrected = smoothing_corrected(&geometry, &reported, Some(likelihood), &outer)
+    let corrected = smoothing_corrected(&geometry, &reported, likelihood, &outer)
         .expect("well formed")
         .expect("a proper posterior is corrected");
     (reported, corrected)
@@ -396,61 +516,4 @@ fn a_constrained_fit_is_corrected_before_it_is_truncated() {
         .truncated_covariance_psd(&ambient, &constraints)
         .expect("a truncated variance");
     is(&past.covariance, expected[[0, 0]]);
-}
-
-/// One coefficient on `β ≥ 0` with data `G = 10⁴`, a ridge of strength `λ` and the centre `center`.
-fn constrained_ridge(center: f64, strength: f64) -> SmoothingCorrected {
-    let gram = array![[1e4]];
-    let precision = &gram + strength;
-    let ambient = precision.mapv(f64::recip);
-    let constraints = gam_problem::LinearInequalityConstraints::new(array![[1.0]], array![0.0])
-        .expect("one nonnegativity row");
-    let mode = array![center];
-    let truncation =
-        constrained_posterior_correction_from_covariance(&ambient, &mode, &constraints)
-            .expect("the truncation at the mode");
-    let posterior = ConstrainedPosteriorGeometry::with_moments(
-        constraints,
-        mode.clone(),
-        mode.clone(),
-        truncation,
-    );
-    let reported = posterior.covariance(&ambient).expect("the reported covariance");
-    let response = precision.dot(&mode);
-    let geometry = FitGeometry { constrained_posterior: Some(posterior), ..free(&precision) };
-    let rho = array![strength.ln()];
-    let outer = OuterOptimum {
-        specs: &[block(vec![array![[1.0]]])],
-        per_block_log_lambdas: &[rho.clone()],
-        joint_penalties: None,
-        outer_of: &[Some(0)],
-        rho: &rho,
-        psi_scores: None,
-        hessian: &array![[2.0]],
-        gradient: &Array1::zeros(0),
-        excluded: &[],
-    };
-    let likelihood = LikelihoodQuadratic { mode, gram, response };
-    smoothing_corrected(&geometry, &reported, Some(likelihood), &outer)
-        .expect("well formed")
-        .expect("a proper posterior is corrected")
-}
-
-/// The average over a strength is over fits without the constraint. One standard deviation from the
-/// bound the first-order correction `(λβ̂/H)²·V_ρ` stays, and 500 of them away the average is taken.
-#[test]
-fn a_strength_is_averaged_only_where_no_draw_meets_a_constraint() {
-    let near = constrained_ridge(0.01, 100.0);
-    assert!(matches!(
-        near.method,
-        SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { .. }
-    ));
-    assert!(near.first_order.is_none(), "the correction is the first-order one itself");
-    close(&near.correction, &array![[(1.0_f64 / 10_100.0).powi(2) * 0.5]], 1e-12);
-
-    let far = constrained_ridge(5.0, 0.04);
-    assert_eq!(
-        far.method,
-        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1 }
-    );
 }

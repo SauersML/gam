@@ -72,7 +72,6 @@ fn evaluate(family: &MultinomialFamily, rho: &Array1<f64>) -> CustomFamilyJointH
     let total_p = specs.iter().map(|spec| spec.design.ncols()).sum();
     let options = BlockwiseFitOptions {
         inner_tol: 1e-12,
-        use_remlobjective: true,
         use_outer_hessian: true,
         compute_covariance: false,
         joint_penalties: Some(Arc::new(

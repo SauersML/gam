@@ -1672,6 +1672,10 @@ impl crate::custom_family::JeffreysArming for DispersionGlmLocationScaleFamily {
 }
 
 impl CustomFamily for DispersionGlmLocationScaleFamily {
+    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+        true
+    }
+
     // The self-limiting Jeffreys/Firth curvature bounds a coefficient the data do
     // not, but it is armed only when the unarmed fit proves it is needed (#979).
     fn joint_jeffreys_term_required(&self) -> bool {
@@ -1957,8 +1961,7 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
     /// assembled `H_L` is genuinely coupled for every member.
     ///
     /// Returning this dense `H_L` — rather than `None` — is what lets the
-    /// multi-block outer-REML path (`build_joint_hessian_closures` →
-    /// `joint_outer_evaluate`) and the joint posterior covariance
+    /// multi-block outer-REML path (`joint_outer_evaluate`) and the joint posterior covariance
     /// (`compute_joint_covariance`) run for these families instead of failing
     /// the "multi-block families must provide a joint outer path" gate and
     /// silently escalating to a degraded ρ-seed fit with no covariance/EDF
@@ -2671,6 +2674,8 @@ impl LocationScaleFamilyBuilder for DispersionGlmLocationScaleTermBuilder {
             LOCATION_SCALE_N_OUTPUTS,
             "DispersionLocationScale::build_blocks: log_precision",
         )?;
+        meanspec.linear_constraints = mean_design.linear_constraints.clone();
+        dispspec.linear_constraints = noise_design.linear_constraints.clone();
 
         if meanspec.initial_beta.is_none() || dispspec.initial_beta.is_none() {
             let (mean_beta0, disp_beta0) = dispersion_location_scale_warm_start(
@@ -2896,9 +2901,7 @@ pub fn fit_dispersion_glm_location_scale_terms(
     // drive) needs the joint `(β_μ, β_d)` posterior covariance, and so does the
     // reported total EDF / coefficient SEs. The block-diagonal joint Hessian is
     // always assembled here (`exact_newton_joint_hessian_with_specs` →
-    // `compute_joint_covariance`, which for this family's `RidgedQuadraticReml`
-    // outer objective uses the never-erroring SPD-retry → positive-part
-    // pseudo-inverse), so we can — and must — request the covariance
+    // `compute_joint_covariance`), so we can — and must — request the covariance
     // unconditionally rather than leaving `covariance_conditional = None`
     // whenever the outer optimizer happens to *converge* (the only family-
     // independent reason NB sometimes populated covariance was that it escalated

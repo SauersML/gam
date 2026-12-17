@@ -2248,6 +2248,26 @@ mod standard_payload_penalty_topology_tests {
                 .is_some_and(f64::is_finite),
             "the null-space Hessian log-determinant must be finite",
         );
+
+        // The corrected degrees of freedom take the curvature the criterion reads. The saved
+        // `H − S(λ)` also has the bending of the link in it, which can turn their sign.
+        let trace = fit
+            .artifacts
+            .criterion_correction_trace
+            .expect("a learned link records the trace of its criterion's curvature");
+        assert!(trace > 0.0, "a log-concave link has no negative curvature there: {trace}");
+        let gram = fit.saved_frame_weighted_gram().expect("the gauge of a learned link is square");
+        let observed = (gram.expect("the likelihood's curvature").as_ref()
+            * fit.smoothing_correction_first_order().expect("the smoothing correction"))
+        .sum();
+        assert!(
+            (observed - trace).abs() > 1e-6 * trace,
+            "the fixture's link bends, so the two curvatures differ: {observed} and {trace}",
+        );
+        let edf = gam_solve::inference::information_criteria::information_criteria(&fit, -1.0)
+            .expect("the criteria of a learned link")
+            .edf;
+        assert_eq!(edf.corrected, Some(edf.conditional + trace));
     }
 
     #[test]
@@ -2258,6 +2278,83 @@ mod standard_payload_penalty_topology_tests {
     #[test]
     fn flexible_probit_payload_preserves_its_binomial_response_scale_2748() {
         check_flexible_binomial_payload(StandardLink::Probit, "probit");
+    }
+
+    /// A link much steeper in its middle than the probit: `Φ⁻¹(p) = −1.5 + 3/(1 + e^{−8η})`. The
+    /// fitted link presses on its monotonicity bounds with negative curvature across them (gam#4638).
+    fn steep_link_fixture(seed: u64) -> EncodedDataset {
+        const N: usize = 2000;
+        let mut state = seed;
+        let mut uniform = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let headers = ["y", "x1", "x2"].into_iter().map(String::from).collect();
+        let rows = (0..N)
+            .map(|_| {
+                let x1 = 3.0 * uniform() - 1.5;
+                let x2 = 3.0 * uniform() - 1.5;
+                let eta = 0.9 * x1 - 0.6 * x2;
+                let q = -1.5 + 3.0 / (1.0 + (-8.0 * eta).exp());
+                let y = usize::from(uniform() < gam_math::probability::normal_cdf(q));
+                StringRecord::from(vec![y.to_string(), x1.to_string(), x2.to_string()])
+            })
+            .collect();
+        encode_recordswith_inferred_schema(headers, rows).expect("encode the steep link")
+    }
+
+    /// The mode of a learned link may be held by its monotonicity bounds alone, with negative
+    /// curvature across them. The fit has a posterior there: a mean inside the bounds, a covariance
+    /// and a saved precision that is positive definite, and it says that curvature was added.
+    #[test]
+    fn a_link_held_by_its_monotonicity_bounds_has_a_posterior_4638() {
+        let formula = "y ~ x1 + x2 + link(type=flexible(probit))";
+        let config = FitConfig { family: Some("binomial".to_string()), ..FitConfig::default() };
+        // Not every table of this kind leaves the curvature negative.
+        let (dataset, result) = (1..=8)
+            .find_map(|seed| {
+                let dataset = steep_link_fixture(seed);
+                let FitResult::Standard(result) = fit_from_formula(formula, &dataset, &config)
+                    .unwrap_or_else(|error| panic!("the steep link must fit, seed {seed}: {error}"))
+                else {
+                    panic!("a learned link is a standard fit");
+                };
+                let posterior = result.fit.geometry.as_ref()?.constrained_posterior.as_ref()?;
+                posterior.added_curvature.is_some().then_some((dataset, result))
+            })
+            .expect("one of eight steep links is held by its bounds and not by its curvature");
+        let geometry = result.fit.geometry.as_ref().expect("the joint fit keeps its geometry");
+        let posterior = geometry.constrained_posterior.as_ref().expect("the link is constrained");
+        let added = posterior.added_curvature.as_ref().expect("the bounds hold this mode, not its curvature");
+        println!("lowest curvature {:.4e} of the squared multipliers: {}", added.lowest, added.evidence.summary());
+        assert!(added.lowest < 0.0);
+        let added_lowest = added.lowest;
+        let mean = posterior.posterior_mean().expect("the posterior has a mean");
+        let slack = posterior.constraints.a.dot(&mean) - &posterior.constraints.b;
+        assert!(slack.iter().all(|&s| s > 0.0), "the mean lies inside the bounds: {slack:?}");
+        let covariance = result.fit.beta_covariance().expect("the fit has a covariance");
+        assert!(covariance.diag().iter().all(|&v| v > 0.0 && v.is_finite()), "{:?}", covariance.diag());
+        gam_linalg::utils::certified_spd_factorize(
+            geometry.penalized_hessian.as_array(),
+            gam_linalg::roundoff::SymmetricAssembly::Mirrored,
+            "saved precision",
+        )
+        .expect("the saved precision is that of the law the moments come from");
+        let payload = assemble_standard_payload(StandardPayloadInputs {
+            formula: formula.to_string(),
+            dataset: &dataset,
+            fit_config: &config,
+            result,
+        })
+        .expect("the fit can be saved");
+        let bytes = serde_json::to_vec(&payload).expect("serialize the payload");
+        let payload: FittedModelPayload = serde_json::from_slice(&bytes).expect("reload the payload");
+        let model = crate::inference::model::FittedModel::from_payload(payload.clone());
+        let summary = crate::inference::saved_summary::saved_model_summary(&model).expect("the model has a summary");
+        assert!(summary.notes.iter().any(|note| note.starts_with("Constraints hold this fit")), "{:?}", summary.notes);
+        let saved = payload.fit_result.expect("the payload keeps its fit");
+        let saved = saved.geometry.and_then(|g| g.constrained_posterior).expect("the posterior is saved");
+        assert_eq!(saved.added_curvature.map(|a| a.lowest), Some(added_lowest));
     }
 
     /// A deterministic Gaussian fixture: `n = 300`, `y = sin(1.5 x)` plus an
@@ -2624,7 +2721,6 @@ mod survival_payload_decline_tests {
                         reason: "fixture: properness was not certified".to_string(),
                     },
                     active_rows: vec![0],
-                    boundary_approximation_refusal: None,
                 },
             )),
             working: None,

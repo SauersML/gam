@@ -345,8 +345,7 @@ pub(crate) fn build_location_scale_block(
         initial_beta,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let dense = spec.effective_design(caller)?;
     spec.jacobian_callback = Some(std::sync::Arc::new(AdditiveBlockJacobian {
@@ -383,8 +382,7 @@ pub(crate) fn build_location_scale_wiggle_block(
         initial_beta,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     spec.jacobian_callback = Some(std::sync::Arc::new(AdditiveBlockJacobian {
         design: std::sync::Arc::new(ndarray::Array2::<f64>::zeros((n_rows, p_w))),
@@ -491,6 +489,8 @@ pub(crate) fn build_gaussian_mean_and_scale_blocks(
         LOCATION_SCALE_N_OUTPUTS,
         &format!("{context}: log_sigma"),
     )?;
+    meanspec.linear_constraints = mean_design.linear_constraints.clone();
+    noisespec.linear_constraints = noise_design.linear_constraints.clone();
     if meanspec.initial_beta.is_none() || noisespec.initial_beta.is_none() {
         let (betamu0, beta_ls0, _) = gaussian_location_scalewarm_start(
             y,
@@ -2389,8 +2389,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
     // Exact first-order AND second-order [rho, psi] calculus is available
     // for all inverse links via the shared jet formulas plus the generic
     // exact-Newton D_βH / D²_βH closures routed through
-    // evaluate_custom_family_joint_hyper -> joint_outer_evaluate ->
-    // BorrowedJointDerivProvider. Search consumes the exact first-order lane;
+    // evaluate_custom_family_joint_hyper -> joint_outer_evaluate. Search consumes the exact first-order lane;
     // the terminal certificate alone consumes the exact Hessian.
     //
     // Spatial log-kappa coordinates are ψ (design-moving) dimensions because

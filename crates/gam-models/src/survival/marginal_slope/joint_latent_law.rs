@@ -3390,6 +3390,29 @@ mod joint_latent_law_tests {
         Array1::from_shape_fn(len, |c| 0.075 * ((c * 7 + 3) % 5) as f64 - 0.15)
     }
 
+    /// The family publishes no second derivative of its joint Hessian with one slope per score, so
+    /// it declares no outer Hessian and is searched on its gradient.
+    #[test]
+    fn a_per_score_family_declares_no_outer_hessian() {
+        use crate::custom_family::{
+            BlockwiseFitOptions, CustomFamily, custom_family_outer_derivatives,
+        };
+        let (family, beta, marginal) = per_score_family(2, 40, false);
+        let states = per_score_states(&marginal, &beta);
+        let direction = per_score_direction(beta.len());
+        let second = family
+            .exact_newton_joint_hessiansecond_directional_derivative(&states, &direction, &direction)
+            .expect("the family answers whether it has the derivative");
+        assert!(second.is_none());
+        let specs = [gam_problem::test_support::spec_from_dense("rows", Array2::ones((40, 1)))];
+        let declared =
+            custom_family_outer_derivatives(&family, &specs, &BlockwiseFitOptions::default());
+        assert_eq!(
+            declared,
+            (gam_problem::Derivative::Analytic, gam_problem::DeclaredHessianForm::Unavailable)
+        );
+    }
+
     /// gam#2938: a per-score likelihood reads a Gaussian-shift frailty only through the
     /// observed slopes `s(σ)·g_k`, in closed form and on a joint law alike, so rescaling
     /// every slope coefficient by `c = s(σ₀)/s(σ₁)` undoes a move `σ₀ ↦ σ₁` to rounding,

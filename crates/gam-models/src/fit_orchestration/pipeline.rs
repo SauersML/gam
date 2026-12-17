@@ -44,6 +44,15 @@ struct RequestFacts {
     survival_time_basis: Option<SavedSurvivalTimeBasis>,
     /// The columns of the first smooth: the whole model of a residual cascade.
     smooth_columns: Vec<usize>,
+    /// Until [`FormulaFitResult::check_bases`] has read it.
+    response: Option<StandardResponse>,
+}
+
+/// The response side of a standard request. The arrays are handles, so this copies no data.
+struct StandardResponse {
+    y: Arc<Array1<f64>>,
+    prior_weights: Arc<Array1<f64>>,
+    canonical_family: Option<gam_terms::inference::basis_adequacy::CanonicalExponentialFamily>,
 }
 
 impl RequestFacts {
@@ -57,6 +66,14 @@ impl RequestFacts {
                 if let Some(smooth) = request.spec.smooth_terms.first() {
                     facts.smooth_columns = gam_terms::smooth::smooth_term_feature_cols(smooth);
                 }
+                facts.response = Some(StandardResponse {
+                    y: Arc::clone(&request.y),
+                    prior_weights: Arc::clone(&request.weights),
+                    canonical_family: drivers::basis_adequacy_canonical_family(
+                        &request.family,
+                        request.wiggle.is_some(),
+                    ),
+                });
             }
             FitRequest::BinomialLocationScale(request) => {
                 facts.link = Some(request.spec.link_kind.clone());
@@ -303,7 +320,7 @@ fn fit_expectile(
 }
 
 /// Fit a standard request by the first exact route its shape admits, else by
-/// REML/LAML, and measure the fitted bases (#2774).
+/// REML/LAML.
 fn fit_standard(
     request: StandardFitRequest<'_>,
     notes: &mut FitNotes,
@@ -345,45 +362,36 @@ fn fit_standard(
         .map_err(residual_cascade_failure);
     }
 
-    // The basis measurement reads the covariates, response and weights the fit
-    // consumed. All three are handles, so this copies no data.
-    let frame = request.data;
-    let y = Arc::clone(&request.y);
-    let prior_weights = Arc::clone(&request.weights);
-    let canonical_family = drivers::basis_adequacy_canonical_family(
-        &request.family,
-        request.wiggle.is_some(),
-    );
-    let mut fit = match exact {
+    Ok(FitResult::Standard(match exact {
         Some(fit) => fit,
         None => fit_standard_past_exact_gaussian_boundary(request, realized_design)?,
-    };
-    // A fit that only weighs a size is made again before anyone reads its report. In between
-    // only the growth of a spherical harmonic basis asks it for the directions still missing.
-    let grows_by_the_report = fit.adaptive_bases.iter().flatten().any(|basis| {
-        let resolution = gam_terms::smooth::adaptive_resolution_of(basis);
-        matches!(resolution, Some(gam_terms::smooth::AdaptiveResolution::HarmonicDegree(_)))
-    });
-    if !fit.evidence_only || grows_by_the_report {
+    }))
+}
+
+impl FormulaFitResult {
+    /// Check the bases of a standard fit to `data` against finer ones (#2774), if that is not
+    /// done yet. It reads up to 50,000 rows for every smooth, so the growth loop asks for it
+    /// once, for the model it returns, and before that only where a size depends on it.
+    pub(super) fn check_bases(&mut self, data: &Dataset) {
+        let FitResult::Standard(fit) = &mut self.result else {
+            return;
+        };
+        let Some(response) = self.saved.response.take() else {
+            return;
+        };
         fit.basis_adequacy = drivers::basis_adequacy_report(
-            frame,
+            data.values.view(),
             &fit.design,
             &fit.resolvedspec,
             &fit.fit,
             &drivers::BasisAdequacyResponse {
-                y: y.view(),
-                prior_weights: prior_weights.view(),
-                canonical_family,
+                y: response.y.view(),
+                prior_weights: response.prior_weights.view(),
+                canonical_family: response.canonical_family,
             },
         );
     }
-    notes
-        .advisories
-        .extend(drivers::basis_adequacy_notes(&fit.basis_adequacy));
-    Ok(FitResult::Standard(fit))
-}
 
-impl FormulaFitResult {
     /// The saved model of this fit. `data` and `config` are the training rows and
     /// the resolved configuration it was fitted on.
     fn into_payload(

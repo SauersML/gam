@@ -33,7 +33,7 @@ const OBSERVATION: Tests = &[
 const SURVIVAL: Tests = &[
     "survival_probability_band_covers_truth_at_nominal",
     "survival_posterior_mean_se_covers_true_survival_probability_at_nominal",
-    "survival_location_scale_delta_method_se_covers_true_survival_probability_at_nominal",
+    "survival_location_scale_se_covers_true_survival_probability_at_nominal",
 ];
 const CLASS_PROBABILITY: Tests = &[
     "multinomial_mean_prediction_interval_covers_true_probability_at_nominal",

@@ -10,13 +10,15 @@
 //!   `gam-problem`. They are re-exported through the prelude below so the prior
 //!   flat-namespace `crate::*` API is unchanged.
 //! - `psi_design`       — ψ design-derivative operators (now in `gam-problem`).
-//! - `blockwise_solve`  — the inner block-coordinate solve + numeric kernels.
-//! - `joint_newton`     — joint (cross-block) Newton + trust region + PCG + KKT.
+//! - `blockwise_solve`  — per-block penalties, constraints and numeric kernels.
+//! - `joint_newton`     — joint (cross-block) Newton + trust region + KKT.
 //! - `outer_objective`  — the outer (ρ) objective and inner-fit driver.
 //! - `assembly`, `inner_blockwise_fit`, `joint_derivatives`, `warm_start`
 //!   — the #1145 split of `outer_objective`.
-//! - `psi_hyper`        — ψ `HyperCoord` construction + hyper-objective eval.
+//! - `psi_calculus`     — the ψ coordinates of one outer evaluation and their pairs.
+//! - `psi_hyper`        — the hyper-objective over ρ and ψ.
 //! - `jeffreys`         — the Jeffreys-prior contribution to the joint objective.
+//! - `jeffreys_calculus` — the derivatives of its curvature the outer criterion reads.
 //! - `covariance`       — joint covariance/geometry + stationarity/KKT residuals.
 //! - `fit`              — the public fit entry points + result assembly.
 //! - `penalty_labels`   — penalty-label layout + labeled log-λ (de)aggregation.
@@ -42,12 +44,10 @@ pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     HessianFactorization,
     InnerModeFold,
     ModeResponseRhsCorrectionFn,
+    PenaltyLogdetDerivs,
     PenaltySubspaceTrace,
-    active_constraint_face_geometry,
     active_constraint_tangent_geometry,
-    compute_block_penalty_logdet_derivs,
     compute_efs_update,
-    compute_hybrid_efs_update,
     factor_joint_hessian,
     hessian_factorization_geometric_scale,
     positive_eigenvalue_threshold,
@@ -62,20 +62,16 @@ pub(crate) use gam_solve::model_types::{
     ProjectedKktResidual,
     WorkingGeometry,
 };
-pub(crate) use gam_solve::pirls::solve_newton_directionwith_lower_bounds;
 
 // --- lower-crate imports -------------------------------------------------
 pub(crate) use faer::Side;
-pub(crate) use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh, fast_atb, fast_av};
+pub(crate) use gam_linalg::faer_ndarray::FaerEigh;
 pub(crate) use gam_linalg::matrix::{
     DesignMatrix,
-    FiniteSignedWeightsView,
     LinearOperator,
-    SymmetricMatrix,
 };
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, s};
 pub(crate) use std::any::Any;
-pub(crate) use std::cell::RefCell;
 pub(crate) use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub(crate) use std::sync::{Arc, Mutex, OnceLock};
 
@@ -102,7 +98,6 @@ pub use gam_problem::custom_family::{
     CoefficientModeRefusal,
     CustomFamily,
     FamilyEvaluation,
-    OuterDerivativePilotSchedule,
 };
 pub use gam_problem::{
     AdditiveBlockJacobian,
@@ -113,7 +108,6 @@ pub use gam_problem::{
     CustomFamilyHyperAxis,
     CustomFamilyHyperLayout,
     CustomFamilyPsiDerivativeOperator,
-    ExactNewtonOuterObjective,
     FamilyLinearizationState,
     ParameterBlockSpec,
     ParameterBlockState,
@@ -121,53 +115,57 @@ pub use gam_problem::{
     SharedCustomFamilyHyperLayout,
 };
 
-// `whitened_spectrum` is a submodule hosted inside `joint_newton`; re-export it
-// at the carrier scope so the trust-region tests reach it through `super::*`.
-pub(crate) use joint_newton::whitened_spectrum;
-
+mod anchored_continuation;
 mod assembly;
 mod block_spec;
 mod blockwise_solve;
-mod branch_continuation;
 mod covariance;
+mod face_model;
 mod fit;
+mod fit_result;
 mod inner_blockwise_fit;
 mod jeffreys;
 mod jeffreys_arming;
+mod jeffreys_calculus;
 mod joint_derivatives;
 mod joint_newton;
 mod mode_selection;
 mod outer_objective;
+mod outer_search;
 mod penalty_labels;
+mod psi_calculus;
 mod psi_design;
 mod psi_hyper;
+mod rho_domain;
 mod warm_start;
+mod whitened_spectrum;
 
 // `pub use ...::*` preserves each item's own visibility (pub stays pub,
 // pub(crate) stays pub(crate)) so the prior flat-namespace API is unchanged.
 pub(crate) use self::block_spec::custom_family_block_role;
 pub use self::block_spec::validate_blockspecs;
+pub(crate) use anchored_continuation::*;
 pub use assembly::*;
+pub use blockwise_solve::BlockPenaltyRoots;
 pub(crate) use blockwise_solve::*;
-// The one penalty evaluator on structural roots (#2954), public so every
-// consumer reads the same function.
-pub use blockwise_solve::{BlockPenaltyRoots, PenaltyRootTerm, PenaltyValue};
-pub(crate) use branch_continuation::*;
 pub(crate) use covariance::*;
 // Public beside the crate's own glob above: what the relocated families call, and the corrected
 // law a fit's parts carry.
 pub use covariance::{SmoothingCorrected, projected_linear_constraint_stationarity_vector};
 pub use fit::*;
+pub use fit_result::*;
 pub(crate) use inner_blockwise_fit::*;
 pub use jeffreys_arming::{
     JeffreysArming, arm_on_evidence, fit_custom_family_arming_on_evidence,
     fit_custom_family_arming_on_evidence_with_rho_prior,
 };
 pub(crate) use jeffreys::*;
-pub(crate) use joint_derivatives::*;
+pub use jeffreys_calculus::*;
+pub use joint_derivatives::*;
 pub use joint_newton::*;
 pub(crate) use mode_selection::*;
 pub(crate) use outer_objective::*;
+pub(crate) use outer_search::*;
 pub(crate) use penalty_labels::*;
 // ψ design-derivative operators / actions / joint-ψ operator / resolvers
 // (relocated from the pre-carve monolith, #1521). `pub use ...::*` preserves
@@ -175,7 +173,9 @@ pub(crate) use penalty_labels::*;
 // `gam_custom_family::*` (and thence `crate::custom_family::*` in
 // gam-models via the facade glob).
 pub use self::psi_design::*;
+pub use psi_calculus::*;
 pub use psi_hyper::*;
+pub use rho_domain::*;
 pub use warm_start::*;
 
 #[cfg(test)]

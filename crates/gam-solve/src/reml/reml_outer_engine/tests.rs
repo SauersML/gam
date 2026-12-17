@@ -1692,9 +1692,7 @@ pub(crate) fn build_subspace_kernel(
     u_s: &Array2<f64>,
 ) -> PenaltySubspaceTrace {
     // Compute H_proj = U_Sᵀ H U_S, then invert via eigendecomposition —
-    // exactly matching the production builder in
-    // `joint_penalty_subspace_trace_parts`
-    // (`src/families/custom_family.rs:13835`). Production uses the same
+    // exactly matching the production builders. Production uses the same
     // Moore-Penrose recipe: eigendecompose, threshold near-zero
     // eigenvalues, then build `Σ_i (1/σ_i) v_i v_iᵀ`. For our
     // well-conditioned `H_proj` (the small eigenvalue of H lives
@@ -7922,13 +7920,8 @@ impl ConeFaceSwitchFixture {
             solution.mode_response_op = Some(Arc::new(
                 DenseSpectralOperator::from_symmetric(&precision).expect("a finite precision"),
             ));
-            solution.hessian_op = Arc::new(
-                DenseSpectralOperator::from_symmetric_with_mode(
-                    &lambda,
-                    PseudoLogdetMode::PositiveDefinite,
-                )
-                .expect("Λ = M + AᵀT̃A is positive definite at a strict cone minimum"),
-            );
+            solution.hessian_op = factor_joint_hessian(&lambda, PseudoLogdetMode::PositiveDefinite)
+                .expect("Λ = M + AᵀT̃A is positive definite at a strict cone minimum");
             solution.cone_normalizer = Some(Arc::new(term));
         }
         reml_laml_evaluate(&solution, rho, request, None)
@@ -8162,6 +8155,103 @@ pub(crate) fn the_cone_normalizer_outer_derivatives_hold_where_a_normal_curvatur
             }
         }
     }
+}
+
+/// gam#4567: recording one coefficient in units `2²⁰` times larger moves the constrained
+/// criterion's `log|Λ|` by exactly `40·ln 2`, and neither its stated error nor its traces. An
+/// eigensolver's error follows `‖Λ‖₂` instead: there it states a thousandth in place of `1e-14`.
+#[test]
+pub(crate) fn a_constrained_log_determinant_does_not_depend_on_coefficient_units_4567() {
+    let mut fixture = ConeFaceSwitchFixture::dented(false);
+    fixture.dent = 0.0;
+    let point = fixture.switch;
+    let (beta, active) = fixture.constrained_mode(&point);
+    assert_eq!(active, vec![0], "the first row alone binds");
+    let precision = fixture.precision(&point);
+    let gradient = precision.dot(&beta) - &fixture.xty;
+    let exponent = 20;
+    let units = array![1.0, 2.0_f64.powi(exponent), 1.0];
+    let congruent = |matrix: &Array2<f64>, units: &Array1<f64>| {
+        &(matrix * units) * &units.view().insert_axis(ndarray::Axis(1))
+    };
+
+    // Both forms a family may hand over give back the very matrix they decomposed.
+    let graded = congruent(&precision, &units);
+    for mode in [PseudoLogdetMode::Smooth, PseudoLogdetMode::HardPseudo] {
+        let kept = factor_joint_hessian(&graded, mode)
+            .expect("a finite precision decomposes")
+            .assemble_h_dense_for_tangent_projection()
+            .expect("a dense operator has its matrix");
+        assert_eq!(kept, graded, "{mode:?}");
+    }
+
+    let plain = build_gaussian_solution_at_beta(&point, &beta / &units, false);
+    let solution = crate::estimate::reml::assembly::InnerAssembly {
+        log_likelihood: plain.log_likelihood,
+        penalty_quadratic: plain.penalty_quadratic,
+        beta: plain.beta,
+        n_observations: plain.n_observations,
+        hessian_op: factor_joint_hessian(&graded, PseudoLogdetMode::Smooth)
+            .expect("a finite precision decomposes"),
+        mode_response_op: None,
+        penalty_coords: plain.penalty_coords,
+        penalty_logdet: plain.penalty_logdet,
+        dispersion: DispersionHandling::Fixed {
+            phi: 1.0,
+            include_logdet_h: true,
+            include_logdet_s: true,
+        },
+        rho_curvature_scale: 1.0,
+        rho_prior: gam_problem::RhoPrior::Flat,
+        hessian_logdet_correction: 0.0,
+        penalty_subspace_trace: None,
+        deriv_provider: None,
+        firth: None,
+        nullspace_dim: None,
+        kkt_residual: None,
+        active_constraints: None,
+        cone_normalizer: Some(Arc::new(ConeNormalizerInput {
+            rows: &fixture.rows * &units,
+            bounds: fixture.bounds.clone(),
+            gradient: &gradient * &units,
+            constraint_motion: None,
+            profiled_scale: None,
+        })),
+        ext_coords: Vec::new(),
+        ext_coord_pair_fn: None,
+        rho_ext_pair_fn: None,
+        fixed_drift_deriv: None,
+        contracted_psi_second_order: None,
+    }
+    .build()
+    .unwrap_or_else(|error| panic!("the graded mode prices its term: {error}"));
+    let installed = solution.hessian_op.as_ref();
+    let lambda = installed
+        .assemble_h_dense_for_tangent_projection()
+        .expect("a dense operator has its matrix");
+    // Powers of two: the same matrix in the coefficient's own units, with no rounding.
+    let plain_units = factor_joint_hessian(
+        &congruent(&lambda, &units.mapv(f64::recip)),
+        PseudoLogdetMode::PositiveDefinite,
+    )
+    .expect("a congruent positive definite matrix factors");
+
+    let error = |op: &dyn HessianFactorization| op.logdet_forward_error().expect("an LLT states it");
+    let (graded_error, plain_error) = (error(installed), error(plain_units.as_ref()));
+    assert!(
+        graded_error <= 2.0 * plain_error,
+        "the stated error moved with the units: {graded_error:.3e} against {plain_error:.3e}"
+    );
+    let shift = 2.0 * f64::from(exponent) * std::f64::consts::LN_2;
+    let gap = installed.logdet() - shift - plain_units.logdet();
+    let bar = graded_error + plain_error + f64::EPSILON * installed.logdet().abs();
+    assert!(gap.abs() <= bar, "log|Λ| moved by {gap:.3e} beyond the units (bar {bar:.3e})");
+    let graded_trace = installed.trace_hinv_product(&congruent(&fixture.s1, &units));
+    let plain_trace = plain_units.trace_hinv_product(&fixture.s1);
+    assert!(
+        (graded_trace - plain_trace).abs() <= bar * plain_trace,
+        "tr(Λ⁻¹S₁) is {graded_trace:.16e} in the larger units and {plain_trace:.16e} in its own"
+    );
 }
 
 /// gam#2765 / gam#3234: across a change of the active face's DIMENSION the constrained criterion

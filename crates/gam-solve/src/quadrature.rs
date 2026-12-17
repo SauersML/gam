@@ -2953,6 +2953,24 @@ mod tests {
         }
     }
 
+    /// The series of close arguments and the difference of two probabilities are one function.
+    #[test]
+    fn a_probit_gap_is_the_same_on_both_sides_of_its_join() {
+        for centre in -60..=60 {
+            let middle = f64::from(centre) / 7.0;
+            let join = 0.01 / (1.0 + middle.abs());
+            for side in [-1.0, 1.0] {
+                let [below, above] = [1.0 - 1e-9, 1.0 + 1e-9].map(|share| {
+                    let u = side * share * join;
+                    let (log_gap, log_rate, _) = probit_gap_jet(middle - 0.5 * u, u);
+                    (log_gap, log_rate)
+                });
+                assert!((below.0 - above.0).abs() < 1e-8, "{middle}: {below:?} {above:?}");
+                assert!((below.1 - above.1).abs() < 1e-8, "{middle}: {below:?} {above:?}");
+            }
+        }
+    }
+
     /// `E[σ(η)]` is an average of values in `[0, 1]`; the reported mean may
     /// never leave that interval however saturated the predictor is.
     #[test]

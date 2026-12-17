@@ -1005,10 +1005,6 @@ impl CustomFamily for BinomialLocationScaleFamily {
         Ok(ll.unwrap_or(0.0))
     }
 
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        true
-    }
-
     fn diagonalworking_weights_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],

@@ -312,6 +312,9 @@ impl<S: JetField> Statistics<S> {
     /// this floor lands within it of the mode (the landing point's own rounding
     /// is one more such step), and the score there is read with the same floor
     /// again, so a converged mode is held to twice one evaluation's floor.
+    ///
+    /// Relative rounding ends at the smallest normal number. A loading in the thirties puts
+    /// the rate of a mark without events below it, so a score smaller than that is zero.
     fn score_floor(&self, loadings: &[S], z: &[S], precision: &[S]) -> Vec<f64> {
         let atoms = z.len();
         let summation = accumulation_growth(self.log_hazards.len() + atoms + 2);
@@ -340,7 +343,7 @@ impl<S: JetField> Statistics<S> {
                     * (0..atoms)
                         .map(|j| precision[k * atoms + j].value().abs() * z[j].value().abs())
                         .sum::<f64>();
-                2.0 * (summation * magnitude + rate_rounding + 2.0 * representable)
+                2.0 * (summation * magnitude + rate_rounding + 2.0 * representable) + f64::MIN_POSITIVE
             })
             .collect()
     }

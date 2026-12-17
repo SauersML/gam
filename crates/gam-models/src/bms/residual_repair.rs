@@ -505,8 +505,7 @@ impl ResidualBlockRuntime {
             initial_beta,
             gauge_priority: GAUGE_PRIORITY_RESIDUAL,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         })
     }
 }

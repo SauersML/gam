@@ -83,6 +83,8 @@ fn the_means_of_levels_are_shrunk_by_the_share_of_the_noise() {
         let between: f64 = means.iter().map(|m| (m - center).powi(2)).sum();
         let noise = inside / (LEVELS * (ROWS - 1)) as f64;
         let kept = (1.0 - noise * (LEVELS - 1) as f64 / (ROWS as f64 * between)).max(0.0);
+        // The search for the ridge stops where a better one would move no mean by more.
+        let limit = 0.05 * (noise / ROWS as f64).sqrt();
         let names = rows.map(|i| format!("level{}", i % LEVELS)).collect();
         let data = table(&[("g", names), ("y", numbers(&y))]);
         for term in ["group(g)", "factor(g)", "s(g, bs=re)"] {
@@ -91,7 +93,7 @@ fn the_means_of_levels_are_shrunk_by_the_share_of_the_noise() {
             for (fitted, mean) in fitted.iter().zip(&means) {
                 let expected = center + kept * (mean - center);
                 assert!(
-                    (fitted - expected).abs() < 2e-3 * between.sqrt(),
+                    (fitted - expected).abs() < limit,
                     "{term}, seed {seed}: {fitted} for the mean {mean}, not {expected}"
                 );
             }

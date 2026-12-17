@@ -31,6 +31,11 @@ in `covariance_source`. For a band that covers a whole curve at once, see
 narrow where the curve is flat: see
 [Shape constraints](formulas.md#shape-constrained-smooths).
 
+`predict` refuses every row when the data hardly determine the mean of one training
+row, because no posterior mean can be computed then. This happens in nearly separated
+yes/no models, and in others when one row lies far out. The fit and its summary still
+work. In a nearly separated model, fewer columns or more events help.
+
 ## Conformal intervals
 
 A conformal band covers a new observation at the stated rate even if the model is
@@ -62,6 +67,17 @@ full = model.predict(new, interval="conformal", training_data=train, conformal_l
 
 [Marginal-slope](marginal-slope.md) models name the prediction `mean`, and
 multinomial models return one column per class.
+
+Under a logit or probit link every row has a prediction, also a row of a group without a
+single event. For such a row the prediction is an approximation. In simulated groups it
+missed the exact posterior mean by less than half its standard error, but a probability
+near zero could still be many times too large or too small. Read it together with its
+standard error.
+
+Under a log or cloglog link that holds only while the linear predictor of a row has a
+posterior standard deviation of at most 2. A row above that has no posterior mean: its
+prediction and its interval are NaN, `mean_plugin` is still given, and gamfit warns with
+the number of such rows. The other rows are not affected.
 
 `return_type="dict"` (or `"pandas"`, `"polars"`, `"pyarrow"`, `"numpy"`) sets the
 type of the table. `id_column="patient"` copies an identifier into it.
@@ -104,6 +120,8 @@ variance = np.einsum("ij,jk,ik->i", design.matrix, design.covariance_conditional
 ```
 
 `covariance_smoothing_corrected` also includes smoothing uncertainty, and is
-`None` when the fit has none. `predict` averages around `design.posterior_center`,
-which under a curved link lies beside `design.coefficients`. It is `None` when the
-data say too little to find it.
+`None` when the fit has none. `predict` averages over the normal distribution nearest
+to the posterior. Under a curved link its centre `design.posterior_center` lies beside
+`design.coefficients`, and the covariances here are its own, which differ from those of
+the summary where the data say little. The centre is `None` when the data say too little
+to find it.
