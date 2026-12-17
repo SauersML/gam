@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **A search for the smoothing no longer gives up while its steps still earn something.** Each step was
+  compared with the rounding of the criterion, and two steps below it in a row ended the search.
+  Steps that are kept short can stay below it although the way ahead is still long. `y ~ matern(x,
+  k=12) + group(g)` was refused for that on 2 of 12 simulated tables with 200 rows; one of the
+  searches had stopped 0.8 above what the same length scale reaches. The search now goes on while a
+  step brings at least a tenth of what the full step promises.
 - **P-values beside a bounded slope no longer depend on the unit of its covariate.** With `x` of size
   1e6 or more, `summary()` could take the slope of `linear(x, min=0)` to be zero although the fit had
   not. The slope then had no p-value, and those of the other terms were computed as if `x` were not in
