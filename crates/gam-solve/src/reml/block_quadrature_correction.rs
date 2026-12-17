@@ -421,9 +421,14 @@ impl<'a> RemlState<'a> {
         // the criterion priced no spectrum of this frame's `H` there, so the
         // assembled matrix's own is the only one.
         let sym_h = (h_total + &h_total.t()) * 0.5;
-        let (evals, evecs) = match self.criterion_rank_decision(rho, bundle)? {
+        let (evals, evecs, null) = match self.criterion_rank_decision(rho, bundle)? {
             Some(decision) => {
-                let evals = Array1::from(decision.operator.raw_eigenvalues.clone());
+                let raw = &decision.operator.raw_eigenvalues;
+                let band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(raw);
+                let priced = &decision.operator.active_mask;
+                let null: Vec<bool> =
+                    raw.iter().zip(priced).map(|(&s, &priced)| !priced && s >= -band).collect();
+                let evals = Array1::from(raw.clone());
                 // `H_orig = Qs·H·Qsᵀ` with `Qs` orthogonal, so this frame's
                 // eigenvectors are `Qsᵀ·V_orig` with the same eigenvalues.
                 let evecs = match pirls_result.coordinate_frame {
@@ -440,13 +445,16 @@ impl<'a> RemlState<'a> {
                     "[#784] block eigensystem from the criterion's {:?} operator",
                     decision.predicate,
                 );
-                (evals, evecs)
+                (evals, evecs, null)
             }
-            None => sym_h.eigh(Side::Lower).map_err(|e| {
-                EstimationError::InvalidInput(format!(
-                    "#784 block-local fallback eigendecomposition failed: {e}"
-                ))
-            })?,
+            None => {
+                let (evals, evecs) = sym_h.eigh(Side::Lower).map_err(|e| {
+                    EstimationError::InvalidInput(format!(
+                        "#784 block-local fallback eigendecomposition failed: {e}"
+                    ))
+                })?;
+                (evals, evecs, vec![false; p])
+            }
         };
         if evals.len() != p || evecs.dim() != (p, p) {
             return Err(EstimationError::InvalidInput(format!(
@@ -456,6 +464,12 @@ impl<'a> RemlState<'a> {
                 evecs.ncols()
             )));
         }
+
+        // A direction the criterion leaves out of `log|H|₊` as zero to rounding is one no
+        // row and no penalty moves along, so neither the mode nor the block's frame does
+        // (two columns of the design that add up to the intercept leave one). An infinite
+        // curvature makes its inverse and its resolvents the zero they are.
+        let curvatures = Array1::from_shape_fn(p, |q| if null[q] { f64::INFINITY } else { evals[q] });
 
         // Step 1: per-direction skewness diagnostic γ_r, aligned to those pairs.
         let (max_abs, directional) = corrector
@@ -552,7 +566,7 @@ impl<'a> RemlState<'a> {
                 // away from (#3113).
                 if let Some(&r) = cols
                     .iter()
-                    .find(|&&r| !(evals[r].is_finite() && evals[r] > 0.0))
+                    .find(|&&r| !(curvatures[r].is_finite() && curvatures[r] > 0.0))
                 {
                     return Err(EstimationError::BlockQuadratureCorrectionRefused {
                         stage: BlockQuadratureCorrectionStage::NonPositivePenalizedCurvature {
@@ -1112,9 +1126,9 @@ impl<'a> RemlState<'a> {
         // Eigenframe assembly. `block_vecs` are the `block_cols` columns of
         // `evecs`, so `Q_b`/`Q_c` are built from the same spectrum as the
         // draws — one source of truth for "the direction λ_r".
-        if evals.iter().any(|&s| !(s.is_finite() && s > 0.0)) {
+        if curvatures.iter().any(|&s| !(s > 0.0)) {
             // A NaN eigenvalue is reported as the minimum rather than skipped.
-            let min_eigenvalue = evals
+            let min_eigenvalue = curvatures
                 .iter()
                 .copied()
                 .fold(f64::INFINITY, |min, s| if s.is_nan() || s < min { s } else { min });
@@ -1175,7 +1189,7 @@ impl<'a> RemlState<'a> {
                 if q == col_r {
                     continue;
                 }
-                let gap = lam_r - evals[q];
+                let gap = lam_r - curvatures[q];
                 // Each eigenvalue carries its own uncertainty, so the gap's is
                 // the sum of the two. `<=` declines an exactly degenerate pair at zero
                 // resolution, whose eigenframe derivative would divide by zero (#2469).
@@ -1215,7 +1229,7 @@ impl<'a> RemlState<'a> {
                 &super::block_correction_hessian::BlockCorrectionHessianInputs {
                     piece_rules: &piece_rules,
                     mixed: mixed.as_ref().map(|term| (&term.rule, &term.posterior)),
-                    evals: &evals,
+                    evals: &curvatures,
                     evecs: &evecs,
                     block_cols: &block_cols,
                     c: c_weights,
@@ -1276,7 +1290,7 @@ impl<'a> RemlState<'a> {
             let a_j = target.penalty_scores[j].mapv(|v| lam_j * v); // λ_j S_j β̂
             // v_j = H⁻¹ a_j through the same eigendecomposition as Q.
             let uta = evecs.t().dot(&a_j);
-            let v_j = evecs.dot(&(&uta / &evals));
+            let v_j = evecs.dot(&(&uta / &curvatures));
             // tr(A_j Q) = λ_j tr(S_j Q), over the penalty's own block.
             let penalty = &target.penalties[j];
             let range = penalty.col_range.clone();

@@ -132,15 +132,14 @@ fn radial_center_strategy_any(basis: &SmoothBasisSpec) -> Option<(&CenterStrateg
         B::ConstantCurvature { feature_cols, spec } => {
             Some((&spec.center_strategy, feature_cols.as_slice()))
         }
-        B::MeasureJet {
-            feature_cols, spec, ..
-        } => Some((&spec.center_strategy, feature_cols.as_slice())),
         B::Sphere { feature_cols, spec } if matches!(spec.method, SphereMethod::Wahba) => {
             Some((&spec.center_strategy, feature_cols.as_slice()))
         }
         // Matérn's learned range changes both its basin and its realized
         // kernel rank as centers move; it has no validated saturation
-        // contract, so the resolution loop does not claim it.
+        // contract, so the resolution loop does not claim it. A measure-jet
+        // moves every center to the middle of the rows nearest to it, so more
+        // centers move the ones it has and no size contains a smaller one.
         _ => None,
     }
 }
@@ -159,9 +158,6 @@ fn radial_center_strategy_mut(
         B::ConstantCurvature { feature_cols, spec } => {
             Some((&mut spec.center_strategy, feature_cols.clone()))
         }
-        B::MeasureJet {
-            feature_cols, spec, ..
-        } => Some((&mut spec.center_strategy, feature_cols.clone())),
         B::Sphere { feature_cols, spec } if matches!(spec.method, SphereMethod::Wahba) => {
             Some((&mut spec.center_strategy, feature_cols.clone()))
         }
@@ -487,8 +483,8 @@ fn tensor_margin_width(margin: &crate::basis::BSplineBasisSpec, intervals: usize
 ///   smallest group's covariate resolution;
 /// * radial centers: the polynomial null space plus the penalized resolution
 ///   rank of the minimal embedding order (a 1-D Duchon also at least the pilot
-///   `s(x)`, #1867); a 1-D thin-plate, curvature or measure-jet smooth starts
-///   at its formula default;
+///   `s(x)`, #1867); a 1-D thin-plate or curvature smooth starts at its
+///   formula default;
 /// * Wahba sphere centers: the constant plus the order-`m` rank on the 2-D
 ///   sphere;
 /// * harmonic degree: the least degree whose span holds the order-`m` rank.
@@ -531,9 +527,6 @@ pub fn starting_resolution(
                     starting_num_centers(n, d, thin_plate_polynomial_basis_dimension(d))
                 }
                 B::ConstantCurvature { feature_cols, .. } if feature_cols.len() > 1 => {
-                    starting_num_centers(n, feature_cols.len(), 1)
-                }
-                B::MeasureJet { feature_cols, .. } if feature_cols.len() > 1 => {
                     starting_num_centers(n, feature_cols.len(), 1)
                 }
                 B::Sphere { spec, .. } => 1usize

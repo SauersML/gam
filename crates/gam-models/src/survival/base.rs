@@ -1567,7 +1567,7 @@ impl WorkingModelSurvival {
         Ok(base.signum() * log_abs.exp())
     }
 
-    fn coefficient_dim(&self) -> usize {
+    pub(crate) fn coefficient_dim(&self) -> usize {
         self.design.p_total()
     }
 

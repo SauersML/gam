@@ -65,7 +65,7 @@ pub(super) struct RiseAverage {
     resolution: f64,
     /// `r − p`.
     log_volume: f64,
-    /// The constant hazard's `θ`, the start where no neighbour is known.
+    /// The constant hazard's `θ`, or equal shares: the start where no neighbour is known.
     start: Array1<f64>,
     /// The line of `ln c`. The first average finds where the posterior is and how wide.
     line: std::cell::Cell<(Line, bool)>,
@@ -73,8 +73,7 @@ pub(super) struct RiseAverage {
 }
 
 impl RiseAverage {
-    /// `None` for a model whose total rise cannot run away or that has no constant hazard to start
-    /// from.
+    /// `None` for a model whose total rise cannot run away or that has no level.
     pub(super) fn of(
         model: &WorkingModelSurvival,
         penalty_blocks: &[PenaltyBlock],
@@ -85,11 +84,13 @@ impl RiseAverage {
         if columns == 0 || !model.every_row_enters_late() || !(events > 0.0) {
             return Ok(None);
         }
-        let Some((intercept, mut start)) =
-            intercept.and_then(|column| Some((column, model.exponential_baseline_start(column)?)))
-        else {
+        let Some(intercept) = intercept.filter(|&column| column >= columns) else {
             return Ok(None);
         };
+        // Few rows can put the constant hazard outside the cone. Equal shares are always inside.
+        let mut start = model.exponential_baseline_start(intercept).unwrap_or_else(|| {
+            Array1::from_shape_fn(model.coefficient_dim(), |j| if j < columns { 1.0 } else { 0.0 })
+        });
         let Some(resolution) =
             gam_solve::rho_optimizer::criterion_statistical_resolution(model.n_observations())
         else {
@@ -300,7 +301,7 @@ impl RiseAverage {
     }
 
     /// The best fit with the total rise held near `e^place`, from the neighbour's shares or, where
-    /// that fails, from those of the constant hazard. Either start gets the level of its place.
+    /// that fails, from the common start. Either start gets the level of its place.
     fn held_fit(
         &self,
         model: &WorkingModelSurvival,

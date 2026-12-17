@@ -47,7 +47,7 @@ fn draw(design: &Design, formula: &str, kappa: Option<f64>, seed: u64) -> Encode
         panic!("`{formula}` is not a constant-curvature term");
     };
     let mut truth = spec.clone();
-    (truth.kappa, truth.kappa_fixed, truth.double_penalty) = (kappa, true, false);
+    (truth.kappa, truth.kappa_fixed) = (kappa, true);
     if let Some(range) = design.range {
         let centers = constant_curvature_realized_centers(points.view(), &truth).expect("centers");
         let reference = realized_constant_curvature_length_scale(centers.view(), 0.0);

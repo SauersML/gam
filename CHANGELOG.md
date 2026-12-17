@@ -1,5 +1,18 @@
 ## Unreleased
 
+- **A fit is no longer refused by a decrease its criterion does not deliver.** At the end of the search
+  gam asks how far the criterion could still fall by the quadratic model of its slope and curvature,
+  and takes that step. Where the criterion did not fall along it, gam meant to go back to the test of
+  the slope alone, but kept the bound of the model it had just set aside, which no such point can
+  meet. Fits with many smooths, some of them close to their fully smoothed limit, were refused as
+  "not stationary" with slopes around 1e-5. The test of the slope now decides, with its bound unchanged.
+
+- **A measure-jet smooth of two or more variables keeps its default size.** A fit starts most smooths
+  small and gives them more functions while the data ask for them. That needs every size to contain
+  the one before, which no size of `mjs()` does, because it moves its centers to the middle of the
+  rows nearest to them. So `mjs(x, z)` stayed at the small size: 9 centers for 484 rows, now 16. A
+  size given with `centers=` was never affected.
+
 - **Survival fits have a corrected AIC and can be ranked.** `compare_models` and `gam compare` refused
   every Weibull or flexible-baseline fit with a smooth term: the fit "has no engine-level likelihood
   family", so its covariance had no scale. It has one: the inverse Hessian of a full likelihood is the
@@ -372,6 +385,8 @@
   again; it found nothing lower there. A default basis is enlarged only from a fit whose
   certificate bounds its error, and more fits have that bound now: `y ~ s(x)` on 100,000 rows took
   4 and 45 s instead of 1 (one run each), with an RMSE of 0.013 and 0.009 instead of 0.073 and 0.071.
+  Simulated time-to-event fits took up to 2.4 times as long with an earlier version. The certificate
+  now stops following the criterion as soon as a slope shows, which saves 8 to 39 % of that time.
 
 - **A fit whose smoothing search gets stuck says what stopped it.** When the criterion had no value
   at the points the search tried next, for example because the inner solve found no mode there, the

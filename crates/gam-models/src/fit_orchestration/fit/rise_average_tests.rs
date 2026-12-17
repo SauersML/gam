@@ -178,6 +178,21 @@ fn average_over_the_total_rise_is_as_exact_as_its_rows_4593() {
     }
 }
 
+/// Where the constant hazard is outside the cone the places start from equal shares. The start does
+/// not decide what the average is.
+#[test]
+fn average_over_the_total_rise_does_not_depend_on_its_start_4593() {
+    let at = Array1::from_elem(1, 0.0);
+    let from_the_constant_hazard = average(1).fit(&at).expect("the average exists");
+    let mut averaged = average(1);
+    averaged.start = array![0.5, 0.5, 0.0];
+    let from_equal_shares = averaged.fit(&at).expect("the average exists");
+    println!("beta {:.8?} and {:.8?}", from_the_constant_hazard.beta, from_equal_shares.beta);
+    assert!((from_the_constant_hazard.reml_score - from_equal_shares.reml_score).abs() < 1e-6);
+    let apart = &from_the_constant_hazard.beta - &from_equal_shares.beta;
+    assert!(apart.iter().all(|part| part.abs() < 1e-5), "{apart:?}");
+}
+
 /// The gradient and the Hessian of the averaged criterion are those of its value.
 #[test]
 fn average_over_the_total_rise_has_its_own_derivatives_4593() {
