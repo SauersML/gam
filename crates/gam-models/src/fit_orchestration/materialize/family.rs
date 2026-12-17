@@ -210,29 +210,6 @@ fn seeded_inverse_link(link: LinkFunction) -> Result<InverseLink, String> {
     }
 }
 
-/// Nuisance parameters that a family NAME cannot carry on its own.
-///
-/// The response family is fully determined by its name; `theta`, the Tweedie
-/// variance power and the Beta precision are not. Every surface that names a
-/// family supplies them through this one struct, so "the user pinned it"
-/// versus "estimate it from the data" is a distinction the type can express
-/// (`Some` vs `None`) rather than one each caller re-invents — the FFI
-/// previously collapsed both onto a bare `f64` default and therefore had to
-/// treat every supplied theta as a mere seed. Each override belongs to
-/// exactly one family and is refused for any other.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct FamilyNuisanceOverrides {
-    /// `Some(theta)` pins the negative-binomial theta; `None` seeds it and
-    /// leaves it to be estimated (#983).
-    pub negative_binomial_theta: Option<f64>,
-    /// Tweedie variance power supplied out of band. A power written into the
-    /// name itself (`tweedie(1.6)`) wins over this; absent both, a Tweedie
-    /// family is refused (the power is never profiled).
-    pub tweedie_power: Option<f64>,
-    /// Beta-regression precision. `None` is the neutral 1.0.
-    pub beta_phi: Option<f64>,
-}
-
 /// Whether `name` denotes the multinomial-logit family, whose vector response no
 /// scalar family fits.
 pub fn is_multinomial_family_name(name: &str) -> bool {
@@ -243,35 +220,16 @@ pub fn is_multinomial_family_name(name: &str) -> bool {
 /// pinned a link.
 ///
 /// This is the single total source of truth for every family spelling the
-/// surface accepts — the CLI reaches it through [`resolve_family`], and the
-/// Python FFI calls it directly. It deliberately takes no response data: a
-/// name either denotes a family or it does not, and only the auto-detect path
-/// in [`resolve_family`] needs `y`.
+/// surface accepts; every surface reaches it through [`resolve_family`]. It
+/// deliberately takes no response data: a name either denotes a family or it
+/// does not, and only the auto-detect path in [`resolve_family`] needs `y`.
+///
+/// `negative_binomial_theta` pins the θ of that family; any other family
+/// refuses it.
 pub fn scalar_family_from_name(
     name: &str,
-    overrides: FamilyNuisanceOverrides,
+    negative_binomial_theta: Option<f64>,
 ) -> Result<(LikelihoodSpec, bool), String> {
-    let FamilyNuisanceOverrides {
-        negative_binomial_theta,
-        tweedie_power,
-        beta_phi,
-    } = overrides;
-    let beta_phi_supplied = beta_phi.is_some();
-    // The Beta precision is a nuisance parameter of the family, not of the
-    // name; validate it at the one place the family is minted so every
-    // surface rejects the same values.
-    let beta_phi = match beta_phi {
-        Some(phi) => {
-            if !(phi.is_finite() && phi > 0.0) {
-                return Err(WorkflowError::InvalidConfig {
-                    reason: format!("beta phi must be finite and > 0; got {phi}"),
-                }
-                .into());
-            }
-            phi
-        }
-        None => 1.0,
-    };
     // A supplied θ is held fixed; without one θ is estimated from this seed (#983).
     let negative_binomial = || -> Result<ResponseFamily, String> {
         let theta = negative_binomial_theta.unwrap_or(1.0);
@@ -306,30 +264,26 @@ pub fn scalar_family_from_name(
     } else {
         (lowered.as_str(), None)
     };
-    // A number in Tweedie's parentheses is its variance power, not a link, and wins
-    // over a power supplied out of band (#2026).
-    let (paren_link, tweedie_p_override): (Option<&str>, Option<f64>) =
-        if head_name == "tweedie"
-            && let Some(arg) = paren_link
-        {
-            let numeric = arg.strip_prefix("p=").unwrap_or(arg).trim();
-            match numeric.parse::<f64>() {
-                Ok(p) => (None, Some(p)),
-                Err(_) => (Some(arg), tweedie_power),
-            }
-        } else {
-            (paren_link, tweedie_power)
-        };
-    if head_name == "tweedie"
-        && tweedie_p_override.is_none()
+    // A number in Tweedie's parentheses is its variance power, not a link (#2026).
+    let (paren_link, tweedie_power): (Option<&str>, Option<f64>) = if head_name == "tweedie"
+        && let Some(arg) = paren_link
     {
+        let numeric = arg.strip_prefix("p=").unwrap_or(arg).trim();
+        match numeric.parse::<f64>() {
+            Ok(p) => (None, Some(p)),
+            Err(_) => (Some(arg), None),
+        }
+    } else {
+        (paren_link, None)
+    };
+    if head_name == "tweedie" && tweedie_power.is_none() {
         return Err(WorkflowError::InvalidConfig {
             reason: "Tweedie family requires an explicit variance power p strictly between 1 and 2 (for example, tweedie(p=1.5)); automatic power profiling is derivative-free hyperparameter search and is forbidden by SPEC.md"
                 .to_string(),
         }
         .into());
     }
-    if let Some(p) = tweedie_p_override
+    if let Some(p) = tweedie_power
         && !gam_problem::is_valid_tweedie_power(p)
     {
         return Err(WorkflowError::InvalidConfig {
@@ -338,7 +292,7 @@ pub fn scalar_family_from_name(
         .into());
     }
     let tweedie = || ResponseFamily::Tweedie {
-        p: tweedie_p_override.expect("explicit Tweedie power validated above"),
+        p: tweedie_power.expect("explicit Tweedie power validated above"),
     };
     let standard = |response: ResponseFamily, link: StandardLink| {
         LikelihoodSpec::new(response, InverseLink::Standard(link))
@@ -357,7 +311,7 @@ pub fn scalar_family_from_name(
         }
         "poisson" => (standard(Poisson, Log), false),
         "negative-binomial" => (standard(negative_binomial()?, Log), false),
-        "beta" => (standard(Beta { phi: beta_phi }, Logit), false),
+        "beta" => (standard(Beta { phi: 1.0 }, Logit), false),
         // The optimizer replaces σ and ν with its data-derived seed before the first
         // evaluation.
         "student-t" => (standard(StudentT { sigma: 1.0, nu: 1.0 }, Identity), false),
@@ -392,40 +346,19 @@ pub fn scalar_family_from_name(
             .into());
         }
     };
-    // A nuisance override the resolved family does not carry is a
-    // contradictory request, not a value to drop: `family="poisson"` with a
-    // negative-binomial theta must not silently fit an equidispersed Poisson.
-    // Refuse it here, where the family is minted, so every surface (CLI,
-    // `gamfit.fit`, the latent FFI) refuses the same pairs.
-    for (supplied, carries, option, family_name) in [
-        (
-            negative_binomial_theta.is_some(),
-            matches!(resolved.0.response, ResponseFamily::NegativeBinomial { .. }),
-            "negative_binomial_theta",
-            "negative-binomial",
-        ),
-        (
-            beta_phi_supplied,
-            matches!(resolved.0.response, ResponseFamily::Beta { .. }),
-            "beta_phi",
-            "beta",
-        ),
-        (
-            tweedie_power.is_some(),
-            matches!(resolved.0.response, ResponseFamily::Tweedie { .. }),
-            "tweedie_power",
-            "tweedie",
-        ),
-    ] {
-        if supplied && !carries {
-            return Err(WorkflowError::InvalidConfig {
-                reason: format!(
-                    "{option} applies only to family='{family_name}'; family '{name}' \
-                     does not carry it"
-                ),
-            }
-            .into());
+    // A θ for a family without one is a contradictory request, not a value to
+    // drop: `family="poisson"` with a negative-binomial θ must not silently fit
+    // an equidispersed Poisson.
+    if negative_binomial_theta.is_some()
+        && !matches!(resolved.0.response, ResponseFamily::NegativeBinomial { .. })
+    {
+        return Err(WorkflowError::InvalidConfig {
+            reason: format!(
+                "negative_binomial_theta applies only to family='negative-binomial'; family \
+                 '{name}' does not carry it"
+            ),
         }
+        .into());
     }
     // Apply an explicit parenthesized `(link)` argument to the resolved
     // family, validating legality. A bare family name leaves the
@@ -460,16 +393,7 @@ pub fn resolve_family(
     // `true` when the family names its link too (`binomial(probit)`). Without one, a
     // `link_choice` may refine it.
     let explicit: Option<(LikelihoodSpec, bool)> = match family {
-        Some(name) => Some(scalar_family_from_name(
-            name,
-            FamilyNuisanceOverrides {
-                negative_binomial_theta,
-                // The CLI/config surface carries the Tweedie power inside the
-                // name (`tweedie(p=1.6)`) and has no Beta-precision knob yet.
-                tweedie_power: None,
-                beta_phi: None,
-            },
-        )?),
+        Some(name) => Some(scalar_family_from_name(name, negative_binomial_theta)?),
         None => {
             if negative_binomial_theta.is_some() {
                 return Err(WorkflowError::InvalidConfig {
@@ -638,59 +562,28 @@ mod tweedie_power_tests {
     #[test]
     fn every_listed_scalar_family_head_resolves() {
         for head in SCALAR_FAMILY_HEADS {
-            // Only a Tweedie head carries (and requires) a variance power.
-            let tweedie_power = head.starts_with("tweedie").then_some(1.5);
-            scalar_family_from_name(
-                head,
-                FamilyNuisanceOverrides {
-                    tweedie_power,
-                    ..FamilyNuisanceOverrides::default()
-                },
-            )
-            .unwrap_or_else(|err| panic!("listed head `{head}` must resolve: {err}"));
+            // Only a Tweedie name carries (and requires) a variance power.
+            let name = if *head == "tweedie" { "tweedie(1.5)" } else { *head };
+            scalar_family_from_name(name, None)
+                .unwrap_or_else(|err| panic!("listed head `{head}` must resolve: {err}"));
         }
     }
 
-    /// A nuisance override supplied for a family that does not carry it is
-    /// refused, never silently dropped: `poisson` + theta must not fit a
-    /// Poisson as though the theta had not been asked for.
+    /// A θ supplied for a family without one is refused, never silently
+    /// dropped: `poisson` + theta must not fit a Poisson as though the theta
+    /// had not been asked for.
     #[test]
-    fn a_nuisance_override_for_a_family_that_does_not_carry_it_is_refused() {
-        let theta = FamilyNuisanceOverrides {
-            negative_binomial_theta: Some(2.0),
-            ..FamilyNuisanceOverrides::default()
-        };
-        let phi = FamilyNuisanceOverrides {
-            beta_phi: Some(7.5),
-            ..FamilyNuisanceOverrides::default()
-        };
-        let power = FamilyNuisanceOverrides {
-            tweedie_power: Some(1.6),
-            ..FamilyNuisanceOverrides::default()
-        };
-        for (name, overrides, option) in [
-            ("poisson", theta, "negative_binomial_theta"),
-            ("gaussian(log)", theta, "negative_binomial_theta"),
-            ("tweedie(1.5)", theta, "negative_binomial_theta"),
-            ("gamma(log)", phi, "beta_phi"),
-            ("negative-binomial", phi, "beta_phi"),
-            ("poisson(log)", power, "tweedie_power"),
-            ("beta", power, "tweedie_power"),
-        ] {
-            let err = scalar_family_from_name(name, overrides)
-                .expect_err(&format!("{name} + {option} must be refused"));
-            assert!(err.contains(&format!("{option} applies only to")), "{name}: {err}");
+    fn a_theta_for_a_family_that_does_not_carry_it_is_refused() {
+        for name in ["poisson", "gaussian(log)", "tweedie(1.5)", "beta"] {
+            let err = scalar_family_from_name(name, Some(2.0))
+                .expect_err(&format!("{name} + theta must be refused"));
+            assert!(err.contains("negative_binomial_theta applies only to"), "{name}: {err}");
         }
-        // Each override still reaches the family that carries it.
-        let (nb, _) = scalar_family_from_name("negative-binomial", theta).expect("nb + theta");
+        let (nb, _) = scalar_family_from_name("negative-binomial", Some(2.0)).expect("nb + theta");
         assert!(matches!(
             nb.response,
             ResponseFamily::NegativeBinomial { theta, theta_fixed: true } if theta == 2.0
         ));
-        let (beta, _) = scalar_family_from_name("beta", phi).expect("beta + phi");
-        assert!(matches!(beta.response, ResponseFamily::Beta { phi } if phi == 7.5));
-        let (tw, _) = scalar_family_from_name("tweedie", power).expect("tweedie + power");
-        assert!(matches!(tw.response, ResponseFamily::Tweedie { p } if p == 1.6));
         // The CLI surface refuses the same pair through `resolve_family`.
         let y = array![0.0, 1.0, 3.0, 2.0];
         let err = resolve_family(
@@ -710,16 +603,12 @@ mod tweedie_power_tests {
     #[test]
     fn a_tweedie_power_is_checked_and_an_absent_theta_is_estimated() {
         for power in [0.5, 1.0, 2.0, -1.0, f64::INFINITY, f64::NAN] {
-            let overrides = FamilyNuisanceOverrides {
-                tweedie_power: Some(power),
-                ..FamilyNuisanceOverrides::default()
-            };
-            let err = scalar_family_from_name("tweedie", overrides).expect_err("out of range");
+            let err = scalar_family_from_name(&format!("tweedie({power})"), None)
+                .expect_err("out of range");
             assert!(err.contains("between 1 and 2"), "{power}: {err}");
         }
         let (nb, _) =
-            scalar_family_from_name("negative-binomial", FamilyNuisanceOverrides::default())
-                .expect("negative-binomial");
+            scalar_family_from_name("negative-binomial", None).expect("negative-binomial");
         assert!(matches!(
             nb.response,
             ResponseFamily::NegativeBinomial { theta_fixed: false, .. }
@@ -745,12 +634,11 @@ mod tweedie_power_tests {
             ("inverse_gaussian", "unknown family `inverse_gaussian`; use `inverse-gaussian`"),
             ("negative_binomial(log)", "unknown family `negative_binomial`; use `negative-binomial`"),
         ] {
-            let err = scalar_family_from_name(raw, FamilyNuisanceOverrides::default())
-                .expect_err(raw);
+            let err = scalar_family_from_name(raw, None).expect_err(raw);
             assert!(err.contains(expected), "{raw}: {err}");
         }
         for canonical in ["negative-binomial", "student-t", "inverse-gaussian", "tweedie(1.5)"] {
-            scalar_family_from_name(canonical, FamilyNuisanceOverrides::default())
+            scalar_family_from_name(canonical, None)
                 .unwrap_or_else(|err| panic!("`{canonical}` must resolve: {err}"));
         }
     }
