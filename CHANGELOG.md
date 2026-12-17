@@ -5,6 +5,12 @@
   criterion gained anything at all. The sizes are now scored from the fit in hand, as those of
   B-splines were, and the model is refitted at the size that wins. A smooth whose ridge shapes the
   curve too, such as the harmonic sphere, is still refitted at each size.
+- **A learned length scale can grow as long as the data want it.** The search for the length of a
+  `matern()` smooth began at one of two short lengths and kept the limits that the smoothing
+  strengths have there. At long lengths these limits are wrong, and the search stopped at them: on
+  smooth surfaces with 400 rows it ended at a length near 3.5 where 8 to 32 is better. The limits now
+  hold for every length that is searched, and the start is chosen among three lengths, the third one
+  close to the limit of a long kernel (#2668).
 - **A convex smooth with many functions is no longer refused at the start.** `s(x, k=40,
   shape=convex)` failed on 4 of 20 simulated samples of 400 rows with "EP stopped contracting after 3
   sweeps". The iteration behind the evidence of a constrained fit had tried a shortcut, found no way
