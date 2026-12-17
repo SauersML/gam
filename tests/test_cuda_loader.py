@@ -9,10 +9,8 @@ import pytest
 
 from gamfit import cuda
 
-SYSTEM = ("libcudart.so.12", "libnvJitLink.so.12", "libcublasLt.so.12", "libcublas.so.12",
-          "libcusparse.so.12", "libcusolver.so.11")
-WHEEL = {"cuda_runtime": SYSTEM[:1], "nvjitlink": SYSTEM[1:2], "cublas": SYSTEM[2:4],
-         "cusparse": SYSTEM[4:5], "cusolver": SYSTEM[5:], "cuda_nvrtc": ("libnvrtc.so.12",)}
+SYSTEM = ("libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12")
+WHEEL = {"cuda_runtime": SYSTEM[:1], "cublas": SYSTEM[1:], "cuda_nvrtc": ("libnvrtc.so.12",)}
 
 
 def _touch(directory: Path, names) -> list[Path]:
@@ -32,7 +30,7 @@ def host(tmp_path, monkeypatch):
         _touch(wheels / component / "lib", names)
     monkeypatch.setattr(cuda, "_mapped_libraries", dict)
     monkeypatch.setattr(cuda, "_driver", lambda: driver)
-    monkeypatch.setattr(cuda, "_system_stacks", lambda: [cuda._stack([system[0].parent] * 6)])
+    monkeypatch.setattr(cuda, "_system_stacks", lambda: [cuda._stack([system[0].parent] * 3)])
     monkeypatch.setattr(cuda, "_wheel_roots", lambda: [wheels])
     return driver, system, wheels
 
@@ -45,7 +43,7 @@ def test_the_driver_and_the_system_stack_come_first(host) -> None:
 def test_an_incomplete_system_stack_leaves_the_wheels(host, monkeypatch) -> None:
     driver, system, wheels = host
     system[-1].unlink()
-    assert cuda._stack([system[0].parent] * 6) == []
+    assert cuda._stack([system[0].parent] * 3) == []
     monkeypatch.setattr(cuda, "_system_stacks", list)
     loaded = cuda._missing_libraries()
     assert loaded[0] == driver and [path.name for path in loaded[1:]] == list(SYSTEM)

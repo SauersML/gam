@@ -68,9 +68,6 @@ NVIDIA_CUDA_PACKAGES = (
     "nvidia-cublas-cu12",
     "nvidia-cuda-nvrtc-cu12",
     "nvidia-cuda-runtime-cu12",
-    "nvidia-cusolver-cu12",
-    "nvidia-cusparse-cu12",
-    "nvidia-nvjitlink-cu12",
 )
 
 

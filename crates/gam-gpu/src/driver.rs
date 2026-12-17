@@ -1,9 +1,9 @@
-//! Shared CUDA driver presence/loading helpers used by every cuBLAS / cuSPARSE
-//! / cuSOLVER routing module.
+//! Shared CUDA driver presence/loading helpers used by every cuBLAS routing
+//! module.
 //!
 //! The GPU path uses ONE context model: cudarc's device PRIMARY context
 //! (`cuDevicePrimaryCtxRetain`, bound in `device_runtime::cuda_context_for`).
-//! cuBLAS/cuSOLVER/cuSPARSE handles attach to that current context; there is no
+//! cuBLAS handles attach to that current context; there is no
 //! separate user `cuCtxCreate` context (its removal fixed the #1017
 //! NOT_INITIALIZED handle failures). This module keeps only the libcuda
 //! presence probes and byte-size/layout helpers.
@@ -25,7 +25,7 @@ use super::gpu_error::GpuError;
 // that lived here was REMOVED. It created a SEPARATE user CUDA context via
 // `cuCtxCreate` — distinct from cudarc's device PRIMARY context (cuDevicePrimaryCtxRetain)
 // that the live GPU path actually uses — which is the documented cause of the
-// cuBLAS/cuSOLVER NOT_INITIALIZED handle failures (handles bind to whichever
+// cuBLAS NOT_INITIALIZED handle failures (handles bind to whichever
 // context is current). The cluster had ZERO consumers once the runtime routed
 // through `cuda_context_for` (the primary context) in `device_runtime.rs`, so it
 // was dead dual-context code. Keep ONE context model: the cudarc primary context.
@@ -166,14 +166,13 @@ pub(crate) enum CudarcLibrary {
     Driver,
     Runtime,
     Blas,
-    Solver,
     Nvrtc,
 }
 
 #[cfg(target_os = "linux")]
 impl CudarcLibrary {
     /// The names cudarc's generated `culib()` expands into candidates for this
-    /// library (cudarc 0.19.8 `src/{driver,runtime,cublas,cusolver,nvrtc}/sys/mod.rs`),
+    /// library (cudarc 0.19.8 `src/{driver,runtime,cublas,nvrtc}/sys/mod.rs`),
     /// and the slot that keeps gam's opened handle resident.
     fn cudarc_names_and_slot(
         self,
@@ -184,13 +183,11 @@ impl CudarcLibrary {
         static DRIVER: OnceLock<Result<Library, GpuError>> = OnceLock::new();
         static RUNTIME: OnceLock<Result<Library, GpuError>> = OnceLock::new();
         static BLAS: OnceLock<Result<Library, GpuError>> = OnceLock::new();
-        static SOLVER: OnceLock<Result<Library, GpuError>> = OnceLock::new();
         static NVRTC: OnceLock<Result<Library, GpuError>> = OnceLock::new();
         match self {
             Self::Driver => (&["cuda", "nvcuda"], &DRIVER),
             Self::Runtime => (&["cudart"], &RUNTIME),
             Self::Blas => (&["cublas"], &BLAS),
-            Self::Solver => (&["cusolver"], &SOLVER),
             Self::Nvrtc => (&["nvrtc"], &NVRTC),
         }
     }
@@ -212,7 +209,7 @@ impl CudarcLibrary {
 /// the same order and keeps the opened handle resident, so cudarc's own walk
 /// opens that same library and nothing else is mapped. gam's wider candidate
 /// list in [`preload_cuda_driver`] must not stand in for it before cudarc's
-/// primary context exists: opening that list first left cuBLAS/cuSOLVER handles
+/// primary context exists: opening that list first left cuBLAS handles
 /// NOT_INITIALIZED on a T4 (#1017, cf746561f8).
 ///
 /// `get_lib_name_candidates` is compiled because cudarc's build script turns
@@ -224,10 +221,7 @@ pub(crate) fn require_cudarc_library(library: CudarcLibrary) -> Result<(), GpuEr
     let opened = slot.get_or_init(|| {
         let searched = match library {
             CudarcLibrary::Nvrtc => preload_runtime_matched_nvrtc()?,
-            CudarcLibrary::Driver
-            | CudarcLibrary::Runtime
-            | CudarcLibrary::Blas
-            | CudarcLibrary::Solver => Vec::new(),
+            CudarcLibrary::Driver | CudarcLibrary::Runtime | CudarcLibrary::Blas => Vec::new(),
         };
         let candidates: Vec<String> = names
             .iter()
@@ -465,68 +459,37 @@ fn preload_cuda_library(path: &Path) -> Result<UnixLibrary, String> {
     })
 }
 
-#[derive(Default)]
-struct ComputeLibraryCache {
-    entries: std::sync::Mutex<std::collections::HashMap<String, Result<Library, GpuError>>>,
-}
-
-impl ComputeLibraryCache {
-    fn require(
-        &self,
-        stem: &str,
-        load: impl FnOnce() -> Result<Library, GpuError>,
-    ) -> Result<(), GpuError> {
-        // Insert only a complete verdict. If a loader panics, existing entries
-        // still own their handles and the missing entry can be retried.
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(stem.to_owned())
-            .or_insert_with(load)
-            .as_ref()
-            .map(|_| ())
-            .map_err(Clone::clone)
-    }
-}
-/// Require that the platform loader can open the named CUDA compute library
-/// (`cublas`, `cusolver`, `cusparse`) from the one selected userspace stack.
+/// Require that the platform loader can open cuBLAS from the one selected
+/// userspace stack.
 ///
-/// cudarc 0.19 attempts to lazy-load these via its own generated
-/// `panic_no_lib_found` helpers the first time `CudaBlas::new` /
-/// `DnHandle::new` / cuSPARSE handle creation is invoked. On a host that
-/// has only the CUDA *driver* (e.g. large-scale workbench images expose
-/// `libcuda.so.1` but no cuBLAS at all), those calls panic out of the
-/// PyO3 FFI boundary instead of returning a typed error.
-///
-/// `GpuRuntime::probe()` calls this for every compute library it depends on;
-/// failure retains the exact stack-selection or loader error in the typed GPU
-/// refusal. What keeps cudarc's loader panic off the call path is the probe's
-/// separate walk over cudarc's own names (`require_cudarc_library`).
+/// cudarc 0.19 loads it lazily through its own generated `panic_no_lib_found`
+/// helpers the first time `CudaBlas::new` is invoked. On a host that has only the
+/// CUDA *driver* (e.g. large-scale workbench images expose `libcuda.so.1` but no
+/// cuBLAS at all), that call panics out of the PyO3 FFI boundary instead of
+/// returning a typed error. What keeps cudarc's loader panic off the call path is
+/// the probe's separate walk over cudarc's own names (`require_cudarc_library`).
 ///
 /// The loader's verdict is kept typed: `DriverLibraryUnavailable` when no
 /// candidate exists, `DriverLibraryLoadFailed` when one exists and does not
 /// load, and `RuntimeDependencyUnavailable` when a stack the host carries
 /// does not preload. The probe reads the first as absence and the rest as
 /// faults (#3000).
-pub fn require_cuda_compute_library(stem: &str) -> Result<(), GpuError> {
-    // Cache the probe per stem and KEEP the loaded handle alive for the process
-    // lifetime. Dropping the `Library` here dlclose's it; that dlopen+dlclose
-    // cycle tears down the compute library's global init state, after which
-    // cudarc's own cublasCreate / cusolverDnCreate fail
-    // CUBLAS/CUSOLVER_STATUS_NOT_INITIALIZED on the next handle creation. The
-    // verdict and the handle therefore live in one entry, so no path can keep
-    // one without the other. A poisoned map is recovered, not bypassed: its
-    // entries are complete verdicts, and bypassing it would re-run the probe and
-    // drop the handle it opens.
-    static PROBED: OnceLock<ComputeLibraryCache> = OnceLock::new();
-    PROBED
-        .get_or_init(ComputeLibraryCache::default)
-        .require(stem, || {
+///
+/// The verdict owns the handle for the process lifetime. Dropping the `Library`
+/// dlclose's it, which tears down cuBLAS's global init state, after which
+/// cudarc's own cublasCreate fails CUBLAS_STATUS_NOT_INITIALIZED.
+pub fn require_cublas() -> Result<(), GpuError> {
+    static CUBLAS: OnceLock<Result<Library, GpuError>> = OnceLock::new();
+    CUBLAS
+        .get_or_init(|| {
             #[cfg(target_os = "linux")]
             preload_cuda_userspace_libraries()
                 .map_err(|reason| GpuError::RuntimeDependencyUnavailable { reason })?;
-            load_library_names(&cuda_compute_library_candidate_names(stem))
+            load_library_names(&cublas_candidate_names())
         })
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
 }
 
 #[cfg(target_os = "linux")]
@@ -547,9 +510,6 @@ fn cuda_userspace_preload_paths() -> Result<Vec<PathBuf>, String> {
         if let Some(stack) = complete_system_cuda_stack(dir) {
             return Ok(dedup_paths(stack));
         }
-        if let Some(stack) = system_cuda_stack_with_packaged_nvjitlink(dir) {
-            return Ok(dedup_paths(stack));
-        }
     }
     for root in nvidia_package_roots() {
         if let Some(stack) = complete_nvidia_cuda_stack(&root) {
@@ -560,9 +520,8 @@ fn cuda_userspace_preload_paths() -> Result<Vec<PathBuf>, String> {
 }
 
 /// The CUDA component a userspace library path belongs to, taken from its
-/// SONAME stem (`libcublas.so.12` -> `cublas`, `libnvJitLink.so.12` ->
-/// `nvJitLink`). Used to reason about which mapped libraries are the same
-/// component sourced from different roots.
+/// SONAME stem (`libcublas.so.12` -> `cublas`). Used to reason about which
+/// mapped libraries are the same component sourced from different roots.
 #[cfg(target_os = "linux")]
 fn cuda_library_component(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
@@ -578,11 +537,11 @@ fn cuda_library_component(path: &Path) -> Option<String> {
 /// workspace state with whatever copy the process already initialised, so a
 /// second copy must never be mapped from a different root — that split is the
 /// double-free / `NOT_INITIALIZED` hazard the mapped-stack continuation exists
-/// to avoid. `cudart` / `nvJitLink` are runtime/driver-adjacent and tolerate a
+/// to avoid. `cudart` is runtime/driver-adjacent and tolerates a
 /// redundant duplicate (dlopen-by-SONAME binds one deterministically).
 #[cfg(target_os = "linux")]
 fn is_cuda_compute_component(component: &str) -> bool {
-    matches!(component, "cublas" | "cublasLt" | "cusolver" | "cusparse")
+    matches!(component, "cublas" | "cublasLt")
 }
 
 #[cfg(target_os = "linux")]
@@ -643,10 +602,9 @@ fn complete_mapped_cuda_stack(mapped: &[PathBuf]) -> Result<Vec<PathBuf>, String
     //       CONTINUE a stack the process runs on, we never introduce a library
     //       from a partially-present root; and
     //   (b) every mapped library is either part of that stack or a redundant
-    //       duplicate of a NON-compute component (`cudart` / `nvJitLink`) the
-    //       stack already provides. A mapped compute library (`cuBLAS` /
-    //       `cuSOLVER` / `cuSPARSE`) from another root is a genuine split and
-    //       disqualifies the candidate — mapping a second copy is the
+    //       duplicate of a NON-compute component (`cudart`) the stack
+    //       already provides. A mapped cuBLAS from another root is a genuine
+    //       split and disqualifies the candidate — mapping a second copy is the
     //       double-free / `NOT_INITIALIZED` hazard this continuation avoids.
     //
     // Libraries mixed across two partially-mapped roots satisfy neither, so the
@@ -702,16 +660,9 @@ fn mapped_cuda_userspace_libraries() -> Result<Vec<PathBuf>, String> {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if [
-            "libcudart.so",
-            "libnvJitLink.so",
-            "libcublasLt.so",
-            "libcublas.so",
-            "libcusparse.so",
-            "libcusolver.so",
-        ]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+        if ["libcudart.so", "libcublasLt.so", "libcublas.so"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
         {
             mapped.push(path);
         }
@@ -726,8 +677,8 @@ fn nvidia_package_root_for_library(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn cuda_compute_library_candidate_names(stem: &str) -> Vec<String> {
-    let base = format!("lib{stem}");
+fn cublas_candidate_names() -> Vec<String> {
+    let base = "libcublas";
     let mut out: Vec<String> = Vec::new();
     // Bare soname forms — exercised by the platform loader against
     // LD_LIBRARY_PATH and the default search dirs.
@@ -745,15 +696,15 @@ fn cuda_compute_library_candidate_names(stem: &str) -> Vec<String> {
             for major in (9..=13).rev() {
                 out.push(format!("{dir}/{base}.so.{major}"));
             }
-            append_versioned_linux_so_candidates(&mut out, Path::new(dir), &base);
+            append_versioned_linux_so_candidates(&mut out, Path::new(dir), base);
         }
         for root in nvidia_package_roots() {
-            let lib_dir = root.join(nvidia_component_for_stem(stem)).join("lib");
+            let lib_dir = root.join("cublas").join("lib");
             out.push(format!("{}/{}.so", lib_dir.display(), base));
             for major in (9..=13).rev() {
                 out.push(format!("{}/{}.so.{major}", lib_dir.display(), base));
             }
-            append_versioned_linux_so_candidates(&mut out, &lib_dir, &base);
+            append_versioned_linux_so_candidates(&mut out, &lib_dir, base);
         }
     }
     out
@@ -779,135 +730,23 @@ fn complete_system_cuda_stack(dir: &str) -> Option<Vec<PathBuf>> {
 
 #[cfg(target_os = "linux")]
 fn complete_system_cuda_stack_path(dir: &Path) -> Option<Vec<PathBuf>> {
-    let stack = vec![
-        first_existing(dir, &["libcudart.so.13", "libcudart.so.12", "libcudart.so"])?,
-        first_existing(
-            dir,
-            &[
-                "libnvJitLink.so.13",
-                "libnvJitLink.so.12",
-                "libnvJitLink.so",
-            ],
-        )?,
-        first_existing(
-            dir,
-            &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"],
-        )?,
-        first_existing(dir, &["libcublas.so.13", "libcublas.so.12", "libcublas.so"])?,
-        first_existing(
-            dir,
-            &["libcusparse.so.13", "libcusparse.so.12", "libcusparse.so"],
-        )?,
-        first_existing(
-            dir,
-            &[
-                "libcusolver.so.13",
-                "libcusolver.so.12",
-                "libcusolver.so.11",
-                "libcusolver.so",
-            ],
-        )?,
-    ];
-    Some(stack)
-}
-
-#[cfg(target_os = "linux")]
-fn system_cuda_stack_with_packaged_nvjitlink(dir: &str) -> Option<Vec<PathBuf>> {
-    let dir = Path::new(dir);
-    let nvjitlink = packaged_nvjitlink_library()?;
-    let stack = vec![
-        first_existing(dir, &["libcudart.so.13", "libcudart.so.12", "libcudart.so"])?,
-        nvjitlink,
-        first_existing(
-            dir,
-            &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"],
-        )?,
-        first_existing(dir, &["libcublas.so.13", "libcublas.so.12", "libcublas.so"])?,
-        first_existing(
-            dir,
-            &["libcusparse.so.13", "libcusparse.so.12", "libcusparse.so"],
-        )?,
-        first_existing(
-            dir,
-            &[
-                "libcusolver.so.13",
-                "libcusolver.so.12",
-                "libcusolver.so.11",
-                "libcusolver.so",
-            ],
-        )?,
-    ];
-    Some(stack)
+    cuda_stack(dir, dir)
 }
 
 #[cfg(target_os = "linux")]
 fn complete_nvidia_cuda_stack(root: &Path) -> Option<Vec<PathBuf>> {
-    let stack = vec![
-        first_existing(
-            &root.join("cuda_runtime").join("lib"),
-            &["libcudart.so.13", "libcudart.so.12", "libcudart.so"],
-        )?,
-        first_existing(
-            &root.join("nvjitlink").join("lib"),
-            &[
-                "libnvJitLink.so.13",
-                "libnvJitLink.so.12",
-                "libnvJitLink.so",
-            ],
-        )?,
-        first_existing(
-            &root.join("cublas").join("lib"),
-            &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"],
-        )?,
-        first_existing(
-            &root.join("cublas").join("lib"),
-            &["libcublas.so.13", "libcublas.so.12", "libcublas.so"],
-        )?,
-        first_existing(
-            &root.join("cusparse").join("lib"),
-            &["libcusparse.so.13", "libcusparse.so.12", "libcusparse.so"],
-        )?,
-        first_existing(
-            &root.join("cusolver").join("lib"),
-            &[
-                "libcusolver.so.13",
-                "libcusolver.so.12",
-                "libcusolver.so.11",
-                "libcusolver.so",
-            ],
-        )?,
-    ];
-    Some(stack)
+    cuda_stack(&root.join("cuda_runtime").join("lib"), &root.join("cublas").join("lib"))
 }
 
+/// The CUDA runtime and cuBLAS, the only userspace libraries besides NVRTC that the
+/// device path calls, in the order they are loaded.
 #[cfg(target_os = "linux")]
-fn packaged_nvjitlink_library() -> Option<PathBuf> {
-    for root in nvidia_package_roots() {
-        let lib_dir = root.join("nvjitlink").join("lib");
-        if let Some(path) = first_existing(
-            &lib_dir,
-            &[
-                "libnvJitLink.so.13",
-                "libnvJitLink.so.12",
-                "libnvJitLink.so",
-            ],
-        ) {
-            return Some(path);
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn nvidia_component_for_stem(stem: &str) -> String {
-    match stem {
-        "cublas" => "cublas".to_string(),
-        "cusolver" => "cusolver".to_string(),
-        "cusparse" => "cusparse".to_string(),
-        "nvJitLink" | "nvjitlink" => "nvjitlink".to_string(),
-        "cudart" | "cuda_runtime" => "cuda_runtime".to_string(),
-        _ => stem.to_string(),
-    }
+fn cuda_stack(runtime: &Path, cublas: &Path) -> Option<Vec<PathBuf>> {
+    Some(vec![
+        first_existing(runtime, &["libcudart.so.13", "libcudart.so.12", "libcudart.so"])?,
+        first_existing(cublas, &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"])?,
+        first_existing(cublas, &["libcublas.so.13", "libcublas.so.12", "libcublas.so"])?,
+    ])
 }
 
 #[cfg(target_os = "linux")]
@@ -1066,7 +905,7 @@ pub fn to_i32(value: usize) -> Option<i32> {
 }
 
 /// Repack a 2D `ndarray::ArrayBase` (row-major) into the column-major
-/// layout expected by every cuBLAS / cuSOLVER entry point.
+/// layout expected by every cuBLAS entry point.
 ///
 /// Walks each column once via ndarray's iter (no per-element bounds checks)
 /// and extends into a pre-sized `Vec`. On large-scale inputs (n≈3×10⁵,
@@ -1157,11 +996,8 @@ mod tests {
     fn fake_nvidia_stack(root: &Path) -> Vec<PathBuf> {
         let libraries = [
             ("cuda_runtime", "libcudart.so.12"),
-            ("nvjitlink", "libnvJitLink.so.12"),
             ("cublas", "libcublasLt.so.12"),
             ("cublas", "libcublas.so.12"),
-            ("cusparse", "libcusparse.so.12"),
-            ("cusolver", "libcusolver.so.11"),
         ];
         libraries
             .into_iter()
@@ -1325,7 +1161,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("temporary CUDA tree");
         let root = temp.path().join("site-packages").join("nvidia");
         let stack = fake_nvidia_stack(&root);
-        let mapped = vec![stack[0].clone(), stack[3].clone()];
+        let mapped = vec![stack[0].clone(), stack[2].clone()];
 
         let selected = complete_mapped_cuda_stack(&mapped).expect("one mapped NVIDIA root");
 
@@ -1342,7 +1178,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("temporary CUDA tree");
         let first = fake_nvidia_stack(&temp.path().join("first").join("nvidia"));
         let second = fake_nvidia_stack(&temp.path().join("second").join("nvidia"));
-        let mapped = vec![first[0].clone(), second[3].clone()];
+        let mapped = vec![first[0].clone(), second[2].clone()];
 
         let error = complete_mapped_cuda_stack(&mapped)
             .expect_err("libraries from two mapped roots must not be mixed");
@@ -1384,77 +1220,8 @@ mod tests {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod compute_library_cache_tests {
+mod preload_tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn successful_handle_and_failed_verdict_survive_poison() {
-        let cache = ComputeLibraryCache::default();
-        let loads = AtomicUsize::new(0);
-        cache
-            .require("present", || {
-                loads.fetch_add(1, Ordering::SeqCst);
-                Ok(UnixLibrary::this().into())
-            })
-            .unwrap();
-        let refusal = || GpuError::DriverLibraryLoadFailed {
-            reason: "libcusolver: missing transitive symbol independent_oracle".into(),
-        };
-        let first = cache
-            .require("broken", || {
-                loads.fetch_add(1, Ordering::SeqCst);
-                Err(refusal())
-            })
-            .unwrap_err();
-        assert!(
-            std::panic::catch_unwind(|| {
-                let entries = cache.entries.lock().unwrap();
-                assert_eq!(entries.len(), 2);
-                panic!("injected cache owner panic");
-            })
-            .is_err()
-        );
-        cache
-            .require("present", || panic!("successful library reloaded"))
-            .unwrap();
-        let again = cache
-            .require("broken", || panic!("failed library reloaded"))
-            .unwrap_err();
-        assert_eq!(first.to_string(), again.to_string());
-        assert!(again.to_string().contains("independent_oracle"));
-        assert_eq!(loads.load(Ordering::SeqCst), 2);
-        let entries = cache
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(matches!(entries.get("present"), Some(Ok(_))));
-        assert!(matches!(entries.get("broken"), Some(Err(_))));
-        assert_eq!(entries.len(), 2);
-    }
-
-    #[test]
-    fn loader_panic_does_not_publish_an_incomplete_verdict() {
-        let cache = ComputeLibraryCache::default();
-        assert!(
-            std::panic::catch_unwind(|| {
-                cache.require("panicked", || panic!("injected loader panic"))
-                    .expect("loader returned instead of panicking");
-            })
-            .is_err()
-        );
-        let mut calls = 0;
-        cache
-            .require("panicked", || {
-                calls += 1;
-                Ok(UnixLibrary::this().into())
-            })
-            .unwrap();
-        cache
-            .require("panicked", || panic!("completed verdict reloaded"))
-            .unwrap();
-        assert_eq!(calls, 1);
-    }
 
     #[test]
     fn preload_reports_actual_platform_loader_diagnostic() {

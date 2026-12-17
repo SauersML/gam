@@ -71,7 +71,7 @@ impl GpuDeviceInfo {
     /// to budget against. The per-device budget is `min(free, total ·
     /// MEMORY_BUDGET_TOTAL_FRACTION)`: free memory is the hard ceiling, but we
     /// cap at half of *total* so that even on a freshly idle device we leave
-    /// headroom for the driver context, cuBLAS/cuSOLVER workspaces, and a
+    /// headroom for the driver context, cuBLAS workspaces, and a
     /// second concurrent tile from the multi-GPU pool. Denominator `2` ⇒ half.
     const MEMORY_BUDGET_TOTAL_DIVISOR: usize = 2;
 

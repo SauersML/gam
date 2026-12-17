@@ -38,8 +38,7 @@ pub enum GpuAbsence {
     DriverUnavailable { reason: String },
     NoDevice { reason: String },
     /// The driver is present, but a CUDA userspace library the device path
-    /// loads (cuBLAS, cuSOLVER, cuSPARSE, or one cudarc opens by name) has no
-    /// candidate on this host: the CUDA runtime is not installed here.
+    /// loads (cuBLAS, or one cudarc opens by name) has no candidate on this host: the CUDA runtime is not installed here.
     RuntimeLibraryUnavailable { reason: String },
 }
 
@@ -140,7 +139,7 @@ impl GpuRuntime {
         // gam's libloading libcuda preload, the compute-lib dlopens, and device_count.
         // The clean cuda_context_for-first path works; the probe-first path failed
         // because a pre-context CUDA touch left the runtime bound to a non-P context,
-        // so later cuBLAS/cuSOLVER handle creation on the P-stream returned
+        // so later cuBLAS handle creation on the P-stream returned
         // NOT_INITIALIZED. Making cuda_context_for the first action replicates the
         // working clean path (CudaContext::new loads libcuda + retains the primary +
         // ensure runs the runtime init). The libcuda walk before this call opened the
@@ -157,32 +156,29 @@ impl GpuRuntime {
         }
 
         // Driver-only environments (e.g. large-scale workbench images that expose
-        // `libcuda.so.1` but ship no cuBLAS/cuSOLVER/cuSPARSE) used to slip
+        // `libcuda.so.1` but ship no cuBLAS) used to slip
         // past the libcuda preflight, enable the runtime, and then panic
         // out of cudarc's `panic_no_lib_found` on the first `CudaBlas::new`
         // — the panic crossed the PyO3 FFI boundary as a
         // `ValueError: fit_table panicked inside Rust boundary: Unable to
-        // dynamically load the "cublas" shared library`. The compute
-        // libraries are dispatch-critical (every cuBLAS / cuSOLVER /
-        // cuSPARSE site under `src/gpu/` calls `CudaBlas::new` /
-        // `DnHandle::new` / cusparse handle creation eagerly during
-        // workspace allocation), so we refuse to advertise GPU unless all
-        // three load cleanly here. How a refusal counts is the loader's own
-        // verdict (`runtime_library_admission`).
-        for stem in ["cublas", "cusolver", "cusparse"] {
-            let loaded = crate::driver::require_cuda_compute_library(stem);
-            if let Some(absence) = Self::runtime_library_admission(loaded, |error| {
-                format!("lib{stem} unavailable: {error}")
-            })? {
-                return Ok(GpuAvailability::Absent(absence));
-            }
+        // dynamically load the "cublas" shared library`. Every dispatch site
+        // calls `CudaBlas::new` eagerly during workspace allocation, so we
+        // refuse to advertise GPU unless cuBLAS loads cleanly here. How a
+        // refusal counts is the loader's own verdict
+        // (`runtime_library_admission`).
+        if let Some(absence) =
+            Self::runtime_library_admission(crate::driver::require_cublas(), |error| {
+                format!("libcublas unavailable: {error}")
+            })?
+        {
+            return Ok(GpuAvailability::Absent(absence));
         }
 
         // The stack preload above opens libraries by path. cudarc opens the ones it
         // drives by its own candidate names when a handle is first created, and
         // panics when none opens, so advertise the runtime only when those names
         // open too (#2972).
-        for library in [CudarcLibrary::Runtime, CudarcLibrary::Blas, CudarcLibrary::Solver] {
+        for library in [CudarcLibrary::Runtime, CudarcLibrary::Blas] {
             let loaded = require_cudarc_library(library);
             if let Some(absence) = Self::runtime_library_admission(loaded, |error| {
                 format!("cudarc cannot open lib{}: {error}", library.name())
@@ -378,9 +374,8 @@ fn absence_from_driver_init_error(error: &result::DriverError) -> Option<GpuAbse
 ///
 /// gam drives the GPU through the CUDA *driver* API (cudarc [`CudaContext`]),
 /// which materialises the driver primary context but never selects a device for
-/// the CUDA *runtime* API. cuBLAS / cuSOLVER are runtime-based, so `cublasCreate`
-/// / `cusolverDnCreate` return `CUBLAS_STATUS_NOT_INITIALIZED` /
-/// `CUSOLVER_STATUS_NOT_INITIALIZED` until the runtime has a current device —
+/// the CUDA *runtime* API. cuBLAS is runtime-based, so `cublasCreate`
+/// returns `CUBLAS_STATUS_NOT_INITIALIZED` until the runtime has a current device —
 /// which silently disables *every* GPU linear-algebra path (the dispatch sites
 /// map the handle error to `Unavailable` and fall back to CPU). We select the
 /// device on the calling host thread (cheap, idempotent) and force one-time
@@ -395,8 +390,8 @@ fn ensure_cuda_runtime_device(ordinal: usize) {
     // ordinal is idempotent and per-host-thread.
     let set_rc = unsafe { cudarc::runtime::sys::cudaSetDevice(o) };
     log::trace!("[GPU] runtime cudaSetDevice({o}) -> {set_rc:?}");
-    // Materialise the runtime primary context for this device: cuBLAS/cuSOLVER
-    // `*Create` use whatever context is current at creation time, so the runtime
+    // Materialise the runtime primary context for this device:
+    // `cublasCreate` uses whatever context is current at creation time, so the runtime
     // device must be selected and its primary context materialised before a
     // handle is made. A 256-byte allocate-then-free is the canonical,
     // ~microsecond way to force it. This is invoked exactly once per (thread,
@@ -438,9 +433,9 @@ thread_local! {
 /// ordinal).
 ///
 /// The bind + runtime touch exist to repair the probe-first
-/// CUBLAS/CUSOLVER_STATUS_NOT_INITIALIZED bug: on a fresh solve thread the
+/// CUBLAS_STATUS_NOT_INITIALIZED bug: on a fresh solve thread the
 /// cached-context path would let the CUDA runtime initialise its OWN device
-/// context, so a later `cublasCreate`/`cusolverDnCreate` on the primary-context
+/// context, so a later `cublasCreate` on the primary-context
 /// stream fails. Binding the primary context current and forcing runtime
 /// materialisation on the SAME context before returning fixes it. That repair
 /// is durable per (thread, ordinal); it does not re-arm per call. So when this
