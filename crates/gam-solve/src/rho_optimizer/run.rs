@@ -3399,8 +3399,10 @@ fn fall_from_certified_point(
 /// Evaluate the certified point again after probes elsewhere, and record that evaluation as
 /// the terminal facts: the evaluator's terminal mode belongs to the last point it evaluated,
 /// and fit assembly compares it with the certified point bit by bit (#2155). Like the
-/// certificate, it starts from the terminal state's own baseline and not from the last probe.
-fn own_certified_point_again(
+/// certificate, it starts from the terminal state's own baseline and not from the last probe,
+/// and prices the value before the derivatives: these reuse that inner solution, and a solve
+/// for them from the baseline is another one, which can fail where the certificate's did not.
+pub(super) fn own_certified_point_again(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
     context: &str,
@@ -3410,7 +3412,8 @@ fn own_certified_point_again(
         obj.reset();
     }
     let restored = obj
-        .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
+        .eval_with_order(&result.rho, OuterEvalOrder::Value)
+        .and_then(|_| obj.eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient))
         .map_err(|err| {
             EstimationError::RemlOptimizationFailed(format!(
                 "{context}: failed to evaluate the certified point again after probing \

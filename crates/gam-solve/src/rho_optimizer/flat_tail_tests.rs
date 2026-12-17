@@ -1,6 +1,7 @@
 // Child module of `rho_optimizer::flat_tail` (see the `#[path]` declaration there).
 #![cfg(test)]
 
+use super::super::run::own_certified_point_again;
 use super::{FlatTail, walk_tails};
 use crate::estimate::EstimationError;
 use crate::estimate::outer_eval_capture::{
@@ -121,6 +122,45 @@ fn one_look_counted(
             FlatTail::Settled | FlatTail::Minimum => None,
         }
     })
+}
+
+/// From a reset state this criterion prices no derivatives before its value, like an inner solve
+/// that reaches their tighter tolerance only from the mode the value left. The certificate asks
+/// in that order, so the return to its point must too.
+#[test]
+fn the_certified_point_is_taken_again_in_the_certificates_order() {
+    let problem = OuterProblem::new(1)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(DeclaredHessianForm::Dense)
+        .with_problem_size(100, 1);
+    let mut obj = problem
+        .build_objective(
+            true,
+            |fresh: &mut bool, rho: &Array1<f64>| {
+                *fresh = false;
+                Ok(contrast(rho[0], 4.0, 1.0).0)
+            },
+            |fresh: &mut bool, rho: &Array1<f64>| {
+                if *fresh {
+                    return Err(EstimationError::RemlOptimizationFailed("too far".to_string()));
+                }
+                let (cost, slope, bend) = contrast(rho[0], 4.0, 1.0);
+                Ok(OuterEval {
+                    cost,
+                    gradient: array![slope],
+                    hessian: HessianValue::Dense(array![[bend]]),
+                    inner_beta_hint: None,
+                })
+            },
+            Some(|fresh: &mut bool| *fresh = true),
+            None::<fn(&mut bool, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+        )
+        .with_terminal_eval_order(OuterEvalOrder::ValueAndGradient);
+    let plan = plan(&obj.capability());
+    let mut point = OuterResult::new(array![-3.0_f64.ln()], 0.0, 0, true, plan);
+    own_certified_point_again(&mut obj, &problem.config(), "tails", &mut point)
+        .expect("the certificate evaluated this point");
+    assert_eq!(point.final_value, contrast(point.rho[0], 4.0, 1.0).0);
 }
 
 /// The data contradict the penalty (`θ̂²/s² = 4000`), and the search starts where the penalty
