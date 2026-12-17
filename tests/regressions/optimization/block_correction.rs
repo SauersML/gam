@@ -164,8 +164,8 @@ fn four_groups() -> EncodedDataset {
 
 /// Whether to correct was once decided where the search first met a skewed posterior, so
 /// two starts could optimize two criteria. It is decided at the optimum without it. All
-/// three models are skewed at the start -6. At the optimum the first one is not; the other
-/// two are searched again from there with the correction, which moves `ρ` by 2.6 in the third.
+/// three models are skewed at the start -6. At the optimum the first one is not, and the
+/// other two are corrected.
 #[test]
 fn its_admission_does_not_depend_on_the_start_1082() {
     for (data, family, formula, corrected) in [
