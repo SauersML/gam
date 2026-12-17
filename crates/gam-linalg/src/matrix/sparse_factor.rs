@@ -102,6 +102,13 @@ impl SparseFactor {
         x.to_csr_arc().map(|csr| Self::leaf(FactorColumns::Sparse(csr)))
     }
 
+    /// Whether `design` has a factorization with anything but dense columns in it.
+    pub(super) fn is_worth_keeping(design: &DenseDesignMatrix) -> bool {
+        design.sparse_factor().is_some_and(|factor| {
+            factor.columns.iter().any(|columns| !matches!(columns, FactorColumns::Dense(_)))
+        })
+    }
+
     fn raw_ncols(&self) -> usize {
         self.columns.iter().map(FactorColumns::ncols).sum()
     }

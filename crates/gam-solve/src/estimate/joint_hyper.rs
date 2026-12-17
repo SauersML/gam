@@ -179,6 +179,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         let mut specs: Vec<PenaltySpec> =
             s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
         validate_penalty_specs(&specs, p, context)?;
+        let conditioning = ParametricColumnConditioning::for_fit(x, &mut specs);
         let mut frozen_penalty_ranks =
             gam_terms::construction::penalty_structural_ranks_at_rounding_band(&specs, p, context)?;
         // A builder's declared nullity is a theorem about its seminorm and outranks a rank read
@@ -207,7 +208,6 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
                 }
             }
         }
-        let conditioning = ParametricColumnConditioning::for_fit(x, &mut specs);
         let (canonical, active_nullspace_dims) =
             gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
                 &specs,
@@ -339,7 +339,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
 
             self.reml_state.setwarm_start_original_beta(warm_start_beta);
             let t_condition = std::time::Instant::now();
-            self.condition_hyper_dirs(&mut hyper_dirs);
+            Self::condition_hyper_dirs(&self.conditioning, &mut hyper_dirs);
             log::debug!(
                 "[STAGE] joint hyper conditioning (design-revision fast path, {} directions): {:.3}s",
                 hyper_dirs.len(),
@@ -351,7 +351,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         let mut specs: Vec<PenaltySpec> =
             s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
         validate_penalty_specs(&specs, p, context)?;
-        self.conditioning.scale_penalties(&mut specs);
+        let conditioning = self.conditioning.at_design(x, &mut specs);
         let (canonical, active_nullspace_dims) =
             gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
                 &specs,
@@ -362,10 +362,10 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             )?;
         validate_joint_hyper_direction_shapes(x, canonical.len(), theta, rho_dim, &hyper_dirs)?;
 
-        let x_fit = self.conditioning.apply_to_design(x);
-        let constraints = self.search_constraints(linear_constraints)?;
+        let x_fit = conditioning.apply_to_design(x);
+        let constraints = self.search_constraints(&conditioning, linear_constraints)?;
 
-        self.condition_hyper_dirs(&mut hyper_dirs);
+        Self::condition_hyper_dirs(&conditioning, &mut hyper_dirs);
 
         crate::estimate::reml::RemlState::reset_surface(
             &mut self.reml_state,
@@ -376,7 +376,10 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             None,
             constraints,
         )?;
-        self.reml_state.setwarm_start_original_beta(warm_start_beta);
+        self.reml_state.setwarm_start_original_beta(
+            warm_start_beta.filter(|_| conditioning.has_blocks_of(&self.conditioning)),
+        );
+        self.conditioning = conditioning;
         self.last_canonical_revision = design_revision;
         Ok(hyper_dirs)
     }
@@ -385,6 +388,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
     /// search solves in.
     fn search_constraints(
         &self,
+        conditioning: &ParametricColumnConditioning,
         rows: Option<&crate::pirls::LinearInequalityConstraints>,
     ) -> Result<Option<crate::pirls::LinearInequalityConstraints>, EstimationError> {
         let (Some(rows), Some(bounds)) = (rows, &self.bounds) else {
@@ -399,22 +403,32 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         };
         let rows = crate::pirls::LinearInequalityConstraints::new(rows.a.clone(), bounds.clone())
             .map_err(EstimationError::InvalidInput)?;
-        Ok(self.conditioning.transform_linear_constraints_to_internal(Some(rows)))
+        Ok(conditioning.transform_linear_constraints_to_internal(Some(rows)))
     }
 
-    /// Put the derivatives of the penalties the conditioning scaled in the same scale.
-    fn condition_penalty_derivatives(&self, dir: &mut DirectionalHyperParam) {
-        let scales: Vec<(usize, f64)> = self
-            .conditioning
+    /// Put the derivatives of the penalties the conditioning rewrote in the same coordinates.
+    fn condition_penalty_derivatives(
+        conditioning: &ParametricColumnConditioning,
+        dir: &mut DirectionalHyperParam,
+    ) {
+        let scales: Vec<(usize, f64)> = conditioning
             .penalized
             .iter()
-            .map(|&column| (column, self.conditioning.scale_of(column)))
+            .map(|&column| (column, conditioning.scale_of(column)))
             .collect();
-        if scales.is_empty() {
+        if scales.is_empty() && conditioning.charts.is_empty() {
             return;
         }
+        let charts = conditioning.charts.clone();
         let condition = move |components: &mut [crate::estimate::reml::PenaltyDerivativeComponent]| {
             for component in components {
+                let in_chart = |chart: &super::penalty::BlockChart| {
+                    chart.penalty_derivative(&component.matrix)
+                };
+                if let Some(matrix) = charts.iter().find_map(in_chart) {
+                    component.matrix = matrix;
+                    continue;
+                }
                 let mut matrix = component.matrix.scaled_materialize(1.0);
                 if scales.iter().all(|&(column, _)| matrix[[column, column]] == 0.0) {
                     continue;
@@ -451,7 +465,26 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
     /// gradient-only ones included (#2735). A first derivative keeps its storage
     /// only when dense copies of the directions would not fit the resource
     /// policy; below that, dense rows are the cheaper product.
-    fn condition_hyper_dirs(&self, hyper_dirs: &mut [DirectionalHyperParam]) {
+    fn condition_hyper_dirs(
+        conditioning: &ParametricColumnConditioning,
+        hyper_dirs: &mut [DirectionalHyperParam],
+    ) {
+        use crate::estimate::reml::HyperDesignDerivative;
+        // In the conditioned frame with its storage kept, or dense.
+        let conditioned = |derivative: &HyperDesignDerivative, keeps_storage: bool| {
+            let support = derivative.column_support().filter(|_| keeps_storage);
+            if let Some(support) = support {
+                if conditioning.leaves_matrix_supported_on(&support) {
+                    return None;
+                }
+                if let Some(chart) = conditioning.charts.iter().find(|c| c.columns == support) {
+                    return Some(chart.design_derivative(derivative.clone()));
+                }
+            }
+            let mut dense = derivative.materialize();
+            conditioning.transform_matrix_columnswith_a_inplace(&mut dense);
+            Some(HyperDesignDerivative::from(dense))
+        };
         let keep_implicit_first = hyper_dirs.iter().find_map(|dir| {
             dir.implicit_axis_count_hint().map(|axes| {
                 gam_terms::basis::should_use_implicit_operators_with_policy(
@@ -463,28 +496,13 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             })
         }) == Some(true);
         for dir in hyper_dirs.iter_mut() {
-            self.condition_penalty_derivatives(dir);
-            let first_in_frame = keep_implicit_first
-                && dir.x_tau_original.column_support().is_some_and(|support| {
-                    self.conditioning.leaves_matrix_supported_on(&support)
-                });
-            if !first_in_frame {
-                let mut x_tau = dir.x_tau_dense();
-                self.conditioning
-                    .transform_matrix_columnswith_a_inplace(&mut x_tau);
-                dir.x_tau_original = crate::estimate::reml::HyperDesignDerivative::from(x_tau);
+            Self::condition_penalty_derivatives(conditioning, dir);
+            if let Some(first) = conditioned(&dir.x_tau_original, keep_implicit_first) {
+                dir.x_tau_original = first;
             }
-            if let Some(rows) = dir.x_tau_tau_original.as_mut() {
-                for mat in rows.iter_mut().flatten() {
-                    if mat.column_support().is_some_and(|support| {
-                        self.conditioning.leaves_matrix_supported_on(&support)
-                    }) {
-                        continue;
-                    }
-                    let mut dense = mat.materialize();
-                    self.conditioning
-                        .transform_matrix_columnswith_a_inplace(&mut dense);
-                    *mat = crate::estimate::reml::HyperDesignDerivative::from(dense);
+            for second in dir.x_tau_tau_original.iter_mut().flatten().flatten() {
+                if let Some(second_in_frame) = conditioned(second, true) {
+                    *second = second_in_frame;
                 }
             }
         }
@@ -587,7 +605,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         let mut specs: Vec<PenaltySpec> =
             s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
         validate_penalty_specs(&specs, p, context)?;
-        self.conditioning.scale_penalties(&mut specs);
+        let conditioning = self.conditioning.at_design(x, &mut specs);
         let (canonical, active_nullspace_dims) =
             gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
                 &specs,
@@ -597,8 +615,8 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
                 context,
             )?;
 
-        let x_fit = self.conditioning.apply_to_design(x);
-        let constraints = self.search_constraints(linear_constraints)?;
+        let x_fit = conditioning.apply_to_design(x);
+        let constraints = self.search_constraints(&conditioning, linear_constraints)?;
 
         // Cost-only paths do not introduce design drift via hyper_dirs, so
         // the directional-hyper-support check is unnecessary here.
@@ -611,7 +629,10 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             None,
             constraints,
         )?;
-        self.reml_state.setwarm_start_original_beta(warm_start_beta);
+        self.reml_state.setwarm_start_original_beta(
+            warm_start_beta.filter(|_| conditioning.has_blocks_of(&self.conditioning)),
+        );
+        self.conditioning = conditioning;
         self.last_canonical_revision = design_revision;
         Ok(())
     }

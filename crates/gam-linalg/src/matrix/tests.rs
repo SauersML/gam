@@ -1972,3 +1972,57 @@ fn quadratic_form_diag_is_exact_for_finite_middle() {
         array![2.0, 0.0, 1.0]
     );
 }
+
+/// Columns that are nearly equal lose their digits in a Gram matrix. In coordinates in which they
+/// differ they keep them, whether the block stores its rows or computes them, and the block's
+/// neighbours stay as they are.
+#[test]
+fn a_block_in_other_coordinates_is_squared_after_the_change() {
+    let (n, p) = (700, 5);
+    let apart = Array2::from_shape_fn((n, p), |(i, j)| (0.011 * (i * (j + 1)) as f64).cos());
+    // `values = apart·R` with a condition of about 1e8, and `transform = R⁻¹`.
+    let to_apart = Array2::from_shape_fn((p, p), |(i, j)| {
+        if j < i { 0.0 } else { 100.0_f64.powi(-(i as i32)) * (1.0 + 0.1 * j as f64) }
+    });
+    let values = apart.dot(&to_apart);
+    let transform = crate::decompose::solve(to_apart.view(), Array2::eye(p).view()).unwrap();
+    let levels = RandomEffectOperator::new((0..n).map(|i| Some(i % 3)).collect(), 3);
+    let levels = Arc::new(levels);
+    let design = |block: DenseDesignMatrix| {
+        let blocks = vec![
+            DesignBlock::Intercept(n),
+            DesignBlock::Dense(block),
+            DesignBlock::RandomEffect(Arc::clone(&levels)),
+        ];
+        let design = BlockDesignOperator::new(blocks).unwrap();
+        DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(design)))
+    };
+    let wanted = design(DenseDesignMatrix::from(apart.clone())).to_dense();
+    let weights = Array1::from_shape_fn(n, |i| (0.3 * i as f64).sin() + 0.4);
+    let gram = wanted.t().dot(&(&wanted * &weights.view().insert_axis(Axis(1))));
+    let near = |name: &str, found: &Array2<f64>, wanted: &Array2<f64>, error: f64| {
+        let off = (found - wanted).iter().fold(0.0_f64, |m, d| m.max(d.abs()));
+        assert!(off < error, "{name}: off by {off}");
+    };
+
+    let computed = MatvecCountingOperator {
+        values: values.clone(),
+        apply_calls: AtomicUsize::new(0),
+        apply_transpose_calls: AtomicUsize::new(0),
+        row_chunk_calls: AtomicUsize::new(0),
+    };
+    let stored = design(DenseDesignMatrix::from(values));
+    let computed = design(DenseDesignMatrix::from(Arc::new(computed)));
+    for (name, given) in [("stored", stored), ("computed", computed)] {
+        assert!(!given.holds_dense_block(&(0..p)), "{name}: no block has these columns");
+        assert!(!given.holds_dense_block(&(p + 1..p + 4)), "{name}: levels are not dense");
+        let found = given.with_coordinates(&(1..p + 1), &transform).expect("the dense block");
+        near(name, &found.diag_xtw_x(&weights).unwrap(), &gram, 1e-4);
+        near(name, &found.try_row_chunk(0..n).unwrap(), &wanted, 1e-7);
+        let vector = Array1::from_shape_fn(p + 4, |j| 1.0 - 0.2 * j as f64);
+        let product = |v: Array1<f64>| v.insert_axis(Axis(1));
+        near(name, &product(found.apply(&vector)), &product(wanted.dot(&vector)), 1e-6);
+        let transposed = found.apply_transpose(&weights);
+        near(name, &product(transposed), &product(wanted.t().dot(&weights)), 1e-5);
+    }
+}

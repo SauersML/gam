@@ -5,6 +5,7 @@ use gam_linalg::sparse_exact::SparseExactFactor;
 use gam_problem::OuterEval;
 use gam_problem::SasLinkState;
 use ndarray::{Array1, Array2, s};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
@@ -3830,6 +3831,9 @@ impl DerivativeStorageBackend for ImplicitDerivativeOp {
 #[derive(Clone)]
 pub struct HyperDesignDerivative {
     pub(crate) storage: DerivativeMatrixStorage,
+    /// `T` for a derivative `X_τ·T` whose columns `range` are read in other coordinates: applied
+    /// in the products, so that a derivative nobody reads costs none.
+    coordinates: Option<(Range<usize>, Arc<Array2<f64>>)>,
     token: u64,
 }
 
@@ -3837,7 +3841,31 @@ impl HyperDesignDerivative {
     fn new(storage: DerivativeMatrixStorage) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self { storage, token }
+        Self { storage, coordinates: None, token }
+    }
+
+    /// This derivative with its columns `range` times `transform`.
+    pub(crate) fn in_coordinates(self, range: Range<usize>, transform: Arc<Array2<f64>>) -> Self {
+        assert!(self.coordinates.is_none(), "a design derivative changes coordinates once");
+        assert_eq!(transform.dim(), (range.len(), range.len()));
+        Self {
+            coordinates: Some((range, transform)),
+            ..Self::new(self.storage)
+        }
+    }
+
+    /// `T·factor` on the rows of the coordinates.
+    fn in_stored_coordinates<'a>(&self, factor: &'a Array2<f64>) -> Cow<'a, Array2<f64>> {
+        let Some((range, transform)) = &self.coordinates else {
+            return Cow::Borrowed(factor);
+        };
+        let mut stored = factor.clone();
+        let block = gam_linalg::faer_ndarray::fast_ab(
+            &**transform,
+            &factor.slice(s![range.clone(), ..]),
+        );
+        stored.slice_mut(s![range.clone(), ..]).assign(&block);
+        Cow::Owned(stored)
     }
 
     /// The name of this derivative in a cache of products with it. Its clones share it and no other
@@ -3898,6 +3926,7 @@ impl HyperDesignDerivative {
         rows: Range<usize>,
         factor: &Array2<f64>,
     ) -> Array2<f64> {
+        let factor = &*self.in_stored_coordinates(factor);
         match &self.storage {
             DerivativeMatrixStorage::Dense(dense) => {
                 gam_linalg::faer_ndarray::fast_ab(&dense.slice(s![rows, ..]), factor)
@@ -3926,7 +3955,13 @@ impl HyperDesignDerivative {
     }
 
     pub(crate) fn materialize(&self) -> Array2<f64> {
-        storage_dispatch!(&self.storage, b => b.materialize())
+        let mut dense = storage_dispatch!(&self.storage, b => b.materialize());
+        if let Some((range, transform)) = &self.coordinates {
+            let mut block = dense.slice_mut(s![.., range.clone()]);
+            let product = gam_linalg::faer_ndarray::fast_ab(&block, &**transform);
+            block.assign(&product);
+        }
+        dense
     }
 
     pub(crate) fn any_nonzero(&self) -> bool {
@@ -3937,14 +3972,28 @@ impl HyperDesignDerivative {
         &self,
         u: &Array1<f64>,
     ) -> Result<Array1<f64>, EstimationError> {
-        storage_dispatch!(&self.storage, b => b.design_forward_mul_original(u))
+        let u = match &self.coordinates {
+            None => Cow::Borrowed(u),
+            Some((range, transform)) => {
+                let mut stored = u.clone();
+                let block = transform.dot(&u.slice(s![range.clone()]));
+                stored.slice_mut(s![range.clone()]).assign(&block);
+                Cow::Owned(stored)
+            }
+        };
+        storage_dispatch!(&self.storage, b => b.design_forward_mul_original(&u))
     }
 
     pub(crate) fn transpose_mul_original(
         &self,
         v: &Array1<f64>,
     ) -> Result<Array1<f64>, EstimationError> {
-        storage_dispatch!(&self.storage, b => b.design_transpose_mul_original(v))
+        let mut out = storage_dispatch!(&self.storage, b => b.design_transpose_mul_original(v))?;
+        if let Some((range, transform)) = &self.coordinates {
+            let block = transform.t().dot(&out.slice(s![range.clone()]));
+            out.slice_mut(s![range.clone()]).assign(&block);
+        }
+        Ok(out)
     }
 
     pub(crate) fn implicit_axis_count_hint(&self) -> Option<usize> {
@@ -3971,6 +4020,14 @@ impl HyperPenaltyDerivative {
                 global_range,
                 total_dim,
             )),
+        }
+    }
+
+    /// The columns this derivative penalizes and its values on them, when it is stored that way.
+    pub(crate) fn embedded_block(&self) -> Option<(&Range<usize>, &Array2<f64>)> {
+        match &self.storage {
+            DerivativeMatrixStorage::Embedded(block) => Some((&block.global_range, &block.local)),
+            DerivativeMatrixStorage::Dense(_) | DerivativeMatrixStorage::Implicit(_) => None,
         }
     }
 

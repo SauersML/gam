@@ -117,6 +117,8 @@ pub use summary::{
 #[cfg(test)]
 mod binomial_reml_outer_cost_1575_tests;
 #[cfg(test)]
+mod block_chart_tests;
+#[cfg(test)]
 mod constrained_marginal_truncation_2705_tests;
 #[cfg(test)]
 mod continuous_order_tests;

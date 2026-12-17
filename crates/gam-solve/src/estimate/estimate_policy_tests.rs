@@ -159,6 +159,7 @@ fn constraint_matrix_internal_transform_equals_backtransform_composition() {
         intercept_idx: Some(0),
         columns: vec![(1, 0.37, 2.5)],
         penalized: Vec::new(),
+        charts: Vec::new(),
     };
 
     // Constraint matrix authored on the ORIGINAL (user-scale) coefficients.
@@ -221,6 +222,7 @@ fn backtransform_covariance_uses_correct_basis_congruence() {
         intercept_idx: Some(0),
         columns: vec![(1, 0.7, 2.5), (2, -1.3, 0.4)],
         penalized: Vec::new(),
+        charts: Vec::new(),
     };
 
     // Build M explicitly so the congruence can be verified by direct
@@ -263,6 +265,7 @@ fn backtransform_covariance_uses_correct_basis_congruence() {
         intercept_idx: Some(0),
         columns: vec![(1, 5.0, 2.0)], // x̄ = 5, sd(x) = 2
         penalized: Vec::new(),
+        charts: Vec::new(),
     };
     let sigma_sq = 1.7;
     let n = 250.0;
@@ -298,6 +301,7 @@ fn backtransform_penalized_hessian_is_inverse_of_covariance_backtransform() {
         intercept_idx: Some(0),
         columns: vec![(1, 0.7, 2.5), (2, -1.3, 0.4)],
         penalized: Vec::new(),
+        charts: Vec::new(),
     };
 
     // Build M and M⁻¹ explicitly.
