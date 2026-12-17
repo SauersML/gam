@@ -47,7 +47,9 @@ use crate::estimate::smooth_floor_dp;
 use crate::line_average::{Line, LineError, LinePoint, average_over_line};
 use crate::model_types::SmoothingCorrectionMethod;
 use faer::Side;
-use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh, FaerSvd, householder_r, inverse_of_upper};
+use gam_linalg::faer_ndarray::{
+    FaerCholesky, FaerEigh, FaerQr, FaerSvd, householder_r, inverse_of_upper, rrqr_nullspace_basis,
+};
 use gam_linalg::roundoff::accumulation_growth;
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2, ArrayView2, Axis, ShapeBuilder, s};
@@ -183,12 +185,22 @@ impl Walls {
     fn act_on(&self, penalty: &CanonicalPenalty) -> bool {
         self.constrained[penalty.col_range.clone()].contains(&true)
     }
+
+    /// `Y` with `Y·Yᵀ` the inverse of `H` along the free directions, from `Z` with `Z·Zᵀ = H⁻¹`.
+    fn root_along(&self, inverse_root: &Array2<f64>) -> Result<Array2<f64>, String> {
+        if self.free.ncols() == self.free.nrows() {
+            return Ok(inverse_root.clone());
+        }
+        let (held, _) = rrqr_nullspace_basis(&self.free).map_err(|error| error.to_string())?;
+        let (moves, _) = inverse_root.t().dot(&held).qr().map_err(|error| error.to_string())?;
+        Ok(inverse_root - &inverse_root.dot(&moves).dot(&moves.t()))
+    }
 }
 
 impl QuadraticFit<'_> {
-    /// What the uncertainty of the strengths adds to the covariance `φ̂H⁻¹`, with `φ̂ > 0`. `inverse` is
-    /// `H⁻¹`, and `V_ρ = rho_covariance` is the covariance of `ln λ`, zero for a strength at its
-    /// limit. A strength behind its last row is fixed and has no average.
+    /// What the uncertainty of the strengths adds to the covariance `φ̂H⁻¹`, with `φ̂ > 0`.
+    /// `inverse_root` is a `Z` with `Z·Zᵀ = H⁻¹`, and `V_ρ = rho_covariance` is the covariance of
+    /// `ln λ`, zero for a strength at its limit. A strength behind its last row is fixed and has no average.
     ///
     /// A strength without an average keeps its part of the first-order correction `J·V_ρ·Jᵀ`, where
     /// `slopes` is the `J = ∂β̂/∂ln λ` of that correction, with either sign. The coefficients are
@@ -198,7 +210,7 @@ impl QuadraticFit<'_> {
     /// average over. An average that misses its precision is an error.
     pub fn averaged_correction(
         &self,
-        inverse: &Array2<f64>,
+        inverse_root: &Array2<f64>,
         rho_covariance: &Array2<f64>,
         slopes: &Array2<f64>,
         walls: Option<&Walls>,
@@ -207,20 +219,20 @@ impl QuadraticFit<'_> {
         if walls.is_some_and(|walls| searched.all(|penalty| walls.act_on(penalty))) {
             return Ok(None);
         }
-        self.smoothing_correction(inverse, rho_covariance, slopes, walls)
+        self.smoothing_correction(inverse_root, rho_covariance, slopes, walls)
             .map(Some)
             .map_err(|error| error.to_string())
     }
 
     fn smoothing_correction(
         &self,
-        inverse: &Array2<f64>,
+        inverse_root: &Array2<f64>,
         rho_covariance: &Array2<f64>,
         slopes: &Array2<f64>,
         walls: Option<&Walls>,
     ) -> Result<AveragedCorrection, LineError<String>> {
         let refused = |error: ndarray::ShapeError| LineError::Point(error.to_string());
-        let p = inverse.nrows();
+        let p = inverse_root.nrows();
         let at_fit = self.noise.at_the_fit();
         let mut noise = at_fit;
         let mut spread = Array2::<f64>::zeros((p, 0));
@@ -228,8 +240,7 @@ impl QuadraticFit<'_> {
         let searched = rho_covariance.nrows();
         let mut slopes = slopes.slice(s![.., ..searched]).to_owned();
         let mut first_order = 0;
-        // The narrowed directions `V`, scaled so that the Hessian grows by `HV·VᵀH`, and `HV`.
-        let mut narrowed = Array2::<f64>::zeros((p, 0));
+        // `M`: where directions are narrowed, the Hessian grows by `M·Mᵀ`.
         let mut images = Array2::<f64>::zeros((p, 0));
         for (index, penalty) in self.penalties.iter().enumerate().take(searched) {
             let columns = penalty.col_range.clone();
@@ -254,12 +265,10 @@ impl QuadraticFit<'_> {
                 // The part of the variance that is lost, over the part that is left.
                 let loss = -change / average.within[direction];
                 let scale = (loss * average.fitted[direction]).sqrt();
-                let column = &average.directions.column(direction) * scale;
                 let mut image = Array1::<f64>::zeros(p);
                 image
                     .slice_mut(s![columns.clone()])
                     .scaled_add(scale, &average.images.column(direction));
-                narrowed.push_column(column.view()).map_err(refused)?;
                 images.push_column(image.view()).map_err(refused)?;
             }
             noise *= average.noise / at_fit;
@@ -274,19 +283,18 @@ impl QuadraticFit<'_> {
         }
         spread.push_column(shift.view()).map_err(refused)?;
         let mut correction = spread.dot(&spread.t());
-        correction.scaled_add(noise - at_fit, inverse);
-        if narrowed.ncols() > 0 {
-            let mut grown = narrowed.t().dot(&images);
-            gam_linalg::matrix::symmetrize_in_place(&mut grown);
-            grown.diag_mut().mapv_inplace(|entry| entry + 1.0);
-            let mut lost = narrowed.t().to_owned();
-            grown
-                .cholesky(Side::Lower)
-                .map_err(|error| {
-                    LineError::Point(format!("the narrowed directions have no factor: {error}"))
-                })?
-                .solve_mat_in_place(&mut lost);
-            correction.scaled_add(-noise, &narrowed.dot(&lost));
+        correction.scaled_add(noise - at_fit, &inverse_root.dot(&inverse_root.t()));
+        if images.ncols() > 0 {
+            // `H⁻¹ − (H + M·Mᵀ)⁻¹ = Z·S(1 + SᵀS)⁻¹Sᵀ·Zᵀ` with `S = ZᵀM`, as a square. The directions of
+            // several penalties depend on each other, and `1 + MᵀH⁻¹M` as a sum loses its 1.
+            let root = match walls {
+                Some(walls) => walls.root_along(inverse_root).map_err(LineError::Point)?,
+                None => inverse_root.clone(),
+            };
+            let seen = root.t().dot(&images);
+            let grown = householder_r(stacked(Array2::eye(images.ncols()).view(), seen.view()));
+            let lost = root.dot(&seen.dot(&inverse_of_upper(&grown)));
+            correction.scaled_add(-noise, &lost.dot(&lost.t()));
         }
         gam_linalg::matrix::symmetrize_in_place(&mut correction);
         let method = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: searched, first_order };
