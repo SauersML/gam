@@ -16,7 +16,7 @@ use gam_solve::estimate::outer_eval_capture::{
 };
 use gam_solve::model_types::{CurvatureAdmissibility, CurvatureEvidence};
 use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
-use ndarray::{Array1, Array2};
+use ndarray::Array1;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 

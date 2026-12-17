@@ -180,7 +180,7 @@ fn an_average_that_misses_its_precision_leaves_the_first_order_correction() {
     let mut fixture = Fixture {
         specs: vec![block(vec![array![[1.0]]])],
         per_block: vec![array![rho]],
-        outer_of: vec![Some(0)],
+        strength_of: vec![Some(0)],
         rho: array![rho],
         gram: array![[4.0]],
         response: array![2e18],

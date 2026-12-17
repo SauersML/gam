@@ -606,6 +606,7 @@ fn quadratic_outer(
         gam_problem::RhoPrior::Flat,
         pseudo_logdet_mode,
         None,
+        None,
     )
     .expect("the outer criterion of a quadratic likelihood")
 }
@@ -5877,7 +5878,6 @@ pub(crate) fn failed_terminal_probe_clears_stale_owned_mode() {
         layout: &layout,
         rho_prior: &gam_problem::RhoPrior::Flat,
         canonical_start: None,
-        store: None,
         hessian_declared: false,
     };
     let order = gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient;

@@ -1305,7 +1305,6 @@ fn nothing_is_followed_before_the_walk_has_accepted_a_step_3173() {
         layout: &layout,
         rho_prior: &gam_problem::RhoPrior::Flat,
         canonical_start: None,
-        store: None,
         hessian_declared: true,
     };
     let accepted_steps = Arc::new(AtomicUsize::new(0));
@@ -1352,7 +1351,6 @@ fn a_cold_evaluation_keeps_the_walk_s_mode_and_gives_ties_to_the_canonical_start
         layout: &layout,
         rho_prior: &gam_problem::RhoPrior::Flat,
         canonical_start: Some(&shallow),
-        store: None,
         hessian_declared: true,
     };
     let evaluate = |state: &mut CustomOuterState, rho: f64| {

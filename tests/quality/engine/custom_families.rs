@@ -114,12 +114,6 @@ impl<L: RowLikelihood<K>, const K: usize> CustomFamily for RowFamily<L, K> {
         true
     }
 
-    /// Fifteen lavas leave directions of the joint Hessian that are barely
-    /// determined; undamped Newton steps along them oscillate (#729).
-    fn levenberg_on_ill_conditioning(&self) -> bool {
-        true
-    }
-
     fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let rows = self.rows(states);
         let hessians: Vec<_> = rows.iter().map(|row| row.h).collect();
