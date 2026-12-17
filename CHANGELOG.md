@@ -453,6 +453,7 @@
   | a straight line | 96, 94, 92 % | 98, 97, 97 % |
   | no effect | 96, 96, 96 % | 99, 99, 99 % |
   | thirty weak groups of five rows (one level) | 89 % | 95 % |
+  | such groups beside a slope (one level) | 87 % | 94 % |
 
   So for a weak wave in strong noise the 95 % band still covers about 80 %, and gam#4631 stays open.
   Averaged over curves as rough as the average itself expects them, the band covers 95 %; this wave is
@@ -496,9 +497,11 @@
   intervals held the truth in 96.8 % of cases before and in 89.7 % with this change alone; those of
   the fit without the bound did in 89.9 %. The gap was in the tables whose group variance is
   estimated at zero, one in six, where they held it in 64 % of cases; in the others it was 95 %. The
-  extra width had hidden it. With the average, on 200 tables of this kind, they hold the truth in
-  95.0 % of cases, with the bound and without it, and in 91 % where the group variance is estimated
-  at zero. Without the bound that was 65 % before, and with it 97 % at 1.8 times the width.
+  extra width had hidden it. With the average, on 120 new tables, they hold the truth in 93 % of
+  cases where the slope is 12 standard errors above the bound, as before, and are 13 % narrower.
+  Where posterior draws meet the bound there is no average, and they hold it less often than before:
+  90 % at 4 standard errors, 84 % at 1, and 89 % where the slope is below the bound. Before it was
+  95, 92 and 93 %.
 
   An increasing smooth with flat stretches still covers too little (gam#4633): its 95 % band holds
   the truth in 81 % of cases, as before, where the smooth without the constraint is at 95 %. Of 400
