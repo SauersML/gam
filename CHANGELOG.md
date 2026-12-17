@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **The search for the range of a measure-jet smooth compares the models it will fit.** The columns
+  of an `mjs()` smooth are combinations of its kernels that fit one range. The search kept those of
+  its starting range and used them at every other one, where at a long range they are nearly the
+  same function. The criterion then had a narrow peak at the starting range, so the range stayed
+  where it was, and rounding decided whether the fit was refused as "not stationary". Every range
+  now gets its own columns, and only their number is kept. The range of an `mjs()` smooth without
+  `length_scale=` can change, and with it the fit.
+
 - **A fit is no longer refused by a decrease its criterion does not deliver.** At the end of the search
   gam asks how far the criterion could still fall by the quadratic model of its slope and curvature,
   and takes that step. Where the criterion did not fall along it, gam meant to go back to the test of

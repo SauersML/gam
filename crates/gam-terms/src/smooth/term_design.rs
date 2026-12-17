@@ -1703,6 +1703,10 @@ pub struct CollectionGaugedTerm {
     pub dropped_penalties: Vec<DroppedPenaltyInfo>,
     pub linear_constraints_local: Option<gam_problem::LinearInequalityConstraints>,
     pub parametric_residualization: Option<ParametricResidualizationChart>,
+    /// The chart of the local build itself, for the gauge's
+    /// [`SmoothCollectionGauge::local_identifiability_transform`]: a measure-jet chart moves
+    /// with the range.
+    pub local_identifiability_transform: Option<Array2<f64>>,
 }
 
 /// Put a TERM-LOCAL rebuild back into the gauge its collection decided (#2747).
@@ -1748,6 +1752,7 @@ pub fn place_term_in_collection_gauge(
         }
         None => realized.coefficient_transform.clone(),
     };
+    let local_identifiability_transform = basis_local_identifiability_transform(metadata);
     let metadata = with_identifiability_transform(metadata, Some(&realized_transform))?;
     let (active_penalties, dropped_penalties) = penalties_in_collection_chart(
         active_penalties,
@@ -1777,6 +1782,7 @@ pub fn place_term_in_collection_gauge(
         dropped_penalties,
         linear_constraints_local,
         parametric_residualization,
+        local_identifiability_transform,
     })
 }
 

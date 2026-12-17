@@ -101,7 +101,7 @@ fn measure_jet_range_screen_jet(
             basis.active_penalties.len()
         );
     }
-    let jets = gam_terms::basis::build_measure_jet_basis_psi_derivatives(data, &screen)
+    let jets = gam_terms::basis::build_measure_jet_basis_psi_derivatives(data, &screen, None)
         .map_err(EstimationError::from)?;
     let candidate = basis.active_penalties[0].info.original_index;
     let (Some(design_first), Some(design_second), Some(penalty_first), Some(penalty_second)) = (

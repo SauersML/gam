@@ -168,9 +168,10 @@ pub(crate) fn measure_jet_psi_bound_values(
 }
 
 /// Write optimized ψ dials back into a measure-jet spec. Returns `true` when
-/// any dial actually moved. The geometry (centers, masses, band, ℓ, z) is
-/// ψ-FIXED by contract — only the dials change, so frozen-quadrature
-/// rebuilds reproduce the identical penalty layout at the new dials.
+/// any dial actually moved. The geometry (centers, masses, band) is ψ-FIXED by
+/// contract, so frozen-quadrature rebuilds reproduce the identical penalty
+/// layout at the new dials. A frozen chart moves with the range and keeps its
+/// number of columns; a range at which the term has fewer directions is refused.
 pub(crate) fn apply_measure_jet_psi(
     mj: &mut crate::basis::MeasureJetBasisSpec,
     psi: &[f64],
@@ -196,6 +197,17 @@ pub(crate) fn apply_measure_jet_psi(
             );
         }
         if next_ell != mj.length_scale {
+            let chart = crate::basis::measure_jet_chart_at_length_scale(mj, next_ell)
+                .map_err(EstimationError::from)?;
+            let Some(chart) = chart else {
+                return Err(EstimationError::TrialPointRefused {
+                    reason: format!(
+                        "the measure-jet term has fewer directions at length scale {next_ell} \
+                         than at the start of the search"
+                    ),
+                });
+            };
+            mj.identifiability = chart;
             mj.length_scale = next_ell;
             changed = true;
         }

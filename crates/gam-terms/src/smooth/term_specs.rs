@@ -700,9 +700,11 @@ pub struct SmoothCollectionGauge {
     /// report an identity placeholder instead (`freeze_raw_spatial_metadata`), so
     /// for them this is `Some(I)`; either way it carries no rotation.
     ///
-    /// Like `C` and the arm, this is ψ-INDEPENDENT: it is a center-space
-    /// constraint (`1ᵀα = 0`, a linear-orthogonality frame) or a frozen replay
-    /// chart, never a function of the realized design.
+    /// Like `C` and the arm, this is ψ-INDEPENDENT for every kind but the
+    /// measure-jet one: it is a center-space constraint (`1ᵀα = 0`, a
+    /// linear-orthogonality frame) or a frozen replay chart, never a function
+    /// of the realized design. A measure-jet chart belongs to one range, so
+    /// a rebuild at another one writes its own chart here.
     pub local_identifiability_transform: Option<Array2<f64>>,
     /// The stage-2 joint-null absorption rotation `Q` the collection applied to
     /// this term's TERM-LOCAL build BEFORE it derived

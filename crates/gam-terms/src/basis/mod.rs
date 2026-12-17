@@ -93,7 +93,7 @@ pub use measure_jet_smooth::{
     realized_measure_jet_length_scale,
 };
 
-pub(crate) use measure_jet_smooth::measure_jet_alpha_window;
+pub(crate) use measure_jet_smooth::{measure_jet_alpha_window, measure_jet_chart_at_length_scale};
 
 pub use sphere_spec::{
     SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability,
