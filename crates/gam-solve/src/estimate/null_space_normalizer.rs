@@ -6,7 +6,7 @@ use crate::model_types::UnifiedFitResult;
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_terms::smooth::BlockwisePenalty;
-use ndarray::{Array2, s};
+use ndarray::{Array2, Axis, s};
 
 /// `(q, log|C'HC|)` over the raw penalty null space of one fit.
 ///
@@ -123,6 +123,10 @@ pub fn null_space_normalizer_metadata(
 /// a unit. Each is divided by its largest entry before they are added, which leaves the common
 /// null space: in a plain sum, a covariate of size 1e8 puts every other penalty below the rank
 /// tolerance.
+///
+/// A coordinate no block touches is a direction of its own, to the last bit. Read off the
+/// factorization it would carry rounding into the penalized coordinates, and beside an unpenalized
+/// slope of size 1e-8, whose curvature is 1e-16 of theirs, that rounding is not small.
 fn penalty_null_basis(penalties: &[BlockwisePenalty], p: usize) -> Result<Array2<f64>, String> {
     let mut penalty = Array2::<f64>::zeros((p, p));
     for (idx, block) in penalties.iter().enumerate() {
@@ -147,7 +151,43 @@ fn penalty_null_basis(penalties: &[BlockwisePenalty], p: usize) -> Result<Array2
                 .scaled_add(largest.recip(), &block.local);
         }
     }
-    let (null_basis, _) = gam_linalg::faer_ndarray::rrqr_nullspace_basis(&penalty)
+    let (touched, free): (Vec<usize>, Vec<usize>) =
+        (0..p).partition(|&j| penalty.row(j).iter().any(|&value| value != 0.0));
+    let within = penalty.select(Axis(0), &touched).select(Axis(1), &touched);
+    let (null_within, _) = gam_linalg::faer_ndarray::rrqr_nullspace_basis(&within)
         .map_err(|err| format!("failed to compute penalty null-space basis: {err}"))?;
+    let mut null_basis = Array2::<f64>::zeros((p, free.len() + null_within.ncols()));
+    for (column, &j) in free.iter().enumerate() {
+        null_basis[[j, column]] = 1.0;
+    }
+    for (row, &j) in null_within.rows().into_iter().zip(&touched) {
+        null_basis.slice_mut(s![j, free.len()..]).assign(&row);
+    }
     Ok(null_basis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndarray::Array1;
+
+    /// An intercept and a slope without a ridge, beside a smooth with a second-difference penalty.
+    #[test]
+    fn a_coordinate_without_a_penalty_is_its_own_direction() {
+        let width = 12;
+        let differences = Array2::from_shape_fn((width - 2, width), |(i, j)| match j.wrapping_sub(i) {
+            0 | 2 => 1.0,
+            1 => -2.0,
+            _ => 0.0,
+        });
+        let wiggle = BlockwisePenalty::new(2..2 + width, differences.t().dot(&differences));
+        let basis = penalty_null_basis(&[wiggle], 2 + width).unwrap();
+        assert_eq!(basis.ncols(), 4);
+        for j in 0..2 {
+            let mut unit = Array1::<f64>::zeros(2 + width);
+            unit[j] = 1.0;
+            assert_eq!(basis.column(j), unit, "coordinate {j}");
+            assert!(basis.slice(s![j, 2..]).iter().all(|&value| value == 0.0), "coordinate {j}");
+        }
+    }
 }
