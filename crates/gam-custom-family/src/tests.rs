@@ -7617,6 +7617,7 @@ pub(crate) fn terminal_mode_binding_rejects_gradient_substitution() {
     let substituted = CustomFamilyTerminalMode {
         theta,
         objective,
+        criterion_shortfall: 0.0,
         // The certified fixture owns an exact zero terminal gradient. Keeping
         // theta/objective/mode identical while substituting only this vector
         // must still fail closed.
@@ -7698,7 +7699,7 @@ pub(crate) fn labeled_terminal_mode_keeps_one_outer_rho_for_two_physical_penalti
         psi_scores: None,
     };
     let mut state = CustomOuterState::new(None);
-    state.install_terminal_mode(&theta, objective, &gradient, mode);
+    state.install_terminal_mode(&theta, objective, &gradient, 0.0, mode);
     let terminal = state
         .terminal_mode
         .take()
@@ -8140,6 +8141,7 @@ pub(crate) fn owned_mode_finalizer_preserves_prior_and_active_jeffreys_without_r
     let terminal = CustomFamilyTerminalMode {
         theta: rho.clone(),
         objective,
+        criterion_shortfall: 0.0,
         gradient: profiled.gradient,
         mode: CustomFamilyOwnedMode {
             objective,
@@ -8210,7 +8212,7 @@ pub(crate) fn failed_terminal_probe_clears_stale_owned_mode() {
         psi_scores: None,
     };
     let mut state = CustomOuterState::new(None);
-    state.install_terminal_mode(&theta, objective, &array![0.0], mode);
+    state.install_terminal_mode(&theta, objective, &array![0.0], 0.0, mode);
     assert!(state.terminal_mode.is_some());
 
     // This is the transaction boundary used immediately before every
@@ -8398,6 +8400,7 @@ pub(crate) fn returned_mode_finalizer_rejects_different_certified_objective() {
 mod inner_solver_numerics;
 
 mod resolvability_rho_domain_2812;
+mod several_starts_2748;
 
 mod anchored_continuation_2366;
 

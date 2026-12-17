@@ -1418,8 +1418,7 @@ impl CustomOuterState {
 
     /// Note what a successful evaluation at `rho` priced ([`Self::lowest`]).
     pub(crate) fn record_lowest(&mut self, rho: &Array1<f64>, eval: &OuterObjectiveEvalResult) {
-        let lacks = eval.inner_mode_fold.as_ref().map_or(0.0, InnerModeFold::criterion_shortfall);
-        let value = eval.objective + lacks;
+        let value = eval.objective + eval.criterion_shortfall();
         if self.lowest.as_ref().is_none_or(|(lowest, _)| value < *lowest) {
             self.lowest = Some((value, rho.clone()));
         }
@@ -1691,11 +1690,13 @@ impl CustomOuterState {
         theta: &Array1<f64>,
         objective: f64,
         gradient: &Array1<f64>,
+        criterion_shortfall: f64,
         mode: CustomFamilyOwnedMode,
     ) {
         self.terminal_mode = Some(CustomFamilyTerminalMode {
             theta: theta.clone(),
             objective,
+            criterion_shortfall,
             gradient: gradient.clone(),
             mode,
         });
@@ -1741,6 +1742,8 @@ impl CustomOuterState {
 pub(crate) struct CustomFamilyTerminalMode {
     pub(crate) theta: Array1<f64>,
     pub(crate) objective: f64,
+    /// What `objective` lacks at a fold ([`InnerModeFold::criterion_shortfall`]).
+    pub(crate) criterion_shortfall: f64,
     pub(crate) gradient: Array1<f64>,
     pub(crate) mode: CustomFamilyOwnedMode,
 }
@@ -1788,6 +1791,13 @@ pub struct CustomFamilyOwnedMode {
 pub struct CustomFamilyJointHyperOwnedResult {
     pub result: CustomFamilyJointHyperResult,
     pub mode: CustomFamilyOwnedMode,
+}
+
+impl OuterObjectiveEvalResult {
+    /// What `objective` lacks at a fold ([`InnerModeFold::criterion_shortfall`]).
+    pub(crate) fn criterion_shortfall(&self) -> f64 {
+        self.inner_mode_fold.as_ref().map_or(0.0, InnerModeFold::criterion_shortfall)
+    }
 }
 
 pub(crate) struct OuterObjectiveEvalResult {

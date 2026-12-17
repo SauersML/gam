@@ -2334,7 +2334,7 @@ pub(crate) fn bind_certified_custom_family_terminal_mode(
 }
 
 /// The starting points a family declares beside `own`, on the coordinates of its search.
-fn declared_outer_starts(
+pub(crate) fn declared_outer_starts(
     starts: &[gam_problem::custom_family::OuterStart],
     own: &Array1<f64>,
     upper: &Array1<f64>,
@@ -2365,14 +2365,16 @@ fn declared_outer_starts(
 ///
 /// A certificate says that a point is a local minimum. Where a penalty has flattened a block, that
 /// is true of a fit without the block's effect, whatever the data say. A search that ended without
-/// a certificate but clearly lower shows that the certified point is not the minimum.
-fn refused_search_came_lower<R>(
-    outcome: &mut gam_solve::rho_optimizer::MultistartOutcome<R>,
+/// a certificate but clearly lower shows that the certified point is not the minimum. Both values
+/// are priced with what the Laplace term lacks at a fold.
+pub(crate) fn refused_search_came_lower(
+    outcome: &mut gam_solve::rho_optimizer::MultistartOutcome<CustomOuterState>,
     problem: &OuterProblem,
     (search, (lower, lower_rho)): (usize, (f64, Array1<f64>)),
 ) -> Option<EstimationError> {
     let certified = outcome.outcomes[outcome.winner?].as_ref().ok()?;
-    let (plateau_rho, plateau_value) = (certified.rho().to_vec(), certified.final_value());
+    let shortfall = outcome.payload.terminal_mode.as_ref().map_or(0.0, |mode| mode.criterion_shortfall);
+    let (plateau_rho, plateau_value) = (certified.rho().to_vec(), certified.final_value() + shortfall);
     let (gap, band) = (plateau_value - lower, problem.dominance_band(plateau_value, lower));
     let searches = outcome.seeds.len();
     log::debug!(
@@ -2384,7 +2386,9 @@ fn refused_search_came_lower<R>(
         return None;
     }
     Some(EstimationError::DominatedCertifiedPlateau {
-        context: "custom family".to_string(),
+        context: "custom family: the data make another solution likelier than the one that could be \
+                  certified"
+            .to_string(),
         kind: gam_problem::DominanceRefusalKind::DominanceUnresolved,
         plateau_rho,
         plateau_value,
@@ -3244,6 +3248,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 .iter()
                 .flat_map(|beta| beta.iter().copied()),
         ));
+        let criterion_shortfall = eval_result.criterion_shortfall();
         let objective = eval_result.objective;
         let gradient = eval_result.gradient;
         let outer_hessian = eval_result.outer_hessian;
@@ -3265,7 +3270,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             outer.warm_cache.is_some(),
             rho[0],
         );
-        outer.install_terminal_mode(rho, objective, &gradient, mode);
+        outer.install_terminal_mode(rho, objective, &gradient, criterion_shortfall, mode);
         Ok(OuterEval {
             cost: objective,
             gradient,
