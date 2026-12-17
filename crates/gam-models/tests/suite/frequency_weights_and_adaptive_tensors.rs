@@ -169,11 +169,15 @@ fn default_tensor_grows_until_it_resolves_the_interaction() {
 /// The surface is a line in `x0`, so the criterion is best with an infinite penalty on the bends
 /// along `x0`. In some data sets the first, coarse fit is certified at that limit, and its
 /// certificate said nothing about how good its criterion is: there the basis never grew.
+///
+/// Noise can pay for one finer step along `x0` as well, which takes 9 · 17 − 1 = 152
+/// coefficients. Both margins at 16 intervals take 17 · 17 − 1 = 288, and the surface needs no
+/// such basis.
 #[test]
 fn a_default_tensor_grows_past_a_penalty_at_its_limit() {
     let coarse: Vec<String> = (0..16)
         .map(|seed| tensor_error(800, seed, line_times_sine))
-        .filter(|(rmse, width, _)| *rmse >= 0.5 * TENSOR_NOISE_SD || *width >= 150)
+        .filter(|(rmse, width, _)| *rmse >= 0.5 * TENSOR_NOISE_SD || *width >= 288)
         .map(|(.., ended_on)| ended_on)
         .collect();
     assert!(coarse.is_empty(), "{}", coarse.join("\n"));
