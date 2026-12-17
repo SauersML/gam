@@ -236,6 +236,7 @@ pub fn assemble_reparameterized_inner<'dp>(
     let (det1, det2) = pld.rho_derivatives(ctx.penalties_embedded, ctx.lambdas);
     let penalty_logdet = PenaltyLogdetDerivs {
         value: pld.value(),
+        value_error: pld.value_error(),
         first: det1,
         second: Some(det2),
     };
