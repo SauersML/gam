@@ -545,7 +545,8 @@ impl SizeScore for SizeModel {
             }
         }
         let curves = self.seen.len() as f64;
-        let freedom = self.observations - curves * self.lines as f64 - self.at_one_place;
+        let rows = self.bounds.counted(self.observations);
+        let freedom = rows - curves * self.lines as f64 - self.at_one_place;
         let scale = self.bounds.hold(misfit / freedom);
         if !(scale > 0.0) {
             return None;

@@ -348,14 +348,10 @@ fn partial_response(result: &StandardFitResult, term: usize) -> Option<(Array1<f
 /// profiles its own. The weights' own estimate is a constant factor. Counts often vary more than
 /// a Poisson law says. Held at one, larger sizes would follow that excess as if it were the curve.
 fn working_scale(result: &StandardFitResult) -> gam_terms::smooth::Scale {
-    use gam_terms::smooth::Scale;
-    let family = result.fit.likelihood_family.as_ref().map(|family| &family.response);
     if result.fit.likelihood_scale.wald_scale_is_estimated() {
-        Scale::PROFILED
-    } else if matches!(family, Some(ResponseFamily::Poisson)) {
-        Scale::at_least(1.0)
+        gam_terms::smooth::Scale::PROFILED
     } else {
-        Scale::known(1.0)
+        result.row_scale
     }
 }
 
@@ -1230,37 +1226,84 @@ mod adaptive_spatial_resolution_tests {
         assert!(start[1..].iter().all(|&spread| spread != strength), "{start:?}");
     }
 
+    /// 1,500 rows of `y` and `x` around `waves` periods, with about four times the variance of a
+    /// Poisson law, and with weights of one to three where `weighted`.
+    fn scattered_counts(waves: f64, weighted: bool) -> impl Iterator<Item = [f64; 3]> {
+        (0..1500).map(move |i| {
+            let x = (f64::from(i) + 0.5) / 1500.0;
+            let mean = (1.5 + (std::f64::consts::TAU * waves * x).sin()).exp();
+            let turn = (0.618_033_988_749_895 * f64::from(i * i)).fract();
+            let weight = if weighted { f64::from(1 + i % 3) } else { 1.0 };
+            [(mean * 3.0 * turn * turn).round(), x, weight]
+        })
+    }
+
+    fn fit_counts(
+        rows: impl Iterator<Item = [f64; 3]>,
+        knots: Option<usize>,
+    ) -> (Dataset, FormulaFitResult) {
+        let rows = rows.map(|row| StringRecord::from(row.map(|v| v.to_string()).to_vec()));
+        let headers = ["y", "x", "weight"].map(String::from).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
+            .expect("encode the counts");
+        let config = FitConfig {
+            family: Some("poisson".to_string()),
+            weight_column: Some("weight".to_string()),
+            adaptive_resolution: Some(vec![knots.map(AdaptiveResolution::InternalKnots)]),
+            evidence_only: true,
+            ..FitConfig::default()
+        };
+        let outcome = fit_once("y ~ s(x)", &data, &config).expect("the counts fit");
+        (data, outcome)
+    }
+
+    /// The size that a fit of one smooth asks for.
+    fn asked_size(data: &Dataset, outcome: &FormulaFitResult) -> Option<usize> {
+        let fit = standard_result(outcome).expect("a standard fit");
+        let found = adaptive_refinements(fit, data, &mut [usize::MAX], &mut Vec::new());
+        let found = found.expect("a matching term list");
+        found.first().and_then(|refinement| refinement.proposed.scalar())
+    }
+
     /// Counts that vary more than a Poisson law says ask for no larger basis, and a wave that the
     /// first one misses still gets the size that carries it.
     #[test]
     fn extra_variance_of_counts_asks_for_no_refit() {
         let asked = |waves: f64| {
-            let rows = (0..1500).map(|i| {
-                let x = (f64::from(i) + 0.5) / 1500.0;
-                let mean = (1.5 + (std::f64::consts::TAU * waves * x).sin()).exp();
-                let turn = (0.618_033_988_749_895 * f64::from(i * i)).fract();
-                // The factor has mean one, and the counts about four times the Poisson variance.
-                let y = (mean * 3.0 * turn * turn).round();
-                StringRecord::from(vec![y.to_string(), x.to_string()])
-            });
-            let headers = ["y", "x"].map(String::from).to_vec();
-            let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
-                .expect("encode the counts");
-            let config = FitConfig {
-                family: Some("poisson".to_string()),
-                adaptive_resolution: Some(Vec::new()),
-                evidence_only: true,
-                ..FitConfig::default()
-            };
-            let outcome = fit_once("y ~ s(x)", &data, &config).expect("the counts fit");
-            let fit = standard_result(&outcome).expect("a standard fit");
-            let found = adaptive_refinements(fit, &data, &mut [usize::MAX], &mut Vec::new());
-            let found = found.expect("a matching term list");
-            found.first().and_then(|refinement| refinement.proposed.scalar())
+            let (data, outcome) = fit_counts(scattered_counts(waves, false), None);
+            asked_size(&data, &outcome)
         };
         assert_eq!(asked(1.0), None);
         let size = asked(12.0);
         assert!(size.is_some_and(|size| (20..=140).contains(&size)), "{size:?}");
+    }
+
+    /// The weight of a count says how often its row was seen, so a table with weights and the
+    /// same rows written out get the same fit and ask for the same larger basis.
+    #[test]
+    fn counts_with_weights_are_their_rows_written_out() {
+        let written_out = scattered_counts(12.0, true)
+            .flat_map(|[y, x, weight]| std::iter::repeat_n([y, x, 1.0], weight as usize));
+        let seen = |(data, outcome): (Dataset, FormulaFitResult)| {
+            let fit = standard_result(&outcome).expect("a standard fit");
+            let (response, _) = partial_response(fit, 0).expect("a working response");
+            let working = working_data(fit, &response).expect("working data");
+            let basis = fit.adaptive_bases[0].as_ref().expect("a smooth of its own size");
+            let needed =
+                gam_terms::smooth::needed_internal_knots(basis, data.values.view(), 79, &working);
+            let sizes = needed.expect("a valid basis").expect("an open B-spline").sizes;
+            (fit.fit.deviance, asked_size(&data, &outcome), sizes)
+        };
+        let (deviance, asked, sizes) = seen(fit_counts(scattered_counts(12.0, true), Some(9)));
+        let (again, asked_again, copies) = seen(fit_counts(written_out, Some(9)));
+        assert!((deviance / again - 1.0).abs() < 1e-5, "{deviance} and {again}");
+        assert!(asked.is_some_and(|size| size > 9), "{asked:?}");
+        assert_eq!(asked, asked_again);
+        assert_eq!(sizes.len(), copies.len(), "{sizes:?} and {copies:?}");
+        for (size, copy) in sizes.iter().zip(&copies) {
+            assert_eq!(size.resolution, copy.resolution);
+            assert!((size.loss - copy.loss).abs() < 0.01 * (1.0 + copy.loss), "{size:?} {copy:?}");
+        }
     }
 
     /// The ridge of a harmonic sphere holds every coefficient, so it shapes the curve. The score

@@ -161,6 +161,9 @@ pub struct StandardFitResult {
     /// Exact canonical function-penalty semantics and smoothing-parameter
     /// order used by the fitted link-wiggle block.
     pub wiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
+    /// How much more the rows can vary than the law of the response says, where that law has no
+    /// scale of its own.
+    pub row_scale: gam_terms::smooth::Scale,
 }
 
 impl StandardFitResult {
