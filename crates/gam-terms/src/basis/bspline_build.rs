@@ -817,7 +817,7 @@ impl SpectralClassification {
 }
 
 /// The sets of coefficients that a symmetric matrix couples: it is block diagonal on them.
-fn coupled_coefficients(sym: &Array2<f64>) -> Vec<Vec<usize>> {
+pub(crate) fn coupled_coefficients(sym: &Array2<f64>) -> Vec<Vec<usize>> {
     fn root(parent: &mut [usize], mut index: usize) -> usize {
         while parent[index] != index {
             parent[index] = parent[parent[index]];

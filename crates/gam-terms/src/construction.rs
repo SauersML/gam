@@ -1,11 +1,11 @@
 use crate::EstimationError;
-use crate::basis::analyze_penalty_block;
+use crate::basis::{analyze_penalty_block, coupled_coefficients};
 use crate::smooth::PenaltyStructureHint;
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par, Side};
 use gam_linalg::faer_ndarray::{FaerLinalgError, FaerSvd};
 use gam_math::sparse_grid::CompensatedSum;
-use ndarray::{ArcArray2, Array1, Array2, ArrayView1, ArrayView2, s};
+use ndarray::{ArcArray2, Array1, Array2, ArrayView1, ArrayView2, Axis, CowArray, Ix2, s};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -16,19 +16,6 @@ pub(crate) fn array_to_faer<S: ndarray::Data<Elem = f64>>(
 ) -> Mat<f64> {
     let (rows, cols) = array.dim();
     Mat::from_fn(rows, cols, |i, j| array[[i, j]])
-}
-
-/// Eigenvalues and eigenvectors of a finite matrix, averaged with its transpose first so that
-/// both triangles count.
-fn symmetric_eigh(matrix: &Mat<f64>) -> Result<(Vec<f64>, Mat<f64>), EstimationError> {
-    let symmetric = Mat::from_fn(matrix.nrows(), matrix.ncols(), |i, j| {
-        0.5 * (matrix[(i, j)] + matrix[(j, i)])
-    });
-    let (values, vectors) =
-        gam_linalg::faer_ndarray::self_adjoint_evd(symmetric.as_ref(), Side::Lower).map_err(
-            |err| EstimationError::EigendecompositionFailed(FaerLinalgError::SelfAdjointEigen(err)),
-        )?;
-    Ok(((0..values.dim()).map(|idx| values[idx]).collect(), vectors))
 }
 
 /// `tr(S⁺ RᵀR)` for the block `S = U diag(d) Uᵀ`, contracted through the root: each term is
@@ -424,6 +411,16 @@ pub struct CanonicalPenalty {
     pub positive_eigenvalues: Vec<f64>,
 }
 
+/// A [`CanonicalPenalty`] on some coefficients.
+pub struct PenaltyOnColumns<'a> {
+    /// Where those that the penalty has a column for lie among them.
+    pub place: Range<usize>,
+    /// The rows of its root that act on them.
+    pub root: CowArray<'a, f64, Ix2>,
+    /// The block of its matrix on them.
+    pub local: CowArray<'a, f64, Ix2>,
+}
+
 impl std::fmt::Debug for CanonicalPenalty {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CanonicalPenalty")
@@ -489,6 +486,28 @@ impl CanonicalPenalty {
     /// Numerical rank of this penalty.
     pub fn rank(&self) -> usize {
         self.root.nrows()
+    }
+
+    /// The penalty on some coefficients, given as ascending `columns` of the model, or `None`
+    /// where it is zero there.
+    pub fn on_columns(&self, columns: &[usize]) -> Option<PenaltyOnColumns<'_>> {
+        let before = |end: usize| columns.partition_point(|&column| column < end);
+        let place = before(self.col_range.start)..before(self.col_range.end);
+        if place.len() == self.col_range.len() {
+            let (root, local) = (self.root.view().into(), self.local.view().into());
+            return (self.rank() > 0).then_some(PenaltyOnColumns { place, root, local });
+        }
+        let own: Vec<usize> =
+            columns[place.clone()].iter().map(|column| column - self.col_range.start).collect();
+        let root = self.root.select(Axis(1), &own);
+        let acting: Vec<usize> = (0..root.nrows())
+            .filter(|&row| root.row(row).iter().any(|&value| value != 0.0))
+            .collect();
+        (!acting.is_empty()).then(|| PenaltyOnColumns {
+            place,
+            root: root.select(Axis(0), &acting).into(),
+            local: self.local.select(Axis(0), &own).select(Axis(1), &own).into(),
+        })
     }
 
     /// Block dimension (number of columns this penalty covers).
@@ -1277,24 +1296,75 @@ fn balanced_null_leakage_tolerance(block_dim: usize, null_count: usize, resolved
     (1.0 + gamma) * amplitude * amplitude
 }
 
-/// Spectrum of a balanced block: a diagonal block's is its diagonal (read in
-/// `O(d)`, eigenvectors the coordinate vectors, returned as `None`); any other
-/// block is eigendecomposed. Both rank readers call this one routine, so they
-/// count the same computed eigenvalues.
-fn balanced_block_eigh(
+/// The eigenpairs of a balanced block on some of its coefficients, which no penalty couples to the
+/// others.
+struct BalancedPart {
+    /// Columns of the block, ascending.
+    columns: Vec<usize>,
+    eigenvalues: Vec<f64>,
+    /// `None` where they are the coordinate vectors.
+    vectors: Option<Mat<f64>>,
+}
+
+impl BalancedPart {
+    fn vector_entry(&self, row: usize, index: usize) -> f64 {
+        match &self.vectors {
+            Some(vectors) => vectors[(row, index)],
+            None => f64::from(u8::from(row == index)),
+        }
+    }
+}
+
+/// The spectrum of a balanced block, a part for each set of coefficients that its penalties
+/// couple. The curves of the levels of `bs="fs"` are such sets: `G` levels of `q` coefficients
+/// take `G·q³` work and not `(G·q)³`. A diagonal block is one part, its spectrum the diagonal.
+///
+/// The rank readers all call this routine and read one band off [`all_eigenvalues`], so they count
+/// the same computed eigenvalues.
+fn balanced_block_parts(
     block: &BalancedPenaltyBlock,
-) -> Result<(Vec<f64>, Option<Mat<f64>>), EstimationError> {
-    if block.balanced.matrix.iter().any(|value| !value.is_finite()) {
+) -> Result<Vec<BalancedPart>, EstimationError> {
+    let matrix = &block.balanced.matrix;
+    if matrix.iter().any(|value| !value.is_finite()) {
         crate::bail_invalid_estim!(
             "balanced penalty block {:?} contains non-finite entries",
             block.col_range
         );
     }
     if block.diagonal {
-        return Ok((block.balanced.matrix.diag().to_vec(), None));
+        let columns = (0..matrix.nrows()).collect();
+        let eigenvalues = matrix.diag().to_vec();
+        return Ok(vec![BalancedPart { columns, eigenvalues, vectors: None }]);
     }
-    let (eigenvalues, vectors) = symmetric_eigh(&array_to_faer(&block.balanced.matrix))?;
-    Ok((eigenvalues, Some(vectors)))
+    // Averaged with its transpose, so that both triangles count.
+    let symmetric = (matrix + &matrix.t()) * 0.5;
+    let decompose = |columns: Vec<usize>| -> Result<BalancedPart, EstimationError> {
+        let part = Mat::from_fn(columns.len(), columns.len(), |i, j| {
+            symmetric[[columns[i], columns[j]]]
+        });
+        let (values, vectors) =
+            gam_linalg::faer_ndarray::self_adjoint_evd(part.as_ref(), Side::Lower).map_err(
+                |err| {
+                    EstimationError::EigendecompositionFailed(FaerLinalgError::SelfAdjointEigen(err))
+                },
+            )?;
+        let eigenvalues = (0..values.dim()).map(|index| values[index]).collect();
+        Ok(BalancedPart { columns, eigenvalues, vectors: Some(vectors) })
+    };
+    coupled_coefficients(&symmetric).into_iter().map(decompose).collect()
+}
+
+fn all_eigenvalues(parts: &[BalancedPart]) -> Vec<f64> {
+    parts.iter().flat_map(|part| part.eigenvalues.iter().copied()).collect()
+}
+
+/// Coefficients that penalties couple to no others.
+#[derive(Clone, Debug)]
+pub struct CoupledCoefficients {
+    /// Ascending.
+    pub columns: Vec<usize>,
+    /// The structural rank of the penalties on them.
+    pub rank: usize,
 }
 
 /// Structural rank of a set of penalty components: the number of resolved
@@ -1302,7 +1372,7 @@ fn balanced_block_eigh(
 /// (`resolved_eigenvalue_count` at the block's [`BalancedPenalty::assembly_band`]),
 /// summed. This is the rank the reparameterization's penalized subspace has —
 /// [`precompute_reparam_invariant_from_canonical`] partitions and counts with the
-/// same two calls — and the rank the criterion's `log|S(λ)|₊` must range over.
+/// same calls — and the rank the criterion's `log|S(λ)|₊` must range over.
 ///
 /// Only the count is read here, so no PSD classification is applied: a
 /// resolved negative eigenvalue is simply not counted, and the reparameterization
@@ -1314,21 +1384,70 @@ pub fn balanced_penalty_structural_rank<'a, I>(
 where
     I: IntoIterator<Item = (ArrayView2<'a, f64>, std::ops::Range<usize>)>,
 {
-    if p_total == 0 {
-        return Ok(0);
-    }
+    let sets = balanced_penalty_sets(components, p_total)?;
+    Ok(sets.iter().map(|set| set.rank).sum())
+}
+
+/// The sets of coefficients that the components couple, each with its share of
+/// [`balanced_penalty_structural_rank`]. A block of diagonal components is one set. A coefficient
+/// that no component penalizes may be missing.
+pub fn balanced_penalty_sets<'a, I>(
+    components: I,
+    p_total: usize,
+) -> Result<Vec<CoupledCoefficients>, EstimationError>
+where
+    I: IntoIterator<Item = (ArrayView2<'a, f64>, std::ops::Range<usize>)>,
+{
     let components: Vec<(ArrayView2<'a, f64>, Range<usize>)> = components.into_iter().collect();
     let (groups, _) = balanced_penalty_groups(&components, p_total);
-    let mut rank = 0usize;
+    let mut sets = Vec::new();
     for (col_range, members) in groups {
         let block = balanced_penalty_block(&components, col_range, members);
-        let (eigenvalues, _) = balanced_block_eigh(&block)?;
-        rank += gam_linalg::roundoff::resolved_eigenvalue_count(
-            &eigenvalues,
+        let parts = balanced_block_parts(&block)?;
+        let band = gam_linalg::roundoff::resolved_eigenvalue_band(
+            &all_eigenvalues(&parts),
             block.balanced.assembly_band,
         );
+        sets.extend(parts.into_iter().map(|part| CoupledCoefficients {
+            rank: part.eigenvalues.iter().filter(|&&value| value > band).count(),
+            columns: part.columns.iter().map(|column| block.col_range.start + column).collect(),
+        }));
     }
-    Ok(rank)
+    Ok(sets)
+}
+
+/// [`balanced_penalty_sets`] of the `active` ones of `penalties`, joined where one row of a root acts
+/// on two of them, so that the rows of the roots divide among the sets as the coefficients do.
+pub fn coupled_by_roots(
+    penalties: &[CanonicalPenalty],
+    active: &[usize],
+    p_total: usize,
+) -> Result<Vec<CoupledCoefficients>, EstimationError> {
+    let matrix = |&k: &usize| (penalties[k].local.view(), penalties[k].col_range.clone());
+    let sets = balanced_penalty_sets(active.iter().map(matrix), p_total)?;
+    let mut set_of = vec![None; p_total];
+    for (index, set) in sets.iter().enumerate() {
+        for &column in &set.columns {
+            set_of[column] = Some(index);
+        }
+    }
+    let mut joined = Array2::<f64>::zeros((sets.len(), sets.len()));
+    for penalty in active.iter().map(|&k| &penalties[k]) {
+        for row in penalty.root.rows() {
+            let of_row = row.iter().zip(&set_of[penalty.col_range.clone()]);
+            let mut acting = of_row.filter_map(|(&value, &set)| set.filter(|_| value != 0.0));
+            if let Some(first) = acting.next() {
+                acting.for_each(|other| joined[[first.max(other), first.min(other)]] = 1.0);
+            }
+        }
+    }
+    let join = |group: Vec<usize>| {
+        let mut columns: Vec<usize> =
+            group.iter().flat_map(|&set| sets[set].columns.iter().copied()).collect();
+        columns.sort_unstable();
+        CoupledCoefficients { columns, rank: group.iter().map(|&set| sets[set].rank).sum() }
+    };
+    Ok(coupled_coefficients(&joined).into_iter().map(join).collect())
 }
 
 /// The eigenpairs of one penalty component that its structural rank counts, in the component's
@@ -1342,15 +1461,23 @@ pub fn resolved_penalty_eigenpairs(
     let dim = local.nrows();
     let norm = local.iter().map(|&x| x * x).sum::<f64>().sqrt();
     let block = balanced_penalty_block(&[(local, 0..dim)], 0..dim, vec![0]);
-    let (values, vectors) = balanced_block_eigh(&block)?;
+    let parts = balanced_block_parts(&block)?;
+    let values = all_eigenvalues(&parts);
     let band =
         gam_linalg::roundoff::resolved_eigenvalue_band(&values, block.balanced.assembly_band);
-    let kept: Vec<usize> = (0..dim).filter(|&index| values[index] > band).collect();
-    let evals = kept.iter().map(|&index| norm * values[index]).collect();
-    let evecs = Array2::from_shape_fn((dim, kept.len()), |(row, column)| match &vectors {
-        Some(vectors) => vectors[(row, kept[column])],
-        None => f64::from(u8::from(row == kept[column])),
-    });
+    let rank = values.iter().filter(|&&value| value > band).count();
+    let mut evals = Vec::with_capacity(rank);
+    let mut evecs = Array2::zeros((dim, rank));
+    for part in &parts {
+        for (index, &value) in part.eigenvalues.iter().enumerate() {
+            if value > band {
+                for (row, &column) in part.columns.iter().enumerate() {
+                    evecs[[column, evals.len()]] = part.vector_entry(row, index);
+                }
+                evals.push(norm * value);
+            }
+        }
+    }
     Ok((evals, evecs))
 }
 
@@ -1377,8 +1504,7 @@ pub struct ReparamInvariant {
     /// `penalized_rank` penalized directions first, block by block.
     qs: Array2<f64>,
     penalized_rank: usize,
-    /// The column blocks the penalties partition into, in column order: one over all columns when
-    /// two penalties overlap without covering the same columns, none when nothing is penalized.
+    /// The penalized coefficients in sets that no penalty couples.
     blocks: Vec<InvariantBlock>,
     /// The penalties in the frame of `qs`, with a dense `p × p` Gram each. Made by the first
     /// evaluation in that frame; the solve in the original frame never asks for them.
@@ -1412,8 +1538,9 @@ impl ReparamInvariant {
 /// One block of a [`ReparamInvariant`].
 #[derive(Clone)]
 struct InvariantBlock {
-    col_range: Range<usize>,
-    /// Indices of the block's penalties.
+    /// Ascending.
+    columns: Vec<usize>,
+    /// Indices of the penalties that act on them.
     members: Vec<usize>,
     /// `block_dim × pen_rank` penalized directions of this block.
     q_pen: Array2<f64>,
@@ -1517,15 +1644,13 @@ pub fn is_diagonal(matrix: ArrayView2<'_, f64>) -> bool {
 /// The partition into blocks, the balanced operator of each block, its
 /// spectrum and the penalized/null cut are exactly those
 /// [`balanced_penalty_structural_rank`] reads (`balanced_penalty_groups`,
-/// `balanced_penalty_block`, `balanced_block_eigh`, `resolved_eigenvalue_count`),
+/// `balanced_penalty_block`, `balanced_block_parts`, `resolved_eigenvalue_band`),
 /// so the penalized subspace here has the structural rank the criterion's
 /// `log|S(λ)|₊` ranges over by construction (#4057).
 pub fn precompute_reparam_invariant_from_canonical(
     penalties: &[CanonicalPenalty],
     p_total: usize,
 ) -> Result<ReparamInvariant, EstimationError> {
-    use std::cmp::Ordering;
-
     // A penalty with an empty root carries no penalized direction.
     let active: Vec<usize> = (0..penalties.len())
         .filter(|&index| penalties[index].rank() > 0)
@@ -1559,85 +1684,31 @@ pub fn precompute_reparam_invariant_from_canonical(
         "balanced penalty block"
     };
     let split_block = |(col_range, members): (Range<usize>, Vec<usize>)| -> Result<
-        InvariantBlock,
+        Vec<InvariantBlock>,
         EstimationError,
     > {
         let block = balanced_penalty_block(&components, col_range, members);
-        let block_dim = block.col_range.len();
         let assembly_band = block.balanced.assembly_band;
-        // A diagonal block (every member a ridge or random-effect variance)
-        // has the coordinate vectors as eigenvectors, and its spectrum is read
-        // off the diagonal in O(block_dim) instead of an O(block_dim³) solve.
-        let (mut eigenvalues, eigenvectors) = balanced_block_eigh(&block)?;
+        let parts = balanced_block_parts(&block)?;
+        let mut eigenvalues = all_eigenvalues(&parts);
         let resolved_band =
             gam_linalg::roundoff::resolved_eigenvalue_band(&eigenvalues, assembly_band);
-        let penalized_rank =
-            gam_linalg::roundoff::resolved_eigenvalue_count(&eigenvalues, assembly_band);
-        // Same band: every eigenvalue this snaps to zero is one the count
-        // above left out, and a resolved negative one is refused.
+        // Same band: every eigenvalue this snaps to zero is one that is not
+        // counted below, and a resolved negative one is refused.
         classify_eigenvalues_strict(&mut eigenvalues, assembly_band, context)?;
-
-        let mut order: Vec<usize> = (0..block_dim).collect();
-        order.sort_by(|&i, &j| {
-            eigenvalues[j]
-                .partial_cmp(&eigenvalues[i])
-                .unwrap_or(Ordering::Equal)
-                .then(i.cmp(&j))
-        });
-        let directions = |chosen: &[usize]| {
-            Array2::from_shape_fn((block_dim, chosen.len()), |(row, col)| match &eigenvectors {
-                Some(vectors) => vectors[(row, chosen[col])],
-                None => f64::from(u8::from(row == chosen[col])),
-            })
-        };
-        let (pen, null) = order.split_at(penalized_rank);
-        let (q_pen, q_null) = (directions(pen), directions(null));
-
         let members: Vec<usize> = block.members.iter().map(|&member| active[member]).collect();
-        // The columns of one member inside the block.
-        let within = |k: usize| {
-            let range = &penalties[k].col_range;
-            range.start - block.col_range.start..range.end - block.col_range.start
-        };
-        let mut energies = Vec::with_capacity(members.len());
-        let roots = if eigenvectors.is_none() {
-            let mut diagonals = Vec::with_capacity(members.len());
-            for &k in &members {
-                let (columns, local) = (within(k), penalties[k].local_ref());
-                let entry = |&column: &usize| {
-                    if columns.contains(&column) {
-                        local[[column - columns.start, column - columns.start]]
-                    } else {
-                        0.0
-                    }
-                };
-                energies.push((k, null.iter().map(entry).sum::<f64>(), local.diag().sum()));
-                diagonals.push(pen.iter().map(entry).collect());
-            }
-            PenalizedRoots::Diagonal { columns: pen.to_vec(), diagonals }
-        } else {
-            let mut dense = Vec::with_capacity(members.len());
-            for &k in &members {
-                let on = |directions: &Array2<f64>| {
-                    penalties[k].root.dot(&directions.slice(s![within(k), ..]))
-                };
-                let (on_pen, on_null) = (on(&q_pen), on(&q_null));
-                let energy = |root: &Array2<f64>| root.iter().map(|v| v * v).sum::<f64>();
-                energies.push((k, energy(&on_null), energy(&on_null) + energy(&on_pen)));
-                dense.push(array_to_faer(&on_pen));
-            }
-            PenalizedRoots::Dense(dense)
-        };
-        let tolerance = balanced_null_leakage_tolerance(block_dim, null.len(), resolved_band);
-        refuse_inconsistent_split(&q_pen, &q_null, &energies, tolerance)?;
-        Ok(InvariantBlock { col_range: block.col_range, members, q_pen, q_null, roots })
+        let start = block.col_range.start;
+        let split = |part| split_part(penalties, &members, start, part, resolved_band);
+        let parts = parts.into_iter().map(split).collect::<Result<Vec<_>, _>>()?;
+        Ok(parts.into_iter().flatten().collect())
     };
 
     // Groups come out of `balanced_penalty_groups` in column order; collecting
     // the indexed parallel iterator keeps that order while each independent
     // block is eigendecomposed concurrently.
-    let blocks: Vec<InvariantBlock> =
+    let blocks: Vec<Vec<InvariantBlock>> =
         groups.into_par_iter().map(split_block).collect::<Result<_, _>>()?;
+    let blocks: Vec<InvariantBlock> = blocks.into_iter().flatten().collect();
 
     // The balanced sum is block-diagonal, so its eigenvectors are the blocks' own, embedded.
     // A column that no block covers is an unpenalized coordinate direction.
@@ -1646,12 +1717,14 @@ pub fn precompute_reparam_invariant_from_canonical(
     let mut covered = vec![false; p_total];
     let (mut pen_offset, mut null_offset) = (0, penalized_rank);
     for block in &blocks {
-        covered[block.col_range.clone()].fill(true);
         for (offset, local) in
             [(&mut pen_offset, &block.q_pen), (&mut null_offset, &block.q_null)]
         {
             let end = *offset + local.ncols();
-            qs.slice_mut(s![block.col_range.clone(), *offset..end]).assign(local);
+            for (row, &column) in local.rows().into_iter().zip(&block.columns) {
+                covered[column] = true;
+                qs.slice_mut(s![column, *offset..end]).assign(&row);
+            }
             *offset = end;
         }
     }
@@ -1663,6 +1736,69 @@ pub fn precompute_reparam_invariant_from_canonical(
     Ok(ReparamInvariant { qs, penalized_rank, blocks, rotated: OnceLock::new() })
 }
 
+/// The penalized and the null directions of one part of a balanced block that starts at column
+/// `start`, and what `members` are on them. `None` for a part that nothing penalizes.
+fn split_part(
+    penalties: &[CanonicalPenalty],
+    members: &[usize],
+    start: usize,
+    part: BalancedPart,
+    resolved_band: f64,
+) -> Result<Option<InvariantBlock>, EstimationError> {
+    let dim = part.columns.len();
+    // What is not resolved from zero is zero, and keeps its order.
+    let resolved = |index: usize| {
+        Some(part.eigenvalues[index]).filter(|&value| value > resolved_band).unwrap_or(0.0)
+    };
+    let mut order: Vec<usize> = (0..dim).collect();
+    order.sort_by(|&i, &j| resolved(j).total_cmp(&resolved(i)).then(i.cmp(&j)));
+    let penalized_rank = order.iter().filter(|&&index| resolved(index) > 0.0).count();
+    let directions = |chosen: &[usize]| {
+        Array2::from_shape_fn((dim, chosen.len()), |(row, col)| part.vector_entry(row, chosen[col]))
+    };
+    let (pen, null) = order.split_at(penalized_rank);
+    let (q_pen, q_null) = (directions(pen), directions(null));
+    let columns: Vec<usize> = part.columns.iter().map(|column| start + column).collect();
+
+    let mut acting = Vec::with_capacity(members.len());
+    let mut energies = Vec::with_capacity(members.len());
+    let roots = if part.vectors.is_none() {
+        let mut diagonals = Vec::with_capacity(members.len());
+        for &k in members {
+            let (own, local) = (&penalties[k].col_range, penalties[k].local_ref());
+            let entry = |&index: &usize| {
+                let column = columns[index];
+                if own.contains(&column) {
+                    local[[column - own.start, column - own.start]]
+                } else {
+                    0.0
+                }
+            };
+            energies.push((k, null.iter().map(entry).sum::<f64>(), local.diag().sum()));
+            diagonals.push(pen.iter().map(entry).collect());
+            acting.push(k);
+        }
+        PenalizedRoots::Diagonal { columns: pen.to_vec(), diagonals }
+    } else {
+        let mut dense = Vec::with_capacity(members.len());
+        for &k in members {
+            let Some(own) = penalties[k].on_columns(&columns) else { continue };
+            let on = |directions: &Array2<f64>| {
+                own.root.dot(&directions.slice(s![own.place.clone(), ..]))
+            };
+            let on_null = on(&q_null).iter().map(|v| v * v).sum::<f64>();
+            energies.push((k, on_null, penalties[k].local.diag().sum()));
+            dense.push(array_to_faer(&on(&q_pen)));
+            acting.push(k);
+        }
+        PenalizedRoots::Dense(dense)
+    };
+    let tolerance = balanced_null_leakage_tolerance(dim, null.len(), resolved_band);
+    refuse_inconsistent_split(&q_pen, &q_null, &energies, tolerance)?;
+    let block = InvariantBlock { columns, members: acting, q_pen, q_null, roots };
+    Ok((penalized_rank > 0).then_some(block))
+}
+
 /// The penalty `S = Σ_k λ_k S_k` at one λ, its root `E`, `log|S|₊` and that logarithm's gradient,
 /// in the frame the solve works in.
 ///
@@ -1671,8 +1807,8 @@ pub fn precompute_reparam_invariant_from_canonical(
 /// where eigenvalues cross. The original frame (`qs = I`) is the one of a sparse solve, which a
 /// random effect with thousands of levels keeps free of any `p × p` factorization.
 ///
-/// Penalties on disjoint columns don't meet in `S`, so each block is decomposed alone, with its
-/// own resolution: O(Σ q³) over the block sizes `q`, and O(q) for a diagonal block. `S` is
+/// Coefficients that no penalty couples don't meet in `S`, so each set of them is decomposed alone,
+/// with its own resolution: O(Σ q³) over their sizes `q`, and O(q) for a diagonal block. `S` is
 /// `EᵀE`, not the weighted sum of the `S_k`: a mode that `log|S|₊` leaves out must not
 /// come back into the Hessian as roundoff times a large λ.
 ///
@@ -1715,7 +1851,7 @@ pub fn stable_reparameterization(
     for (block, at) in invariant.blocks.iter().zip(weighted) {
         log_det.add(at.log_det);
         for (&k, value) in block.members.iter().zip(at.det1) {
-            det1[k] = value;
+            det1[k] += value;
         }
         let rows = first_row..first_row + block.q_pen.ncols();
         first_row = rows.end;
@@ -1724,7 +1860,7 @@ pub fn stable_reparameterization(
                 for ((row, &column), value) in rows.zip(columns).zip(eigenvalues) {
                     let column = match frame {
                         PenaltyFrame::Transformed => row,
-                        PenaltyFrame::Original => block.col_range.start + column,
+                        PenaltyFrame::Original => block.columns[column],
                     };
                     root[[row, column]] = value.sqrt();
                     penalty[[column, column]] = value;
@@ -1732,16 +1868,23 @@ pub fn stable_reparameterization(
             }
             WeightedRoot::Dense(local) => {
                 let (local, columns) = match frame {
-                    PenaltyFrame::Transformed => (local, rows.clone()),
+                    PenaltyFrame::Transformed => (local, rows.clone().collect()),
                     PenaltyFrame::Original => (
                         gam_linalg::faer_ndarray::fast_abt(&local, &block.q_pen),
-                        block.col_range.clone(),
+                        block.columns.clone(),
                     ),
                 };
-                penalty
-                    .slice_mut(s![columns.clone(), columns.clone()])
-                    .assign(&gam_linalg::faer_ndarray::fast_ata(&local));
-                root.slice_mut(s![rows, columns]).assign(&local);
+                let square = gam_linalg::faer_ndarray::fast_ata(&local);
+                for (own, &row) in square.rows().into_iter().zip(&columns) {
+                    for (&value, &column) in own.iter().zip(&columns) {
+                        penalty[[row, column]] = value;
+                    }
+                }
+                for (own, row) in local.rows().into_iter().zip(rows) {
+                    for (&value, &column) in own.iter().zip(&columns) {
+                        root[[row, column]] = value;
+                    }
+                }
             }
         }
     }
@@ -2280,6 +2423,62 @@ mod tests {
             let rep = stable_reparameterization(&penalties, &[1.0, 1.0], p, Some(&invariant), frame)
                 .expect("reparameterization");
             assert_eq!(rep.e_transformed.nrows(), structural);
+        }
+    }
+
+    /// The curves of the levels of `bs="fs"` share their penalties, but none couples two of them.
+    /// Each is decomposed by itself, also where its coefficients are not adjacent, and penalty,
+    /// root, log-determinant and gradient are those of the whole.
+    #[test]
+    fn the_curves_of_a_group_smooth_are_decomposed_apart() {
+        let (levels, q) = (4usize, 6usize);
+        let p = 1 + levels * q;
+        let roots = [difference_root(q, &[1.0, -2.0, 1.0]), Array2::from_elem((1, q), 0.4)];
+        let lambdas = [3.0e4, 0.2];
+        let alone: Vec<CanonicalPenalty> =
+            roots.iter().map(|root| block_penalty(root.clone(), 0, q)).collect();
+        let alone = stable_reparameterization(&alone, &lambdas, q, None, PenaltyFrame::Original)
+            .expect("one curve");
+        for by_level in [true, false] {
+            let place = |level: usize, own: usize| {
+                1 + if by_level { level * q + own } else { own * levels + level }
+            };
+            let of_all = |root: &Array2<f64>| {
+                let mut all = Array2::<f64>::zeros((levels * root.nrows(), p - 1));
+                for ((row, own), &value) in root.indexed_iter() {
+                    for level in 0..levels {
+                        all[[level * root.nrows() + row, place(level, own) - 1]] = value;
+                    }
+                }
+                block_penalty(all, 1, p)
+            };
+            let penalties: Vec<CanonicalPenalty> = roots.iter().map(of_all).collect();
+            let invariant =
+                precompute_reparam_invariant_from_canonical(&penalties, p).expect("invariant");
+            assert_eq!(invariant.blocks.len(), levels);
+            assert_eq!(invariant.penalized_rank, levels * (q - 1));
+            let gap = invariant.qs.t().dot(&invariant.qs) - Array2::<f64>::eye(p);
+            assert!(inf_norm(gap.iter().copied()) < 1e-12, "the directions are orthonormal");
+
+            let mut exact = Array2::<f64>::zeros((p, p));
+            for (penalty, &lambda) in penalties.iter().zip(&lambdas) {
+                penalty.accumulate_weighted(&mut exact, lambda);
+            }
+            for frame in [PenaltyFrame::Original, PenaltyFrame::Transformed] {
+                let all = stable_reparameterization(&penalties, &lambdas, p, Some(&invariant), frame)
+                    .expect("all curves");
+                let back = |own: &Array2<f64>| all.qs.dot(own).dot(&all.qs.t());
+                let square = all.e_transformed.t().dot(&all.e_transformed);
+                for found in [back(&all.s_transformed), back(&square)] {
+                    let gap = &found - &exact;
+                    assert!(inf_norm(gap.iter().copied()) < 1e-9 * lambdas[0], "{frame:?}: {gap}");
+                }
+                let count = levels as f64;
+                assert!((all.log_det - count * alone.log_det).abs() < 1e-9, "{}", all.log_det);
+                for (all, alone) in all.det1.iter().zip(&alone.det1) {
+                    assert!((all - count * alone).abs() < 1e-9, "{all} against {count} x {alone}");
+                }
+            }
         }
     }
 
