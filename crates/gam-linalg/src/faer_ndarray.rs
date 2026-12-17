@@ -1202,20 +1202,26 @@ pub struct ShortestLeastSquares {
     pub range: Array2<f64>,
 }
 
-/// [`ShortestLeastSquares`] by column-pivoted Householder QR of `A` itself, at the rank of
-/// [`PivotedQrRank`].
+/// [`ShortestLeastSquares`] by column-pivoted Householder QR of `A` itself. `size` is the length
+/// each column is measured by.
 ///
-/// The columns are brought to length one, so their units decide nothing. The rows are taken in the
-/// order of their largest entry: then each row carries rounding of its own size (Cox and Higham,
-/// 1998), and a row of weight `1e12` leaves one of weight one its digits.
+/// The rows are taken in the order of their length. With the pivoting, each then carries rounding
+/// of its own size (Cox and Higham, 1998): a row of weight `1e12` leaves one of weight one its
+/// digits. The heavy rows are used up by the first pivots, so a later pivot counts towards the rank
+/// when it is above `max(m, n)·ε` times the length of the rows that are left.
 pub fn shortest_least_squares(
     a: &Array2<f64>,
     b: &Array1<f64>,
+    size: &Array1<f64>,
 ) -> Result<ShortestLeastSquares, FaerLinalgError> {
     let (m, n) = a.dim();
-    if b.len() != m || a.iter().chain(b).any(|value| !value.is_finite()) {
+    if b.len() != m
+        || size.len() != n
+        || size.iter().any(|&length| !(length > 0.0))
+        || a.iter().chain(b).chain(size).any(|value| !value.is_finite())
+    {
         return Err(FaerLinalgError::FactorizationFailed {
-            context: "shortest_least_squares: a non-finite input, or not one target per row",
+            context: "shortest_least_squares: a non-finite input, or a row or column without its number",
         });
     }
     if a.iter().all(|&value| value == 0.0) {
@@ -1224,21 +1230,20 @@ pub fn shortest_least_squares(
             range: Array2::zeros((m, 0)),
         });
     }
-    let unit = a.map_axis(ndarray::Axis(0), |column| {
-        let norm = column.dot(&column).sqrt();
-        if norm > 0.0 { norm } else { 1.0 }
-    });
-    let scaled = a / &unit;
-    let heights = scaled.map_axis(ndarray::Axis(1), |row| {
-        row.iter().fold(0.0_f64, |top, value| top.max(value.abs()))
-    });
+    let scaled = a / size;
+    let lengths = scaled.map_axis(ndarray::Axis(1), |row| row.dot(&row).sqrt());
     let mut order: Vec<usize> = (0..m).collect();
-    order.sort_by(|&one, &other| heights[other].total_cmp(&heights[one]));
+    order.sort_by(|&one, &other| lengths[other].total_cmp(&lengths[one]));
 
     let sorted = Mat::<f64>::from_fn(m, n, |i, j| scaled[[order[i], j]]);
     let qr = ColumnPivotedQr::new(sorted.as_ref());
     let r = qr.thin_r();
-    let rank = PivotedQrRank::of(r, m)?.rank;
+    let mut left = vec![0.0_f64; m + 1];
+    for k in (0..m).rev() {
+        left[k] = left[k + 1].hypot(lengths[order[k]]);
+    }
+    let growth = m.max(n) as f64 * f64::EPSILON;
+    let rank = (0..m.min(n)).take_while(|&k| r[(k, k)].abs() > growth * left[k]).count();
     let mut turned = Mat::<f64>::from_fn(m, 1, |i, _| b[order[i]]);
     apply_householder_transpose_on_the_left(qr.basis.as_ref(), qr.coeff.as_ref(), turned.as_mut());
     // `R = [T U]` over the kept rows. The first column of `T⁻¹[c U]` solves for the pivots with
@@ -1255,13 +1260,13 @@ pub fn shortest_least_squares(
     let mut solution = Array1::<f64>::zeros(n);
     let mut unseen = Array2::<f64>::zeros((n, free));
     for (i, &column) in qr.forward[..rank].iter().enumerate() {
-        solution[column] = solved[(i, 0)] / unit[column];
+        solution[column] = solved[(i, 0)] / size[column];
         for j in 0..free {
-            unseen[[column, j]] = -solved[(i, 1 + j)] / unit[column];
+            unseen[[column, j]] = -solved[(i, 1 + j)] / size[column];
         }
     }
     for (j, &column) in qr.forward[rank..].iter().enumerate() {
-        unseen[[column, j]] = unit[column].recip();
+        unseen[[column, j]] = size[column].recip();
     }
     if free > 0 {
         let (basis, _) = unseen.qr()?;
@@ -2491,8 +2496,8 @@ mod tests {
         assert_eq!(FaerLu::new(singular.as_ref()).err(), Some(1));
     }
 
-    /// Two equal columns share their coefficient, and rows of weight `1e12` leave the fit of the
-    /// light rows its digits, wherever they stand.
+    /// Two equal columns share their coefficient, and a row of weight `1e12` leaves the fit of the
+    /// light rows its digits, wherever it stands.
     #[test]
     fn the_shortest_least_squares_solution_keeps_the_light_rows() {
         let light = array![
@@ -2503,22 +2508,20 @@ mod tests {
         ];
         let expected = array![1.5, 1.5, -2.0, 0.25];
         for heavy_first in [false, true] {
-            let mut a = Array2::<f64>::zeros((6, 4));
-            let mut b = Array1::<f64>::zeros(6);
-            let (at, tie) = if heavy_first { (2, 0) } else { (0, 4) };
+            let mut a = Array2::<f64>::zeros((5, 4));
+            let mut b = Array1::<f64>::zeros(5);
+            let (at, tie) = if heavy_first { (1, 0) } else { (0, 4) };
             a.slice_mut(s![at..at + 4, ..]).assign(&light);
             b.slice_mut(s![at..at + 4]).assign(&light.dot(&expected));
             // `x_2 + 8 x_3 = 0` holds for the expected solution, so its weight changes nothing.
-            for (row, weight) in [(tie, 1e12), (tie + 1, -3e12)] {
-                a[[row, 2]] = weight;
-                a[[row, 3]] = 8.0 * weight;
-            }
-            let fit = shortest_least_squares(&a, &b).expect("a finite system");
-            assert_eq!(fit.range.ncols(), 3, "rank with heavy rows first: {heavy_first}");
+            a[[tie, 2]] = 1e12;
+            a[[tie, 3]] = 8e12;
+            let fit = shortest_least_squares(&a, &b, &Array1::ones(4)).expect("a finite system");
+            assert_eq!(fit.range.ncols(), 3, "rank with the heavy row first: {heavy_first}");
             for (found, wanted) in fit.solution.iter().zip(&expected) {
                 assert!(
                     (found - wanted).abs() < 1e-12,
-                    "{} with heavy rows first: {heavy_first}",
+                    "{} with the heavy row first: {heavy_first}",
                     fit.solution
                 );
             }

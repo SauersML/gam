@@ -24,7 +24,7 @@ use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
 use gam_linalg::sparse_exact::dense_to_sparse_symmetric_upper;
 use gam_linalg::utils::inf_norm;
 use gam_problem::{Coefficients, GlmLikelihoodSpec, InverseLink};
-use ndarray::{ArcArray1, Array1, Array2, ArrayView1, s};
+use ndarray::{ArcArray1, Array1, Array2, ArrayView1, Axis, s};
 use std::sync::{Arc, OnceLock};
 
 /// Once-built, hyperparameter-invariant length-`n` row carrier for a
@@ -143,7 +143,7 @@ pub struct GaussianFixedCache {
     /// is not stored sparse.
     pub xtwx_sparse_orig: Option<Arc<SparseColMat<usize, f64>>>,
     /// The root of the rows, formed by the first dense solve.
-    pub(crate) row_root: OnceLock<GaussianRowRoot>,
+    row_root: OnceLock<GaussianRowRoot>,
 }
 
 /// `√W·[X  y − offset] = Q·[R q; 0 ρ]` with orthonormal columns in `Q`: all that a penalized
@@ -198,6 +198,16 @@ pub struct GaussianReferenceFit {
 }
 
 impl GaussianFixedCache {
+    /// The products of one design, weights and response.
+    pub fn new(
+        xtwx_orig: Array2<f64>,
+        xtwy_orig: Array1<f64>,
+        reference: GaussianReferenceFit,
+        xtwx_sparse_orig: Option<Arc<SparseColMat<usize, f64>>>,
+    ) -> Self {
+        Self { xtwx_orig, xtwy_orig, reference, xtwx_sparse_orig, row_root: OnceLock::new() }
+    }
+
     /// `XᵀWXβ − XᵀW(y − offset)` and the weighted residual sum of squares at `beta`, in the
     /// original basis and without the rows.
     ///
@@ -363,7 +373,18 @@ pub(super) fn solve_penalized_least_squares_implicit(
     stacked.slice_mut(s![seen.., ..]).assign(&penalty.root);
     let mut target = Array1::<f64>::zeros(stacked.nrows());
     target.slice_mut(s![..seen]).assign(&rows.response);
-    let fit = shortest_least_squares(&stacked, &target)
+    // A column is measured by what it has in the rows, before the rotation cancels any of it: what
+    // is left of a column that the rows don't see is then no direction of its own. A column that no
+    // row touches is measured by its penalty.
+    let length = |column: ArrayView1<'_, f64>| column.dot(&column).sqrt();
+    let in_rows = rows.root.map_axis(Axis(0), length);
+    let mut size = transform.map_or(in_rows.clone(), |turn| turn.column_norms(&in_rows));
+    for (size, column) in size.iter_mut().zip(penalty.root.columns()) {
+        if *size == 0.0 {
+            *size = Some(length(column)).filter(|&own| own > 0.0).unwrap_or(1.0);
+        }
+    }
+    let fit = shortest_least_squares(&stacked, &target, &size)
         .map_err(EstimationError::LinearSystemSolveFailed)?;
     let edf = fit.range.slice(s![..seen, ..]).iter().map(|v| v * v).sum();
 
@@ -432,7 +453,7 @@ mod tests {
             f64::from(u8::from(i == j)) - 2.0 / p as f64
         });
         let x = (&waves.slice(s![.., ..p]) * &reach).dot(&turn);
-        let y = waves.sum_axis(ndarray::Axis(1));
+        let y = waves.sum_axis(Axis(1));
         let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x.clone()));
         let (weights, offset) = (Array1::ones(n), Array1::zeros(n));
         for strength in [1e-9_f64, 3e-9, 1e-8] {
