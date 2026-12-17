@@ -3020,6 +3020,8 @@ fn fit_bounded_term_collection_with_design(
     // dispersion `phi` must satisfy `phi = RSS / (n - edf)`, the stationarity
     // condition of the Laplace criterion in `phi`, solved for below.
     let p_fit = fit_design.ncols();
+    // A row of weight zero says nothing about the scale, so it doesn't count.
+    let n_obs = weights.iter().filter(|weight| **weight > 0.0).count() as f64;
     let profiles_gaussian_scale = matches!(
         resolved_likelihood_scale,
         gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
@@ -3061,7 +3063,6 @@ fn fit_bounded_term_collection_with_design(
             fit: UnifiedFitResult,
             adapter: BoundedLinearFamily,
         }
-        let n_obs = y.len() as f64;
         let measure = |phi: f64,
                        fit: UnifiedFitResult,
                        adapter: BoundedLinearFamily|
@@ -3297,7 +3298,7 @@ fn fit_bounded_term_collection_with_design(
     ) {
         Some(certified_profiled_gaussian_scale(
             deviance,
-            y.len() as f64 - edf_total,
+            n_obs - edf_total,
             "bounded Gaussian",
         )?)
     } else {
@@ -3735,48 +3736,6 @@ mod spatial_trial_recovery_tests {
     }
 }
 
-/// Surface the two ways the exact spatial-κ route can fail to produce a
-/// candidate at all: it was unavailable, or it errored.
-///
-/// # ⚠ It deliberately does NOT grade the candidate's score (#2748)
-///
-/// It used to. A candidate whose realized score was worse than the incumbent's
-/// by more than `max(1e-6, |score|·1e-8)` was turned into a
-/// `RemlOptimizationFailed` and **killed the whole fit** — measured on
-/// `geo_disease_eas_matern_k6`, where a `1.267594e3 → 1.267595e3` regression
-/// (`8e-7` relative, some eighty times that bar) took down all four of its
-/// non-flexible benchmark lanes, `rust_gam` included.
-///
-/// Two things were wrong with that, and neither is the size of the bar.
-///
-/// 1. **The incumbent exists.** κ optimization is a refinement of a fit that
-///    has already been produced and scored. "The refinement did not improve on
-///    the incumbent" is an argument for shipping the incumbent, not for
-///    destroying it — which is exactly what the sibling
-///    `JointSpatialKappaOutcome::DeclinedKeepIncumbent` arm concluded when the
-///    joint route graded its own candidate one level in. Two graders of the
-///    same comparison reaching opposite responses is the defect, and the
-///    response that keeps a valid fit is the right one.
-/// 2. **A comparison between two measured numbers needs no tolerance.** The
-///    caller now keeps whichever of the incumbent and the candidate has the
-///    smaller score. `argmin` over two values is monotone by construction: it
-///    cannot ship something worse than what it was handed, at any drift, so
-///    there is nothing left for a bar to calibrate.
-fn require_available_spatial_optimization_result<T>(
-    result: Result<Option<T>, EstimationError>,
-) -> Result<T, EstimationError> {
-    match result {
-        Ok(Some(value)) => Ok(value),
-        Ok(None) => Err(EstimationError::RemlOptimizationFailed(
-            "spatial kappa optimization is unavailable for one or more eligible spatial terms"
-                .to_string(),
-        )),
-        Err(err) => Err(EstimationError::RemlOptimizationFailed(format!(
-            "spatial kappa optimization failed: {err}"
-        ))),
-    }
-}
-
 fn external_opts_for_design(
     family: &LikelihoodSpec,
     design: &TermCollectionDesign,
@@ -3784,18 +3743,7 @@ fn external_opts_for_design(
 ) -> ExternalOptimOptions {
     ExternalOptimOptions {
         family: family.clone(),
-        latent_cloglog: options.latent_cloglog,
-        mixture_link: options.mixture_link.clone(),
-        optimize_mixture: options.optimize_mixture,
-        sas_link: options.sas_link,
-        optimize_sas: options.optimize_sas,
-        compute_inference: options.compute_inference,
-        max_iter: options.max_iter,
-        tol: options.tol,
-        nullspace_dims: design.nullspace_dims.clone(),
-        linear_constraints: design.linear_constraints.clone(),
-        firth_bias_reduction: Some(options.firth_bias_reduction),
-        rho_prior: options.rho_prior.clone(),
+        fit: adaptive_fit_options_base(options, design),
     }
 }
 

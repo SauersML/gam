@@ -3786,14 +3786,6 @@ fn hybrid_duchon_fractional_power_is_refused_in_every_dimension_3541() {
     }
 }
 
-fn duchon_nullspace_from_test_m(m: usize) -> DuchonNullspaceOrder {
-    match m {
-        1 => DuchonNullspaceOrder::Zero,
-        2 => DuchonNullspaceOrder::Linear,
-        other => DuchonNullspaceOrder::Degree(other - 1),
-    }
-}
-
 #[test]
 fn test_pairwise_distance_bounds_helper() {
     let pts = array![[0.0, 0.0], [3.0, 4.0], [6.0, 8.0]];

@@ -1308,17 +1308,6 @@ pub(crate) fn cubic_regression_function_gram(
     Ok(fast_atb(&chart, &fast_ab(&gram, &chart)))
 }
 
-/// Exact slope energy `D₁ = ∫ b'(x) b'(x)ᵀ dx` of the natural cubic regression
-/// basis over its knot range, the same range [`cubic_regression_function_gram`]
-/// integrates over.
-pub(crate) fn cubic_regression_slope_energy(
-    knots: &Array1<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let (spline_knots, chart) = natural_cubic_chart(knots)?;
-    let slopes = bspline_derivative_penalty_factor(spline_knots.view(), 3, 1)?;
-    Ok(fast_ata(&fast_ab(&slopes, &chart)))
-}
-
 /// Exact L² Gram of a periodic cardinal B-spline basis over one full period.
 pub(crate) fn periodic_bspline_function_gram(
     start: f64,

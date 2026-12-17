@@ -12,8 +12,6 @@
 //!
 //! A rejected AA trial now retries the plain LM step at the same damping. The fixture is the
 //! sweep's seed-2 n = 100 `te` cell, exported from `bench/pygam_compare/worker.py::make_data`.
-//!
-//! The binary installs the production Laplace corrector, as `src/lib.rs` does for the wheel.
 
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
@@ -38,11 +36,6 @@ fn dataset(csv_text: &str) -> EncodedDataset {
 
 #[test]
 fn student_t_tensor_smooth_certifies_through_anderson_rejections() {
-    drop(
-        gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
-            gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
-        )),
-    );
     let data = dataset(TE_N100_SEED2);
     let config = FitConfig {
         family: Some("student-t".to_string()),

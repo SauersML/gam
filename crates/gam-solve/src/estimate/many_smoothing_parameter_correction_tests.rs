@@ -82,7 +82,6 @@ fn ten_smoothing_parameters_carry_the_rho_correction() {
     let weights = Array1::<f64>::ones(N);
     let offset = Array1::<f64>::zeros(N);
     let opts = FitOptions {
-        compute_inference: true,
         max_iter: 200,
         tol: 1e-10,
         nullspace_dims: vec![0; TERMS],

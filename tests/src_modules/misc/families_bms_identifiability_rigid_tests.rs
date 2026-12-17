@@ -141,14 +141,8 @@ fn dummy_blockspec(p: usize, n_rows: usize) -> ParameterBlockSpec {
         name: format!("dummy_{idx}"),
         design: dense_design(Array2::<f64>::zeros((n_rows, p))),
         offset: Array1::zeros(n_rows),
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(Array1::zeros(p)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 

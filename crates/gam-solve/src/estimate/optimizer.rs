@@ -60,7 +60,7 @@ where
 {
     let specs = s_list.into_iter().map(PenaltySpec::from_blockwise).collect();
     let start = heuristic_log_lambdas;
-    optimize_external_design_with_specs(y, w, x.into(), offset, specs, start, false, false, opts)
+    optimize_external_design_with_specs(y, w, x.into(), offset, specs, start, opts)
 }
 
 pub(crate) fn optimize_external_design_with_specs(
@@ -70,12 +70,10 @@ pub(crate) fn optimize_external_design_with_specs(
     offset: ArrayView1<'_, f64>,
     s_list: Vec<PenaltySpec>,
     heuristic_log_lambdas: Option<&[f64]>,
-    evidence_only: bool,
-    preliminary: bool,
     opts: &ExternalOptimOptions,
 ) -> Result<ExternalOptimResult, EstimationError> {
     const ROUTE: &str = "external-design fit";
-    if opts.family.is_binomial_mixture() && opts.mixture_link.is_none() {
+    if opts.family.is_binomial_mixture() && opts.fit.mixture_link.is_none() {
         crate::bail_invalid_estim!("BinomialMixture requires mixture_link specification");
     }
     if let Some(message) = row_mismatch_message(y.len(), w.len(), x.nrows(), offset.len()) {
@@ -85,7 +83,7 @@ pub(crate) fn optimize_external_design_with_specs(
     validate_penalty_specs(&s_list, p, ROUTE)?;
     let (canonical, nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
         &s_list,
-        &opts.nullspace_dims,
+        &opts.fit.nullspace_dims,
         p,
         ROUTE,
     )?;
@@ -93,7 +91,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x, &s_list);
     let x_fit = conditioning.apply_to_design(&x);
     let mut constraints =
-        conditioning.transform_linear_constraints_to_internal(opts.linear_constraints.clone());
+        conditioning.transform_linear_constraints_to_internal(opts.fit.linear_constraints.clone());
     let (mut cfg, sas_link) = resolved_external_config(opts)?;
     reject_prefit_unidentifiable_unpenalized_space(w, p, &canonical)?;
     let shape = ShapeSearch::of(opts, sas_link, &cfg, y, offset, w)?;
@@ -107,7 +105,7 @@ pub(crate) fn optimize_external_design_with_specs(
         y.len(),
         opts.family,
         cfg.link_function(),
-        opts.max_iter,
+        opts.fit.max_iter,
         cfg.firth_bias_reduction
     );
 
@@ -140,7 +138,7 @@ pub(crate) fn optimize_external_design_with_specs(
             .map(|cache| &cache.xtwx_orig),
         state.canonical_penalties(),
     )?;
-    state.set_rho_prior(opts.rho_prior.clone());
+    state.set_rho_prior(opts.fit.rho_prior.clone());
     // The #784 correction's admission is decided once, at the certified Laplace
     // optimum, so no evaluation before that can latch it (#1082).
     state.defer_block_correction_admission();
@@ -179,7 +177,7 @@ pub(crate) fn optimize_external_design_with_specs(
         start_curvature,
         domain,
         least_penalized,
-        preliminary,
+        preliminary: opts.fit.preliminary,
     };
 
     let mut cfg = cfg;
@@ -215,7 +213,7 @@ pub(crate) fn optimize_external_design_with_specs(
         // under it from this optimum (#1082). The band the certificate judged
         // the criterion in is what the correction is resolved to (#3004).
         let rho = outer.rho.slice(s![..k]).to_owned();
-        if !evidence_only
+        if !opts.fit.evidence_only
             && shape.as_ref().is_none_or(ShapeSearch::takes_block_correction)
             && certified_optimum(&outer)
             && state.block_correction_admission_deferred()
@@ -301,7 +299,7 @@ pub(crate) fn optimize_external_design_with_specs(
     };
 
     let lambdas = LogSmoothingParamsView::new(rho.view())?.exact_exp();
-    let keeps_geometry = opts.compute_inference || constraints.is_some();
+    let keeps_geometry = opts.fit.compute_inference || constraints.is_some();
     let penalized_hessian = if keeps_geometry {
         map_hessian_to_original_basis(accepted)?
     } else {
@@ -311,7 +309,7 @@ pub(crate) fn optimize_external_design_with_specs(
         .as_ref()
         .map(|constraints| NearestFeasible::to(accepted, &penalized_hessian, constraints))
         .transpose()?;
-    let (dense, memory) = if opts.compute_inference {
+    let (dense, memory) = if opts.fit.compute_inference {
         reserve_inference_memory(p)
     } else {
         (false, None)
@@ -405,7 +403,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let mut covariance = CoefficientCovariance::default();
     let mut posterior_center = PosteriorCenter::default();
     let mut inference = None;
-    if opts.compute_inference {
+    if opts.fit.compute_inference {
         covariance =
             CoefficientCovariance::of(&fit, &factors, &dispersion, constrained_posterior.as_ref())?;
         if constrained_posterior.is_none()

@@ -4,7 +4,7 @@
 use gam_problem::{LikelihoodSpec, se_from_covariance};
 use gam_runtime::resource::MemoryGovernor;
 use gam_solve::estimate::{
-    EdfRankBound, ExternalOptimOptions, ExternalOptimResult, numerical_rank_bound,
+    EdfRankBound, ExternalOptimOptions, ExternalOptimResult, FitOptions, numerical_rank_bound,
     optimize_external_designwith_heuristic_log_lambdas, penalized_edf_bundle_within_bands,
 };
 use gam_solve::model_types::SmoothingCorrectionMethod;
@@ -45,18 +45,12 @@ fn dense_and_factorized(rows: usize, columns: usize, free: usize) -> [ExternalOp
     });
     let options = ExternalOptimOptions {
         family: LikelihoodSpec::gaussian_identity(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        max_iter: 80,
-        tol: 1e-7,
-        nullspace_dims: vec![0],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
+        fit: FitOptions {
+            max_iter: 80,
+            tol: 1e-7,
+            nullspace_dims: vec![0],
+            ..FitOptions::default()
+        },
     };
     let fit = || {
         optimize_external_designwith_heuristic_log_lambdas(

@@ -71,6 +71,8 @@ mod poisson_chicago_like_refinement_3425;
 mod production_row_program_policy;
 mod saved_model_is_the_library_fit;
 #[cfg(test)]
+mod solver_called_directly;
+#[cfg(test)]
 mod survival_reml_score;
 #[cfg(test)]
 mod survival_summary_block_offsets_3568;

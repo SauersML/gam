@@ -555,12 +555,9 @@ impl<'a> RemlState<'a> {
         };
 
         // Gaussian: omitting-constants log-likelihood ≡ -0.5·deviance for any
-        // phi. PIRLS carries the k-space `deviance` on the result; on the #1033
-        // ψ-tensor fast path `finalmu` is a STALE reference surface (= offset),
-        // so recomputing from it would be an O(n) row reduction AND a wrong,
-        // β̂/ψ-independent value. Reuse the cached deviance: n-free + correct,
-        // bit-identical to the recompute when the rows are live. Non-Gaussian
-        // families never arm the n-free cache, so they keep the row recompute.
+        // phi. Reuse the `deviance` PIRLS carries: on the criterion-only path
+        // `finalmu` is a placeholder (= offset), so recomputing from it would be
+        // an O(n) reduction and a wrong value.
         let log_likelihood = if is_gaussian_identity {
             -0.5 * pirls_result.deviance
         } else {

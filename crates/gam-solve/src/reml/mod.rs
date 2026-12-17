@@ -3449,7 +3449,6 @@ trait PenalizedGeometry {
 #[derive(Clone)]
 pub(crate) enum DerivativeMatrixStorage {
     Dense(Array2<f64>),
-    Zero(ZeroDerivativeMatrix),
     Embedded(EmbeddedDerivativeMatrix),
     Implicit(ImplicitDerivativeOp),
 }
@@ -3503,23 +3502,10 @@ macro_rules! storage_dispatch {
     ($scrutinee:expr, $backend:ident => $body:expr) => {
         match $scrutinee {
             DerivativeMatrixStorage::Dense($backend) => $body,
-            DerivativeMatrixStorage::Zero($backend) => $body,
             DerivativeMatrixStorage::Embedded($backend) => $body,
             DerivativeMatrixStorage::Implicit($backend) => $body,
         }
     };
-}
-
-#[derive(Clone)]
-pub(crate) struct ZeroDerivativeMatrix {
-    rows: usize,
-    cols: usize,
-}
-
-impl ZeroDerivativeMatrix {
-    pub(crate) fn new(rows: usize, cols: usize) -> Self {
-        Self { rows, cols }
-    }
 }
 
 /// Which derivative level the implicit operator should compute.
@@ -3712,79 +3698,6 @@ impl DerivativeStorageBackend for Array2<f64> {
     }
 }
 
-impl DerivativeStorageBackend for ZeroDerivativeMatrix {
-    fn design_nrows(&self) -> usize {
-        self.rows
-    }
-    fn design_ncols(&self) -> usize {
-        self.cols
-    }
-    fn penalty_dim(&self) -> usize {
-        self.cols
-    }
-    fn any_nonzero(&self) -> bool {
-        false
-    }
-    fn materialize(&self) -> Array2<f64> {
-        Array2::<f64>::zeros((self.rows, self.cols))
-    }
-    fn implicit_axis_count_hint(&self) -> Option<usize> {
-        None
-    }
-
-    fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        if self.cols != u.len() {
-            crate::bail_invalid_estim!(
-                "zero hyper design derivative forward_mul_original width mismatch: matrix={}x{}, vector={}",
-                self.rows,
-                self.cols,
-                u.len()
-            );
-        }
-        Ok(Array1::<f64>::zeros(self.rows))
-    }
-
-    fn design_transpose_mul_original(
-        &self,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        if self.rows != v.len() {
-            crate::bail_invalid_estim!(
-                "zero hyper design derivative transpose_mul_original height mismatch: matrix={}x{}, vector={}",
-                self.rows,
-                self.cols,
-                v.len()
-            );
-        }
-        Ok(Array1::<f64>::zeros(self.cols))
-    }
-
-    fn penalty_scaled_add_to(
-        &self,
-        target: &mut Array2<f64>,
-        amp: f64,
-    ) -> Result<(), EstimationError> {
-        // Zero penalty derivative: `amp · 0 = 0`, so `amp` scales nothing and
-        // `target` is left unchanged. Validate it is finite so a bad scale
-        // surfaces here rather than silently no-op'ing on a NaN/inf amplitude.
-        if !amp.is_finite() {
-            crate::bail_invalid_estim!(
-                "zero hyper penalty derivative received non-finite amp={amp}"
-            );
-        }
-        if target.nrows() != self.cols || target.ncols() != self.cols {
-            crate::bail_invalid_estim!(
-                "zero hyper penalty derivative shape mismatch: target={}x{}, expected {}x{}",
-                target.nrows(),
-                target.ncols(),
-                self.cols,
-                self.cols
-            );
-        }
-        Ok(())
-    }
-}
-
 impl DerivativeStorageBackend for EmbeddedDerivativeMatrix {
     fn design_nrows(&self) -> usize {
         self.local.nrows()
@@ -3943,10 +3856,6 @@ impl HyperDesignDerivative {
         self.token
     }
 
-    pub fn zero(nrows: usize, ncols: usize) -> Self {
-        Self::new(DerivativeMatrixStorage::Zero(ZeroDerivativeMatrix::new(nrows, ncols)))
-    }
-
     pub fn from_embedded(
         local: Array2<f64>,
         global_range: Range<usize>,
@@ -3987,7 +3896,6 @@ impl HyperDesignDerivative {
     pub(crate) fn column_support(&self) -> Option<Range<usize>> {
         match &self.storage {
             DerivativeMatrixStorage::Dense(_) => None,
-            DerivativeMatrixStorage::Zero(_) => Some(0..0),
             DerivativeMatrixStorage::Embedded(backend) => Some(backend.global_range.clone()),
             DerivativeMatrixStorage::Implicit(backend) => Some(backend.global_range.clone()),
         }
@@ -4004,7 +3912,6 @@ impl HyperDesignDerivative {
             DerivativeMatrixStorage::Dense(dense) => {
                 gam_linalg::faer_ndarray::fast_ab(&dense.slice(s![rows, ..]), factor)
             }
-            DerivativeMatrixStorage::Zero(_) => Array2::<f64>::zeros((rows.len(), factor.ncols())),
             DerivativeMatrixStorage::Embedded(backend) => gam_linalg::faer_ndarray::fast_ab(
                 &backend.local.slice(s![rows, ..]),
                 &factor.slice(s![backend.global_range.clone(), ..]),
@@ -4670,11 +4577,10 @@ pub(crate) struct PirlsLruCache {
 ///
 /// The design, response, prior weights, offset, bounds and constraints are fixed
 /// for a state's life, and a penalty surface is replaced only through
-/// `refresh_canonical_penalty_surface`/`reset_surface`, which clear every cache
-/// themselves; the penalty list is still held by identity so an entry can never
-/// outlive the surface it was solved on. What remains mutable is listed here and
-/// compared exactly (`PartialEq`, bits for the scalars), never hashed, so two
-/// equal identities are the same problem.
+/// `reset_surface`, which clears every cache itself; the penalty list is still
+/// held by identity so an entry can never outlive the surface it was solved on.
+/// What remains mutable is listed here and compared exactly (`PartialEq`, bits
+/// for the scalars), never hashed, so two equal identities are the same problem.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InnerProblemIdentity {
     /// The frozen λ-search nuisance scalars (negative-binomial θ, Tweedie φ,
@@ -4694,9 +4600,6 @@ pub(crate) struct InnerProblemIdentity {
         Option<u64>,
     ),
     pub(crate) penalties: PenaltySurfaceIdentity,
-    /// A staged first-step Gram changes the iterate path, so a cold solve's
-    /// bits, even though not its mode.
-    pub(crate) first_step_gram: Option<ArcIdentity<ndarray::Array2<f64>>>,
 }
 
 /// An `Arc` compared by allocation, and held so the allocation cannot be reused
@@ -5581,56 +5484,6 @@ pub(crate) struct RemlState<'a> {
     /// rows (#2435).
     pub(crate) gaussian_cost_only_frozen_rows:
         RwLock<Option<Arc<crate::pirls::GaussianFrozenRows>>>,
-    /// Conditioned-frame exact ψ-derivatives `(∂XᵀWX/∂ψ, ∂XᵀW(y−offset)/∂ψ)`
-    /// for the SINGLE design-moving spatial hyperparameter (#1033b), assembled
-    /// n-free from the certified Chebyshev ψ-Gram tensor and installed beside
-    /// `gaussian_fixed_cache` at the same in-window trial. When present the
-    /// Gaussian-identity ψ-gradient HyperCoord (`a_j`, `g_j`, dense `B_j`) is
-    /// formed from these k×k objects instead of realizing and contracting the
-    /// n×k ∂X/∂ψ slab — retiring the second per-trial n-pass. Lives in the
-    /// SAME conditioned column frame as `gaussian_fixed_cache.xtwx_orig`, so
-    /// the hyper-coord builder transforms it by the per-eval Qs/free-basis the
-    /// same way it transforms the streamed Gram. Invalidated with the design.
-    pub(crate) gaussian_psi_gram_deriv:
-        RwLock<Option<Arc<(ndarray::Array2<f64>, ndarray::Array1<f64>)>>>,
-    /// Conditioned-frame exact ψ-derivative pair `(∂XᵀWX/∂ψ, ∂XᵀW(y−offset)/∂ψ)`
-    /// for the SINGLE design-moving spatial hyperparameter in the GLM (frozen-W)
-    /// lane (#1033 / #1111), assembled n-free from
-    /// [`crate::glm_sufficient_lane::FrozenWeightGramTensor::gradient_pair_if_sound`]
-    /// and installed beside `glm_first_step_gram` at the same in-window
-    /// drift-OK trial. When present, the GLM ψ-gradient HyperCoord serves its
-    /// envelope `a_j` and score `g_j` from these k×k objects instead of
-    /// realizing and contracting the n×k ∂X/∂ψ slab — the second per-trial
-    /// n-pass. Unlike the Gaussian lane the Hessian curvature `B_j` is NOT
-    /// served from the tensor: for a GLM the per-trial `B_j` term
-    /// `X_τᵀWX + XᵀWX_τ` is irreducibly n-dependent (the moving working weight
-    /// `W` does not factor out of a frozen-W k×k object), so `B_j` keeps the
-    /// exact streamed slab (#1033). Lives in the SAME conditioned column frame
-    /// as `glm_first_step_gram` / `gaussian_fixed_cache.xtwx_orig`, so the
-    /// hyper-coord builder transforms it by the per-eval Qs/free-basis the same
-    /// way. NOT family-gated (the GLM lane's own slot). Invalidated with the
-    /// design.
-    pub(crate) glm_psi_gram_deriv:
-        RwLock<Option<Arc<(ndarray::Array2<f64>, ndarray::Array1<f64>)>>>,
-    /// Frozen-weight first-Fisher-step data-fit Gram `XᵀWX` for the GLM
-    /// design-moving ψ-sweep (#1111 / #1033 mechanism (c)), in the conditioned
-    /// (original / `x_fit`) column frame — the SAME frame as
-    /// `gaussian_fixed_cache.xtwx_orig`.
-    ///
-    /// Assembled n-free per in-window ψ-trial from the certified frozen-weight
-    /// Chebyshev tensor ([`crate::glm_sufficient_lane::FrozenWeightGramTensor`])
-    /// and installed only when the trial's converged working weight has not
-    /// drifted past tolerance from the frozen snapshot. When present, the GLM
-    /// inner P-IRLS serves its FIRST Fisher-scoring iteration's `XᵀWX` from this
-    /// cache instead of restreaming the O(N·p²) weighted cross-product — the
-    /// dominant per-trial n-term in a large-n Poisson/Binomial κ-sweep. The
-    /// penalty `Sλ` is still added per-λ on top, and every subsequent inner
-    /// iteration restreams the true (moving) `W`, so the converged β̂ is
-    /// unchanged; only the first-iteration Gram build is elided. Unlike
-    /// `gaussian_fixed_cache` this is NOT family-gated — it is the GLM lane's
-    /// own slot, consumed once per inner solve. Invalidated with the design in
-    /// `reset_surface`.
-    pub(crate) glm_first_step_gram: RwLock<Option<Arc<ndarray::Array2<f64>>>>,
     /// Previous successful non-Gaussian fixed-design data-fit Gram `XᵀWX` in
     /// the conditioned original frame, keyed to `warm_start_beta`.
     ///
@@ -5659,9 +5512,6 @@ pub(crate) struct RemlState<'a> {
     /// rayon inside `get_or_init` (no deadlock trap).
     pub(crate) gaussian_weight_log_sum_half_cache: std::sync::OnceLock<f64>,
     pub(crate) gaussian_dp_floor_scale_cache: std::sync::OnceLock<f64>,
-    /// Set before the first evaluation when a length-scale search reads `XᵀWX(ψ)` and `XᵀWy(ψ)`
-    /// from a table: such a trial has no rows to take its residual from.
-    pub(crate) residual_from_tabulated_products: bool,
     pub(crate) positive_weight_observation_count_cache: std::sync::OnceLock<usize>,
     pub(crate) rho_weight_anchor_cache: std::sync::OnceLock<f64>,
     /// The data half `R_G` (`R_GᵀR_G = XᵀWX`) of the root-scale Hessian

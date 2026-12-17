@@ -2532,14 +2532,8 @@ mod required_covariance_tests {
                 Array2::zeros((1, 1)),
             )),
             offset: Array1::zeros(1),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let states = vec![ParameterBlockState {
             beta: array![0.0],
@@ -2635,10 +2629,7 @@ mod required_covariance_tests {
             nullspace_dims: vec![1],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(beta.clone()),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let state = ParameterBlockState {
             beta,
@@ -2687,10 +2678,7 @@ mod required_covariance_tests {
             nullspace_dims: vec![2],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(beta.clone()),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let state = ParameterBlockState {
             beta,
@@ -3003,10 +2991,7 @@ mod required_covariance_tests {
             nullspace_dims: vec![2],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(beta.clone()),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let state = ParameterBlockState {
             beta,
@@ -3093,10 +3078,7 @@ mod required_covariance_tests {
             nullspace_dims: vec![0],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(beta.clone()),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let states = vec![ParameterBlockState {
             beta,
@@ -3206,14 +3188,8 @@ mod required_covariance_tests {
                 Array2::zeros((1, 1)),
             )),
             offset: Array1::zeros(1),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: array![],
             initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let states = vec![ParameterBlockState {
             beta: array![0.0],
@@ -3278,14 +3254,8 @@ mod required_covariance_tests {
                 Array2::zeros((1, 1)),
             )),
             offset: Array1::zeros(1),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: array![],
             initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let states = vec![ParameterBlockState {
             beta: array![0.0],

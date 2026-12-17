@@ -7,7 +7,8 @@ use gam_linalg::matrix::DesignMatrix;
 use gam_linalg_test_support::coefficient_difference_penalty;
 use gam_problem::LikelihoodSpec;
 use gam_solve::estimate::{
-    ExternalOptimOptions, evaluate_externalcost, optimize_external_designwith_heuristic_log_lambdas,
+    ExternalOptimOptions, FitOptions, evaluate_externalcost,
+    optimize_external_designwith_heuristic_log_lambdas,
 };
 use gam_terms::smooth::BlockwisePenalty;
 use ndarray::{Array1, Array2};
@@ -55,18 +56,13 @@ fn penalties() -> Vec<BlockwisePenalty> {
 fn options() -> ExternalOptimOptions {
     ExternalOptimOptions {
         family: LikelihoodSpec::gaussian_identity(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: false,
-        max_iter: 200,
-        tol: 1e-9,
-        nullspace_dims: vec![2, 2, 0],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
+        fit: FitOptions {
+            compute_inference: false,
+            max_iter: 200,
+            tol: 1e-9,
+            nullspace_dims: vec![2, 2, 0],
+            ..FitOptions::default()
+        },
     }
 }
 

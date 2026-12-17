@@ -12,8 +12,14 @@
 //! Nothing here changed in the move - same `impl RemlState`, same visibility,
 //! so every call site is untouched.
 
+use super::block_quadrature::BlockQuadrature;
 use super::*;
+use gam_problem::laplace_sampler_contract::LaplaceMarginalCorrector;
 use ndarray::ShapeBuilder;
+
+#[cfg(test)]
+#[path = "block_quadrature_correction_tests.rs"]
+mod stand_in_tests;
 
 /// The move of a curve below which two fits are the same fit: a share of the
 /// mean posterior variance of the curve. A fit that stays short of another by
@@ -163,6 +169,7 @@ impl<'a> RemlState<'a> {
             n_ext,
             want_hessian,
             laplace.band,
+            &BlockQuadrature,
         )?;
         publish(quadrature_error);
         if let Some(key) = key {
@@ -417,12 +424,8 @@ impl<'a> RemlState<'a> {
         n_ext: usize,
         want_hessian: bool,
         own_value_band: f64,
+        corrector: &dyn LaplaceMarginalCorrector,
     ) -> Result<(CriterionCorrection, f64), EstimationError> {
-        // #1521 trait-inversion: the #784 importance-sampling correction and its
-        // eigen-diagnostic live UP in the gam-inference `hmc_io` tier; gam-solve
-        // calls them through the neutral `gam_problem` sampler contract instead
-        // of a back-edge into the inference SCC. The pure threshold math
-        // (`laplace_trustworthiness_from_skewness`) moved down outright.
         use gam_problem::estimation_error::BlockQuadratureCorrectionStage;
         use gam_problem::laplace_sampler_contract::laplace_trustworthiness_from_skewness;
 
@@ -511,14 +514,6 @@ impl<'a> RemlState<'a> {
             );
             return Ok((zero(), 0.0));
         }
-
-        // Resolve the injected gam-inference corrector. When the inference tier
-        // is not linked / registered, decline the correction (zero contribution) —
-        // the same safe no-op as every other decline branch here.
-        let Some(corrector) = gam_problem::laplace_sampler_contract::laplace_marginal_corrector()
-        else {
-            return Ok((zero(), 0.0));
-        };
 
         // The eigensystem every step below reads: the block's directions `v_r`,
         // their curvatures `λ_r`, and the resolvent the mode and gap terms are
@@ -1774,7 +1769,7 @@ pub(super) struct MixedAxisPiecePosterior {
     pub(super) coefficient: f64,
     /// `f_T`; the posterior's value is `Σ_T κ_T f_T` over these pieces.
     pub(super) log_ratio: f64,
-    /// `(node, p_T(z))` over the piece's feasible nodes.
+    /// `(node, p_T(z))` over the piece's feasible nodes that carry mass.
     pub(super) nodes: Vec<(usize, f64)>,
 }
 

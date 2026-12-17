@@ -383,14 +383,9 @@ fn make_slope_spec(
         name: "slope".to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(phi)),
         offset: Array1::<f64>::zeros(n),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::<f64>::zeros(0),
-        initial_beta: None,
         gauge_priority: 120,
         jacobian_callback: Some(cb),
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 

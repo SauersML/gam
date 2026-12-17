@@ -6,8 +6,8 @@ use faer::Side;
 use gam::construction::canonicalize_penalty_spec;
 use gam::estimate::PenaltySpec;
 use gam::pirls::{
-    GaussianFixedCache, PenaltyConfig, PirlsConfig, PirlsCoordinateFrame, PirlsProblem,
-    fit_model_for_fixed_rho,
+    GaussianFixedCache, GaussianReferenceFit, PenaltyConfig, PirlsConfig, PirlsCoordinateFrame,
+    PirlsProblem, fit_model_for_fixed_rho,
 };
 use gam::types::{
     GlmLikelihoodSpec, InverseLink, LikelihoodSpec, LogSmoothingParamsView, StandardLink,
@@ -34,14 +34,17 @@ fn stored_products_and_rows_give_the_penalized_solution() {
     let y = &centered + &offset;
     let centered = &y - &offset;
     let weighted = &x * &weights.view().insert_axis(Axis(1));
+    let moment = weighted.t().dot(&centered);
     let products = GaussianFixedCache {
         xtwx_orig: x.t().dot(&weighted),
-        xtwy_orig: weighted.t().dot(&centered),
-        centered_weighted_y_sq: (&weights * &centered).dot(&centered),
-        reference: None,
-        row_prediction_is_stale: false,
+        xtwy_orig: moment.clone(),
+        // The fit with every coefficient zero.
+        reference: GaussianReferenceFit {
+            beta: Array1::zeros(COLUMNS),
+            score: moment,
+            weighted_rss: (&weights * &centered).dot(&centered),
+        },
         xtwx_sparse_orig: None,
-        frozen_rows: None,
     };
     // A ridge on every coefficient but the intercept.
     let mut ridge = Array2::<f64>::eye(COLUMNS);

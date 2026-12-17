@@ -49,13 +49,10 @@ pub fn canonical_standard_fit_options(
         // precision and restores the `w=c ⇔ c-fold replication` invariance in
         // smoothing selection (gam#893).
         tol: 1e-10,
-        nullspace_dims: vec![],
         linear_constraints: inputs.linear_constraints,
         firth_bias_reduction: inputs.firth_bias_reduction,
-        rho_prior: Default::default(),
-        evidence_only: false,
         start_log_strengths: config.start_log_strengths.clone(),
-        preliminary: false,
+        ..FitOptions::default()
     }
 }
 

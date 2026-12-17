@@ -644,7 +644,7 @@ pub(crate) fn arm_jeffreys_on_prefit_binomial_separation(
     let Some(evidence) = refusal.separation_arming_evidence() else {
         return Err(refusal);
     };
-    if !opts.family.supports_firth() || opts.optimize_sas || opts.optimize_mixture {
+    if !opts.family.supports_firth() || opts.fit.optimize_sas || opts.fit.optimize_mixture {
         return Err(refusal);
     }
     cfg.firth_bias_reduction = true;

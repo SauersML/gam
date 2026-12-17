@@ -75,18 +75,6 @@ pub(super) struct TauDirection {
     pub(super) jeffreys: Option<super::firth::JeffreysMotion>,
 }
 
-/// `(a, g)` of one design-moving coordinate from the exact ψ-derivatives
-/// `(∂(XᵀWX)/∂ψ, ∂(XᵀWz)/∂ψ)`, with `s_tau_beta = S_τβ̂`.
-fn gram_first_partials(
-    (gram, rhs): &(Array2<f64>, Array1<f64>),
-    beta: &Array1<f64>,
-    s_tau_beta: &Array1<f64>,
-) -> (f64, Array1<f64>) {
-    let gram_beta = gram.dot(beta);
-    let a = 0.5 * beta.dot(&(&gram_beta + s_tau_beta)) - rhs.dot(beta);
-    (a, gram_beta + s_tau_beta - rhs)
-}
-
 /// `X_{τ_iτ_j}` and `S_{τ_iτ_j}`, each absent where it is zero.
 pub(super) struct TauSecondPartials {
     pub(super) x: Option<Arc<HyperDesignDerivative>>,
@@ -416,35 +404,6 @@ impl<'a> RemlState<'a> {
             p,
         )?;
 
-        // A certified ψ-Gram tensor gives `∂(XᵀWX)/∂ψ` and `∂(XᵀWz)/∂ψ` in this
-        // basis, so a gradient-only evaluation of one design-moving coordinate
-        // reads no rows for `a` and `g`, nor for `B` where `W` is fixed
-        // (#1033b, #1111).
-        let installed = if second_order || hyper_dirs.len() != 1 || firth.is_some() {
-            None
-        } else if is_gaussian_identity {
-            self.gaussian_psi_gram_deriv()
-        } else {
-            self.glm_psi_gram_deriv()
-        };
-        let gram_deriv = installed.filter(|pair| pair.0.dim() == (p, p) && pair.1.len() == p);
-        if is_gaussian_identity && let Some(pair) = gram_deriv.as_ref() {
-            let s_tau = hyper_dirs[0].penalty_total_at(rho, p)?;
-            let (a, g) = gram_first_partials(pair, &beta, &s_tau.dot(&beta));
-            return Ok(TauObjects {
-                coords: vec![HyperCoord {
-                    a,
-                    g,
-                    drift: HyperCoordDrift::from_dense(&pair.0 + &s_tau),
-                    ld_s: pld.tau_gradient_component(&s_tau),
-                    b_depends_on_beta: false,
-                    is_penalty_like: hyper_dirs[0].is_penalty_like,
-                }],
-                second_order: None,
-                jeffreys: None,
-            });
-        }
-
         let c = pirls_result.solve_c_array.to_owned();
         let directions = hyper_dirs
             .iter()
@@ -519,17 +478,12 @@ impl<'a> RemlState<'a> {
         let mut coords = Vec::with_capacity(hyper_dirs.len());
         for (dir, direction) in hyper_dirs.iter().zip(&geometry.directions) {
             let s_tau_beta = direction.s_tau.dot(beta);
-            let (mut a, mut g) = match gram_deriv.as_ref() {
-                Some(pair) => gram_first_partials(pair, beta, &s_tau_beta),
-                None => (
-                    0.5 * beta.dot(&s_tau_beta) - geometry.score.dot(&direction.eta_tau),
-                    geometry
-                        .x
-                        .transpose_vector_multiply(&(&*geometry.weights * &direction.eta_tau))
-                        + &s_tau_beta
-                        - &direction.x_tau.transpose_mul_original(&geometry.score)?,
-                ),
-            };
+            let mut a = 0.5 * beta.dot(&s_tau_beta) - geometry.score.dot(&direction.eta_tau);
+            let mut g = geometry
+                .x
+                .transpose_vector_multiply(&(&*geometry.weights * &direction.eta_tau))
+                + &s_tau_beta
+                - &direction.x_tau.transpose_mul_original(&geometry.score)?;
             if let (Some(op), Some(along)) = (geometry.firth.as_ref(), direction.jeffreys.as_ref())
             {
                 a -= op.value_slope(along);

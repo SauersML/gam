@@ -3237,11 +3237,7 @@ mod block_penalty_roots_tests {
             penalties: vec![PenaltyMatrix::Dense(penalty)],
             nullspace_dims: vec![1],
             initial_log_lambdas: array![log_lambda],
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         (vec![spec], vec![array![log_lambda]])
     }

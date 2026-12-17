@@ -645,6 +645,92 @@ mod adaptive_bounded_duchon_tests {
         );
     }
 
+    /// The slope is 2 and its bound is 1, so the same model without the bound has another
+    /// criterion altogether. The fit has to report the criterion of the model it ships: the one
+    /// the shipped spec gives when it is fitted again at the length scale that was found.
+    #[test]
+    fn a_bounded_fit_with_a_searched_length_scale_ships_its_own_criterion() {
+        let n = 120usize;
+        let step = 0.5 * (5.0_f64.sqrt() - 1.0);
+        let data = Array2::from_shape_fn((n, 2), |(i, j)| {
+            let along = (i as f64 + 0.5) / n as f64;
+            -1.0 + 2.0 * if j == 0 { (i as f64 * step).fract() } else { along }
+        });
+        let y = Array1::from_shape_fn(n, |i| {
+            let noise = 0.2 * (37.0 * i as f64).sin();
+            2.0 * data[[i, 0]] + (4.0 * data[[i, 1]]).sin() + noise
+        });
+        let model = |coefficient_geometry: LinearCoefficientGeometry| TermCollectionSpec {
+            linear_terms: vec![LinearTermSpec {
+                name: "x".to_string(),
+                feature_col: 0,
+                feature_cols: vec![0],
+                categorical_levels: vec![],
+                double_penalty: false,
+                coefficient_geometry,
+                coefficient_min: None,
+                coefficient_max: None,
+                frozen_function_mass: None,
+            }],
+            random_effect_terms: vec![],
+            smooth_terms: vec![SmoothTermSpec {
+                frozen_parametric_residualization: None,
+                name: "z".to_string(),
+                basis: SmoothBasisSpec::Matern {
+                    feature_cols: vec![1],
+                    spec: gam_terms::basis::MaternBasisSpec {
+                        periodic: None,
+                        center_strategy: CenterStrategy::FarthestPoint { num_centers: 12 },
+                        length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
+                        nu: gam_terms::basis::MaternNu::FiveHalves,
+                        include_intercept: false,
+                        identifiability: MaternIdentifiability::CenterSumToZero,
+                        aniso_log_scales: None,
+                    },
+                    input_scale: None,
+                },
+                shape: ShapeConstraint::None.into(),
+            }],
+            level: Default::default(),
+        };
+        let (weights, offset) = (Array1::ones(n), Array1::zeros(n));
+        let options = FitOptions { compute_inference: false, ..FitOptions::default() };
+        let search = |geometry: LinearCoefficientGeometry| {
+            fit_term_collectionwith_spatial_length_scale_optimization(
+                data.view(),
+                y.clone(),
+                weights.clone(),
+                offset.clone(),
+                &model(geometry),
+                LikelihoodSpec::gaussian_identity(),
+                &options,
+                &SpatialLengthScaleOptimizationOptions::default(),
+            )
+            .expect("fit with a searched length scale")
+        };
+        let prior = BoundedCoefficientPriorSpec::Beta { a: 2.0, b: 2.0 };
+        let shipped = search(LinearCoefficientGeometry::Bounded { min: 0.0, max: 1.0, prior });
+        assert!(shipped.kappa_timing.is_some(), "the length scale was not searched");
+        let again = fit_term_collection_forspec(
+            data.view(),
+            y.view(),
+            weights.view(),
+            offset.view(),
+            &shipped.resolvedspec,
+            LikelihoodSpec::gaussian_identity(),
+            &options,
+        )
+        .expect("the shipped spec fitted again");
+        let unbounded = search(LinearCoefficientGeometry::Unconstrained);
+        let (shipped, again) = (fit_score(&shipped.fit), fit_score(&again.fit));
+        let bound_costs = again - fit_score(&unbounded.fit);
+        assert!(bound_costs > 1.0, "the bound does not bind: it costs {bound_costs:e}");
+        assert!(
+            (shipped - again).abs() < 1e-3 * bound_costs,
+            "the fit reports {shipped}, its own model gives {again}; the bound costs {bound_costs}"
+        );
+    }
+
     /// A Gaussian fit of a bounded slope beside a free one.
     fn bounded_and_free_slope_fit(compute_inference: bool) -> UnifiedFitResult {
         let n = 72usize;
@@ -783,6 +869,81 @@ mod adaptive_bounded_duchon_tests {
                      covariance/σ̂² {unscaled_cov} (σ̂²={cov_scale})",
                     solved[[i, j]]
                 );
+            }
+        }
+    }
+
+    /// A row of weight zero says nothing, so a bounded fit with such rows has the criterion, the
+    /// scale and the covariance of the fit without them. Both columns repeat a pattern of ±1 that
+    /// the 40 extra rows continue, which leaves the means and spreads the fit solves in as they
+    /// are. Counted as observations, these rows would take the variance down by about 40 %.
+    #[test]
+    fn rows_of_weight_zero_change_nothing_in_a_bounded_fit() {
+        let column = |name: &str, feature: usize, ridge: bool, geometry| LinearTermSpec {
+            name: name.to_string(),
+            feature_col: feature,
+            feature_cols: vec![feature],
+            categorical_levels: vec![],
+            double_penalty: ridge,
+            coefficient_geometry: geometry,
+            coefficient_min: None,
+            coefficient_max: None,
+            frozen_function_mass: None,
+        };
+        let bounds = LinearCoefficientGeometry::Bounded {
+            min: 0.0,
+            max: 1.0,
+            prior: BoundedCoefficientPriorSpec::Beta { a: 2.0, b: 2.0 },
+        };
+        let spec = TermCollectionSpec {
+            linear_terms: vec![
+                column("x", 0, false, bounds),
+                column("z", 1, true, LinearCoefficientGeometry::Unconstrained),
+            ],
+            random_effect_terms: vec![],
+            smooth_terms: vec![],
+            level: Default::default(),
+        };
+        let n = 60usize;
+        let fit = |extra: usize, compute_inference: bool| {
+            let data = Array2::from_shape_fn((n + extra, 2), |(i, j)| {
+                let up = if j == 0 { i % 2 == 0 } else { i % 4 < 2 };
+                if up { 1.0 } else { -1.0 }
+            });
+            let y = Array1::from_shape_fn(n + extra, |i| {
+                let noise = 0.2 * (37.0 * i as f64).sin();
+                let weighted = 0.3 + 0.6 * data[[i, 0]] - 0.4 * data[[i, 1]] + noise;
+                if i < n { weighted } else { 50.0 + i as f64 }
+            });
+            let weights = Array1::from_shape_fn(n + extra, |i| if i < n { 2.0 } else { 0.0 });
+            fit_term_collection_forspec(
+                data.view(),
+                y.view(),
+                weights.view(),
+                Array1::zeros(n + extra).view(),
+                &spec,
+                LikelihoodSpec::gaussian_identity(),
+                &FitOptions { compute_inference, ..FitOptions::default() },
+            )
+            .expect("bounded gaussian fit")
+            .fit
+        };
+        for inference in [true, false] {
+            let (alone, padded) = (fit(0, inference), fit(40, inference));
+            let same = |what: &str, a: f64, b: f64| {
+                assert!(
+                    (a - b).abs() < 1e-4 * a.abs(),
+                    "inference {inference}, {what}: {a} without the rows of weight zero, {b} with"
+                );
+            };
+            same("criterion", fit_score(&alone), fit_score(&padded));
+            same("standard deviation", alone.standard_deviation, padded.standard_deviation);
+            if inference {
+                let a = alone.beta_covariance().expect("covariance");
+                let b = padded.beta_covariance().expect("covariance");
+                for i in 0..a.nrows() {
+                    same("variance of a coefficient", a[[i, i]], b[[i, i]]);
+                }
             }
         }
     }

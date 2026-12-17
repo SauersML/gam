@@ -156,7 +156,6 @@ mod tests {
         )
         .expect("one bound on one coefficient");
         let options = FitOptions {
-            compute_inference: true,
             max_iter: 200,
             tol: 1e-10,
             nullspace_dims: vec![0],
@@ -193,7 +192,6 @@ mod tests {
             gam_problem::LinearInequalityConstraints::new(array![[0.0, 1.0]], array![0.0])
                 .expect("one bound on one coefficient");
         let options = FitOptions {
-            compute_inference: true,
             max_iter: 200,
             tol: 1e-10,
             nullspace_dims: vec![0],
