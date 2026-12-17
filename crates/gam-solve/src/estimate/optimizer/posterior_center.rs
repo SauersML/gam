@@ -185,7 +185,7 @@ fn shift_to_center(
     let (mut gradient, mut weights, mut solved, mut distance) = look_at(&shift).map_err(said)?;
     let mut reach = 1.0_f64;
     loop {
-        let (step, width) =
+        let NewtonStep { step, width, left } =
             newton_step(gradient, solved, |way| curvature(&weights, way), &covariance).map_err(said)?;
         if width <= SETTLED {
             return Ok(shift + step);
@@ -195,7 +195,7 @@ fn shift_to_center(
             let trial = &shift + &(&step * length);
             match look_at(&trial) {
                 // A tenth of what the step would gain on a straight gradient.
-                Ok(next) if next.3 < (1.0 - 0.1 * length) * distance => {
+                Ok(next) if next.3 < (1.0 - 0.1 * length * (1.0 - left)) * distance => {
                     shift = trial;
                     (gradient, weights, solved, distance) = next;
                     break;
@@ -213,48 +213,64 @@ fn shift_to_center(
     }
 }
 
-/// The step that `curvature` answers `gradient` with, and its length in posterior spreads at the
-/// mode, by conjugate gradients under the mode's `covariance`, `solved` being its product with the
-/// gradient. Their number is that of the curvatures which differ from the mode's.
+struct NewtonStep {
+    step: Array1<f64>,
+    /// Its length in posterior spreads at the mode.
+    width: f64,
+    /// The share of the gradient that it leaves where the curvature stays as it is.
+    left: f64,
+}
+
+/// The step that `curvature` answers `gradient` with, by conjugate residuals under the mode's
+/// `covariance`, `solved` being its product with the gradient. It takes as many of them as there are
+/// curvatures that differ from the mode's. Each shortens what is left of the gradient, so the step
+/// leads towards the centre wherever they stop.
 fn newton_step(
     gradient: Array1<f64>,
     solved: Array1<f64>,
     curvature: impl Fn(&Array1<f64>) -> Array1<f64>,
     covariance: impl Fn(&Array1<f64>) -> Result<Array1<f64>, EstimationError>,
-) -> Result<(Array1<f64>, f64), EstimationError> {
+) -> Result<NewtonStep, EstimationError> {
+    let whole = gradient.dot(&solved);
+    let mut remaining = whole;
+    let mut turned = curvature(&solved);
+    let mut bend = solved.dot(&turned);
     let mut step = Array1::<f64>::zeros(gradient.len());
-    let mut square = gradient.dot(&solved);
-    let enough = SETTLED * SETTLED * square;
-    // The images are products with the curvature at the mode, whose inverse is at hand.
-    let mut step_image = step.clone();
-    let (mut way, mut way_image, mut residual) = (solved, gradient.clone(), gradient);
-    for taken in 0..step.len() {
-        let turned = curvature(&way);
-        let bend = way.dot(&turned);
-        let curved = bend > 0.0;
-        if curved || taken == 0 {
-            let length = if curved { square / bend } else { 1.0 };
+    if bend > 0.0 {
+        // The images are products with the curvature at the mode, whose inverse is at hand.
+        let mut step_image = step.clone();
+        let (mut way, mut way_image) = (solved.clone(), gradient.clone());
+        let (mut residual, mut solved) = (gradient, solved);
+        for _ in 0..2 * step.len() {
+            let answered = covariance(&turned)?;
+            let length = bend / turned.dot(&answered);
             step.scaled_add(length, &way);
             step_image.scaled_add(length, &way_image);
             residual.scaled_add(-length, &turned);
+            solved.scaled_add(-length, &answered);
+            remaining = residual.dot(&solved);
+            if !(remaining > SETTLED * SETTLED * whole) {
+                break;
+            }
+            let image = curvature(&solved);
+            let next = solved.dot(&image);
+            if !(next > 0.0) {
+                break;
+            }
+            way = &solved + &(way * (next / bend));
+            way_image = &residual + &(way_image * (next / bend));
+            turned = image + turned * (next / bend);
+            bend = next;
         }
-        if !curved {
-            break;
+        let square = step.dot(&step_image);
+        if !square.is_finite() {
+            crate::bail_invalid_estim!("a step towards the posterior's centre is not finite");
         }
-        let solved = covariance(&residual)?;
-        let left = residual.dot(&solved);
-        if left <= enough {
-            break;
-        }
-        way = solved + &way * (left / square);
-        way_image = &residual + &(way_image * (left / square));
-        square = left;
+        let left = (remaining.max(0.0) / whole).sqrt();
+        return Ok(NewtonStep { step, width: square.max(0.0).sqrt(), left });
     }
-    let square = step.dot(&step_image);
-    if !square.is_finite() {
-        crate::bail_invalid_estim!("a step towards the posterior's centre is not finite");
-    }
-    Ok((step, square.max(0.0).sqrt()))
+    // Without a curvature ahead, the one at the mode sets the length.
+    Ok(NewtonStep { step: solved, width: whole.max(0.0).sqrt(), left: 0.0 })
 }
 
 /// The posterior law of every row's linear predictor around a centre, as nodes at which all rows
