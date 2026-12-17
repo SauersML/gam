@@ -164,6 +164,35 @@ fn data_root_rows(
     Ok(root)
 }
 
+/// The rows of a design with `p` columns that `weighted_row_root` factors at a time.
+fn row_block(p: usize) -> usize {
+    (4 * p).max(1024)
+}
+
+/// How far the rounding of the root's data rows can move `log|H|`.
+///
+/// Each Householder QR of an `m × p` block moves column `j` by at most `γ_(mp)·‖b_j‖` (Higham,
+/// Theorem 19.4), and the tree of `weighted_row_root` applies one to a block of rows and one to
+/// `2p` rows on each level above. To first order `Δ log|H| = 2·tr(B⁺ΔB)`, and with `B = UΣVᵀ`
+/// that is at most `2γ·Σ_i σ_i⁻¹·Σ_j ‖b_j‖·|v_ij|`.
+fn rows_logdet_error(data: &DataRoot, singular: &Array1<f64>, vectors_t: &Array2<f64>) -> f64 {
+    let p = data.column_norms.len();
+    let block = row_block(p);
+    let levels = data.source_rows.div_ceil(block).next_power_of_two().ilog2() as usize;
+    let growth = gam_math::roundoff::accumulation_growth(
+        data.source_rows.min(block).max(1) * p + levels * 2 * p * p,
+    );
+    let through: f64 = vectors_t
+        .rows()
+        .into_iter()
+        .zip(singular)
+        .map(|(v, sigma)| {
+            v.iter().zip(&data.column_norms).map(|(v, norm)| v.abs() * norm).sum::<f64>() / sigma
+        })
+        .sum();
+    2.0 * growth * through
+}
+
 /// The triangular factor of `√W·X`, or of `√W·[X z]` with a response `z`, and the squared lengths
 /// of its columns (see `data_root_rows`).
 pub(crate) fn weighted_row_root(
@@ -183,7 +212,7 @@ pub(crate) fn weighted_row_root(
     }
     // The block's size is a memory choice, not a numerical one: every step of the tree is the
     // same backward-stable QR.
-    let block_rows = (4 * p).max(1024);
+    let block_rows = row_block(p);
     let factor_blocks = |blocks: std::ops::Range<usize>| -> Result<_, String> {
         let rows = blocks.start * block_rows..(blocks.end * block_rows).min(n);
         let block = design.try_row_chunk(rows.clone()).map_err(|e| {
@@ -498,17 +527,18 @@ fn root_scale_hessian_operator_inner(
     //    from `v_j` it is not: `v_j`'s error enters through `√λ_k·R_k` and is
     //    divided by `σ_j`, so a railed `λ_k` beside a small `σ_j` amplifies it by
     //    `√λ_k·‖R_k‖/σ_j`, and by the square of that through the block `R_kᵀR_k`.
+    let vectors_t =
+        vectors_t.ok_or_else(|| "root SVD omitted requested right vectors".to_string())?;
+    let rows_error = rows_logdet_error(&data_root, &singular, &vectors_t);
     Ok(DenseSpectralOperator::from_eigenpairs(
         singular.mapv(|sigma| sigma * sigma),
-        vectors_t
-            .ok_or_else(|| "root SVD omitted requested right vectors".to_string())?
-            .t()
-            .to_owned(),
+        vectors_t.t().to_owned(),
         PseudoLogdetMode::PositiveDefinite,
         None,
     )?
     .with_root(HessianRoot {
         band: root_band,
+        rows_error,
         left: left.ok_or_else(|| "root SVD omitted requested left vectors".to_string())?,
         penalties: penalty_rows,
     }))
@@ -1058,10 +1088,14 @@ mod tests {
     /// A mode the assembled spectrum cannot resolve but the root can is a mode, not
     /// a fold: one penalty at `λ = 6.2e11` puts the assembled band `p·ε·‖H‖₂` at
     /// 8.2e-4, above the data curvature 5e-5 of a direction that penalty does not
-    /// touch, while the root resolves it to `2·band/√5e-5 ≈ 4e-7` relative.
+    /// touch, while the root resolves it to `2·band/√5e-5 ≈ 4e-7` relative. The
+    /// forward error reported for `log|H|` is the root's too: the assembled one is
+    /// about 16 here, which would leave the outer certificate no resolvable value.
     #[test]
     fn a_mode_only_the_root_resolves_is_not_a_fold() {
-        use super::super::reml_outer_engine::{InvertedSpan, grade_inner_mode_fold};
+        use super::super::reml_outer_engine::{
+            HessianFactorization, InvertedSpan, grade_inner_mode_fold,
+        };
         let p = 6usize;
         let q = dense_orthogonal(p);
         let d_pen = [1.0_f64, 0.7, 0.44];
@@ -1093,6 +1127,12 @@ mod tests {
         let (values, vectors) = h.eigh(Side::Lower).expect("a finite symmetric matrix decomposes");
         let assembled = grade(Some(InvertedSpan::from_eigenpairs(vectors, values.to_vec())));
         assert!(!assembled.is_valid(), "{assembled}");
+        let exact: f64 = (0..p)
+            .map(|i| (d_data[i] + lambda * d_pen.get(i).copied().unwrap_or(0.0)).ln())
+            .sum();
+        let bound = root.logdet_forward_error().expect("a root derives its error");
+        assert!((root.logdet() - exact).abs() <= bound, "{} vs {exact}: {bound}", root.logdet());
+        assert!(bound < 1.0e-6, "{bound}");
     }
 
     /// The ρ-Hessian of `log|H|` at `λ = 1.2e15`, beside data modes no penalty reaches.

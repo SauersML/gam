@@ -47,7 +47,8 @@ pub(crate) fn coordinate_parts<'e>(
 ///     `½·log|H_β|` channel ([`InnerFactorCondition`]), with the `O(‖δH‖²)`
 ///     remainder dropped. The factor in hand derives it for its own kernel: for
 ///     the symmetric eigensolver (Weyl, a normwise backward error `‖E‖₂ ≤
-///     p·ε·‖H‖₂`) `δ_logdet = p·ε·‖H‖₂·Σ_active 1/σ_i`; for Cholesky (Higham
+///     p·ε·‖H‖₂`) `δ_logdet = p·ε·‖H‖₂·Σ_active 1/σ_i`; for the SVD of a root
+///     whose singular values have band `b`, `δ_logdet = 2b·Σ 1/√σ_i`; for Cholesky (Higham
 ///     Thm 10.3, componentwise `|δH| ≤ γ_(p+1)·|L||Lᵀ|`) `δ_logdet =
 ///     p·γ_(p+1)·‖H̃⁻¹‖_F` with `H̃ = D⁻¹HD⁻¹`, `D = diag(H)^(1/2)`, the
 ///     equilibrated condition van der Sluis makes the right one there. No
