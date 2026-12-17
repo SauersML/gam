@@ -201,25 +201,12 @@ const SMALL_N: usize = LARGE_N / 10;
 /// runs the same code paths as the measured ones.
 const WARM_UP_N: usize = 2_000;
 
-/// `rows` evenly spaced rows with a response of one where `event` says so.
-fn events_table(rows: usize, event: impl Fn(usize) -> bool) -> EncodedDataset {
-    let records = (0..rows)
-        .map(|row| {
-            let x = (row as f64 + 0.5) / rows as f64;
-            let y = if event(row) { "1" } else { "0" };
-            StringRecord::from(vec![x.to_string(), y.to_string()])
-        })
-        .collect();
-    let headers = ["x", "y"].into_iter().map(str::to_string).collect();
-    encode_recordswith_inferred_schema(headers, records).expect("encode the events")
-}
-
 /// With one or two events most rows weigh almost nothing. The search for the smooth's size
 /// then met bounds that were rounding, never ended, and filled the memory. The limit makes
 /// that end the process at once.
 ///
-/// It counts on one worker and after a fit with many events: the matrix products keep a
-/// buffer for every thread, twice as large as the machine's last cache.
+/// It counts on one worker and after a warm-up fit: the matrix products keep a buffer for
+/// every thread, twice as large as the machine's last cache.
 #[test]
 fn a_smooth_of_one_or_two_events_takes_little_memory() {
     let serial = ONE_AT_A_TIME.lock().expect("no other test failed");
@@ -229,15 +216,19 @@ fn a_smooth_of_one_or_two_events_takes_little_memory() {
         .build()
         .expect("build a one-worker pool");
     pool.install(|| {
+        fit("gaussian", &dataset("gaussian", WARM_UP_N));
         for family in ["binomial", "poisson"] {
-            let config = FitConfig { family: Some(family.to_string()), ..FitConfig::default() };
-            let many = events_table(200, |row| row % 3 == 0);
-            fit_from_formula("y ~ s(x)", &many, &config).expect("a fit with many events");
-            let (again, usual) = peak_added_bytes(|| fit_from_formula("y ~ s(x)", &many, &config));
-            again.expect("the same fit again");
-            eprintln!("{family}, 200 rows, 67 events: {} KiB", usual >> 10);
             for (rows, events) in [(50, vec![25]), (50, vec![10, 30]), (200, vec![90, 140])] {
-                let data = events_table(rows, |row| events.contains(&row));
+                let records = (0..rows)
+                    .map(|row| {
+                        let x = (row as f64 + 0.5) / rows as f64;
+                        let y = if events.contains(&row) { "1" } else { "0" };
+                        StringRecord::from(vec![x.to_string(), y.to_string()])
+                    })
+                    .collect();
+                let headers = ["x", "y"].into_iter().map(str::to_string).collect();
+                let data = encode_recordswith_inferred_schema(headers, records).expect("encode");
+                let config = FitConfig { family: Some(family.to_string()), ..FitConfig::default() };
                 LIMIT_BYTES.store(LIVE_BYTES.load(Ordering::Relaxed) + ROOM, Ordering::Relaxed);
                 let (fitted, peak) =
                     peak_added_bytes(|| fit_from_formula("y ~ s(x)", &data, &config));
