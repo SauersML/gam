@@ -5286,6 +5286,27 @@ impl CustomFamily for OneBlockBarrierDomainFamily {
     }
 }
 
+/// The active block numbers its rows through every constrained block, the order in which the
+/// constrained Laplace term stacks them. A row taken for another block's would move with it.
+#[test]
+fn active_rows_are_numbered_through_every_constrained_block() {
+    let block = |a: Array2<f64>| {
+        let b = Array1::zeros(a.nrows());
+        Some(ConstraintSet::Dense(LinearInequalityConstraints { a, b }))
+    };
+    let constraints =
+        [block(array![[1.0], [2.0]]), None, block(array![[3.0, 0.0], [0.0, 4.0], [5.0, 6.0]])];
+    let active = assemble_active_constraint_block(
+        &constraints,
+        &[None, None, Some(vec![2])],
+        &[(0, 1), (1, 3), (3, 5)],
+        5,
+    )
+    .expect("one active row");
+    assert_eq!(active.sources, Some(vec![4]));
+    assert_eq!(active.a, array![[0.0, 0.0, 0.0, 5.0, 6.0]]);
+}
+
 /// #2714: a warm seed solved under another evaluation's constraints must not get
 /// a trial point refused when the point has a nonempty feasible set.
 ///
