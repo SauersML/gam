@@ -1681,9 +1681,6 @@ impl<'a> RemlState<'a> {
     }
 
     pub(crate) fn compute_gradient(&self, p: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        self.arena
-            .lastgradient_used_stochastic_fallback
-            .store(false, Ordering::Relaxed);
         let t_eval_start = std::time::Instant::now();
         {
             let prefix: Vec<String> = p.iter().take(4).map(|v| format!("{:.3}", v)).collect();
@@ -1756,9 +1753,6 @@ impl<'a> RemlState<'a> {
         p: &Array1<f64>,
         order: crate::rho_optimizer::OuterEvalOrder,
     ) -> Result<OuterEval, EstimationError> {
-        self.arena
-            .lastgradient_used_stochastic_fallback
-            .store(false, Ordering::Relaxed);
         let allow_second_order = matches!(
             order,
             crate::rho_optimizer::OuterEvalOrder::ValueGradientHessian

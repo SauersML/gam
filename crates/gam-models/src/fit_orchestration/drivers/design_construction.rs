@@ -4167,7 +4167,7 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
             log::debug!(
                 "[spatial-kappa] term {term_idx}: per-axis ψ declined -- the Duchon producer \
                  emitted {emitted} active penalty block(s) but the realized design carries {} \
-                 ({:?}); the term falls back to its isotropic axis",
+                 ({:?}); the joint κ route is unavailable for this fit",
                 smooth_term.active_penalties.len(),
                 smooth_term
                     .active_penalties
