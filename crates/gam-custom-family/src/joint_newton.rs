@@ -499,7 +499,7 @@ pub(crate) fn update_joint_trust_region_radius(
     .update(
         radius,
         step_norm,
-        step_norm >= 0.99 * radius,
+        reaches_trust_boundary(step_norm, radius),
         actual_reduction,
         predicted_reduction,
     )
@@ -692,9 +692,19 @@ pub(crate) fn joint_trust_region_metric_step_norm(
     delta.iter().zip(metric_diag).map(|(step, weight)| step * step * weight).sum::<f64>().sqrt()
 }
 
-/// The floor and ceiling of every joint trust radius.
+/// The floor and ceiling of every joint trust radius. The ceiling only keeps the square of the
+/// radius finite. In the metric of the curvature a whole Newton step is as long as the root of its
+/// decrement, and at a decrement of `1e15` a ceiling of `1e6` cut every step to a few percent
+/// (gam#4592).
 pub(crate) const JOINT_TRUST_RADIUS_FLOOR: f64 = 1.0e-12;
-pub(crate) const JOINT_TRUST_RADIUS_CEILING: f64 = 1.0e6;
+pub(crate) const JOINT_TRUST_RADIUS_CEILING: f64 = 1.0e150;
+
+/// The share of the radius from which on the region, and not the model, has set a step's length.
+pub(crate) const TRUST_BOUNDARY_SHARE: f64 = 0.99;
+
+pub(crate) fn reaches_trust_boundary(step_norm: f64, radius: f64) -> bool {
+    step_norm >= TRUST_BOUNDARY_SHARE * radius
+}
 
 /// The radius after a refused step: a quarter of the last one, and never long
 /// enough to admit the same step again.

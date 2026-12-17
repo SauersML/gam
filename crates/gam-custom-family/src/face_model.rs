@@ -134,10 +134,16 @@ impl FaceModel {
     /// `H + λD` is strictly convex once λ clears the most negative curvature. It
     /// clears it by that curvature's own size, or by the spectrum's resolution if
     /// that is larger, so the step stays bounded at any radius. A curvature resolved
-    /// as positive needs no λ, however weak it is. The length of the
-    /// constrained minimizer falls as λ grows, because δ = 0 is feasible. The
-    /// right-hand side is the full one: a wall is left only when that pays for its
-    /// multiplier. The rows the step ends on come with it.
+    /// as positive needs no λ, however weak it is. The right-hand side is the full one:
+    /// a wall is left only when that pays for its multiplier. The rows the step ends on
+    /// come with it.
+    ///
+    /// The length of the constrained minimizer falls as λ grows, because δ = 0 is feasible, so
+    /// one λ takes a step that is too long to the boundary of the region. A step `δ` along one
+    /// mode has the curvature `κ = δᵀHδ/‖δ‖²_D` at every λ and the length `r` at
+    /// `(κ + λ)‖δ‖_D/r − κ`. That is iterated inside a bracket. With any other curvature in place
+    /// of the step's own, a weak mode is damped by a λ of the stiff ones' size: such a step stayed
+    /// far inside the region, which then never grew (gam#4592).
     fn step_against_walls(
         &self,
         beta: &Array1<f64>,
@@ -151,9 +157,8 @@ impl FaceModel {
             .iter()
             .copied()
             .fold(f64::INFINITY, f64::min);
-        let scale = self.spectrum.median_identified_curvature();
         let clearance = self.spectrum.negative_curvature_fill_bar().max(-lowest);
-        let mut shift = if lowest > self.spectrum.numerical_floor {
+        let smallest = if lowest > self.spectrum.numerical_floor {
             free_shift
         } else {
             free_shift.max(clearance - lowest)
@@ -161,6 +166,10 @@ impl FaceModel {
         let walls = crate::blockwise_solve::shift_linear_constraints_to_delta(constraints, beta)?;
         let origin = Array1::<f64>::zeros(beta.len());
         let mut active = self.pinned.clone();
+        let aim = 0.5 * (TRUST_BOUNDARY_SHARE + 1.0) * radius;
+        // The last λ whose step was too long, and the last whose step was too short, with it.
+        let (mut shift, mut low, mut width) = (smallest, smallest, f64::INFINITY);
+        let mut short: Option<(f64, Array1<f64>, Vec<usize>)> = None;
         loop {
             let mut convex = self.hessian.clone();
             for (j, weight) in self.metric.iter().enumerate() {
@@ -175,18 +184,39 @@ impl FaceModel {
             )
             .map_err(|error| CustomFamilyError::trial_point(error.to_string()))?;
             let length = self.length(&delta);
-            if length <= radius {
+            let fits = length <= radius;
+            if fits && (shift == smallest || reaches_trust_boundary(length, radius)) {
                 return Ok((delta, rows));
             }
-            let next = (shift + scale) * (length / radius).max(2.0) - scale;
-            if !(next.is_finite() && next > shift) {
-                return Err(CustomFamilyError::trial_point(format!(
-                    "constrained trust-region step has no finite shift that meets its radius \
-                     (radius={radius:.3e}, length={length:.3e}, shift={shift:.3e})"
-                )));
+            let curvature = delta.dot(&self.hessian.dot(&delta)) / (length * length);
+            let mut next = (curvature + shift) * (length / aim) - curvature;
+            active.clone_from(&rows);
+            if fits {
+                short = Some((shift, delta, rows));
+            } else {
+                low = shift;
+            }
+            match short.take() {
+                Some((high, delta, rows)) => {
+                    // A bracket that did not halve is bisected, so the search ends.
+                    if !(high - low <= 0.5 * width && next > low && next < high) {
+                        next = 0.5 * (low + high);
+                    }
+                    width = high - low;
+                    if !(next > low && next < high) {
+                        return Ok((delta, rows));
+                    }
+                    short = Some((high, delta, rows));
+                }
+                None if next.is_finite() && next > low => {}
+                None => {
+                    return Err(CustomFamilyError::trial_point(format!(
+                        "constrained trust-region step has no finite shift that meets its radius \
+                         (radius={radius:.3e}, length={length:.3e}, shift={shift:.3e})"
+                    )));
+                }
             }
             shift = next;
-            active = rows;
         }
     }
 
@@ -503,6 +533,31 @@ mod tests {
                 100.0,
             );
             assert_close(&step, &[0.5, 1.0], 1e-6);
+        }
+    }
+
+    /// The free step moves only the stiff coefficient. The wall stops that one at a tenth of the
+    /// way, and what it leaves of the coupling pushes the weak one far out of the region. The step
+    /// goes to the boundary along it. Damped by the median curvature the first case moved by
+    /// `2e-9` instead of 10 (gam#4592).
+    #[test]
+    fn a_weak_mode_that_a_wall_excites_reaches_the_radius_4592() {
+        let set = walls(array![[-1.0, 0.0]], array![-0.1]);
+        for (weak, coupling, radius) in
+            [(1e-10, 1e-6, 10.0), (1e-10, 1e-6, 1e3), (1e-4, 5e-3, 2.0)]
+        {
+            let (model, step) = solve(
+                &array![[1.0, coupling], [coupling, weak]],
+                &array![1.0, coupling],
+                &Array1::ones(2),
+                &Array1::zeros(2),
+                &set,
+                radius,
+            );
+            let length = model.length(&step);
+            assert!((step[0] - 0.1).abs() <= 1e-9, "{weak:e}: {step}");
+            assert!(length <= radius * (1.0 + 1e-12), "{weak:e}: {step}");
+            assert!(reaches_trust_boundary(length, radius), "{weak:e}: {step}");
         }
     }
 

@@ -439,11 +439,41 @@ mod descending_ray_reading_4592_tests {
         assert!(slow_contraction(&[2.051e3, now[1], now[2]], &now, &targets, 1150).is_some());
     }
 
-    /// The residual stands still while the decrement falls into its target from further away.
+    /// The residual stands still. While the decrement falls into its target that is one Newton
+    /// step from the mode, and once the decrement has been there for a window it is a stall.
     #[test]
-    fn a_refusal_reports_the_rate_of_the_measure_it_rests_on() {
-        let refused = slow_contraction(&[1e3, 1e12, 0.0], &[1e3, 1.0, 0.0], &[1.0; 3], 1000);
-        assert_eq!(refused, Some((1.0, 1e3)));
+    fn a_decrement_that_arrives_is_progress_and_one_that_has_arrived_is_none() {
+        let refused = |oldest: f64| {
+            slow_contraction(&[1e3, oldest, 0.0], &[1e3, 1.0, 0.0], &[1.0; 3], 1000)
+        };
+        assert_eq!(refused(1e12), None);
+        assert_eq!(refused(1.0), Some((1.0, 1e3)));
+    }
+
+    /// The first solve of a separated survival table: the trust radius cut its steps and doubled
+    /// after each, the objective fell from 718.6 to 550.2 in a window, and neither the residual
+    /// nor the larger decrement had. It was refused there. The same readings are a stall after
+    /// whole Newton steps, or where the objective falls by a thousandth of that.
+    #[test]
+    fn a_falling_objective_is_progress_while_the_radius_cuts_the_steps_4592() {
+        let targets = [2.7e-2, 2.9e-3, 2.2e-3];
+        let refused = |end: f64, cut: bool| {
+            let mut window = Window::default();
+            (0..=RATE_WINDOW).find_map(|cycle| {
+                let share = cycle as f64 / RATE_WINDOW as f64;
+                let between = |from: f64, to: f64| from + share * (to - from);
+                let now = Reading {
+                    measures: [between(6.0e3, 2.7e4), between(514.0, 704.0), between(447.0, 73.0)],
+                    objective: between(718.6, end),
+                    convex: true,
+                    cut,
+                };
+                window.stalls(now, &targets, 1200 - 8 - cycle, 1e-10)
+            })
+        };
+        assert!(refused(550.2, true).is_none());
+        assert!(refused(550.2, false).is_some());
+        assert!(refused(718.43, true).is_some());
     }
 
     /// Newton in one coefficient from `start`, on the value, gradient and curvature that `at` gives.
@@ -489,7 +519,7 @@ mod descending_ray_reading_4592_tests {
 
     /// On `−n·log β + ½sβ²` Newton doubles a small `β` each cycle. The gradient halves, and the
     /// decrement stays at `n` until the mode `√(n/s)` is near. Without the penalty there is no
-    /// mode, and the decrement alone is left once the gradient is within its target.
+    /// mode, and the decrement alone is left a window after the gradient came within its target.
     #[test]
     fn a_falling_gradient_is_progress_while_the_decrement_stands_still() {
         let logarithm = |n: f64, s: f64| {
@@ -505,7 +535,7 @@ mod descending_ray_reading_4592_tests {
             let end = newton(start, logarithm(n, 1.0));
             assert!(end.is_ok_and(|cycle| cycle > RATE_WINDOW), "n={n} from {start:e}: {end:?}");
         }
-        assert_eq!(newton(1.0, logarithm(1.0, 0.0)), Err(20));
+        assert_eq!(newton(1.0, logarithm(1.0, 0.0)), Err(20 + RATE_WINDOW));
     }
 }
 
@@ -572,8 +602,9 @@ fn certificate_distance(reading: &[f64; 3], targets: &[f64; 3]) -> f64 {
 ///
 /// Far from a mode one of the residual and the decrement can stand still while the other falls:
 /// the residual where the trust radius cuts the steps (#4592), the decrement where Newton doubles
-/// the argument of a logarithm. So every one that is not yet within its target has to be late,
-/// and the one furthest from its target is reported.
+/// the argument of a logarithm. So every one has to be late, and the one furthest from its target
+/// is reported. One that came within its target in this window moved, and a solve one Newton step
+/// from its mode can have a residual that has not (gam#4592).
 fn slow_contraction(
     oldest: &[f64; 3],
     reading: &[f64; 3],
@@ -587,48 +618,66 @@ fn slow_contraction(
     };
     let mut measures = excesses(oldest, targets).into_iter().zip(excesses(reading, targets));
     let furthest = measures.clone().max_by(|a, b| a.1.total_cmp(&b.1))?;
-    let missed = furthest.1 > 1.0 && measures.all(|measure| measure.1 <= 1.0 || late(&measure));
+    let stands = |measure: &(f64, f64)| {
+        if measure.1 <= 1.0 { measure.0 <= 1.0 } else { late(measure) }
+    };
+    let missed = furthest.1 > 1.0 && measures.all(|measure| stands(&measure));
     missed.then(|| ((furthest.1 / furthest.0).powf(1.0 / RATE_WINDOW as f64), furthest.1))
 }
 
-/// The readings, the objective and whether the model was convex, of the last cycles.
+/// What one cycle read at its iterate.
+#[derive(Clone, Copy)]
+struct Reading {
+    /// The residual and the two decrements.
+    measures: [f64; 3],
+    objective: f64,
+    convex: bool,
+    /// Whether the trust radius cut the step that led here.
+    cut: bool,
+}
+
+/// The readings of the last cycles.
 #[derive(Default)]
-struct Window(std::collections::VecDeque<([f64; 3], f64, bool)>);
+struct Window(std::collections::VecDeque<Reading>);
 
 impl Window {
     /// Add a cycle. Where the cycles left cannot reach a mode at the rate of the window, that rate
     /// per cycle and how far the solve still is from its targets ([`slow_contraction`]).
     ///
-    /// The distance to the certificate contracts only on the way into one basin. Over a window
-    /// with an indefinite model in it, the solve may have left one basin for another, so there a
-    /// falling `F` is the progress (gam#4592).
+    /// The distance to the certificate contracts only where whole Newton steps lead into one
+    /// basin. Elsewhere the falling `F` is the progress (gam#4592). Over a window with an
+    /// indefinite model in it any fall counts, because the solve may have left one basin for
+    /// another. Where the trust radius cut a step, the fall has to reach the decrease that the
+    /// decrements still predict in the cycles left.
     fn stalls(
         &mut self,
-        reading: [f64; 3],
+        now: Reading,
         targets: &[f64; 3],
-        objective: f64,
-        convex: bool,
         remaining_cycles: usize,
         resolution: f64,
     ) -> Option<(f64, f64)> {
         if self.0.len() > RATE_WINDOW {
             self.0.pop_front();
         }
-        self.0.push_back((reading, objective, convex));
-        let &(oldest, oldest_objective, _) =
-            self.0.front().filter(|_| self.0.len() > RATE_WINDOW)?;
-        let falling = oldest_objective - objective > resolution;
-        let one_basin = self.0.iter().all(|&(_, _, convex)| convex);
-        if falling && !one_basin {
+        self.0.push_back(now);
+        let oldest = self.0.front().filter(|_| self.0.len() > RATE_WINDOW)?;
+        let fall = oldest.objective - now.objective;
+        let indefinite = self.0.iter().any(|reading| !reading.convex);
+        let cut = self.0.iter().skip(1).any(|reading| reading.cut);
+        let predicted = now.measures[1] + now.measures[2];
+        let arrives = fall * remaining_cycles as f64 >= predicted * RATE_WINDOW as f64;
+        if fall > resolution && (indefinite || cut && arrives) {
             return None;
         }
-        slow_contraction(&oldest, &reading, targets, remaining_cycles)
+        slow_contraction(&oldest.measures, &now.measures, targets, remaining_cycles)
     }
 }
 
-/// The trust radius, and how finely `F` can be read, as the trials so far have shown.
+/// The trust radius, whether it cut the last accepted step, and how finely `F` can be read, as
+/// the trials so far have shown.
 struct Search {
     radius: f64,
+    cut: bool,
     resolution: ObjectiveResolutionWitness,
 }
 
@@ -653,6 +702,7 @@ impl Search {
             joint_objective_roundoff_slack(from.value, to.value, measured).max(2.0 * band);
         let accepted = update.accepted && to.value <= from.value + slack;
         if accepted {
+            self.cut = reaches_trust_boundary(length, self.radius);
             self.radius = update.new_radius;
         }
         accepted
@@ -846,8 +896,13 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
             Err(_) => return Ok(Err(Refusal::Feasibility)),
         }
         let length = model.length(delta);
+        // No step is feasible too, so the model rises along its own step only by what the rounding
+        // of a bound costs its multiplier. One Newton step from a mode that is more than the step
+        // gains, and less than `F` resolves.
         let predicted = model.reduction(delta);
-        if !(predicted.is_finite() && predicted > 0.0) {
+        let start = at.objective.value;
+        let readable = joint_objective_roundoff_slack(start, start, search.resolution.measured());
+        if !(predicted.is_finite() && predicted > -readable) {
             return Ok(Err(Refusal::Model));
         }
         let mut states = at.states.clone();
@@ -1131,8 +1186,11 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     let hessian = problem.hessian(&start)?;
     joint_hessian_finite_check(&hessian)?;
     let mut at = problem.with_curvature(start, hessian)?;
-    let mut search =
-        Search { radius: START_RADIUS, resolution: ObjectiveResolutionWitness::default() };
+    let mut search = Search {
+        radius: START_RADIUS,
+        cut: false,
+        resolution: ObjectiveResolutionWitness::default(),
+    };
     // The objective where an escape was last sought from the start radius.
     let mut sought_escape_at: Option<f64> = None;
     let mut best_residual = f64::INFINITY;
@@ -1299,10 +1357,14 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         if cycle == inner_max_cycles {
             break;
         }
-        let convex = !spectrum.has_resolvable_negative_curvature();
-        let remaining_cycles = inner_max_cycles - cycle;
+        let now = Reading {
+            measures: reading,
+            objective,
+            convex: !spectrum.has_resolvable_negative_curvature(),
+            cut: search.cut,
+        };
         if let Some((rate, distance)) =
-            window.stalls(reading, &targets, objective, convex, remaining_cycles, resolution)
+            window.stalls(now, &targets, inner_max_cycles - cycle, resolution)
         {
             let ray = last_step.as_ref().map_or(DescendingRayReading::NoRay, |step| {
                 descending_ray_reading(

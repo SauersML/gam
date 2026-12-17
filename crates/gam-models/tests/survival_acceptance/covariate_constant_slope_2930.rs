@@ -98,7 +98,13 @@ fn constant_slope_config() -> FitConfig {
     }
 }
 
-fn fit_and_report(label: &str, formula: &str, data: &gam_data::EncodedDataset, config: &FitConfig) {
+/// Fit, print the sealed evidence and return the slope.
+fn fit_and_report(
+    label: &str,
+    formula: &str,
+    data: &gam_data::EncodedDataset,
+    config: &FitConfig,
+) -> f64 {
     let started = Instant::now();
     let result = fit_from_formula(formula, data, config)
         .unwrap_or_else(|error| panic!("[2930 {label}] `{formula}` must fit: {error}"));
@@ -119,6 +125,7 @@ fn fit_and_report(label: &str, formula: &str, data: &gam_data::EncodedDataset, c
         started.elapsed().as_secs_f64(),
     );
     assert!(slope.is_finite(), "[2930 {label}] the slope must be finite");
+    slope
 }
 
 #[test]
@@ -161,39 +168,32 @@ fn separated_dataset(n: usize, seed: u64) -> gam_data::EncodedDataset {
     encode_recordswith_inferred_schema(headers, rows).expect("encode the #3467 fixture")
 }
 
-/// gam#4592: with the frozen standard-normal score, the #3467 fixture's unpenalized constant slope
-/// carries the descent. At the derived seed's chart, the time block and the chart reproduce
-/// `q(T) = −z` closely enough that `−ℓ` falls like `−n·log b` as the slope `b` grows (the stall's
-/// accepted steps descend at `n/b` per unit of `b`), and neither penalty rises along the accepted
-/// step: the time block moves toward its penalty's null space. No smoothing strength closes that
-/// ray, so the fit refuses and names it. Before, the stall read each block's own share of the
-/// likelihood slope, found no closable block, and refused the only seed as an anonymous residual
-/// stall.
+/// gam#4592: with the frozen standard-normal score `−ℓ` falls like `−n·log b` as the slope `b` of
+/// the #3467 fixture grows, up to where the time block no longer reproduces `q(T) = −z`. That
+/// takes a slope of thousands, and there the mode is finite and the search has an optimum. This
+/// test used to expect a refusal that names a ray without an end. That described where the solver
+/// gave up: at the starting chart it now reaches the mode in 24 cycles.
 #[test]
-fn separated_frozen_score_fit_refuses_by_naming_its_unpenalized_ray_3467() {
+fn separated_frozen_score_fit_reaches_its_finite_mode_3467() {
     super::initialize_cpu_fitting();
     gam_runtime::test_support::install_diagnostic_logger();
     #[cfg(target_os = "macos")]
     gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
 
     let data = separated_dataset(400, 0x3467_0000_0001);
-    let refusal = match fit_from_formula("Surv(time, event) ~ x", &data, &constant_slope_config()) {
-        Ok(_) => panic!("a fit whose slope descends an unbounded ray must refuse"),
-        Err(error) => error.to_string(),
-    };
-    eprintln!("[3467 separated frozen score] refusal: {refusal}");
-    assert!(
-        refusal.contains("no penalty strength closes this ray"),
-        "the refusal must name the unpenalized ray, got: {refusal}"
+    let slope = fit_and_report(
+        "separated frozen score",
+        "Surv(time, event) ~ x",
+        &data,
+        &constant_slope_config(),
     );
+    assert!(slope > 1e3, "the rows are fitted ever better by a steeper slope, got {slope}");
 }
 
 /// gam#4592: under the global-empirical latent law the same rows do not reproduce the planted law
-/// exactly, and the inner solve reaches a finite mode (slope ≈ 12.4, objective fixed to 6e-14,
-/// steps of 6e-15). Before, the reduced-face step refused the trial point on its own KKT check on
-/// the way there. That mode must certify. It currently does not: the certificate refuses a
-/// residual of 8.3e-2 as `active_set_incomplete` at a penalized Hessian of condition 1e14 with
-/// λ_max = 3.2e14, where one ulp of β moves the gradient by about 0.85.
+/// exactly, and the inner solve has a finite mode (slope ≈ 12.4 at the starting chart) that must
+/// certify. The penalized Hessian there has condition 1e14. The way to the mode is long: more
+/// than half of the solves of this fit were once given up while their objective was still falling.
 #[test]
 fn separated_global_empirical_fit_certifies_its_finite_mode_3467() {
     super::initialize_cpu_fitting();
