@@ -71,6 +71,7 @@ An old name in a formula or an option is refused, and the error gives the new on
 | `shape=increasing`, `mono_inc`, `mpi`, `cvx` and the like | one name for each shape |
 | `periods`, `cyclic`, `boundary`, `start_bc` as options of a smooth | `period=` with `origin=`, or `bc=` with `anchor=` |
 | `k_x=5, k_z=8` | `k=[5, 8]` |
+| `fit(constraints={"s(x)": "convex"})` | `s(x, shape=convex)` in the formula |
 | `level_slopes(x, g)` | `g:x` |
 | `s(x, g, bs="re", by=z)` | refused; write the terms one by one |
 | `model.basis_check(data)` | `model.summary().basis_checks` |
@@ -82,22 +83,36 @@ An old name in a formula or an option is refused, and the error gives the new on
 | `predict(interval="confidence", level=0.95)` | `predict(interval=0.95)` |
 | `eta`, `event_prob`, `failure_prob`, `risk_score` in tables of `gam predict` | the columns of `Model.predict` |
 | `diagnose(y=...)`, `plot(y=...)` | the response is read from the table |
+| `Diagnostics.from_predictions`, `Diagnostics.from_binary_classification` | `model.diagnose(data)` |
+| `model.evidence_ratio_vs(other)` | `evidence_ratio` in the ranking of `compare_models` |
+| `posterior_predict` of a multinomial model | `sample_replicates` |
+| `gamfit.plot.model`, `gamfit.plot.trace` | `model.plot`, `plot_trace` of the posterior draws |
 | `survival_at_chunks`, `write_survival_at_csv` | `survival_at` returns an array |
+| `hazard_at_chunks`, `cumulative_hazard_at_chunks` | `hazard_at`, `cumulative_hazard_at` |
 | `failure_at(t)` | `1 - survival_at(t)` |
 | `risk_score_at`, `concordance(horizon=...)` | `concordance(times, events, risk_score=...)` |
-| `gam joint-events`, `fit_joint_event_model` | `gam fit-events --formula 1`, `fit_event_history` |
+| `gam joint-events`, `fit_joint_event_model`, `JointEventModel` | `gam fit-events --formula 1`, `fit_event_history`, `EventHistoryModel` |
+| `load_joint_event_model` | `gamfit.load` |
 | `BSpline(periodic=...)`, `Duchon(periodic_per_axis=...)` | `BSpline(period=...)`, `Duchon(periods=...)` |
 | `n_centers=`, `Sphere(kernel="harmonic")` | `centers=`, `Sphere(degree=...)` |
 | `gamfit.basis` | `evaluate`, `jacobian` and `penalty` of each smooth in `gamfit.smooth` |
 | `TopologyAutoSelector`, `stack_topologies` | `select_topology`, `compare_models` |
+| `select_topology(return_fits=True)` | every entry of `ranked` has its `model` |
+| `glm_full_conformal` | `predict(interval="conformal", training_data=...)` |
+| `gaussian_reml_fit_backward` and its relatives | `fit["state"].backward(...)` |
+| `gaussian_reml_fit_with_constraints_forward` | `gaussian_reml_fit_constrained` |
+| `format_cuda_diagnostics()`, `cuda_subprocess_library_dirs()` | `cuda_diagnostics()`, and `wheel_library_dirs` in it |
 | `gamfit.geometry` | `gamfit.manifolds` |
 | `spherical`, `clr`, `alr` as `response_geometry` | `sphere`, `simplex` |
 | `RemlConvergenceError`, `PredictInputError` and other fine classes | `FormulaError`, `DataError`, `ConvergenceError`, `NotFittedError`, `InternalError`; `error.variant` names the cause |
 
 These have no replacement: `survival_time_anchor=`, `fit(latents=..., penalties=...)`,
 `gamfit.penalties`, `gamfit.kernels`, `gamfit.diagnostics`, `explain_error`,
-`Model.used_device`, `period=` on `matern()` and `tps()`, and the smoothing-parameter
-posterior diagnostic.
+`Model.used_device`, `Summary.null_space_logdet`, `FormulaValidation.supported_by_python`,
+`period=` on `matern()` and `tps()`, `response_coordinates=`, `response_reference=`,
+`Categorical`, `LatentCoord` and `PeriodicSplineCurve` in `gamfit.smooth`, the smoothing-parameter
+posterior diagnostic, and in `gamfit.reml` `gaussian_reml_fit_formula`, `init_lambda=` of
+`gaussian_reml_fit`, and the fits with latent coordinates or positions.
 
 ### Changed
 
@@ -117,7 +132,7 @@ posterior diagnostic.
 - A learned link never falls. It is fitted together with the coefficients.
 - Survival, marginal-slope, location-scale and multinomial fits have one solver instead of two. Where the coefficients have several optima it takes the lowest one, so coefficients and smoothing can differ from 0.1.277.
 - The smoothing of a binomial fit with a learned link is chosen by a corrected criterion, so these fits change.
-- `summary()` has one p-value for each smooth, and it does not depend on how the other smooths were shrunk. Interactions have one, and so do smooths without a second penalty.
+- `summary()` has one p-value for each smooth, and it hardly depends on how the other smooths were shrunk. Interactions have one, and so do smooths without a second penalty.
 - Event-history fits take a third less time: 80 s instead of 120 s for 120 people with 704 events, on seven threads. The saved model is the same.
 - A default smooth starts with a small basis and grows while the data ask for more. It now stops when everything still to be gained is too small to matter: about what a 1% larger error of the fit would be worth. In 5,400 simulated data sets with one smooth, this changed the error by at most 0.30% on average (standard error 0.10%) in any of 72 situations. In 20 simulated settings with several smooths it was 0.08% on average and 0.60% at worst.
 - A default `te(x, z)` is refined only along the covariates that its residuals ask for, with one refit for each step.
@@ -149,6 +164,7 @@ posterior diagnostic.
 - Event-history forecasts are posterior means and come with a standard deviation. Saved models can be loaded from Python.
 - `gam fit --response-geometry` fits a response on a manifold from the command line.
 - `gam predict` predicts competing risks, and Python predicts latent survival models.
+- Competing-risks predictions with `interval=` have `cif_lower` and `cif_upper` again. They have no correction for smoothing uncertainty yet. `cif_band_refusal` is gone.
 - `predict(interval=0.95, observation_interval=True)` for transformation-normal models.
 - `estimate_curvature` estimates the curvature of a response space.
 - `compare_models` and `gam compare` rank survival fits with smooth terms, by a corrected AIC. Where a fit with late entry has none, the summary gives the reason.
