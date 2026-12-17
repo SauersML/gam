@@ -1175,7 +1175,9 @@ pub(crate) fn materialize_owned_terminal_unpenalized_hessian<
     // Hessian workspace nor per-block working sets", even though the recompute
     // it needs consumes only states. Working sets remain required for the
     // uncoupled block-diagonal assembly below.
-    if specs.len() > 1 && !family.likelihood_blocks_uncoupled() {
+    // A single block behind an armed Jeffreys prior ends the same way, with neither.
+    let coupled = specs.len() > 1 && !family.likelihood_blocks_uncoupled();
+    if coupled || working_sets.is_none() {
         // A coupled likelihood's joint Hessian carries cross-block curvature that
         // the block-diagonal per-block working sets omit, so those working sets
         // are not an admissible source here. Exact-Newton families whose mode
@@ -1197,6 +1199,8 @@ pub(crate) fn materialize_owned_terminal_unpenalized_hessian<
         {
             return Ok(hessian);
         }
+    }
+    if coupled {
         return Err(CustomFamilyError::trial_point(format!(
             "{context}: a coupled {}-block likelihood cannot derive its joint Hessian from block working sets, and the family exposes no exact joint Hessian to recompute at the certified mode{}",
             specs.len(),
