@@ -3,7 +3,6 @@ use std::sync::Arc;
 use super::family::BernoulliMarginalSlopeFamily;
 use super::hessian_paths::{block_slices, primary_slices};
 use super::{DeviationRuntime, LatentMeasureKind};
-use crate::inference::model::SavedCompiledFlexBlock;
 use gam_linalg::matrix::DesignMatrix;
 use gam_solve::inference::alo::{AloRowGeometry, AloRowProgram};
 use gam_problem::InverseLink;
@@ -37,8 +36,8 @@ pub(crate) struct BernoulliMarginalSlopeSavedAloReplayInput<'a> {
     pub prior_weights: &'a Array1<f64>,
     pub latent_measure: LatentMeasureKind,
     pub gaussian_frailty_sd: Option<f64>,
-    pub score_warp_runtime: Option<&'a SavedCompiledFlexBlock>,
-    pub link_deviation_runtime: Option<&'a SavedCompiledFlexBlock>,
+    pub score_warp_runtime: Option<&'a DeviationRuntime>,
+    pub link_deviation_runtime: Option<&'a DeviationRuntime>,
     /// The residual repair block (gam#2924): saved geometry, fitted
     /// coefficients, and the rows' residual features. All three present or
     /// all three absent.
@@ -47,55 +46,17 @@ pub(crate) struct BernoulliMarginalSlopeSavedAloReplayInput<'a> {
     pub residual_features: Option<&'a Array2<f64>>,
 }
 
-fn dense_saved_table(
-    rows: &[Vec<f64>],
-    n_spans: usize,
-    basis_dim: usize,
-    label: &str,
-) -> Result<Array2<f64>, String> {
-    if rows.len() != n_spans || rows.iter().any(|row| row.len() != basis_dim) {
-        return Err(format!(
-            "saved {label} table is ragged or mis-sized: rows={}, expected={n_spans}, basis_dim={basis_dim}",
-            rows.len(),
-        ));
-    }
-    let values = rows
-        .iter()
-        .flat_map(|row| row.iter().copied())
-        .collect::<Vec<_>>();
-    Array2::from_shape_vec((n_spans, basis_dim), values)
-        .map_err(|error| format!("saved {label} table shape: {error}"))
-}
-
-pub(crate) fn exact_runtime_from_saved(
-    saved: &SavedCompiledFlexBlock,
-    label: &str,
-) -> Result<DeviationRuntime, String> {
-    saved
-        .validate_exact_replay_contract()
-        .map_err(|error| format!("{label}: {error}"))?;
-    let n_spans = saved.breakpoints.len() - 1;
-    let tables = [&saved.span_c0, &saved.span_c1, &saved.span_c2, &saved.span_c3]
-        .into_iter()
-        .enumerate()
-        .map(|(power, table)| {
-            dense_saved_table(table, n_spans, saved.basis_dim, &format!("{label} c{power}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    DeviationRuntime::from_saved_tables(Array1::from_vec(saved.breakpoints.clone()), tables)
-}
-
 fn validate_optional_flex_block(
-    runtime: Option<&SavedCompiledFlexBlock>,
+    runtime: Option<&DeviationRuntime>,
     beta: Option<&Array1<f64>>,
     label: &str,
 ) -> Result<usize, String> {
     match (runtime, beta) {
         (None, None) => Ok(0),
-        (Some(runtime), Some(beta)) if runtime.basis_dim == beta.len() => Ok(beta.len()),
+        (Some(runtime), Some(beta)) if runtime.basis_dim() == beta.len() => Ok(beta.len()),
         (Some(runtime), Some(beta)) => Err(format!(
             "saved {label} runtime has basis dimension {}; beta has {} entries",
-            runtime.basis_dim,
+            runtime.basis_dim(),
             beta.len(),
         )),
         (Some(_), None) => Err(format!(
@@ -212,14 +173,8 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
         input.link_deviation_beta,
         "link-deviation",
     )?;
-    let score_warp = input
-        .score_warp_runtime
-        .map(|runtime| exact_runtime_from_saved(runtime, "score-warp"))
-        .transpose()?;
-    let link_dev = input
-        .link_deviation_runtime
-        .map(|runtime| exact_runtime_from_saved(runtime, "link-deviation"))
-        .transpose()?;
+    let score_warp = input.score_warp_runtime.cloned();
+    let link_dev = input.link_deviation_runtime.cloned();
 
     let residual = match (
         input.residual_geometry,
@@ -417,18 +372,14 @@ mod tests {
         let marginal_eta = 0.2_f64;
         let slope = -0.35_f64;
         let score_beta = 0.12_f64;
-        let score_runtime = SavedCompiledFlexBlock {
-            kernel: crate::cubic_cell_kernel::ANCHORED_DEVIATION_KERNEL.to_string(),
-            breakpoints: vec![-2.0, 2.0],
-            basis_dim: 1,
-            // One frozen local cubic representing h(z)=z on the entire
-            // empirical/observed support.  The independent oracle above uses
-            // the global expression directly and never calls this runtime.
-            span_c0: vec![vec![-2.0]],
-            span_c1: vec![vec![1.0]],
-            span_c2: vec![vec![0.0]],
-            span_c3: vec![vec![0.0]],
-        };
+        // One cubic that is h(z) = z on the entire empirical and observed support. The
+        // independent oracle above uses the global expression and never calls this runtime.
+        let score_runtime = DeviationRuntime::from_tables(
+            vec![-2.0, 2.0],
+            0.0,
+            [-2.0, 1.0, 0.0, 0.0].map(|entry| Array2::from_elem((1, 1), entry)).to_vec(),
+        )
+        .expect("the identity as a deviation");
         let marginal_design = DesignMatrix::Dense(DenseDesignMatrix::from(Array2::ones((1, 1))));
         let slope_design = DesignMatrix::Dense(DenseDesignMatrix::from(Array2::ones((1, 1))));
         let marginal_beta = Array1::from_vec(vec![marginal_eta]);

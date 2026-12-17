@@ -1,9 +1,9 @@
 use crate::bms::{
     BernoulliMarginalSlopeSavedAloReplay, BernoulliMarginalSlopeSavedAloReplayInput,
-    EmpiricalZGrid, LatentMeasureKind, LatentZConditionalCalibration,
+    DeviationRuntime, EmpiricalZGrid, LatentMeasureKind, LatentZConditionalCalibration,
     bernoulli_marginal_link_map, replay_saved_bernoulli_marginal_slope_alo,
 };
-use crate::inference::model::{SavedCompiledFlexBlock, SavedLatentZNormalization};
+use crate::inference::model::SavedLatentZNormalization;
 use crate::latent_anchor::{
     AnchorGridOwned, CalibrationTail, CalibrationUnit, anchor_first_derivatives,
     gaussian_anchor, linear_cell_tail_is_representable, smaller_tail_log_target,
@@ -342,8 +342,8 @@ pub struct BernoulliMarginalSlopePredictor {
     pub latent_measure: LatentMeasureKind,
     pub baseline_marginal: f64,
     pub baseline_slope: f64,
-    pub score_warp_runtime: Option<SavedCompiledFlexBlock>,
-    pub link_deviation_runtime: Option<SavedCompiledFlexBlock>,
+    pub score_warp_runtime: Option<DeviationRuntime>,
+    pub link_deviation_runtime: Option<DeviationRuntime>,
     pub gaussian_frailty_sd: Option<f64>,
     pub latent_z_conditional_calibration: Option<LatentZConditionalCalibration>,
     /// Which block of [`PredictInput::design`] carries the conditioning span the
@@ -809,11 +809,11 @@ impl BernoulliMarginalSlopePredictor {
         beta_link_dev: Option<&Array1<f64>>,
     ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
         if let (Some(runtime), Some(beta)) = (&self.link_deviation_runtime, beta_link_dev) {
-            let value = runtime.design(eta0).map_err(EstimationError::from)?.dot(beta) + eta0;
+            let basis = runtime.design(eta0).map_err(EstimationError::InvalidInput)?;
             let d1 = runtime
                 .first_derivative_design(eta0)
-                .map_err(EstimationError::from)?;
-            Ok((value, d1.dot(beta) + 1.0))
+                .map_err(EstimationError::InvalidInput)?;
+            Ok((basis.dot(beta) + eta0, d1.dot(beta) + 1.0))
         } else {
             Ok((eta0.clone(), Array1::ones(eta0.len())))
         }
@@ -826,24 +826,20 @@ impl BernoulliMarginalSlopePredictor {
         beta_score_warp: Option<&Array1<f64>>,
         beta_link_dev: Option<&Array1<f64>>,
     ) -> Result<Vec<crate::cubic_cell_kernel::DenestedPartitionCell>, EstimationError> {
-        let score_breaks = self
-            .score_warp_runtime
-            .as_ref()
-            .map_or(&[][..], |runtime| runtime.breakpoints.as_slice());
-        let link_breaks = self
-            .link_deviation_runtime
-            .as_ref()
-            .map_or(&[][..], |runtime| runtime.breakpoints.as_slice());
+        let [score_breaks, link_breaks] =
+            [&self.score_warp_runtime, &self.link_deviation_runtime].map(|runtime| {
+                runtime.as_ref().map_or_else(Vec::new, |runtime| runtime.breakpoints().to_vec())
+            });
         let mut cells = crate::cubic_cell_kernel::build_denested_partition_cells_with_tails(
             a,
             b,
-            score_breaks,
-            link_breaks,
+            &score_breaks,
+            &link_breaks,
             |z| {
                 if let (Some(runtime), Some(beta)) =
                     (self.score_warp_runtime.as_ref(), beta_score_warp)
                 {
-                    Ok(runtime.local_cubic_at(beta.view(), z)?)
+                    runtime.local_cubic_at(beta.view(), z)
                 } else {
                     Ok(crate::cubic_cell_kernel::LocalSpanCubic {
                         left: 0.0,
@@ -859,7 +855,7 @@ impl BernoulliMarginalSlopePredictor {
                 if let (Some(runtime), Some(beta)) =
                     (self.link_deviation_runtime.as_ref(), beta_link_dev)
                 {
-                    Ok(runtime.local_cubic_at(beta.view(), u)?)
+                    runtime.local_cubic_at(beta.view(), u)
                 } else {
                     Ok(crate::cubic_cell_kernel::LocalSpanCubic {
                         left: 0.0,
@@ -1000,7 +996,7 @@ impl BernoulliMarginalSlopePredictor {
         {
             runtime
                 .local_cubic_at(beta.view(), z_value)
-                .map_err(EstimationError::from)?
+                .map_err(EstimationError::InvalidInput)?
         } else {
             zero_span
         };
@@ -1009,7 +1005,7 @@ impl BernoulliMarginalSlopePredictor {
         {
             runtime
                 .local_cubic_at(beta.view(), u_value)
-                .map_err(EstimationError::from)?
+                .map_err(EstimationError::InvalidInput)?
         } else {
             zero_span
         };
@@ -1156,8 +1152,8 @@ impl BernoulliMarginalSlopePredictor {
         baseline_slope: f64,
         base_link: InverseLink,
         frailty: FrailtySpec,
-        score_warp_runtime: Option<SavedCompiledFlexBlock>,
-        link_deviation_runtime: Option<SavedCompiledFlexBlock>,
+        score_warp_runtime: Option<DeviationRuntime>,
+        link_deviation_runtime: Option<DeviationRuntime>,
         latent_z_conditional_calibration: Option<crate::bms::LatentZConditionalCalibration>,
         latent_conditioning_span: LatentConditioningSpan,
         residual_repair: Option<crate::bms::ResidualRepairGeometry>,
@@ -1170,16 +1166,6 @@ impl BernoulliMarginalSlopePredictor {
             return Err(
                 "bernoulli marginal-slope predictor requires a saved probit link".to_string(),
             );
-        }
-        if let Some(runtime) = score_warp_runtime.as_ref() {
-            runtime.validate_exact_replay_contract().map_err(|e| {
-                format!("bernoulli marginal-slope score-warp runtime is invalid: {e}")
-            })?;
-        }
-        if let Some(runtime) = link_deviation_runtime.as_ref() {
-            runtime.validate_exact_replay_contract().map_err(|e| {
-                format!("bernoulli marginal-slope link-deviation runtime is invalid: {e}")
-            })?;
         }
         latent_z_normalization
             .validate("bernoulli marginal-slope predictor")
@@ -1596,7 +1582,7 @@ impl BernoulliMarginalSlopePredictor {
             .as_ref()
             .map(|runtime| runtime.design(&z))
             .transpose()
-            .map_err(EstimationError::from)?;
+            .map_err(EstimationError::InvalidInput)?;
         let score_dev_obs =
             if let (Some(design), Some(beta)) = (score_warp_obs_design.as_ref(), beta_score_warp) {
                 design.dot(&beta.to_owned())
@@ -1696,7 +1682,7 @@ impl BernoulliMarginalSlopePredictor {
                         row.push(
                             runtime
                                 .basis_cubic_at(j, node)
-                                .map_err(EstimationError::from)?,
+                                .map_err(EstimationError::InvalidInput)?,
                         );
                     }
                     table.push(row);
@@ -1787,7 +1773,7 @@ impl BernoulliMarginalSlopePredictor {
                                     } else {
                                         runtime
                                             .basis_cubic_at(j, node)
-                                            .map_err(EstimationError::from)?
+                                            .map_err(EstimationError::InvalidInput)?
                                     };
                                     let coeffs = crate::cubic_cell_kernel::score_basis_cell_coefficients(
                                         basis_span,
@@ -1802,7 +1788,7 @@ impl BernoulliMarginalSlopePredictor {
                                 for j in 0..link_dev_dim {
                                     let basis_span = runtime
                                         .basis_cubic_at(j, intercept + slope * node)
-                                        .map_err(EstimationError::from)?;
+                                        .map_err(EstimationError::InvalidInput)?;
                                     let coeffs = crate::cubic_cell_kernel::link_basis_cell_coefficients(
                                         basis_span,
                                         intercept,
@@ -1848,7 +1834,7 @@ impl BernoulliMarginalSlopePredictor {
                                 for j in 0..score_warp_dim {
                                     let basis_span = runtime
                                         .basis_cubic_at(j, mid)
-                                        .map_err(EstimationError::from)?;
+                                        .map_err(EstimationError::InvalidInput)?;
                                     let coeffs = crate::cubic_cell_kernel::score_basis_cell_coefficients(
                                         basis_span, slope,
                                     );
@@ -1865,7 +1851,7 @@ impl BernoulliMarginalSlopePredictor {
                                 for j in 0..link_dev_dim {
                                     let basis_span = runtime
                                         .basis_cubic_at(j, intercept + slope * mid)
-                                        .map_err(EstimationError::from)?;
+                                        .map_err(EstimationError::InvalidInput)?;
                                     let coeffs = crate::cubic_cell_kernel::link_basis_cell_coefficients(
                                         basis_span,
                                         intercept,
@@ -1909,12 +1895,12 @@ impl BernoulliMarginalSlopePredictor {
             self.link_deviation_runtime.as_ref(),
             link_dev_beta_owned.as_ref(),
         ) {
-            let basis = runtime.design(&eta_base).map_err(EstimationError::from)?;
+            let basis = runtime.design(&eta_base).map_err(EstimationError::InvalidInput)?;
             let dev = basis.dot(beta_owned);
             if need_gradient {
                 let d1 = runtime
                     .first_derivative_design(&eta_base)
-                    .map_err(EstimationError::from)?;
+                    .map_err(EstimationError::InvalidInput)?;
                 let mut c_obs = d1.dot(beta_owned);
                 c_obs.mapv_inplace(|v| v + 1.0);
                 link_c_obs = Some(c_obs);
@@ -2175,7 +2161,7 @@ impl BernoulliMarginalSlopePredictor {
             .as_ref()
             .map(|runtime| runtime.design(&score))
             .transpose()
-            .map_err(EstimationError::from)?;
+            .map_err(EstimationError::InvalidInput)?;
         let grids = (0..score.len())
             .map(|row| self.empirical_grid_for_prediction_row(input, row))
             .collect::<Result<_, _>>()?;
@@ -2273,8 +2259,10 @@ impl BernoulliMarginalSlopePredictor {
         let base = Array1::from_shape_fn(z.len(), |row| anchors[row][0] + b[row] * z[row]);
         let (deviation, stretch) = match (&self.link_deviation_runtime, link_deviation) {
             (Some(runtime), Some(coefficients)) => {
-                let basis = runtime.design(&base).map_err(EstimationError::from)?;
-                let slope = runtime.first_derivative_design(&base).map_err(EstimationError::from)?;
+                let basis = runtime.design(&base).map_err(EstimationError::InvalidInput)?;
+                let slope = runtime
+                    .first_derivative_design(&base)
+                    .map_err(EstimationError::InvalidInput)?;
                 (basis.dot(coefficients), slope.dot(coefficients) + 1.0)
             }
             _ => (Array1::zeros(z.len()), Array1::ones(z.len())),
