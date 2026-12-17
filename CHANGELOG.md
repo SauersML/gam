@@ -22,6 +22,13 @@
   down (#2748). The criterion now leaves that part out. For given smoothing parameters the
   coefficients and their standard errors are the same; the smoothing parameters chosen, and so the
   fits with a learned link, change.
+- **A survival fit with a strongly smoothed curve no longer stops short of its optimum.** The penalty
+  of such a curve is a small sum of much larger terms, and adding them in plain precision gave the
+  objective an error larger than the solver expects from rounding: 1e-5 in a fit to the `lung` data.
+  The last step of the inner solve was then refused, and with it the fit (`LmStepSearchExhausted`).
+  Whether that happened could depend on the processor. The penalty is now summed in twice the
+  precision; no tolerance changes.
+
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
