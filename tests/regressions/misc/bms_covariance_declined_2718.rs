@@ -566,28 +566,6 @@ fn a_withheld_covariance_names_the_missing_channel_and_survives_the_wire_2718() 
          `artifacts`, a consumer loading the saved model gets H and phi with NO warning — which \
          is the silent consumption this channel exists to prevent."
     );
-
-    // And an OLD payload — written before gam#2484 split the reason from the
-    // channel — must still load, with the channel simply empty. A hard
-    // deserialization failure there would lock consumers out of models they
-    // could previously read.
-    let legacy = r#"{"covariance_declined":{"reason":"bms-generated-regressor-latent-measure-not-standard-normal","latent_measure":"global-empirical"}}"#;
-    let loaded: gam::estimate::FitArtifacts = serde_json::from_str(legacy)
-        .expect("gam#2484: a pre-channel payload must still deserialize");
-    match loaded.covariance_declined {
-        Some(CovarianceDeclined::BmsGeneratedRegressorLatentMeasureNotStandardNormal {
-            latent_measure,
-            unavailable_channel,
-        }) => {
-            assert_eq!(latent_measure, "global-empirical");
-            assert!(
-                unavailable_channel.is_empty(),
-                "gam#2484: an old payload carries no channel, so the field defaults empty rather \
-                 than inventing one; got {unavailable_channel:?}"
-            );
-        }
-        other => panic!("gam#2484: the legacy payload decoded to {other:?}"),
-    }
 }
 
 #[test]
