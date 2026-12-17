@@ -658,7 +658,8 @@ fn unscaled() -> f64 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddedCurvature {
     /// The lowest curvature there before, in units of the squared multipliers. The law has none in
-    /// its place, so its spread along that normal is short by about three times this number.
+    /// its place, so its spread along that normal is short by three times this number to first
+    /// order, and by more where it is not small.
     pub lowest: f64,
     /// Why the fit's own curvature gives no moments.
     pub evidence: ConePosteriorMomentDecline,
@@ -717,8 +718,8 @@ impl ConstrainedPosteriorGeometry {
         Some(format!(
             "Constraints hold this fit where its curvature is negative ({lowest:.2e} of the squared \
              multipliers). Its posterior leaves that curvature out, so the distance of the estimates \
-             from those constraints, and its spread, may be too small by about {:.2} of themselves; near \
-             1 and above they are orders of magnitude only.",
+             from those constraints, and its spread, may be too small by {:.2} of themselves or more: \
+             nearly twice that at 0.18, and near 1 they are orders of magnitude only.",
             -3.0 * lowest
         ))
     }
