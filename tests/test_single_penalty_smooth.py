@@ -41,8 +41,8 @@ def test_a_single_penalty_smooth_has_a_significance_test() -> None:
     x = np.sort(rng.uniform(0.0, 1.0, 200))
     data = {"x": x, "y": np.sin(2.0 * np.pi * x) + 0.2 * rng.standard_normal(200)}
     model = gamfit.fit(data, "y ~ s(x, double_penalty=False)", family="gaussian")
-    (term,) = model.smooth_significance(data)
-    assert term["p_value_corrected"] < 1.0e-6
+    (term,) = model.summary().smooth_terms
+    assert term["p_value"] < 1.0e-6
 
 
 def test_the_standard_error_is_largest_inside_a_gap_and_survives_saving(tmp_path: Path) -> None:
