@@ -608,7 +608,6 @@ fn quadratic_outer(
         pseudo_logdet_mode,
         None,
         None,
-        None,
     )
     .expect("the outer criterion of a quadratic likelihood")
 }
@@ -3824,7 +3823,7 @@ fn a_family_s_own_parameter_is_chosen_with_the_strengths() {
         let part = coefficients.slice(s![range]);
         part.dot(&part) / 4.0
     };
-    let dispersion = mean_square(4..8);
+    let dispersion: f64 = mean_square(4..8);
     let expected = [-(mean_square(0..4) - dispersion).ln(), dispersion.ln()];
 
     for unit in [1.0, 1.0e6] {

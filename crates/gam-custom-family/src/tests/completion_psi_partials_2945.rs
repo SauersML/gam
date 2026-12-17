@@ -32,13 +32,13 @@ impl ScaledRows {
     }
 
     fn gram(weights: &Array1<f64>) -> Array2<f64> {
-        let design = GateBandCompletionFamily::design();
+        let design = MovingCompletionFamily::design();
         design.t().dot(&(&design * &weights.view().insert_axis(ndarray::Axis(1))))
     }
 
     /// The row weights of `∂_ψ^order` of the curvature's derivative along the directions `along`.
     fn moved(&self, order: i32, eta: &Array1<f64>, along: &[&Array1<f64>]) -> Array1<f64> {
-        let design = GateBandCompletionFamily::design();
+        let design = MovingCompletionFamily::design();
         along.iter().fold(self.scale(order) * eta.mapv(f64::exp), |weights, direction| {
             weights * design.dot(*direction)
         })
@@ -52,7 +52,7 @@ impl ScaledRows {
         along: &[&Array1<f64>],
     ) -> Vec<Array2<f64>> {
         let weights = self.moved(order, eta, along);
-        let design = GateBandCompletionFamily::design();
+        let design = MovingCompletionFamily::design();
         design.columns().into_iter().map(|axis| Self::gram(&(&weights * &axis))).collect()
     }
 
@@ -65,7 +65,7 @@ impl ScaledRows {
         weight: &Array2<f64>,
         along: &[&Array1<f64>],
     ) -> Array2<f64> {
-        let design = GateBandCompletionFamily::design();
+        let design = MovingCompletionFamily::design();
         let contracted: Array1<f64> =
             design.rows().into_iter().map(|row| row.dot(&weight.dot(&row))).collect();
         Self::gram(&(self.moved(order, eta, along) * contracted))
@@ -76,7 +76,7 @@ impl ScaledRows {
         let (scale, exp) = (self.scale(order), eta.mapv(f64::exp));
         (
             scale.dot(&(&exp + &(eta * eta))),
-            GateBandCompletionFamily::design().t().dot(&(&scale * &(&exp + &(eta * 2.0)))),
+            MovingCompletionFamily::design().t().dot(&(&scale * &(&exp + &(eta * 2.0)))),
             Self::gram(&(&scale * &(&exp + 2.0))),
         )
     }

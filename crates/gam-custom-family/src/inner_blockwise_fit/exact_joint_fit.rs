@@ -222,8 +222,8 @@ fn descending_ray_reading(
         }
         // A held direction has no strength to raise.
         if let Some(held) = bundle.held() {
-            let off_place = held.direction.dot(&start) - held.place;
-            penalties.push((0, rho_first, 0, held.strength * off_place * held.direction.dot(&delta)));
+            let off_place = held.direction.dot(start) - held.place;
+            penalties.push((0, rho_first, 0, held.strength * off_place * held.direction.dot(delta)));
         }
     }
     let likelihood_slope = -gradient.dot(delta);

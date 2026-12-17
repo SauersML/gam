@@ -37,10 +37,10 @@ fn the_measured_span_and_the_penalty_kernel_disagree_in_both_directions_2612() {
     let penalized = &information + &penalty;
     let measured =
         under_identified_subspace_in_metric(penalized.view(), Array2::eye(2).view()).unwrap();
-    assert_eq!(kernel.span_dim(), 1);
+    assert_eq!(kernel.ncols(), 1);
     assert_eq!(measured.dim(), (2, 1));
-    assert!((kernel.columns[[0, 0]].abs() - 1.0).abs() < 1e-12);
-    assert!(kernel.columns[[1, 0]].abs() < 1e-12);
+    assert!((kernel[[0, 0]].abs() - 1.0).abs() < 1e-12);
+    assert!(kernel[[1, 0]].abs() < 1e-12);
     assert!(measured[[0, 0]].abs() < 1e-12);
     assert!((measured[[1, 0]].abs() - 1.0).abs() < 1e-12);
 }
