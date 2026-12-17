@@ -218,6 +218,7 @@ fn pairs_of_trials(seed: u64) -> EncodedDataset {
 /// (#2412).
 #[test]
 fn groups_without_an_effect_certify_2412() {
+    let mut without_limit = 0;
     let formula = "y ~ x1 + x2 + x3 + group(a) + group(b) + group(c) + s(t, k=6) \
                    + s(t, c, bs=fs, k=4)";
     let weighted = FitConfig { weight_column: Some("trials".to_string()), ..config("binomial") };
@@ -226,10 +227,12 @@ fn groups_without_an_effect_certify_2412() {
         let evidence = fit.convergence_evidence();
         let certificate = evidence.outer_certificate().expect("a certificate");
         let (steps, railed) = (fit.outer_iterations, &certificate.lambdas_railed);
-        eprintln!("seed {seed}: {steps} steps, penalties without a limit: {railed:?}");
+        eprintln!("seed {seed}: {steps} steps, at their limit {railed:?}, strengths {}", fit.lambdas);
         assert!(steps < 100, "seed {seed}: {steps} steps");
         assert_ne!(certificate.hessian_psd(), Some(false), "seed {seed}: {railed:?}");
+        without_limit += fit.lambdas.iter().filter(|&&strength| strength > 1e5).count();
     }
+    assert!(without_limit > 0, "no penalty grew without a limit");
 }
 
 /// `n` uniform points and `respond` at each, which draws after all points are drawn.
