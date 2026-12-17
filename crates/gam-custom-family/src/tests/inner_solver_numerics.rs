@@ -2632,6 +2632,7 @@ pub(crate) fn active_face_logdet_ignores_constraint_normal_indefiniteness() {
     );
     let active = ActiveLinearConstraintBlock {
         a: array![[1.0, 0.0]],
+        sources: None,
     };
     let full_correction = 2.0 * 5.0_f64.ln();
     let logdet = active_face_logdet(
@@ -2683,6 +2684,7 @@ pub(crate) fn active_face_logdet_indefinite_tangent_is_infeasible_not_fatal() {
     let h = array![[3.0, 0.0], [0.0, -4.0]];
     let active = ActiveLinearConstraintBlock {
         a: array![[1.0, 0.0]],
+        sources: None,
     };
     let logdet = active_face_logdet(
         &h,

@@ -233,6 +233,7 @@ impl PsiModel {
         self.face.then(|| {
             Arc::new(ActiveLinearConstraintBlock {
                 a: array![[1.0, 0.0, 0.0]],
+                sources: None,
             })
         })
     }

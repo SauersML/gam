@@ -1,7 +1,8 @@
 #![cfg(test)]
 //! The outer criterion of a latent fit with a baseline chart prices the mass its
 //! Laplace law puts inside the derivative guard, so it moves with the guard's
-//! bounds even where no guard row is active. A chart axis moves those bounds.
+//! bounds even where no guard row is active. A chart axis moves those bounds. On
+//! an active row the coefficient mode moves with them too.
 
 use super::*;
 use crate::custom_family::{
@@ -100,8 +101,9 @@ fn mean_design() -> Array2<f64> {
 }
 
 /// The criterion's slope and curvature at [`POINT`] against central differences
-/// of its value and slope, along every outer axis.
-fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &Problem) {
+/// of its value and slope, along every outer axis. `on_guard` says whether the
+/// mode sits on a guard row.
+fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &Problem, on_guard: bool) {
     let theta = Array1::from_iter(POINT);
     let options = BlockwiseFitOptions { inner_tol: 1e-11, ..BlockwiseFitOptions::default() };
     let evaluate = |theta: &Array1<f64>, mode: EvalMode| {
@@ -124,7 +126,7 @@ fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &
         let guard = &blocks[F::TIME_BLOCK];
         let rate = problem.prepared.design_derivative_exit.dot(&beta)
             + guard.stacked_offset.as_ref().expect("stacked offsets").slice(s![2 * ROWS..]);
-        assert!(rate.iter().all(|&rate| rate > 10.0 * GUARD), "no guard row is active: {rate}");
+        assert_eq!(rate.iter().any(|&rate| rate < 10.0 * GUARD), on_guard, "rates at the mode: {rate}");
         found.result
     };
     let base = evaluate(&theta, EvalMode::ValueGradientHessian);
@@ -158,13 +160,10 @@ fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &
     }
 }
 
-#[test]
-fn latent_binary_criterion_differentiates_the_moving_guard() {
-    let problem = problem();
-    let family = LatentBinaryFamily {
-        // Events spread over all exit ages, which keeps the rate off its guard.
-        event_target: Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 0)),
-        weights: Array1::ones(ROWS),
+fn binary_family(problem: &Problem, event_target: Array1<u8>, weight: f64) -> LatentBinaryFamily {
+    LatentBinaryFamily {
+        event_target,
+        weights: Array1::from_elem(ROWS, weight),
         latent_sd: 0.5,
         hazard_loading: HazardLoading::Full,
         unloaded_mass_entry: Array1::zeros(ROWS),
@@ -176,18 +175,14 @@ fn latent_binary_criterion_differentiates_the_moving_guard() {
         kernels: Arc::new(KernelStore::new(ROWS)),
         baseline_theta_rows: None,
         jeffreys_armed: false,
-    };
-    assert_derivatives_match(&family, &problem);
+    }
 }
 
-#[test]
-fn latent_survival_criterion_differentiates_the_moving_guard() {
-    let problem = problem();
+fn survival_family(problem: &Problem, event_target: Array1<u8>, weight: f64) -> LatentSurvivalFamily {
     let zeros = Array1::<f64>::zeros(ROWS);
-    let family = LatentSurvivalFamily {
-        // The first and the last exit are events, whose `ln q̇` keeps the rate off its guard.
-        event_target: Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 1)),
-        weights: Array1::ones(ROWS),
+    LatentSurvivalFamily {
+        event_target,
+        weights: Array1::from_elem(ROWS, weight),
         latent_sd_fixed: Some(0.5),
         hazard_loading: HazardLoading::Full,
         unloaded_mass_entry: zeros.clone(),
@@ -204,6 +199,39 @@ fn latent_survival_criterion_differentiates_the_moving_guard() {
         kernels: Arc::new(KernelStore::new(ROWS)),
         baseline_theta_rows: None,
         jeffreys_armed: false,
-    };
-    assert_derivatives_match(&family, &problem);
+    }
+}
+
+/// The four earliest exits are events and everything later is censored, so the
+/// rate at the last exit falls onto its guard.
+fn early_events() -> Array1<u8> {
+    Array1::from_shape_fn(ROWS, |i| u8::from((7 * i) % ROWS < 4))
+}
+
+#[test]
+fn latent_binary_criterion_differentiates_the_moving_guard() {
+    let problem = problem();
+    // Events spread over all exit ages, which keeps the rate off its guard.
+    let events = Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 0));
+    assert_derivatives_match(&binary_family(&problem, events, 1.0), &problem, false);
+}
+
+#[test]
+fn latent_survival_criterion_differentiates_the_moving_guard() {
+    let problem = problem();
+    // The first and the last exit are events, whose `ln q̇` keeps the rate off its guard.
+    let events = Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 1));
+    assert_derivatives_match(&survival_family(&problem, events, 1.0), &problem, false);
+}
+
+#[test]
+fn latent_binary_criterion_differentiates_a_mode_on_the_moving_guard() {
+    let problem = problem();
+    assert_derivatives_match(&binary_family(&problem, early_events(), 30.0), &problem, true);
+}
+
+#[test]
+fn latent_survival_criterion_differentiates_a_mode_on_the_moving_guard() {
+    let problem = problem();
+    assert_derivatives_match(&survival_family(&problem, early_events(), 30.0), &problem, true);
 }

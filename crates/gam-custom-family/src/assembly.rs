@@ -2209,7 +2209,6 @@ pub(crate) fn custom_family_cone_normalizer_input<F: CustomFamily + Clone + Send
             rows: row_matrix,
             bounds: Array1::from(bounds),
             gradient,
-            gradient_motion: gam_solve::estimate::reml::reml_outer_engine::ConeGradientMotion::Stationary,
             // gam#3171: the rows of a cone built on a DESIGN move with that design's ψ
             // coordinates. The source answers per coordinate and per pair; a family whose rows
             // are a statement about coefficients alone answers `None` from the trait defaults,

@@ -6719,6 +6719,7 @@ pub(crate) fn a_zero_multiplier_tight_row_does_not_hide_a_returned_saddle_2695()
     // `y ≥ 0` over the joint coefficients `[x, y]`, tight at the returned point.
     let tight_face = ActiveLinearConstraintBlock {
         a: array![[0.0, 1.0]],
+        sources: None,
     };
     let on_every_tight_row = exact_joint_mode_curvature_certificate(
         &family,
@@ -6801,6 +6802,7 @@ pub(crate) fn a_positive_multiplier_tight_row_stays_on_the_certified_face_2695()
     // `x ≥ target + 0.05`, tight at this point, and carrying the whole gradient.
     let tight_face = ActiveLinearConstraintBlock {
         a: array![[1.0, 0.0]],
+        sources: None,
     };
     let certificate = exact_joint_mode_curvature_certificate(
         &family,

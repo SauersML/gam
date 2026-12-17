@@ -2762,7 +2762,7 @@ pub(crate) fn envelope_gradient_uses_constraint_tangent_projection() {
     let beta_hat = array![xty[0] / h_mat[[0, 0]], xty[1] / h_mat[[1, 1]], 0.5];
 
     let a_act = array![[0.0, 0.0, 1.0]];
-    let active = ActiveLinearConstraintBlock { a: a_act };
+    let active = ActiveLinearConstraintBlock { a: a_act, sources: None };
 
     let mut sol = build_gaussian_solution_at_beta(&rho, beta_hat.clone(), true);
     sol.dispersion = DispersionHandling::Fixed {
@@ -7363,8 +7363,8 @@ fn second_mode_response_uses_stationarity_inverse_and_logdet_trace_979() {
 /// went from 5 rows to 6.
 ///
 /// The invariant is stated on the criterion VALUE because that is what the
-/// outer line search compares. `ActiveLinearConstraintBlock` carries only the
-/// normals `A` — not the bounds, not the multipliers — so a criterion that
+/// outer line search compares. `ActiveLinearConstraintBlock` names the rows and
+/// their normals `A` — not the bounds, not the multipliers — so a criterion that
 /// depends on it at all cannot tell a binding row from a non-binding one, and
 /// the value it returns is a statement about a subspace rather than about a
 /// model.
@@ -7404,7 +7404,7 @@ pub(crate) fn criterion_value_is_invariant_to_listing_a_zero_multiplier_active_r
             include_logdet_s: true,
         };
         sol.active_constraints =
-            active.map(|a| std::sync::Arc::new(ActiveLinearConstraintBlock { a }));
+            active.map(|a| std::sync::Arc::new(ActiveLinearConstraintBlock { a, sources: None }));
         reml_laml_evaluate(&sol, &rho, EvalMode::ValueOnly, None)
             .expect("the criterion must evaluate in both descriptions")
             .cost
@@ -7701,6 +7701,7 @@ fn a_penalty_pulling_along_an_unresolved_face_direction_is_refused() {
         solution.penalty_coords = vec![PenaltyCoordinate::from_dense_root(penalty_root)];
         solution.active_constraints = Some(Arc::new(ActiveLinearConstraintBlock {
             a: array![[1.0, 0.0]],
+            sources: None,
         }));
         reml_laml_evaluate(&solution, &[0.0], mode, None)
     };
@@ -7864,6 +7865,7 @@ impl ConeFaceSwitchFixture {
         if !active.is_empty() {
             solution.active_constraints = Some(Arc::new(ActiveLinearConstraintBlock {
                 a: self.rows.select(ndarray::Axis(0), &active),
+                sources: None,
             }));
         }
         if priced {
@@ -7881,14 +7883,13 @@ impl ConeFaceSwitchFixture {
                 .expect("the fixture leaves residual degrees of freedom")
                 .scale
             });
-            let input = ConeNormalizerInput {
+            let input = Arc::new(ConeNormalizerInput {
                 rows: self.rows.clone(),
                 bounds: self.bounds.clone(),
                 gradient,
-                gradient_motion: ConeGradientMotion::Stationary,
                 constraint_motion: None,
                 profiled_scale,
-            };
+            });
             let first = self.rows.slice(ndarray::s![0..1, ..]);
             let precision = self.precision(rho) - &(first.t().dot(&first) * self.dent);
             let (term, lambda) = ConeNormalizerTerm::price(&input, &solution.beta, &precision)
@@ -7945,7 +7946,7 @@ impl ConeFaceSwitchFixture {
 
 /// The slope of `f` at zero from central differences at steps `h` and `h/2`, Richardson-combined,
 /// with a bar of the two estimates' disagreement plus the rounding the coarse one amplifies.
-fn richardson(f: &dyn Fn(f64) -> f64, h: f64) -> (f64, f64) {
+pub(super) fn richardson(f: &dyn Fn(f64) -> f64, h: f64) -> (f64, f64) {
     let (plus, minus) = (f(h), f(-h));
     let coarse = (plus - minus) / (2.0 * h);
     let fine = (f(0.5 * h) - f(-0.5 * h)) / h;

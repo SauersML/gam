@@ -10,7 +10,8 @@
 //!
 //! with `vᵢ = K gᵢ = −β̇ᵢ` and `β̈ᵢⱼ = K(Ḣⱼvᵢ + (∂ᵢH)vⱼ − gᵢⱼ)`, where `K` inverts the inner
 //! stationarity system and `G` is the derivative of the log-determinant the criterion prices, on
-//! the penalty subspace when the solution carries one.
+//! the penalty subspace when the solution carries one. Active constraint rows that move with `θ`
+//! add to `∂²F`, `v` and `β̈` ([`FaceMotion`]).
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -133,7 +134,7 @@ pub(crate) fn compute_outer_hessian(
         let cross = logdet_cross_traces(first, &coords, &indices, spectral)?;
         let slope = remainder.map(|(_, slope)| slope);
         let second =
-            second_response_traces(solution, &coords, &indices, &pairs, factor, slope, &trace)?;
+            second_response_traces(first, &coords, &indices, &pairs, factor, slope, &trace)?;
         indices
             .iter()
             .zip(&pairs)
@@ -160,7 +161,8 @@ pub(crate) fn compute_outer_hessian(
 
     let mut hessian = Array2::<f64>::zeros((total, total));
     for ((&(i, j), pair), logdet_h) in indices.iter().zip(&pairs).zip(logdet_h) {
-        let second_rate = pair.a - first.scores[i].dot(coords[j].v);
+        let second_rate = pair.a - first.scores[i].dot(coords[j].v)
+            + first.face_pair(i, j)?.map_or(0.0, |face| face.cost_rate);
         let data_fit = first.profiled.map_or(second_rate, |profile| {
             profile.data_fit_second_rate(coords[i].a, coords[j].a, second_rate)
         });
@@ -469,7 +471,7 @@ fn factored_cross_traces(
 
 /// `tr(G·(Dᵦ²H[β̇ᵢ, β̇ⱼ] + DᵦH[β̈ᵢⱼ])) + 2·slope·β̈ᵢⱼ` for every pair.
 fn second_response_traces(
-    solution: &InnerSolution<'_>,
+    first: &OuterFirstOrder<'_>,
     coords: &[OuterCoordinate<'_>],
     indices: &[(usize, usize)],
     pairs: &[OuterPair],
@@ -477,15 +479,20 @@ fn second_response_traces(
     slope: Option<&Array1<f64>>,
     trace: &(impl Fn(&DriftDerivResult) -> f64 + Sync),
 ) -> Result<Vec<f64>, String> {
+    let solution = first.solution;
     let deriv = &*solution.deriv_provider;
-    if slope.is_some() && deriv.scalar_glm_ingredients().is_none() {
-        return Err("a criterion remainder needs a single-predictor family".to_string());
+    // The adjoint below answers for `β̈ = K·rhs` alone.
+    let ingredients = deriv.scalar_glm_ingredients().filter(|_| first.face.is_none());
+    if slope.is_some() && ingredients.is_none() {
+        return Err(
+            "a criterion remainder needs a single-predictor family with fixed constraint rows"
+                .to_string(),
+        );
     }
     if !deriv.has_corrections() {
         return Ok(vec![0.0; indices.len()]);
     }
     let subspace = solution.penalty_subspace_trace.as_deref();
-    let mode_kernel = solution.mode_response_operator();
     let modes: Vec<&Array1<f64>> = coords.iter().map(|coord| coord.v).collect();
     let rhs_correction = deriv.mode_response_rhs_correction();
     let right_hand_sides: Vec<Array1<f64>> = indices
@@ -506,7 +513,8 @@ fn second_response_traces(
 
     // For `DᵦH[u] = Xᵀdiag(c⊙Xu)X` the trace is `uᵀXᵀ(c⊙h)` with `h = diag(X G Xᵀ)`, so one solve
     // against `Xᵀ(c⊙h)` serves every `β̈`.
-    if let Some(ingredients) = deriv.scalar_glm_ingredients() {
+    if let Some(ingredients) = ingredients {
+        let mode_kernel = solution.mode_response_operator();
         let leverage = match subspace {
             Some(kernel) => kernel.xt_projected_kernel_x_diagonal(ingredients.x),
             None => solution.hessian_op.xt_logdet_kernel_x_diagonal(ingredients.x),
@@ -523,15 +531,11 @@ fn second_response_traces(
             .collect());
     }
 
-    let mut stacked = Array2::<f64>::zeros((solution.hessian_op.dim(), indices.len()));
-    for (mut column, rhs) in stacked.columns_mut().into_iter().zip(&right_hand_sides) {
-        column.assign(rhs);
-    }
-    let responses = mode_kernel.solve_multi(&stacked);
+    let responses = first.second_responses(indices, &right_hand_sides)?;
     let triples: Vec<(Array1<f64>, Array1<f64>, Array1<f64>)> = indices
         .iter()
-        .zip(responses.columns())
-        .map(|(&(i, j), response)| (coords[i].v.clone(), coords[j].v.clone(), response.to_owned()))
+        .zip(responses)
+        .map(|(&(i, j), response)| (coords[i].v.clone(), coords[j].v.clone(), response))
         .collect();
     // A row kernel that contracts `F` itself answers every pair in one pass, without forming the
     // drifts (gam#2922, #3322).

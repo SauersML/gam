@@ -3482,6 +3482,7 @@ impl WorkingModelSurvival {
                 (rows.nrows() > 0).then(|| {
                     std::sync::Arc::new(gam_solve::model_types::ActiveLinearConstraintBlock {
                         a: rows.dot(&reparam_inner.qs),
+                        sources: None,
                     })
                 })
             }
