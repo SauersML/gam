@@ -2380,10 +2380,10 @@ mod tests {
     }
 
     /// A face that is not a strict minimum has no Laplace term, whatever its binding rows hold.
-    /// Off the face `|X|` takes the place of `X`, with its eigenvectors, and nothing else moves
-    /// (gam#4638).
+    /// Off the face the negative eigenvalue of `X` becomes the floor, with its eigenvector, and
+    /// nothing else moves (gam#4638).
     #[test]
-    fn a_raised_precision_has_the_size_of_the_curvature_off_the_face_4638() {
+    fn a_raised_precision_has_no_negative_curvature_off_the_face_4638() {
         let rows = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let (bounds, beta) = (array![0.0, 0.0, -5.0], array![0.0, 0.0, 0.3]);
         let multipliers = [2.0, 3.0];
@@ -2401,14 +2401,16 @@ mod tests {
         for k in 0..3 {
             assert!((raised.precision[[2, k]] - precision[[2, k]]).abs() <= 1e-14, "the face moved");
         }
-        let (own, size) = (off_the_face(&precision), off_the_face(&raised.precision));
-        let (squares, expected) = (size.dot(&size), own.dot(&own));
-        for (got, want) in squares.iter().zip(expected.iter()) {
-            assert!((got - want).abs() <= 1e-12, "|X|² = {squares:?}, X² = {expected:?}");
-        }
-        let (mean, determinant) = (0.5 * (own[[0, 0]] + own[[1, 1]]), own[[0, 0]] * own[[1, 1]] - own[[0, 1]].powi(2));
-        let lowest = mean - (mean * mean - determinant).sqrt();
-        assert!((raised.lowest - lowest).abs() <= 1e-12, "lowest {} against {lowest}", raised.lowest);
+        let (own, law) = (off_the_face(&precision), off_the_face(&raised.precision));
+        let determinant = |m: &Array2<f64>| m[[0, 0]] * m[[1, 1]] - m[[0, 1]] * m[[1, 0]];
+        let half = 0.5 * (own[[0, 0]] + own[[1, 1]]);
+        let apart = (half * half - determinant(&own)).sqrt();
+        assert!((raised.lowest - (half - apart)).abs() <= 1e-12, "{} against {}", raised.lowest, half - apart);
+        let floor = crate::constrained_posterior::ORTHANT_MOMENT_RELATIVE_TOLERANCE / 3.0;
+        assert!((law[[0, 0]] + law[[1, 1]] - (floor + half + apart)).abs() <= 1e-12, "eigenvalues of {law:?}");
+        assert!((determinant(&law) - floor * (half + apart)).abs() <= 1e-12, "eigenvalues of {law:?}");
+        let turned = own.dot(&law) - law.dot(&own);
+        assert!(turned.iter().all(|value| value.abs() <= 1e-12), "the eigenvectors moved: {turned:?}");
 
         let definite = array![[4.0, 1.0, 0.0], [1.0, 3.0, 0.0], [0.0, 0.0, 2.0]];
         let kept = raised_precision(&rows, &bounds, &beta, &gradient, &definite);
@@ -2419,11 +2421,27 @@ mod tests {
     }
 
     /// One row with multiplier `μ` and curvature `−aμ²`. In `e = μt` the density is `e^{−e + ae²/2}`
-    /// up to its turning point `1/a`, and the raised law's is `e^{−e − ae²/2}`. Their means differ by
-    /// `4a + 148a³ + …`, which is what the fit's note says.
+    /// up to its turning point `1/a`. Its spread is `1 + 3a + 20.5a² + …`, so the law without that
+    /// curvature is short by about `3a`, which is what the fit's note says.
     #[test]
-    fn a_raised_curvature_moves_the_mean_by_four_times_its_size_4638() {
+    fn a_law_without_its_negative_curvature_is_short_by_three_times_it_4638() {
         let multiplier = 3.0_f64;
+        let floor = crate::constrained_posterior::ORTHANT_MOMENT_RELATIVE_TOLERANCE / 3.0;
+        // Mean and spread of `e^{−e − xe²/2}` on `0 ≤ e ≤ end`, by Simpson's rule.
+        let law = |x: f64, end: f64| {
+            let steps = 400_000;
+            let mut sums = [0.0_f64; 3];
+            for k in 0..=steps {
+                let e = end * f64::from(k) / f64::from(steps);
+                let weight = if k == 0 || k == steps { 1.0 } else if k % 2 == 1 { 4.0 } else { 2.0 };
+                let density = weight * (-e - 0.5 * x * e * e).exp();
+                for (power, sum) in sums.iter_mut().enumerate() {
+                    *sum += density * e.powi(power as i32);
+                }
+            }
+            let mean = sums[1] / sums[0];
+            (mean, (sums[2] / sums[0] - mean * mean).sqrt())
+        };
         for size in [0.005_f64, 0.01, 0.02] {
             let raised = raised_precision(
                 &array![[1.0]],
@@ -2435,20 +2453,66 @@ mod tests {
             .expect("the multiplier holds the row")
             .expect("the curvature is negative");
             let curvature = raised.precision[[0, 0]] / (multiplier * multiplier);
-            assert!((curvature - size).abs() <= 1e-13 && (raised.lowest + size).abs() <= 1e-13, "{raised:?}");
-            let rate = curvature.sqrt().recip();
-            let mean = rate / (2..60).rev().fold(rate, |inner, k| rate + f64::from(k) / inner);
-            let (steps, end) = (400_000, 1.0 / size);
-            let (mut mass, mut first) = (0.0, 0.0);
-            for k in 0..=steps {
-                let e = end * f64::from(k) / f64::from(steps);
-                let weight = if k == 0 || k == steps { 1.0 } else if k % 2 == 1 { 4.0 } else { 2.0 };
-                let density = weight * (-e + 0.5 * size * e * e).exp();
+            assert!((curvature - floor).abs() <= 1e-13 && (raised.lowest + size).abs() <= 1e-13, "{raised:?}");
+            let ((own_mean, own_spread), (mean, spread)) = (law(-size, 1.0 / size), law(curvature, 60.0));
+            assert!((own_spread - spread - 3.0 * (size + floor)).abs() <= 30.0 * size * size, "at {size}: {own_spread}, {spread}");
+            assert!((own_mean - mean - 2.0 * (size + floor)).abs() <= 15.0 * size * size, "at {size}: {own_mean}, {mean}");
+        }
+    }
+
+    /// Two rows that hold a mode against an indefinite curvature: the moments the posterior computes
+    /// from the raised precision are those of its law, integrated over the quadrant.
+    #[test]
+    fn two_rows_that_hold_a_mode_have_the_moments_of_their_law_4638() {
+        let multipliers = array![2.0, 3.0];
+        let own = array![[-0.2, 0.5], [0.5, 0.3]];
+        let units = |m: &Array2<f64>, power: i32| {
+            Array2::from_shape_fn((2, 2), |(i, j)| m[[i, j]] * (multipliers[i] * multipliers[j]).powi(power))
+        };
+        let (rows, zero) = (Array2::<f64>::eye(2), Array1::<f64>::zeros(2));
+        let raised = raised_precision(&rows, &zero, &zero, &multipliers, &units(&own, 1))
+            .expect("the multipliers hold both rows")
+            .expect("the curvature is indefinite")
+            .precision;
+        let determinant = raised[[0, 0]] * raised[[1, 1]] - raised[[0, 1]].powi(2);
+        let covariance = array![[raised[[1, 1]], -raised[[0, 1]]], [-raised[[0, 1]], raised[[0, 0]]]] / determinant;
+        let center = -covariance.dot(&multipliers);
+        let constraints = gam_problem::LinearInequalityConstraints::new(rows, zero).expect("two bounds");
+        let correction = crate::constrained_posterior::constrained_posterior_correction_from_covariance(
+            &covariance,
+            &center,
+            &constraints,
+        )
+        .expect("the moments exist")
+        .expect("both rows bind");
+        let mean = &correction.posterior_mean(&center) * &multipliers;
+        let spread = units(&correction.truncated_covariance_psd(&covariance, &constraints).expect("a covariance"), 1);
+
+        let x = units(&raised, -1);
+        let (steps, end) = (800_usize, 40.0);
+        let weight = |k: usize| if k == 0 || k == steps { 1.0 } else if k % 2 == 1 { 4.0 } else { 2.0 };
+        let (mut mass, mut first, mut second) = (0.0, [0.0; 2], [[0.0; 2]; 2]);
+        for i in 0..=steps {
+            for j in 0..=steps {
+                let e = [end * i as f64 / steps as f64, end * j as f64 / steps as f64];
+                let quadratic = x[[0, 0]] * e[0] * e[0] + 2.0 * x[[0, 1]] * e[0] * e[1] + x[[1, 1]] * e[1] * e[1];
+                let density = weight(i) * weight(j) * (-e[0] - e[1] - 0.5 * quadratic).exp();
                 mass += density;
-                first += density * e;
+                for a in 0..2 {
+                    first[a] += density * e[a];
+                    for b in 0..2 {
+                        second[a][b] += density * e[a] * e[b];
+                    }
+                }
             }
-            let moved = first / mass - mean;
-            assert!((moved / (4.0 * size) - 1.0).abs() <= 45.0 * size * size, "at {size} the mean moves by {moved}");
+        }
+        for a in 0..2 {
+            let exact = first[a] / mass;
+            assert!((mean[a] / exact - 1.0).abs() <= 5e-3, "mean {a}: {} against {exact}", mean[a]);
+            for b in 0..2 {
+                let exact = second[a][b] / mass - first[a] * first[b] / (mass * mass);
+                assert!((spread[[a, b]] - exact).abs() <= 1e-2, "covariance {a}{b}: {} against {exact}", spread[[a, b]]);
+            }
         }
     }
 

@@ -1733,8 +1733,8 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
             // The truncated posterior is reached through `Σ = (H + S_λ + H_Φ + H_completion)⁻¹`, so
             // the precision has to be positive definite. A constrained mode is only bound to have
             // one that is so on the face of its binding rows: across them the multipliers hold it
-            // (#2442, #979). There the curvature is raised to its size, as the criterion does, and
-            // the law cut off at the constraints stays the one every constrained fit has (#4638).
+            // (#2442, #979). There a negative curvature is left out, which leaves the law of the
+            // multipliers, and the posterior is cut off at the constraints like every other (#4638).
             //
             // Do NOT substitute the active-face reduction. It reports exactly zero variance in
             // every constraint-normal direction (#748).
@@ -1822,8 +1822,8 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
                     raised.lowest
                 ))?;
                 log::debug!(
-                    "[custom-family covariance] the curvature across the binding constraints was \
-                     raised to its size (#4638): {}",
+                    "[custom-family covariance] the negative curvature across the binding constraints \
+                     was left out (#4638): {}",
                     evidence.summary()
                 );
                 gram += &(&raised.precision - &precision);
@@ -2921,9 +2921,9 @@ mod required_covariance_tests {
 
     /// Where the quadratic is proved improper but the multiplier holds the bound coordinate
     /// (`M = diag(−1, 2)` under `β₀ ≥ 0` at `(0, 0.5)`, score `(−100, 0)` so `μ = 100`), the law
-    /// has the curvature's size, `diag(1, 2)`, and is cut off at the bound (#979, #4638). Its mean
-    /// and covariance are what the assembly reports, the saved precision is the law's own, and the
-    /// evidence that arms the Jeffreys refit stays with it.
+    /// is that of the multiplier: it leaves the negative curvature out and is cut off at the bound
+    /// (#979, #4638). Its mean and covariance are what the assembly reports, the saved precision is
+    /// the law's own, and the evidence that arms the Jeffreys refit stays with it.
     #[test]
     fn a_mode_held_by_its_multiplier_reports_a_mean_and_covariance_not_the_mode() {
         let (specs, states, per_block, unpenalized_indefinite_on_the_face) =
@@ -2967,20 +2967,24 @@ mod required_covariance_tests {
         assert!((added.lowest + 1e-4).abs() <= 1e-15, "-1 against 100², got {}", added.lowest);
         assert_eq!(added.evidence.properness.is_proper(), Some(false));
         assert!(constrained.moment_evidence().is_some(), "the Jeffreys refit reads the evidence here");
-        assert_eq!(assembly.geometry.penalized_hessian.as_array(), &array![[1.0, 0.0], [0.0, 2.0]]);
+        let precision = assembly.geometry.penalized_hessian.as_array();
+        assert!(precision[[0, 0]] > 0.0 && precision[[0, 1]] == 0.0 && precision[[1, 1]] == 2.0, "{precision:?}");
 
-        // `t ≥ 0` with density `e^{−100t − t²/2}`: the mean is `1/(a + 2/(a + 3/(a + …)))` at
-        // `a = 100`, and the variance `1 − a·mean − mean²`.
-        let rate = 100.0_f64;
+        // `t ≥ 0` with density `e^{−100t − ht²/2}`. In units of `1/√h`, with `a = 100/√h`, the mean is
+        // `1/(a + 2/(a + 3/(a + …)))` and the variance `1 − a·mean − mean²`.
+        let unit = precision[[0, 0]].sqrt().recip();
+        let rate = 100.0 * unit;
         let tail = (2..40).rev().fold(rate, |inner, k| rate + f64::from(k) / inner);
-        let mean = 1.0 / tail;
-        let variance = 1.0 - rate * mean - mean * mean;
+        let mean = unit / tail;
+        let variance = unit * unit * (1.0 - rate / tail - tail.powi(-2));
         let reported = assembly.reported_beta.as_ref().expect("the law has a mean");
         assert_eq!(Some(reported), constrained.posterior_mean().ok().as_ref());
         assert!(
             (reported[0] - mean).abs() <= 1e-9 && (reported[1] - 0.5).abs() <= 1e-14,
             "E[β] = ({mean}, 0.5), got {reported:?}"
         );
+        // The multiplier alone: an exponential of mean and spread 1/100.
+        assert!((mean - 0.01).abs() <= 1e-5 && (variance.sqrt() - 0.01).abs() <= 1.1e-5, "{mean}, {variance:e}");
         let covariance = assembly
             .covariance_conditional
             .as_ref()

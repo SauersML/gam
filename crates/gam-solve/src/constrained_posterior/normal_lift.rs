@@ -174,14 +174,14 @@ impl FaceCurvature {
 /// The precision of the normal law that stands, cut off at the constraints, for the posterior at a
 /// constrained mode whose own precision `M` is not positive definite (gam#4638).
 ///
-/// It is `M + Bᵀ(|X| − X)B`: along the binding normals a negative curvature `x` becomes `|x|`, and
-/// nothing else moves. It is positive definite wherever `M` is so on the face. The criterion's lift
-/// `h` cannot be used, because it leaves `x` above `−κ` as it is and the cut-off normal law needs a
-/// positive curvature.
+/// It is `M + Bᵀ(max(X, x₀) − X)B`, with the eigenvectors of `X`: along the binding normals a
+/// curvature below `x₀` becomes `x₀`, and nothing else moves. It is positive definite wherever `M`
+/// is so on the face. There the multipliers hold the mode, and the law is theirs: exponential in the
+/// distance from the bound.
 ///
-/// Near zero the multiplier holds the row and the sign of `x` moves the mean along the normal by
-/// `4|x|` of itself. Far below, `|x|` is a size and not an approximation with an order, as in the
-/// criterion.
+/// In units of `1/μ` a curvature `x` moves the mean of that distance by `−2x` and its spread by
+/// `−3x`. So `|x|` in place of `x` would be off by twice as much, and too narrow the more the
+/// curvature is negative. `x₀` moves the spread by the accuracy the moments are computed to.
 #[derive(Clone, Debug)]
 pub struct RaisedPrecision {
     pub precision: Array2<f64>,
@@ -199,7 +199,8 @@ impl RaisedPrecision {
         if !(lowest < 0.0) {
             return Ok(None);
         }
-        let heights = Array1::from_iter(reciprocal.iter().map(|&s| 2.0 * (shift - s).max(0.0)));
+        let floor = super::ORTHANT_MOMENT_RELATIVE_TOLERANCE / 3.0;
+        let heights = Array1::from_iter(reciprocal.iter().map(|&s| (floor + shift - s).max(0.0)));
         let on_normals = basis.t().dot(&weighted);
         let added = on_normals.t().dot(&scaled_rows(&heights, &on_normals));
         Ok(Some(Self { precision: symmetric(&(precision + &added)), lowest }))

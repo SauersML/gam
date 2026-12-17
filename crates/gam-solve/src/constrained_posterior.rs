@@ -718,8 +718,8 @@ pub struct ConstrainedPosteriorGeometry {
 /// The curvature a constrained posterior was given along its binding normals (gam#4638).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddedCurvature {
-    /// The lowest curvature there before, in units of the squared multipliers. Its size is what the
-    /// law has now. Beyond about one the spread along that normal is a size and no estimate.
+    /// The lowest curvature there before, in units of the squared multipliers. The law has none in
+    /// its place, so its spread along that normal is short by about three times this number.
     pub lowest: f64,
     /// Why the fit's own curvature gives no moments.
     pub evidence: ConePosteriorMomentDecline,
@@ -764,10 +764,10 @@ impl ConstrainedPosteriorGeometry {
         let lowest = self.added_curvature.as_ref()?.lowest;
         Some(format!(
             "Constraints hold this fit where its curvature is negative ({lowest:.2e} of the squared \
-             multipliers). Its posterior has the size of that curvature instead, so the distance of the \
-             estimates from those constraints, and its spread, can be off by about {:.2} of themselves; \
-             near 1 and above they are orders of magnitude only.",
-            -4.0 * lowest
+             multipliers). Its posterior leaves that curvature out, so the distance of the estimates \
+             from those constraints, and its spread, may be too small by about {:.2} of themselves; near \
+             1 and above they are orders of magnitude only.",
+            -3.0 * lowest
         ))
     }
 

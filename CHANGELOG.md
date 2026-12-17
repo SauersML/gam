@@ -3,9 +3,9 @@
 - **Learned links that are much steeper than their base link fit again.** Where a fit presses on its
   constraints, the constraints can hold it although its curvature across them is negative. The
   criterion already allowed that, but the posterior did not, and `flexible(...)` links ended with
-  "reached assembly without its joint posterior covariance". Such a posterior now takes the size of
-  that curvature and is cut off at the constraints like every other constrained posterior, so means,
-  intervals and draws all come from one law. The fit records that curvature was added and how much.
+  "reached assembly without its joint posterior covariance". Such a posterior now leaves that
+  curvature out and is cut off at the constraints like every other constrained posterior, so means,
+  intervals and draws all come from one law. The summary says so, and by how much it may be too narrow.
   This replaces the separate boundary-mode approximation, and constrained fits whose curvature is
   positive do not change.
 
