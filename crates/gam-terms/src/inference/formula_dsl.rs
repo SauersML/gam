@@ -1677,6 +1677,11 @@ fn parse_term(raw: &str) -> Result<FormulaPart, String> {
                 }
             })
         }
+        "offset" => {
+            return Err(format!(
+                "`offset()` is not a term: an offset is an option of the fit that names a column: {raw}"
+            ));
+        }
         _ => {
             return Err(format!(
                 "unknown term function `{name}` in '{raw}'. A formula has no functions of a \
