@@ -1,5 +1,6 @@
 mod competing_risks;
 mod location_scale_fits;
+mod late_entry_without_a_best_fit_4593;
 mod survival_fit_from_parts_rejects_mismatched_lambda_lengths;
 mod survival_marginal_slope_jacobian_hyperbolic_correction;
 mod survival_marginal_slope_1040_convergence;
