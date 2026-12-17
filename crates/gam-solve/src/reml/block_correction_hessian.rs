@@ -99,7 +99,7 @@ pub(super) struct BlockCorrectionHessianInputs<'x> {
     pub(super) piece_rules: &'x [PieceRule<'x>],
     /// A split block's mixed-axis rule and its node measure at this evaluation.
     pub(super) mixed: Option<(&'x MixedAxisRule, &'x MixedAxisPosterior)>,
-    /// The eigensystem of `H` the block was drawn from.
+    /// The eigensystem of `H` the block was drawn from, infinite along a null direction.
     pub(super) evals: &'x Array1<f64>,
     pub(super) evecs: &'x Array2<f64>,
     pub(super) block_cols: &'x [usize],
