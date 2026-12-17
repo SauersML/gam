@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Survival fits have a corrected AIC and can be ranked.** `compare_models` and `gam compare` refused
+  every Weibull or flexible-baseline fit with a smooth term: the fit "has no engine-level likelihood
+  family", so its covariance had no scale. It has one: the inverse Hessian of a full likelihood is the
+  covariance as it stands. With late entry the likelihood need not be concave; where the
+  smoothing parameters move the coefficients along negative curvature the score is absent, with that
+  reason, and the rest of the summary stays.
+
 - **A survival fit with a strongly smoothed curve no longer stops short of its optimum.** The penalty
   of such a curve is a small sum of much larger terms, and adding them in plain precision gave the
   objective an error larger than the solver expects from rounding: 1e-5 in a fit to the `lung` data.
@@ -7,6 +14,12 @@
   Whether that happened could depend on the processor. The penalty is now summed in twice the
   precision; no tolerance changes.
 
+- **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
+  the constraints one after another and used to subtract each from the covariance of the rest. With
+  more constraints than free directions one of them can have next to no variance left, and the rule
+  divided by it. In three interval-censored fits on 300 simulated rows the rule then worked with a
+  covariance that was wrong by 0.1 to 9 variances. gam refused those fits; a smaller error of this kind
+  would have gone unnoticed. The rule now turns the coordinates instead, which loses nothing.
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
@@ -191,10 +204,8 @@
 
 - **The standard fit was reviewed for wrong answers.** These results change:
   - *Shape constraints.* A constrained fit counts its degrees of freedom on the face where its
-    constraints bind. Its smoothing parameters, its dispersion and its `raw_reml_score` are those
-    of the fit without the constraints. `reml_score`, which compares models, is now `None` for
-    every fit under inequality constraints, and the summary says why. A Gamma, Beta or
-    Tweedie fit counted what a bound took out of it as noise. Smoothing-corrected predictions
+    constraints bind. `reml_score`, which compares models, is now `None` for
+    every fit under inequality constraints, and the summary says why. Smoothing-corrected predictions
     beside a parametric covariate used the solver's internal columns, and an improper posterior
     could be certified as proper when the curvature was above about 1e6. A Gaussian response of
     size 1e-7 lost its shape, and one of size 1e9 was refused: the fit now runs in the response's
@@ -439,8 +450,12 @@
 
   **Not covered:** fits too large for a dense covariance keep the first-order correction, and so
   does what a fit learns besides its smoothing parameters, such as a length scale or the shape of
-  a link. A fit whose average misses its precision keeps it too instead of being refused. Where the
-  intervals have only the first-order correction, the notes of the summary say so.
+  a link. A fit whose average misses its precision keeps it too instead of being refused. So does a
+  fit whose posterior draws meet a constraint: a `shape=`, a `min=`, a `max=`, or the hazard of a
+  survival model, which cannot be negative. The average is over fits without that constraint, and with
+  it an interval could miss its own estimate. In a simulated fit with two competing risks 19 of 384
+  hazards lay above their own upper limit. Where the intervals have only the first-order correction,
+  the notes of the summary say so.
 
   What the 95 % band covers now, in simulations of 150 rows with Gaussian noise at three levels,
   each 1.4 times the one before:
