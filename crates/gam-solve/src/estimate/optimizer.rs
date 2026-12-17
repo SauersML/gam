@@ -126,7 +126,7 @@ pub(crate) fn optimize_external_design_with_specs(
         Arc::clone(&cfg),
         Some(nullspace_dims),
         None,
-        None,
+        constraints.clone(),
     )?;
     install_shape(&mut state, &cfg);
     reject_prefit_unpenalized_rank_deficiency(
