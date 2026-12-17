@@ -4197,6 +4197,12 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         if let Some(certificate) = polished {
             return Ok(certificate);
         }
+        if certified.is_none() {
+            // The criterion contradicts the decrement, so its bound, which lies below `|Pg|`
+            // by construction, goes too: the coordinate band it replaced decides again.
+            stationarity_bound = solver_bound;
+            bound_source = band_at_point.source;
+        }
     }
 
     // #2568 -- the caller's requirement caps the ladder's TOP, after every
