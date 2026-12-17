@@ -2,20 +2,22 @@
 //! numbering when its renormalization chokepoint re-filters the active blocks.
 //!
 //! The incremental realizer aligns a trial's rebuilt blocks to the cached
-//! topology by `(original_index, source)`. MSI job 1219335 printed README.md:201's
+//! topology by `(original_index, source)`. The README's Matérn example once met a
 //! fatal trial: at ψ = 21.09 (ℓ = 6.9e-10) its ν = 5/2 Matérn term had cached
 //! [Mass 0, Tension 1, Stiffness 2, ThirdOrder 3], and the rebuild returned
-//! active [Mass 0, Stiffness 1] beside dropped [Tension 1, ThirdOrder 3]. At a
-//! length scale far below the center spacing the kernel underflows between
-//! centers and every odd radial derivative is zero at its own center, so the
-//! two odd-order Grams are exactly zero and dropping them is the builder's
-//! answer. Renumbering Stiffness to 1 was the defect: the realizer read the
-//! cached Tension slot as Stiffness and aborted the fit instead of refusing the
-//! trial.
+//! active [Mass 0, Stiffness 1] beside dropped [Tension 1, ThirdOrder 3].
+//! Renumbering Stiffness to 1 was the defect: the realizer read the cached
+//! Tension slot as Stiffness and aborted the fit instead of refusing the trial.
+//!
+//! The two odd-order blocks were dropped there because the kernel underflows
+//! between centers and every odd radial derivative is zero at its own center.
+//! They are now built without the decay all their entries share, so no length
+//! scale drops them. A term with one center still does: it has no other center
+//! at which an odd derivative could differ from zero.
 
 use super::*;
 use crate::basis::{BasisWorkspace, MaternIdentifiability, MaternNu};
-use ndarray::array;
+use ndarray::{array, s};
 
 type Numbering = Vec<(usize, PenaltySource)>;
 
@@ -47,7 +49,7 @@ fn a_trial_dropping_odd_order_blocks_keeps_the_builders_numbering_2953() {
     let input_scale = estimate_isotropic_scale(data.view()).expect("isotropic input scale");
     let mut centers = data.clone();
     input_scale.standardize(&mut centers);
-    let build_at = |length_scale: f64| {
+    let build_at = |centers: ArrayView2<'_, f64>, length_scale: f64| {
         let term = SmoothTermSpec {
             frozen_parametric_residualization: None,
             name: "matern".to_string(),
@@ -55,12 +57,12 @@ fn a_trial_dropping_odd_order_blocks_keeps_the_builders_numbering_2953() {
                 feature_cols: vec![0, 1],
                 spec: MaternBasisSpec {
                     periodic: None,
-                    center_strategy: CenterStrategy::UserProvided(centers.clone()),
+                    center_strategy: CenterStrategy::UserProvided(centers.to_owned()),
                     length_scale: crate::basis::MaternLengthScale::fixed(length_scale),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
                     double_penalty: true,
-                    identifiability: MaternIdentifiability::CenterSumToZero,
+                    identifiability: MaternIdentifiability::None,
                     aniso_log_scales: None,
                 },
                 input_scale: Some(input_scale),
@@ -73,7 +75,7 @@ fn a_trial_dropping_odd_order_blocks_keeps_the_builders_numbering_2953() {
             .expect("term-local Matérn build")
     };
 
-    let (cold_active, cold_dropped) = numbering(&build_at(1.0));
+    let (cold_active, cold_dropped) = numbering(&build_at(centers.view(), 1.0));
     assert_eq!(
         cold_active,
         vec![
@@ -86,7 +88,11 @@ fn a_trial_dropping_odd_order_blocks_keeps_the_builders_numbering_2953() {
     );
     assert!(cold_dropped.is_empty(), "the cold build drops nothing, got {cold_dropped:?}");
 
-    let (trial_active, trial_dropped) = numbering(&build_at(1e-9));
+    let (short_active, short_dropped) = numbering(&build_at(centers.view(), 1e-9));
+    assert_eq!(short_active, cold_active, "a very short length scale keeps every block");
+    assert!(short_dropped.is_empty(), "and drops none, got {short_dropped:?}");
+
+    let (trial_active, trial_dropped) = numbering(&build_at(centers.slice(s![..1, ..]), 1.0));
     // The regime, read from sources so the numbering under test cannot decide
     // it: a block dropped at the trial precedes an active one in the cold
     // candidate order. With drops only at the tail, compacting and keeping the
