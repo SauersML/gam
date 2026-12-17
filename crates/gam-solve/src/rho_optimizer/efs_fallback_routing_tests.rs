@@ -65,7 +65,6 @@ fn typed_efs_fallback_raised_after_the_seed_degrades_to_bfgs_2253_2658() {
                         beta: None,
                         psi_gradient: None,
                         psi_indices: None,
-                        inner_hessian_scale: None,
                         consecutive_restored_incumbents: None,
                     })
                 } else {
@@ -145,7 +144,6 @@ fn post_seed_custom_family_refusal_retains_typed_terminal_state_2658() {
                         beta: None,
                         psi_gradient: None,
                         psi_indices: None,
-                        inner_hessian_scale: None,
                         consecutive_restored_incumbents: None,
                     });
                 }
@@ -172,7 +170,6 @@ fn post_seed_custom_family_refusal_retains_typed_terminal_state_2658() {
     let failure = match run_fixed_point_outer_solver(
         &mut obj,
         capability.theta_layout(),
-        capability.barrier_config.clone(),
         &problem.config(),
         "typed post-seed custom-family refusal",
         &seed,
@@ -248,7 +245,6 @@ fn non_finite_efs_seed_cost_is_a_typed_seed_rejection_2653() {
                 beta: None,
                 psi_gradient: None,
                 psi_indices: None,
-                inner_hessian_scale: None,
                 consecutive_restored_incumbents: None,
             })
         }),
@@ -261,7 +257,6 @@ fn non_finite_efs_seed_cost_is_a_typed_seed_rejection_2653() {
     let error = match run_fixed_point_outer_solver(
         &mut obj,
         capability.theta_layout(),
-        capability.barrier_config.clone(),
         &problem.config(),
         "non-finite EFS seed cost",
         &seed,
@@ -324,7 +319,6 @@ fn non_finite_post_seed_efs_cost_is_a_typed_iteration_rejection_2653() {
                     beta: Some(Array1::from_elem(theta.len(), 42.0)),
                     psi_gradient: None,
                     psi_indices: None,
-                    inner_hessian_scale: None,
                     consecutive_restored_incumbents: None,
                 })
             })
@@ -338,7 +332,6 @@ fn non_finite_post_seed_efs_cost_is_a_typed_iteration_rejection_2653() {
     let request = match run_fixed_point_outer_solver(
         &mut obj,
         capability.theta_layout(),
-        capability.barrier_config.clone(),
         &problem.config(),
         "non-finite post-seed EFS cost",
         &seed,
@@ -453,7 +446,6 @@ fn rho_local_efs_refusal_resumes_bfgs_from_last_finite_incumbent_once_2653() {
                     beta,
                     psi_gradient: None,
                     psi_indices: None,
-                    inner_hessian_scale: None,
                     consecutive_restored_incumbents: None,
                 })
             })
@@ -515,7 +507,6 @@ fn a_step_norm_stop_at_a_non_stationary_point_continues_the_incumbent_2817() {
                     beta: None,
                     psi_gradient: None,
                     psi_indices: None,
-                    inner_hessian_scale: None,
                     consecutive_restored_incumbents: None,
                 })
             })
@@ -529,7 +520,6 @@ fn a_step_norm_stop_at_a_non_stationary_point_continues_the_incumbent_2817() {
     let request = match run_fixed_point_outer_solver(
         &mut obj,
         capability.theta_layout(),
-        capability.barrier_config.clone(),
         &problem.config(),
         "non-stationary EFS step-norm stop",
         &seed,
@@ -591,7 +581,6 @@ fn a_step_norm_stop_at_a_stationary_point_is_certified_2817() {
                 beta: None,
                 psi_gradient: None,
                 psi_indices: None,
-                inner_hessian_scale: None,
                 consecutive_restored_incumbents: None,
             })
         }),
@@ -604,7 +593,6 @@ fn a_step_norm_stop_at_a_stationary_point_is_certified_2817() {
     let result = match run_fixed_point_outer_solver(
         &mut obj,
         capability.theta_layout(),
-        capability.barrier_config.clone(),
         &problem.config(),
         "stationary EFS step-norm stop",
         &seed,
@@ -672,7 +660,6 @@ fn a_stationary_seed_is_certified_without_walking() {
                     beta: None,
                     psi_gradient: None,
                     psi_indices: None,
-                    inner_hessian_scale: None,
                     consecutive_restored_incumbents: None,
                 })
             })
@@ -686,7 +673,6 @@ fn a_stationary_seed_is_certified_without_walking() {
     let result = match run_fixed_point_outer_solver(
         &mut obj,
         capability.theta_layout(),
-        capability.barrier_config.clone(),
         &problem.config(),
         "stationary EFS seed",
         &seed,
@@ -762,7 +748,6 @@ fn a_budget_exhausted_efs_walk_publishes_its_best_iterate_2817() {
                     beta: None,
                     psi_gradient: None,
                     psi_indices: None,
-                    inner_hessian_scale: None,
                     consecutive_restored_incumbents: None,
                 })
             })
@@ -776,7 +761,6 @@ fn a_budget_exhausted_efs_walk_publishes_its_best_iterate_2817() {
     let result = match run_fixed_point_outer_solver(
         &mut obj,
         capability.theta_layout(),
-        capability.barrier_config.clone(),
         &problem.config(),
         "budget-exhausted EFS walk",
         &seed,
@@ -866,7 +850,6 @@ fn unprogressing_efs_walk_2153(
                     beta: None,
                     psi_gradient: None,
                     psi_indices: None,
-                    inner_hessian_scale: None,
                     consecutive_restored_incumbents: None,
                 })
             })
@@ -879,7 +862,6 @@ fn unprogressing_efs_walk_2153(
     let outcome = run_fixed_point_outer_solver(
         &mut obj,
         capability.theta_layout(),
-        capability.barrier_config.clone(),
         &problem.config(),
         context,
         &seed,
@@ -1008,7 +990,6 @@ fn post_seed_objective_failure_without_a_request_stays_fatal_2253_2658() {
                         beta: None,
                         psi_gradient: None,
                         psi_indices: None,
-                        inner_hessian_scale: None,
                         consecutive_restored_incumbents: None,
                     })
                 } else {

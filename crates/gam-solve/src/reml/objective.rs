@@ -1505,9 +1505,6 @@ impl<'a> RemlState<'a> {
             super::reml_outer_engine::EvalMode::ValueAndGradient,
             assembly,
         )?;
-        let inner_hessian_scale = super::reml_outer_engine::hessian_factorization_geometric_scale(
-            inner_solution.hessian_op.as_ref(),
-        );
         let gradient =
             cost_result
                 .gradient
@@ -1543,7 +1540,6 @@ impl<'a> RemlState<'a> {
                 beta: Some(inner_solution.beta),
                 psi_gradient,
                 psi_indices,
-                inner_hessian_scale,
                 consecutive_restored_incumbents: None,
             }
         } else {
@@ -1562,7 +1558,6 @@ impl<'a> RemlState<'a> {
                 beta: Some(inner_solution.beta),
                 psi_gradient: None,
                 psi_indices: None,
-                inner_hessian_scale,
                 consecutive_restored_incumbents: None,
             }
         };

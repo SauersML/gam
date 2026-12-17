@@ -2185,7 +2185,6 @@ pub(crate) fn run_outer_with_plan(
                 match run_fixed_point_outer_solver(
                     obj,
                     layout,
-                    cap.barrier_config.clone(),
                     config,
                     context,
                     seed,
@@ -2239,7 +2238,6 @@ pub(crate) fn run_outer_with_plan(
                 match run_fixed_point_outer_solver(
                     obj,
                     layout,
-                    cap.barrier_config.clone(),
                     config,
                     context,
                     seed,

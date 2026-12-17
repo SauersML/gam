@@ -3990,7 +3990,6 @@ fn spatial_aniso_joint_large_psi_dim_reserves_exact_curvature_for_terminal_mint_
         n_params: 40,
         psi_dim: 31,
         fixed_point_available: true,
-        barrier_config: None,
         // Exact curvature remains declared for the terminal certificate, but
         // search must not rebuild the fourth-order ψ tower at every iterate.
         prefer_gradient_only: true,

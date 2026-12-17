@@ -194,17 +194,6 @@ pub struct OuterCapability {
     /// Newton/BFGS-style plans even when EFS or Hybrid-EFS would otherwise be
     /// mathematically admissible.
     pub fixed_point_available: bool,
-    /// Optional log-barrier configuration for structural monotonicity constraints.
-    /// When present, EFS is still eligible at plan time, but the EFS iteration
-    /// loop performs a quantitative check each step: if
-    /// `barrier_curvature_is_significant(β, ref_diag, threshold)` fires, EFS
-    /// is abandoned and the fallback ladder routes to a first-order joint
-    /// optimizer.
-    ///
-    /// Previously this was a binary `barrier_active: bool` that unconditionally
-    /// blocked EFS. The quantitative check allows EFS when constraints exist but
-    /// the barrier curvature is negligible (coefficients far from their bounds).
-    pub barrier_config: Option<BarrierConfig>,
     /// Reserve analytic Hessian work for the terminal mint certificate.
     ///
     /// The generic REML/LAML Hessian consumes the row-family derivative ladder
@@ -462,12 +451,6 @@ pub fn plan(cap: &OuterCapability) -> OuterPlan {
         // it is the only declared analytic solver at any dimension.
         // Multiplicative fixed-point needs only traces — no gradient evals.
         // Much cheaper than BFGS for k=10-50 smoothing parameters.
-        //
-        // When a log-barrier is present (monotonicity constraints), EFS is
-        // still selected here. The EFS iteration loop in `run_outer` performs
-        // a quantitative check each step via `barrier_curvature_is_significant`
-        // and bails out early if the barrier curvature becomes non-negligible
-        // relative to the penalized Hessian diagonal.
         (D::Analytic, D::Unavailable) if cap.efs_plan_eligible() => OuterPlan {
             solver: S::Efs,
             hessian_source: H::EfsFixedPoint,
@@ -527,11 +510,6 @@ pub(crate) fn log_plan(context: &str, cap: &OuterCapability, the_plan: &OuterPla
         }
         _ => String::new(),
     };
-    let barrier_note = if cap.barrier_config.is_some() && cap.efs_plan_eligible() {
-        " [EFS with runtime barrier-curvature guard]"
-    } else {
-        ""
-    };
     let hybrid_note = if the_plan.solver == Solver::HybridEfs {
         " [hybrid EFS(ρ) + preconditioned-gradient(ψ)]"
     } else {
@@ -542,7 +520,7 @@ pub(crate) fn log_plan(context: &str, cap: &OuterCapability, the_plan: &OuterPla
     // and why. That information is otherwise inferred only from the per-iter
     // log tag prefix once the loop has started.
     log::debug!(
-        "[OUTER] {context}: n_params={}, gradient={:?}, hessian={:?} -> {} [{}]{hess_warning}{barrier_note}{hybrid_note}",
+        "[OUTER] {context}: n_params={}, gradient={:?}, hessian={:?} -> {} [{}]{hess_warning}{hybrid_note}",
         cap.n_params,
         cap.gradient,
         cap.hessian,

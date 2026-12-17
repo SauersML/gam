@@ -51,7 +51,6 @@ pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     active_constraint_tangent_geometry,
     compute_efs_update,
     factor_penalized_curvature,
-    hessian_factorization_geometric_scale,
     positive_eigenvalue_threshold,
 };
 // `ActiveLinearConstraintBlock`, `FitGeometry`, and `ProjectedKktResidual` are

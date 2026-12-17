@@ -57,7 +57,6 @@ fn cached_beta_binds_only_to_its_bitwise_matching_generated_seed() {
                 n_params: 2,
                 psi_dim: 0,
                 fixed_point_available: false,
-                barrier_config: None,
                 prefer_gradient_only: false,
                 disable_fixed_point: false,
             }
@@ -145,7 +144,6 @@ fn a_warm_start_installs_its_mode_before_the_first_evaluation() {
                 n_params: 2,
                 psi_dim: 0,
                 fixed_point_available: false,
-                barrier_config: None,
                 prefer_gradient_only: false,
                 disable_fixed_point: false,
             }

@@ -2922,7 +2922,6 @@ impl crate::rho_optimizer::OuterObjective for TripwireOuterObjective {
             n_params: 1,
             psi_dim: 0,
             fixed_point_available: false,
-            barrier_config: None,
             prefer_gradient_only: false,
             disable_fixed_point: true,
         }

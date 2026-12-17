@@ -3723,7 +3723,6 @@ impl FixedPointProgress {
 pub(crate) struct OuterFixedPointBridge<'a> {
     pub(crate) obj: &'a mut dyn OuterObjective,
     pub(crate) layout: OuterThetaLayout,
-    pub(crate) barrier_config: Option<BarrierConfig>,
     /// The outer configuration: the ψ stall guard reads the certificate band
     /// it applies at a point's cost (#2817).
     pub(crate) config: &'a super::run::OuterConfig,
@@ -3923,75 +3922,6 @@ impl FixedPointObjective for OuterFixedPointBridge<'_> {
                 theta: x.clone(),
                 beta: beta.clone(),
             });
-        if let Some(ref barrier_cfg) = self.barrier_config
-            && let Some(ref beta) = eval.beta
-        {
-            // Scale-free precondition check for EFS. Wood–Fasiolo's
-            // multiplicative log-λ update is derived under the
-            // assumption that the inner Hessian is ≈ X'WX + S. A log
-            // barrier adds τ/(β_j−l_j)² to the Hessian diagonal at the
-            // constrained coords; when the tightest slack is much
-            // smaller than the typical slack, that diagonal becomes
-            // locally dominant and the EFS direction is no longer
-            // guaranteed-ascent. Comparing slack *ratios* is
-            // dimensionless — independent of τ, β scale, and the
-            // inner-Hessian magnitude — which is exactly the regime
-            // change EFS cannot represent. The earlier criterion
-            // `barrier_curvature_is_significant(β, ref_diag=1.0, 0.01)`
-            // was dimensionful and depended on three quantities the
-            // bridge has no way to set correctly.
-            //
-            // Two principled triggers, each catching a distinct
-            // failure mode of the EFS precondition:
-            //  • `ratio = 0.1`        — asymmetric concentration:
-            //    the worst slack is ≥10× tighter than the median.
-            //    Catches the common "one coefficient hits its bound
-            //    while others stay healthy" case.
-            //  • `saturation = 1.0`   — absolute saturation:
-            //    `max_j τ/Δ_j² ≥ 1`, i.e. at least one barrier-
-            //    diagonal entry has reached the natural unit penalty
-            //    scale. Catches the symmetric near-boundary regime
-            //    that ratio-only checks would let through (median Δ
-            //    also small, so min/median ratio stays near 1, but
-            //    EFS's "ignore the barrier diagonal" assumption is
-            //    still violated everywhere on the active set).
-            const LOCAL_CONCENTRATION_RATIO: f64 = 0.1;
-            const BARRIER_CURVATURE_SATURATION: f64 = 1.0;
-            const BARRIER_CURVATURE_RELATIVE_THRESHOLD: f64 = 0.05;
-            if let Some(hessian_scale) = eval.inner_hessian_scale
-                && hessian_scale.is_finite()
-                && hessian_scale > 0.0
-                && barrier_cfg.barrier_curvature_is_significant(
-                    beta,
-                    hessian_scale,
-                    BARRIER_CURVATURE_RELATIVE_THRESHOLD,
-                )
-            {
-                return Err(first_order_fallback_error(format!(
-                    "EFS barrier curvature significant relative to inner Hessian \
-                         (rho_dim={}, psi_dim={}, n_params={}, cost={:.6e}, ref_diag={:.3e})",
-                    self.layout.rho_dim(),
-                    self.layout.psi_dim,
-                    self.layout.n_params,
-                    eval.cost,
-                    hessian_scale,
-                )));
-            }
-            if barrier_cfg.barrier_curvature_locally_concentrated(
-                beta,
-                LOCAL_CONCENTRATION_RATIO,
-                BARRIER_CURVATURE_SATURATION,
-            ) {
-                return Err(first_order_fallback_error(format!(
-                    "EFS barrier curvature locally concentrated \
-                         (rho_dim={}, psi_dim={}, n_params={}, cost={:.6e})",
-                    self.layout.rho_dim(),
-                    self.layout.psi_dim,
-                    self.layout.n_params,
-                    eval.cost,
-                )));
-            }
-        }
         let status = FixedPointStatus::Continue;
 
         let raw_step = Array1::from_vec(eval.steps);

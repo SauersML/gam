@@ -2713,7 +2713,6 @@ fn bms_advertises_exact_outer_hvp_and_plans_arc_outer_newton() {
             n_params,
             psi_dim,
             fixed_point_available: true,
-            barrier_config: None,
             prefer_gradient_only: false,
             disable_fixed_point: false,
         };

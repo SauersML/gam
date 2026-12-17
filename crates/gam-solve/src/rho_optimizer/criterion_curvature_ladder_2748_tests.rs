@@ -61,7 +61,6 @@ impl OuterObjective for PlantedCriterion {
             n_params: self.gradient.len(),
             psi_dim: 0,
             fixed_point_available: false,
-            barrier_config: None,
             prefer_gradient_only: false,
             disable_fixed_point: true,
         }

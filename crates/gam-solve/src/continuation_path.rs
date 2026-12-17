@@ -728,7 +728,6 @@ mod tests {
                 n_params: 2,
                 psi_dim: 0,
                 fixed_point_available: false,
-                barrier_config: None,
                 prefer_gradient_only: false,
                 disable_fixed_point: false,
             }

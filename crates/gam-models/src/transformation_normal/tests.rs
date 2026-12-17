@@ -1307,7 +1307,6 @@ pub(crate) fn ctn_inner_and_outer_hvp_capabilities_are_advertised() {
         n_params: rho_dim + psi_dim,
         psi_dim,
         fixed_point_available: false,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: true,
     });

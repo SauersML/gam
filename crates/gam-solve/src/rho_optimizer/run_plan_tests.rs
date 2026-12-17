@@ -1579,7 +1579,6 @@ fn plan_analytic_hessian_selects_arc() {
         n_params: 3,
         psi_dim: 0,
         fixed_point_available: false,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -1596,7 +1595,6 @@ fn plan_reserves_analytic_hessian_for_terminal_certificate_2359() {
         n_params: 3,
         psi_dim: 1,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: true,
         disable_fixed_point: false,
     };
@@ -1613,7 +1611,6 @@ fn plan_no_hessian_few_params_selects_bfgs() {
         n_params: 3,
         psi_dim: 0,
         fixed_point_available: false,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -1630,7 +1627,6 @@ fn plan_no_hessian_many_params_selects_bfgs() {
         n_params: 12,
         psi_dim: 0,
         fixed_point_available: false,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -1653,7 +1649,6 @@ fn plan_cost_only_few_params_fails_loudly_with_bfgs() {
         n_params: 5,
         psi_dim: 0,
         fixed_point_available: false,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -1672,7 +1667,6 @@ fn plan_cost_only_many_params_with_fixed_point_still_efs() {
         n_params: 20,
         psi_dim: 0,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -1689,7 +1683,6 @@ fn plan_cost_only_few_params_with_fixed_point_uses_only_valid_solver() {
         n_params: 2,
         psi_dim: 0,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -1708,7 +1701,6 @@ fn plan_no_gradient_with_declared_hessian_stays_bfgs() {
         n_params: 4,
         psi_dim: 0,
         fixed_point_available: false,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -1728,7 +1720,6 @@ fn plan_efs_selected_single_param_when_penalty_like() {
         n_params: 1,
         psi_dim: 0,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -1745,7 +1736,6 @@ fn plan_efs_selected_for_penalty_like_many_params() {
         n_params: 15,
         psi_dim: 0,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -1762,7 +1752,6 @@ fn plan_penalty_like_without_fixed_point_stays_bfgs() {
         n_params: 15,
         psi_dim: 0,
         fixed_point_available: false,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -1784,7 +1773,6 @@ fn plan_efs_selected_few_params_when_penalty_like() {
         n_params: 5,
         psi_dim: 0,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -1801,132 +1789,12 @@ fn plan_efs_not_selected_with_analytic_hessian() {
         n_params: 20,
         psi_dim: 0,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
     let p = plan(&cap);
     // Arc is always preferred when analytic Hessian is available.
     assert_eq!(p.solver, Solver::Arc);
-}
-
-#[test]
-fn plan_efs_allowed_with_barrier_config() {
-    // When barrier_config is present (monotonicity constraints), EFS is
-    // still selected at plan time. The runtime barrier-curvature guard
-    // in the EFS loop handles safety.
-    let barrier = BarrierConfig {
-        tau: 1e-6,
-        constrained_indices: vec![0, 1],
-        lower_bounds: vec![0.0, 0.0],
-        bound_signs: vec![1.0, 1.0],
-    };
-    let cap = OuterCapability {
-        gradient: Derivative::Analytic,
-        hessian: DeclaredHessianForm::Unavailable,
-        n_params: 15,
-        psi_dim: 0,
-        fixed_point_available: true,
-        barrier_config: Some(barrier),
-        prefer_gradient_only: false,
-        disable_fixed_point: false,
-    };
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Efs);
-    assert_eq!(p.hessian_source, HessianSource::EfsFixedPoint);
-}
-
-#[test]
-fn plan_efs_allowed_with_barrier_config_no_gradient() {
-    // Even without analytic gradient, EFS is selected when all coords
-    // are penalty-like and the problem is above the small-problem
-    // BFGS cutoff, regardless of barrier presence.
-    let barrier = BarrierConfig {
-        tau: 1e-6,
-        constrained_indices: vec![0],
-        lower_bounds: vec![0.0],
-        bound_signs: vec![1.0],
-    };
-    let cap = OuterCapability {
-        gradient: Derivative::Unavailable,
-        hessian: DeclaredHessianForm::Unavailable,
-        n_params: 20,
-        psi_dim: 0,
-        fixed_point_available: true,
-        barrier_config: Some(barrier),
-        prefer_gradient_only: false,
-        disable_fixed_point: false,
-    };
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Efs);
-    assert_eq!(p.hessian_source, HessianSource::EfsFixedPoint);
-}
-
-#[test]
-fn barrier_curvature_significant_blocks_efs_at_runtime() {
-    // Verify that barrier_curvature_is_significant correctly detects
-    // when coefficients are near their bounds.
-    let barrier = BarrierConfig {
-        tau: 1e-6,
-        constrained_indices: vec![0],
-        lower_bounds: vec![0.0],
-        bound_signs: vec![1.0],
-    };
-    // β very close to bound → curvature is large
-    let beta_near = Array1::from_vec(vec![0.001]);
-    assert!(barrier.barrier_curvature_is_significant(&beta_near, 1.0, 0.01));
-
-    // β far from bound → curvature is negligible
-    let beta_far = Array1::from_vec(vec![10.0]);
-    assert!(!barrier.barrier_curvature_is_significant(&beta_far, 1.0, 0.01));
-}
-
-#[test]
-fn barrier_curvature_locally_concentrated_covers_both_failure_modes() {
-    // τ = 1e-6 (BarrierConfig default).
-    // For the dimensional check τ/Δ² ≥ saturation_threshold:
-    //   • Δ = 1e-3 ⇒ τ/Δ² = 1.0 (right at saturation = 1.0)
-    //   • Δ = 1e-2 ⇒ τ/Δ² = 1e-2 (well below)
-    //   • Δ = 1e-4 ⇒ τ/Δ² = 100 (well above)
-    let barrier = BarrierConfig {
-        tau: 1e-6,
-        constrained_indices: vec![0, 1],
-        lower_bounds: vec![0.0, 0.0],
-        bound_signs: vec![1.0, 1.0],
-    };
-
-    // Mode (b) symmetric near-boundary: slacks uniform & both small.
-    // With saturation = 1.0, Δ = 1e-2 stays under the saturation
-    // wall and ratio is healthy → not concentrated. Δ = 1e-4
-    // saturates absolutely → concentrated.
-    let mild_uniform = Array1::from_vec(vec![1.0e-2, 1.0e-2]);
-    assert!(!barrier.barrier_curvature_locally_concentrated(&mild_uniform, 0.1, 1.0));
-    let tight_uniform = Array1::from_vec(vec![1.0e-4, 1.0e-4]);
-    assert!(barrier.barrier_curvature_locally_concentrated(&tight_uniform, 0.1, 1.0));
-
-    // Mode (b) is gated by saturation_threshold: with a very large
-    // threshold (effectively disabling (b)), tight uniform stops
-    // tripping until you also relax (a) — the asymmetric ratio
-    // check — which on uniform slacks is necessarily false.
-    assert!(!barrier.barrier_curvature_locally_concentrated(&tight_uniform, 0.1, 1.0e9));
-
-    // Large uniform slacks: neither mode trips.
-    let large_uniform = Array1::from_vec(vec![10.0, 10.0]);
-    assert!(!barrier.barrier_curvature_locally_concentrated(&large_uniform, 0.1, 1.0));
-
-    // Mode (a) asymmetric concentration: one slack 100× tighter
-    // than the other, all in a regime where mode (b) DOESN'T fire.
-    // Δ_min = 1e-2 ⇒ τ/Δ² = 1e-2 ≪ 1.0 saturation. So only the
-    // ratio check is doing work here.
-    let imbalanced = Array1::from_vec(vec![1.0e-2, 1.0]);
-    assert!(barrier.barrier_curvature_locally_concentrated(&imbalanced, 0.1, 1.0));
-    // With a permissive ratio (1e-3) and mode (b) effectively off
-    // (huge threshold), neither check trips.
-    assert!(!barrier.barrier_curvature_locally_concentrated(&imbalanced, 1.0e-3, 1.0e9));
-
-    // Infeasible (β ≤ l) → conservatively concentrated.
-    let infeasible = Array1::from_vec(vec![-0.5, 1.0]);
-    assert!(barrier.barrier_curvature_locally_concentrated(&infeasible, 0.1, 1.0));
 }
 
 #[test]
@@ -1950,7 +1818,6 @@ fn zero_params_selects_arc() {
         n_params: 0,
         psi_dim: 0,
         fixed_point_available: false,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -1969,7 +1836,6 @@ fn closure_objective_delegates() {
             n_params: 1,
             psi_dim: 0,
             fixed_point_available: false,
-            barrier_config: None,
             prefer_gradient_only: false,
             disable_fixed_point: false,
         },
@@ -2041,7 +1907,6 @@ fn closure_terminal_order_overrides_efs_finalization() {
                         beta: None,
                         psi_gradient: None,
                         psi_indices: None,
-                        inner_hessian_scale: None,
                         consecutive_restored_incumbents: None,
                     })
                 },
@@ -2073,7 +1938,6 @@ fn closure_objective_seed_inner_state_delegates_when_hook_present() {
             n_params: 1,
             psi_dim: 0,
             fixed_point_available: false,
-            barrier_config: None,
             prefer_gradient_only: false,
             disable_fixed_point: false,
         },
@@ -2248,7 +2112,6 @@ fn hybrid_efs_backtracking_uses_half_step_after_first_rejection() {
         n_params: 12,
         psi_dim: 1,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -2287,7 +2150,6 @@ fn hybrid_efs_backtracking_uses_half_step_after_first_rejection() {
                 beta: None,
                 psi_gradient: Some(array![1.0]),
                 psi_indices: Some(vec![11]),
-                inner_hessian_scale: None,
                 consecutive_restored_incumbents: None,
             })
         }),
@@ -2305,7 +2167,6 @@ fn hybrid_efs_backtracking_uses_half_step_after_first_rejection() {
     let mut bridge = OuterFixedPointBridge {
         obj: &mut obj,
         layout: cap.theta_layout(),
-        barrier_config: None,
         config: &config,
         evaluated_inner_seed: Arc::new(Mutex::new(None)),
         last_restored_incumbent_streak: None,
@@ -2339,7 +2200,6 @@ fn hybrid_efs_backtracking_propagates_fatal_cost_failure() {
         n_params: 1,
         psi_dim: 0,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -2368,7 +2228,6 @@ fn hybrid_efs_backtracking_propagates_fatal_cost_failure() {
                 beta: None,
                 psi_gradient: None,
                 psi_indices: None,
-                inner_hessian_scale: None,
                 consecutive_restored_incumbents: None,
             })
         }),
@@ -2386,7 +2245,6 @@ fn hybrid_efs_backtracking_propagates_fatal_cost_failure() {
     let mut bridge = OuterFixedPointBridge {
         obj: &mut obj,
         layout: cap.theta_layout(),
-        barrier_config: None,
         config: &config,
         evaluated_inner_seed: Arc::new(Mutex::new(None)),
         last_restored_incumbent_streak: None,
@@ -2419,7 +2277,6 @@ fn hybrid_efs_backtracking_halves_past_a_refused_trial_2735() {
         n_params: 12,
         psi_dim: 1,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -2460,7 +2317,6 @@ fn hybrid_efs_backtracking_halves_past_a_refused_trial_2735() {
                 beta: None,
                 psi_gradient: Some(array![1.0]),
                 psi_indices: Some(vec![11]),
-                inner_hessian_scale: None,
                 consecutive_restored_incumbents: None,
             })
         }),
@@ -2478,7 +2334,6 @@ fn hybrid_efs_backtracking_halves_past_a_refused_trial_2735() {
     let mut bridge = OuterFixedPointBridge {
         obj: &mut obj,
         layout: cap.theta_layout(),
-        barrier_config: None,
         config: &config,
         evaluated_inner_seed: Arc::new(Mutex::new(None)),
         last_restored_incumbent_streak: None,
@@ -2511,7 +2366,6 @@ fn efs_step_control_bridge_sample(
         n_params: 1,
         psi_dim: 0,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -2545,7 +2399,6 @@ fn efs_step_control_bridge_sample(
                 beta: None,
                 psi_gradient: None,
                 psi_indices: None,
-                inner_hessian_scale: None,
                 consecutive_restored_incumbents: None,
             })
         }),
@@ -2564,7 +2417,6 @@ fn efs_step_control_bridge_sample(
     let mut bridge = OuterFixedPointBridge {
         obj: &mut obj,
         layout: cap.theta_layout(),
-        barrier_config: None,
         config,
         evaluated_inner_seed: Arc::new(Mutex::new(None)),
         last_restored_incumbent_streak: None,
@@ -2658,7 +2510,6 @@ fn fixed_point_stops_on_second_consecutive_restored_incumbent_2241() {
         n_params: 1,
         psi_dim: 0,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -2692,7 +2543,6 @@ fn fixed_point_stops_on_second_consecutive_restored_incumbent_2241() {
                 beta: None,
                 psi_gradient: None,
                 psi_indices: None,
-                inner_hessian_scale: None,
                 consecutive_restored_incumbents: Some(*restores),
             })
         }),
@@ -2710,7 +2560,6 @@ fn fixed_point_stops_on_second_consecutive_restored_incumbent_2241() {
     let mut bridge = OuterFixedPointBridge {
         obj: &mut obj,
         layout: cap.theta_layout(),
-        barrier_config: None,
         config: &config,
         evaluated_inner_seed: Arc::new(Mutex::new(None)),
         last_restored_incumbent_streak: None,
@@ -4818,7 +4667,6 @@ fn plan_hybrid_efs_selected_for_psi_coords_many_params() {
         n_params: 15,
         psi_dim: 1,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -4835,7 +4683,6 @@ fn plan_psi_without_fixed_point_stays_bfgs() {
         n_params: 15,
         psi_dim: 1,
         fixed_point_available: false,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -4854,7 +4701,6 @@ fn plan_hybrid_efs_no_gradient_selected_for_psi_coords() {
         n_params: 15,
         psi_dim: 1,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -4894,7 +4740,6 @@ fn cap_for_routing(
         n_params,
         psi_dim: 0,
         fixed_point_available: false,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     }
@@ -5036,7 +4881,6 @@ fn routing_matern_iso_large_kappa_dim_stays_on_arc_with_analytic_hessian() {
         n_params: 37,
         psi_dim: 31,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -5057,7 +4901,6 @@ fn plan_hybrid_efs_selected_few_params() {
         n_params: 5,
         psi_dim: 1,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -5088,7 +4931,6 @@ fn declared_second_order_capability_outranks_an_available_fixed_point() {
         n_params: 64,
         psi_dim: 16,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -5124,7 +4966,6 @@ fn plan_hybrid_efs_not_selected_with_analytic_hessian() {
         n_params: 20,
         psi_dim: 1,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -5148,7 +4989,6 @@ fn automatic_fallbacks_preserve_analytic_hessian_for_arc_primary() {
         n_params: 12,
         psi_dim: 0,
         fixed_point_available: false,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -5175,7 +5015,6 @@ fn automatic_fallbacks_escalate_a_gradient_only_primary_to_the_declared_curvatur
         n_params: 12,
         psi_dim: 0,
         fixed_point_available: false,
-        barrier_config: None,
         prefer_gradient_only: true,
         disable_fixed_point: false,
     };
@@ -5213,7 +5052,6 @@ fn automatic_fallbacks_from_efs_prefer_analytic_bfgs_over_fd() {
         n_params: 15,
         psi_dim: 0,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -5240,7 +5078,6 @@ fn automatic_fallbacks_from_hybrid_efs_prefer_analytic_bfgs_over_fd() {
         n_params: 15,
         psi_dim: 2,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -5270,7 +5107,6 @@ fn disabled_fallback_hybrid_efs_capability_routes_to_bfgs_primary() {
         n_params: 9,
         psi_dim: 6,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -5380,7 +5216,6 @@ fn automatic_fallbacks_without_gradient_stop_at_fixed_point_status() {
             n_params: 15,
             psi_dim,
             fixed_point_available: true,
-            barrier_config: None,
             prefer_gradient_only: false,
             disable_fixed_point: false,
         };
@@ -5408,7 +5243,6 @@ fn automatic_fallbacks_do_not_repeat_arc_when_fixed_point_is_irrelevant() {
         n_params: 15,
         psi_dim: 0,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: false,
     };
@@ -5430,7 +5264,6 @@ fn plan_disable_fixed_point_forces_bfgs_even_when_efs_eligible() {
         n_params: 15,
         psi_dim: 0,
         fixed_point_available: true,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: true,
     };
@@ -5606,7 +5439,6 @@ impl OuterObjective for ReactiveDomainObjective {
             n_params: 1,
             psi_dim: 0,
             fixed_point_available: false,
-            barrier_config: None,
             prefer_gradient_only: false,
             disable_fixed_point: false,
         }

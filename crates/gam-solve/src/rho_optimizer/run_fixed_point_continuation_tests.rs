@@ -68,7 +68,6 @@ fn run_fixture(continuation_is_stationary: bool) -> Result<OuterResult, Estimati
                         beta: None,
                         psi_gradient: None,
                         psi_indices: None,
-                        inner_hessian_scale: None,
                         consecutive_restored_incumbents: None,
                     });
                 }

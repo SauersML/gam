@@ -377,7 +377,6 @@ mod tests {
                 n_params: self.a.nrows(),
                 psi_dim: 0,
                 fixed_point_available: true,
-                barrier_config: None,
                 prefer_gradient_only: false,
                 disable_fixed_point: false,
             }
@@ -402,7 +401,6 @@ mod tests {
                 beta: None,
                 psi_gradient: None,
                 psi_indices: None,
-                inner_hessian_scale: None,
                 consecutive_restored_incumbents: None,
             })
         }
@@ -442,7 +440,6 @@ mod tests {
                     n_params: 1,
                     psi_dim: 0,
                     fixed_point_available: true,
-                    barrier_config: None,
                     prefer_gradient_only: false,
                     disable_fixed_point: false,
                 }
@@ -599,7 +596,6 @@ mod tests {
                     n_params: 1,
                     psi_dim: 0,
                     fixed_point_available: true,
-                    barrier_config: None,
                     prefer_gradient_only: false,
                     disable_fixed_point: false,
                 }

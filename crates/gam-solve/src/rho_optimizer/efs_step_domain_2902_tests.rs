@@ -81,7 +81,6 @@ fn efs_takes_the_whole_multiplicative_step_toward_a_far_root_2902() {
                     beta: None,
                     psi_gradient: None,
                     psi_indices: None,
-                    inner_hessian_scale: None,
                     consecutive_restored_incumbents: None,
                 })
             })

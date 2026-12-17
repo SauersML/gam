@@ -172,8 +172,7 @@ pub struct EfsEval {
     /// ψ-coords get preconditioned gradient steps `Δψ = -α G⁺ g_ψ`.
     pub steps: Vec<f64>,
     /// Current coefficient vector β̂ from the inner P-IRLS solve.
-    /// Used by the EFS loop for the runtime barrier-curvature significance
-    /// check when monotonicity constraints are present.
+    /// The next evaluation at this coordinate starts from it.
     pub beta: Option<Array1<f64>>,
     /// Raw REML/LAML gradient restricted to the ψ block (design-moving coords).
     ///
@@ -189,9 +188,6 @@ pub struct EfsEval {
     /// coordinates. Used by the backtracking logic to selectively scale
     /// only the ψ portion of the step.
     pub psi_indices: Option<Vec<usize>>,
-    /// Inner-Hessian curvature scale captured during the EFS eval, used to
-    /// condition the ψ preconditioner across outer iterations.
-    pub inner_hessian_scale: Option<f64>,
     /// Number of consecutive successful inner solves that returned to the same
     /// banked incumbent after a non-monotone boundary mutation.
     ///

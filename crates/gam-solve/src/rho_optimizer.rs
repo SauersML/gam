@@ -16,8 +16,6 @@
 
 use crate::estimate::EstimationError;
 
-use crate::estimate::reml::reml_outer_engine::BarrierConfig;
-
 use crate::startup_stats::{SeedRejection, StartupStats, format_no_seeds_passed};
 
 use ::opt::{

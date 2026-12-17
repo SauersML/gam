@@ -733,7 +733,6 @@ pub(crate) fn large_n_gaussian_location_scale_keeps_exact_outer_hessian_plan() {
         n_params: 2,
         psi_dim: 0,
         fixed_point_available: false,
-        barrier_config: None,
         prefer_gradient_only: false,
         disable_fixed_point: true,
     });

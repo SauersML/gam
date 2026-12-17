@@ -430,7 +430,6 @@ pub struct OuterProblem {
     prefer_gradient_only: bool,
     disable_fixed_point: bool,
     psi_dim: usize,
-    barrier_config: Option<BarrierConfig>,
     tolerance: f64,
     require_measured_psd: bool,
     preliminary: bool,
@@ -476,7 +475,6 @@ impl OuterProblem {
             prefer_gradient_only: false,
             disable_fixed_point: false,
             psi_dim: 0,
-            barrier_config: None,
             tolerance: 1e-5,
             require_measured_psd: false,
             preliminary: false,
@@ -751,7 +749,6 @@ impl OuterProblem {
             n_params: self.n_params,
             psi_dim: self.psi_dim,
             fixed_point_available: false,
-            barrier_config: self.barrier_config.clone(),
         }
     }
 
@@ -7681,7 +7678,6 @@ fn judge_fixed_point_stop(
 pub(crate) fn run_fixed_point_outer_solver(
     obj: &mut dyn OuterObjective,
     layout: OuterThetaLayout,
-    barrier_config: Option<BarrierConfig>,
     config: &OuterConfig,
     context: &str,
     seed: &Array1<f64>,
@@ -7730,7 +7726,6 @@ pub(crate) fn run_fixed_point_outer_solver(
     let mut objective = OuterFixedPointBridge {
         obj: &mut *obj,
         layout,
-        barrier_config,
         config,
         evaluated_inner_seed: Arc::clone(&evaluated_inner_seed),
         last_restored_incumbent_streak: None,
