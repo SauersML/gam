@@ -1475,6 +1475,12 @@ impl HessianFactorization for DenseSpectralOperator {
     /// no diagonal equilibration tightens it; where an LLT's componentwise bound
     /// is tighter, [`DenseSpectralOperator::with_cholesky_logdet`] prices the
     /// value and this reports that bound.
+    ///
+    /// The value of an operator priced from a root is more exact than either bound. It is
+    /// still charged the tighter of the two, because the coefficients, and with them the
+    /// data part of the criterion, are solved from the assembled matrix. The bound of its
+    /// LLT is `p·γ_(p+1)·Σ_i H_ii·(H⁻¹)_ii`, as on the sparse route. Without it the unit of
+    /// one covariate would decide how far the search goes.
     fn logdet_forward_error(&self) -> Option<f64> {
         if let Some((_, bound)) = self.factored_logdet {
             return Some(bound);
@@ -1484,8 +1490,23 @@ impl HessianFactorization for DenseSpectralOperator {
             .iter()
             .zip(self.active_mask.iter())
             .filter(|(_, active)| **active);
-        let bound = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&self.raw_eigenvalues)
-            * active.map(|(value, _)| value.abs().recip()).sum::<f64>();
+        let mut bound =
+            gam_linalg::roundoff::symmetric_spectrum_rounding_band(&self.raw_eigenvalues)
+                * active.map(|(value, _)| value.abs().recip()).sum::<f64>();
+        if self.root.is_some() {
+            let scaled_inverse_trace: f64 = self
+                .eigenvectors
+                .rows()
+                .into_iter()
+                .map(|row| {
+                    let modes = || row.iter().zip(&self.raw_eigenvalues);
+                    let diagonal: f64 = modes().map(|(u, sigma)| u * u * sigma).sum();
+                    diagonal * modes().map(|(u, sigma)| u * u / sigma).sum::<f64>()
+                })
+                .sum();
+            let growth = gam_linalg::roundoff::accumulation_growth(self.n_dim + 1);
+            bound = bound.min(self.n_dim as f64 * growth * scaled_inverse_trace);
+        }
         bound.is_finite().then_some(bound)
     }
 
