@@ -7,6 +7,12 @@
   meet. Fits with many smooths, some of them close to their fully smoothed limit, were refused as
   "not stationary" with slopes around 1e-5. The test of the slope now decides, with its bound unchanged.
 
+- **A location-scale fit with one penalty at its upper limit is no longer refused by rounding.** gam
+  computes the criterion twice at the end, alone and with its derivatives, and refuses the fit if the
+  two differ. It allowed a fixed relative difference of 1.5e-8, but beside a heavy penalty the
+  rounding of the log determinant is larger, so the outcome depended on the processor. The check now
+  allows the error the evaluation states for itself, at most the `1/(2n)` the fit is judged to.
+
 - **One strong penalty no longer takes other terms out of a Gaussian fit.** With two equal columns in
   the model the solver decides which directions the data and the penalties determine. It did so on
   the scale of the largest penalty, so with penalties of very different size it could drop

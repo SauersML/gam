@@ -633,6 +633,58 @@ fn a_certificate_at_an_edge_states_its_values_rounding() {
     assert!(band > 0.0 && band < 1.0e-12, "rounding of a value near 1: {band:e}");
 }
 
+/// Two evaluations of one criterion may differ by the error they state, as long as that is below
+/// what the certificate resolves, here 1/600. `√ε·|V|` is 4.0e-6. The numbers are those of a
+/// location-scale fit with one penalty at its upper limit, which was refused (#3020).
+#[test]
+fn the_value_audit_charges_the_error_an_evaluation_states_3020() {
+    use crate::estimate::outer_eval_capture::{
+        InnerResidualCharge, InnerResidualSource, record_certificate_inner_residual,
+    };
+    let config = OuterConfig {
+        problem_size: crate::rho_optimizer::OuterProblemSize {
+            n_obs: Some(300),
+            p_coefficients: Some(18),
+            information_count: None,
+        },
+        ..OuterConfig::default()
+    };
+    let certify = |gap: f64, stated: f64| {
+        let cost = |rho: &Array1<f64>| 267.93 + 0.5 * rho[0] * rho[0];
+        let mut obj = OuterProblem::new(1)
+            .with_gradient(Derivative::Analytic)
+            .with_hessian(DeclaredHessianForm::Dense)
+            .build_objective(
+                (),
+                move |_: &mut (), rho: &Array1<f64>| Ok(cost(rho) + gap),
+                move |_: &mut (), rho: &Array1<f64>| {
+                    record_certificate_inner_residual(InnerResidualCharge {
+                        energy: stated,
+                        source: InnerResidualSource::InnerGradient,
+                    });
+                    Ok(OuterEval {
+                        cost: cost(rho),
+                        gradient: array![rho[0]],
+                        hessian: HessianValue::Dense(array![[1.0]]),
+                        inner_beta_hint: None,
+                    })
+                },
+                None::<fn(&mut ())>,
+                None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+            );
+        let plan = OuterPlan { solver: Solver::Arc, hessian_source: HessianSource::Analytic };
+        let mut result = OuterResult::new(array![0.0], 0.0, 1, true, plan);
+        certify_outer_optimality(&mut obj, &config, "value-audit", &mut result)
+            .map(|_| ())
+            .map_err(|refusal| refusal.to_string())
+    };
+    certify(3.3e-5, 1.0e-4).expect("the difference is within the stated error");
+    for (gap, stated) in [(3.3e-5, 0.0), (3.3e-5, 1.0e-6), (1.0e-2, 1.0)] {
+        let refusal = certify(gap, stated).expect_err("the two values contradict each other");
+        assert!(refusal.contains("cost-only value disagrees"), "{gap:e}, {stated:e}: {refusal}");
+    }
+}
+
 /// #2392 active-set reduction: when a coordinate is railed at the ρ box with a
 /// genuine (KKT-pinned) tail but the INTERIOR is not stationary, the refused
 /// certificate publishes an `active_set_reseed` that FREEZES the railed

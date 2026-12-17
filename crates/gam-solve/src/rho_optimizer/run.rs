@@ -2965,16 +2965,20 @@ pub fn outer_value_agreement_bound(value_only: f64, derivative_sample: f64) -> f
 /// IMMEDIATELY after its own evaluation — `inner_solve_converged` reads one
 /// shared snapshot, so a flag sampled after both lanes describes only the
 /// second (#2228). `None` means the caller did not sample that lane.
+///
+/// `stated_error` is what the two values may differ by on the evaluation's own account, beyond
+/// [`outer_value_agreement_bound`]. Each lane factors the penalized Hessian for itself, and
+/// beside a heavy penalty the rounding of `log|H|` exceeds `√ε·|V|` (#3020).
 fn audit_outer_value_agreement(
     context: &str,
-    value_only: f64,
-    derivative_sample: f64,
+    (value_only, derivative_sample): (f64, f64),
+    stated_error: f64,
     result: &mut OuterResult,
     projected_grad_norm: Option<f64>,
     stationarity_standard: impl Into<StationarityStandard>,
     lane_inner_convergence: (Option<bool>, Option<bool>),
 ) -> Result<(), EstimationError> {
-    let bound = outer_value_agreement_bound(value_only, derivative_sample);
+    let bound = outer_value_agreement_bound(value_only, derivative_sample) + stated_error;
     let disagreement = (value_only - derivative_sample).abs();
     if disagreement <= bound {
         return Ok(());
@@ -3154,8 +3158,8 @@ fn certify_fixed_point_optimality(
     if let Some(value_only) = value_only {
         audit_outer_value_agreement(
             context,
-            value_only,
-            evaluation.cost,
+            (value_only, evaluation.cost),
+            0.0,
             result,
             None,
             StationarityStandard::NoComparison,
@@ -3831,10 +3835,12 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // widening rungs below have run: the Newton-decrement verdict, the
     // curvature-resolvability rung and the reproducibility floor all replace
     // this band, and a cap applied only before them was defeated by each (#3311).
+    // Both values carry the band. Above the criterion's resolution a difference refuses the
+    // point whatever error is stated: the certificate would rest on a value nobody knows.
     audit_outer_value_agreement(
         context,
-        value_only,
-        evaluation.cost,
+        (value_only, evaluation.cost),
+        (2.0 * point_band).min(tau_stat),
         result,
         Some(projected_grad_norm),
         StationarityBound::from_ladder(stationarity_bound, bound_source),
