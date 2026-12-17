@@ -4,6 +4,8 @@
 
 use csv::StringRecord;
 use gam::data::EncodedDataset;
+use gam::families::inference::saved_summary::saved_model_summary;
+use gam::families::inference::summary_text::render_summary_text;
 use gam::families::multinomial::{
     MultinomialFitRequest, MultinomialSavedModel, fit_penalized_multinomial_formula,
     predict_multinomial_formula,
@@ -278,7 +280,16 @@ fn residual_cascade() {
         data.feature_ranges(),
     );
     payload.weight_column = Some("w".to_string());
-    model_round_trips(FittedModel::from_payload(payload), PredictModelClass::Standard, &data);
+    let model = FittedModel::from_payload(payload);
+    let summary = saved_model_summary(&model).expect("summary");
+    let squares: f64 = (0..y.len())
+        .map(|i| w[i] * (y[i] - fit.predict(&[x[i], z[i]]).expect("prediction").0).powi(2))
+        .sum();
+    assert!((summary.deviance / squares - 1.0).abs() < 1e-9, "{} {squares}", summary.deviance);
+    assert_eq!(summary.n_obs, 800);
+    let text = render_summary_text(&summary);
+    assert!(text.contains("Estimator: multiresolution residual cascade"), "{text}");
+    model_round_trips(model, PredictModelClass::Standard, &data);
 }
 
 #[test]

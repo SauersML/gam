@@ -64,13 +64,14 @@ class AffineDesign:
     :meth:`Model.predict` averages around the centre. It is ``None`` where the
     data say too little for one, and ``predict`` refuses there.
 
-    ``matrix`` is also ``d eta / d coefficients``, so it pairs with the
+    ``eta_gradient`` is ``d eta / d coefficients``, which pairs with the
     covariances::
 
-        eta_variance = np.einsum("ij,jk,ik->i", a.matrix, V, a.matrix)
+        eta_variance = np.einsum("ij,jk,ik->i", a.eta_gradient, V, a.eta_gradient)
 
-    That holds for a ``link_wiggle_joint`` fit too: the fit holds the index of
-    its warp basis fixed, so the predictor is linear in the joint coefficients.
+    It is ``matrix`` itself in the ``full`` frame. In the ``link_wiggle_joint``
+    frame the mean coefficients also move the point where the learned link is
+    read, so there its mean columns carry the slope of the link.
     """
 
     offset: NDArray[np.float64]
@@ -81,6 +82,7 @@ class AffineDesign:
     covariance_conditional: NDArray[np.float64] | None
     covariance_smoothing_corrected: NDArray[np.float64] | None
     covariance_frequentist: NDArray[np.float64] | None
+    eta_gradient: NDArray[np.float64]
 
 
 class Model:
@@ -219,13 +221,13 @@ class Model:
             the conditional one (a fit certified at an infinite-smoothing rail,
             for instance) — and the result names the resolved definition in
             ``covariance_source``. Read
-            whenever ``interval`` is set, for every family — including the
+            with a numeric ``interval`` and with ``calibration``, for every family — including the
             curved-inverse-link families (binomial / Bernoulli) whose default
             point is the posterior mean: the mode shapes the reported SE and the
             credible bounds, while the posterior-mean point itself always
             integrates the conditional posterior and is unaffected.
         observation_interval : bool, default False
-            When ``True`` (and ``interval`` is set), the output also gains
+            When ``True``, with a numeric ``interval``, the output also gains
             ``observation_lower`` / ``observation_upper`` columns — the
             response-scale *prediction* interval
             ``Var(y_new|x) = Var(mu_hat) + Var(Y|mu)`` — for families that
@@ -233,7 +235,7 @@ class Model:
             Tweedie, and binomial/Bernoulli via the conditional ``p(1-p)``
             variance). The credible ``posterior_mean_lower`` /
             ``posterior_mean_upper`` are left
-            untouched.
+            untouched. A weighted model needs its weight column in ``data``.
         return_type : {"dict", "pandas", "numpy", "polars", "pyarrow"}, optional
             Force a specific output container. ``None`` (default) mirrors the
             shape of ``data`` (and the training table where unambiguous).
@@ -320,7 +322,19 @@ class Model:
                     'interval="conformal" requires exactly one of training_data= '
                     "(exact full conformal) or calibration= (split conformal)"
                 )
+            if observation_interval:
+                raise FormulaError(
+                    'interval="conformal" is the band for a new observation; '
+                    "leave out observation_interval="
+                )
+            if time_grid is not None:
+                raise FormulaError('interval="conformal" takes no time_grid=')
             if training_data is not None:
+                if covariance_mode is not None:
+                    raise FormulaError(
+                        "covariance_mode= applies to calibration=; the conformal set from "
+                        "training_data= uses no covariance"
+                    )
                 train_rows, _ = self._table(training_data)
                 payload = rust_module().predict_table_full_conformal(
                     self._prediction_model,
@@ -336,7 +350,6 @@ class Model:
                     cal_rows,
                     conformal_level,
                     covariance_mode,
-                    observation_interval,
                 )
             return self._predicted(payload, table_kind, return_type, id_column, row_ids, True)
         if calibration is not None:
@@ -951,14 +964,14 @@ class Model:
         ``offset`` is the model's row offset, ``matrix`` is the full saved-model
         design, and the coefficient frame is ``"full"``. For a link-wiggle
         fit, ``offset`` is the model row offset and ``matrix`` is the joint
-        ``[X, B(warp_index)]`` design, with the warp basis evaluated at its
-        exact fitted index (including the frozen shift); its frame is
-        ``"link_wiggle_joint"``.
+        ``[X, H(index)]`` design, with the basis of the learned link evaluated
+        at the fitted index; its frame is ``"link_wiggle_joint"``.
 
         In both cases, ``offset + matrix @ coefficients`` reproduces the fitted
         linear predictor. Available conditional, smoothing-corrected, and
         frequentist covariances are returned separately in the same frame, and
-        ``matrix @ covariance @ matrix.T`` includes all cross-block terms.
+        ``eta_gradient @ covariance @ eta_gradient.T`` includes all cross-block
+        terms.
         Coupled multi-surface models have no finite
         single-frame affine representation and are rejected explicitly.
         """
@@ -1078,10 +1091,6 @@ class Model:
         """
         fitted = self._prediction_model
         return [*fitted.inference_notes, *fitted.informational_notes]
-
-    @property
-    def used_device(self) -> bool:
-        return self._prediction_model.used_device
 
     @property
     def model_class(self) -> str:

@@ -49,9 +49,9 @@ class Summary:
         contract has no scalar dispersion: a custom family that declares none,
         or Royston-Parmar survival.
     log_likelihood : float or None
-        Ordinary reported log-likelihood at the converged fit. Every rankable
-        model carries a finite value; ``None`` is reserved for the exact
-        zero-dispersion boundary where no normalized Gaussian density exists.
+        Ordinary reported log-likelihood at the converged fit.
+    log_likelihood_unavailable : str or None
+        Why :attr:`log_likelihood` is ``None``. Present exactly when it is.
     reml_score : float or None
         Comparable REML / LAML cost at convergence, including the
         rank-aware Tierney-Kadane null-space normalizer. ``None`` in two cases,
@@ -143,8 +143,8 @@ class Summary:
         Random-effect blocks carry the score test of their variance component
         against its exact boundary null law, or a ``"random_effect_*"``
         reason when it could not be scored. A smooth with no valid
-        p-value has no ``chi_sq`` or ``p_value`` and carries a
-        ``p_value_unavailable`` reason instead: ``"shape_constrained"`` (the
+        p-value has ``None`` for ``chi_sq`` and ``p_value`` and carries a
+        ``p_value_unavailable`` reason: ``"shape_constrained"`` (the
         null is the apex of the constraint cone), ``"unpenalized_direction"``
         (a direction no penalty shrinks is a fixed effect the variance-component
         null does not remove), ``"fit_curvature_unavailable"`` (the model kept no
@@ -188,8 +188,8 @@ class Summary:
         record per smooth term with ``name``, ``term_idx``, ``basis_dim`` (the
         realized ``k'``), ``nullspace_dim``, ``edf``, ``enrichment_dim``,
         ``enrichment_rank``, ``statistic``, ``p_value`` and ``provenance``. A
-        field the check did not measure is omitted, so a row whose
-        ``provenance`` is not ``"radial_enrichment"`` carries no ``p_value``. A
+        field the check did not measure is ``None``, as ``p_value`` is in a row
+        whose ``provenance`` is not ``"radial_enrichment"``. A
         small ``p_value`` says the fit's residuals still carry structure in that
         smooth's covariates which its realized basis cannot represent. See
         :meth:`gamfit.Model.basis_check` for the construction and its limits.
@@ -221,8 +221,7 @@ class Summary:
         ``projected_gradient_norm``, ``stationarity_bound``, ``hessian_psd`` and
         ``lambdas_railed``. The projected norm and the bound are in the same
         gauge, so a caller can impose a tolerance of their own without reading a
-        log. ``None`` for routes that certify no optimizer (the O(n) spline
-        scan).
+        log. ``None`` for a multiresolution residual cascade, which is solved exactly.
     notes : list of str
         The notes the fit recorded, as in :attr:`gamfit.Model.notes`:
         advisories (the model differs from the literal request, also raised as
@@ -259,6 +258,7 @@ class Summary:
     deviance_explained_unavailable: str | None
     scale: float | None
     log_likelihood: float | None
+    log_likelihood_unavailable: str | None
     n_obs: int
     reml_score: float | None
     raw_reml_score: float | None
@@ -300,8 +300,8 @@ class Summary:
         table: columns ``name``, ``edf``, ``ref_df``, ``chi_sq`` (the
         variance-component score statistic, scaled so its null mean is
         ``ref_df``), ``p_value``, ``lambdas``. A row with no valid p-value has
-        no ``chi_sq`` or ``p_value`` and adds a ``p_value_unavailable`` column
-        naming the reason, and a multi-predictor model adds a ``predictor``
+        ``None`` for both and adds a ``p_value_unavailable`` column naming the
+        reason, and a multi-predictor model adds a ``predictor``
         column (``"marginal"`` / ``"slope"``).
         """
         import pandas as pd

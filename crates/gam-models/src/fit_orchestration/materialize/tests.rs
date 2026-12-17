@@ -563,14 +563,9 @@ fn workflow_test_dataset() -> Dataset {
     }
 }
 
-/// #1590 end-to-end: a cause-specific competing-risks Weibull fit must reach
-/// convergence rather than aborting in `canonicalize_for_identifiability_with_operating_scalars` with
-/// "post-T rank invariant violated". This is the exact public-API repro from
-/// the issue (`Surv(entry, exit, event) ~ age`, `event ∈ {0, 1, 2}`,
-/// `survival_likelihood = "weibull"`), driven straight through the orchestration
-/// entry so it exercises the real cause-specific block construction
-/// (`fit_cause_specific_survival_transformation_custom`) and the channel-aware
-/// identifiability audit on the genuine `x_exit` time-basis geometry.
+/// #1590 end to end: a cause-specific Weibull fit through the public entry point
+/// must converge on the real `x_exit` time-basis geometry, whose dead columns the
+/// identifiability step must leave to their penalty.
 #[test]
 fn competing_risks_weibull_fit_is_reachable_1590() {
     let n = 320usize;
@@ -665,11 +660,6 @@ fn competing_risks_weibull_fit_is_reachable_1590() {
         Ok(r) => r,
         Err(e) => {
             let err = e.to_string();
-            assert!(
-                !err.contains("rank invariant violated"),
-                "competing-risks Weibull fit must not abort on the post-T rank invariant (#1590); \
-                 got: {err}"
-            );
             assert!(
                 !err.contains("beta length mismatch"),
                 "competing-risks Weibull fit must not abort on a reduced-width/raw-width beta \

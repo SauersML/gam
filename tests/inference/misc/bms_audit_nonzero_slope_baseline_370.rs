@@ -159,7 +159,6 @@ fn build_problem(
         score_warp: None,
         link_dev: None,
         latent_z_policy: gam_test_support::synthetic::exploratory_fit_weighted_latent_z_policy(),
-        score_influence_jacobian: None,
         residual: None,
         outer_start_levels: None,
         declared_latent_law: None,
@@ -323,7 +322,6 @@ fn bms_callbacks_self_compute_nonzero_slope_baseline_at_beta_zero_370() {
     let state = FamilyLinearizationState {
         beta: &[],
         family_scalars: None,
-        channel_hessian: None,
         probit_frailty_scale: probit_scale,
     };
 

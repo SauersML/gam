@@ -129,7 +129,6 @@ mod fit_problem;
 mod fit_search;
 mod frozen_time_limit;
 mod fit_setup;
-mod flex_sensitivity;
 #[cfg(test)]
 mod follow_up_domain_tests;
 mod generated_regressor;

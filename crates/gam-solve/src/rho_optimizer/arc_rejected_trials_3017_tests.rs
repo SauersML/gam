@@ -363,3 +363,62 @@ fn rejected_trust_region_trials_do_not_fill_the_stall_window_3017() {
         "the trust region must reach ρ*={rho_star:.4e}, not stop at ρ₀=0: ρ={reached:.4e}"
     );
 }
+
+/// A search that cannot leave its start because the objective refuses every trial names the
+/// refusal. Its error used to say only that the radius reached its floor.
+#[test]
+fn a_search_stopped_by_refused_trials_names_the_refusal() {
+    const REFUSAL: &str = "the inner mode beyond the start is a saddle";
+    let problem = OuterProblem::new(1)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(DeclaredHessianForm::Dense)
+        .with_initial_rho(array![SEED_3017])
+        .with_bounds(array![SEED_3017 - 1.0], array![30.0])
+        .with_problem_size(N_OBS_3017, 1)
+        .with_fallback_policy(FallbackPolicy::Disabled);
+    fn within(theta: &Array1<f64>) -> Result<f64, EstimationError> {
+        if theta[0] > SEED_3017 {
+            return Err(EstimationError::TrialPointRefused { reason: REFUSAL.to_string() });
+        }
+        Ok(theta[0])
+    }
+    let mut obj = problem.build_objective(
+        (),
+        |_: &mut (), theta: &Array1<f64>| within(theta).map(value_3017),
+        |_: &mut (), theta: &Array1<f64>| {
+            let rho = within(theta)?;
+            Ok(OuterEval {
+                cost: value_3017(rho),
+                gradient: array![gradient_3017(rho)],
+                hessian: HessianValue::Dense(array![[hessian_3017(rho)]]),
+                inner_beta_hint: None,
+            })
+        },
+        None::<fn(&mut ())>,
+        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+    );
+    assert_eq!(plan(&obj.capability()).solver, Solver::Arc, "the fixture must run dense ARC");
+    let error = problem
+        .run(&mut obj, "refused trials")
+        .expect_err("the criterion still falls at the wall, so no point there is stationary")
+        .to_string();
+    assert!(error.contains("refused by the objective"), "{error}");
+    assert!(error.contains(REFUSAL), "{error}");
+}
+
+#[test]
+fn an_accepted_step_forgets_the_refusals_before_it() {
+    let ledger = AcceptedStepLedger::default();
+    assert_eq!(ledger.refused_since_accepted(), None);
+    ledger.note_refusal("no mode");
+    ledger.note_refusal("a saddle");
+    let last_reason = "a saddle".to_string();
+    assert_eq!(ledger.refused_since_accepted(), Some(RefusedTrials { count: 2, last_reason }));
+    ledger.push(AcceptedOuterStep {
+        iter: 0,
+        step_norm: 1.0,
+        actual_decrease: 1.0,
+        predicted_decrease: 1.0,
+    });
+    assert_eq!(ledger.refused_since_accepted(), None);
+}

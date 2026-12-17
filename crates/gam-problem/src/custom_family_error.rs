@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-use crate::{IdentifiabilityAudit, MapUniquenessError};
+use crate::IdentifiabilityAudit;
 
 
 #[derive(Debug, Clone, PartialEq)]
@@ -794,14 +794,6 @@ pub enum CustomFamilyError {
     /// without reparsing.
     #[error("identifiability audit refused the fit: {}", audit.summary)]
     IdentifiabilityFailure { audit: IdentifiabilityAudit },
-    /// MAP estimate uniqueness condition `ker(J^T W J) ∩ ker(S) = {0}` is
-    /// violated.  A null direction of `J^T W J` carries zero penalty
-    /// curvature, so the posterior is flat along that direction and the
-    /// MAP is non-unique.  The structured [`MapUniquenessError`] names the
-    /// dominant block so the caller can add the missing penalty or remove
-    /// the unpenalised direction.
-    #[error("MAP estimate non-unique: {}", error)]
-    MapUniquenessFailure { error: MapUniquenessError },
     /// A numerical verdict the inner solve reached AT ONE TRIAL POINT: no
     /// Laplace mode here, this active face's curvature refuses certification
     /// here, this quadratic subproblem is degenerate here.
@@ -1643,7 +1635,6 @@ impl CustomFamilyError {
             | Self::UnsupportedConfiguration { .. }
             | Self::BasisDecompositionFailed { .. }
             | Self::IdentifiabilityFailure { .. }
-            | Self::MapUniquenessFailure { .. }
             // The whole search refused; its last refusal is carried for the
             // caller to read, not re-graded here.
             | Self::OuterSmoothingFailed { .. }
@@ -1675,8 +1666,7 @@ impl CustomFamilyError {
             // Its producers refuse block specifications (duplicate names, bound
             // layouts) before any solve.
             | Self::ConstraintViolation { .. }
-            | Self::IdentifiabilityFailure { .. }
-            | Self::MapUniquenessFailure { .. } => FailureCategory::Input,
+            | Self::IdentifiabilityFailure { .. } => FailureCategory::Input,
             Self::DimensionMismatch { .. } => FailureCategory::Invariant,
             Self::NumericalFailure { .. } | Self::BasisDecompositionFailed { .. } => {
                 FailureCategory::Numerical
@@ -1712,7 +1702,6 @@ impl CustomFamilyError {
             Self::InnerSolveNotConverged { .. } => "CustomFamilyError::InnerSolveNotConverged",
             Self::BasisDecompositionFailed { .. } => "CustomFamilyError::BasisDecompositionFailed",
             Self::IdentifiabilityFailure { .. } => "CustomFamilyError::IdentifiabilityFailure",
-            Self::MapUniquenessFailure { .. } => "CustomFamilyError::MapUniquenessFailure",
             Self::TrialPointRefused { .. } => "CustomFamilyError::TrialPointRefused",
             Self::ModeNotIdentified { .. } => "CustomFamilyError::ModeNotIdentified",
             Self::OuterSmoothingFailed { outer_error, .. } => outer_error.variant_name(),

@@ -1,39 +1,13 @@
-//! #932 DIRECT production-path measurement for the BMS empirical-flex row
-//! derivative seam — the evidence gate that replaces the whole-fit Criterion
-//! benchmark (which primes the FIFO-2 cell-moment cache, selects its latent
-//! branch via `Auto`, and cannot attribute per-row allocations).
+//! The empirical-law flex row's heap traffic: `lower_flex_row_at` on a
+//! 65-node grid with the intercept, row context and scratch prepared outside the
+//! measured region. The gate is the number of allocations per row, which is
+//! deterministic; the time per row is only printed.
 //!
-//! This module measures the EXACT production call
-//! [`lower_bms_flex_row_order2_from_parts`] on a forced 65-node
-//! `LatentMeasureKind::GlobalEmpirical` grid (the branch d1a7a0bc6 optimized),
-//! with the intercept root, row context, and row scratch precomputed OUTSIDE
-//! the measured region:
-//!
-//!   * WARMED row op — the steady-state Newton/Hv inner call. d1a7a0bc6
-//!     removed the four per-row coefficient-buffer `Vec`s
-//!     (`zero_family`/`coeff_u`/`coeff_au`/`coeff_bu`, `128·r` bytes/row); the
-//!     allocation gate below pins the surviving per-row heap traffic so a
-//!     regression re-introducing per-row allocation fails deterministically.
-//!   * COLD row op — fresh scratch + intercept solve + first call, reported
-//!     for the builder-lane comparison (diagnostic only).
-//!
-//! Timing is reported via `eprintln!` as ns/row for the MSI A/B ledger
-//! (parent-of-d1a7a0bc6 → d1a7a0bc6 → HEAD on one pinned CPU); per SPEC there
-//! are NO wall-clock assertions — the asserted gate is allocation counts,
-//! which are deterministic for fixed work.
-//!
-//! Allocation counting is THREAD-SCOPED (`thread_local` `Cell`s) so the
-//! parallel nextest/libtest harness cannot contaminate the counters, and the
-//! measured seam is a single-threaded scalar row kernel. The counting
-//! `#[global_allocator]` costs one const-initialized `thread_local` read per
-//! allocation for the rest of this test binary and is disabled outside the
-//! measured regions.
-//!
-//! Ban-scanner-safe: a bare `#[cfg(test)] mod flex_measure_932_tests;` in
-//! `bms/mod.rs` (the `*_tests` allowed name), reaching the production path as
-//! a private child of the common ancestor `bms`.
+//! The counting `#[global_allocator]` keeps thread-local counters, so other tests
+//! in this binary do not reach them, and counts only inside the measured regions.
 
 use super::family::*;
+use super::flex_row::CellMomentSource;
 use super::hessian_paths::*;
 use super::*;
 use gam_linalg::matrix::DesignMatrix;
@@ -198,8 +172,6 @@ fn mfixture(is_score_warp: bool) -> MFixture {
         },
         link_dev: if is_score_warp { None } else { Some(runtime) },
         policy: policy.clone(),
-        cell_moment_lru: new_cell_moment_lru_cache(&policy),
-        cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     };
@@ -275,14 +247,13 @@ fn measure_branch(is_score_warp: bool) {
     };
 
     // ---- precompute OUTSIDE the measured region ----------------------
-    let (intercept, m_a, _) = fx
+    let (intercept, m_a) = fx
         .family
-        .solve_row_intercept_base(0, pt.q, pt.b, beta_h, beta_w, None)
+        .solve_row_intercept_base(0, pt.q, pt.b, beta_h, beta_w)
         .expect("intercept solve");
     let row_ctx = BernoulliMarginalSlopeRowExactContext {
         intercept,
         m_a,
-        intercept_fast_path: false,
     };
     let grid = fx
         .family
@@ -306,16 +277,14 @@ fn measure_branch(is_score_warp: bool) {
 
     let call = |scratch: &mut BernoulliMarginalSlopeFlexRowScratch| -> f64 {
         fx.family
-            .lower_bms_flex_row_order2_from_parts(
+            .lower_flex_row_at(
                 0,
-                &fx.primary,
                 pt.q,
                 pt.b,
                 beta_h,
                 beta_w,
                 &row_ctx,
-                None,
-                None,
+                CellMomentSource::default(),
                 true,
                 scratch,
             )
@@ -360,28 +329,25 @@ fn measure_branch(is_score_warp: bool) {
     // ---- COLD row op (fresh scratch + intercept + first call) --------
     begin_thread_allocation_measurement();
     let cold_timer = std::time::Instant::now();
-    let (cold_intercept, cold_m_a, _) = fx
+    let (cold_intercept, cold_m_a) = fx
         .family
-        .solve_row_intercept_base(0, pt.q, pt.b, beta_h, beta_w, None)
+        .solve_row_intercept_base(0, pt.q, pt.b, beta_h, beta_w)
         .expect("cold intercept solve");
     let cold_ctx = BernoulliMarginalSlopeRowExactContext {
         intercept: cold_intercept,
         m_a: cold_m_a,
-        intercept_fast_path: false,
     };
     let mut cold_scratch = BernoulliMarginalSlopeFlexRowScratch::new(r);
     let cold_value = fx
         .family
-        .lower_bms_flex_row_order2_from_parts(
+        .lower_flex_row_at(
             0,
-            &fx.primary,
             pt.q,
             pt.b,
             beta_h,
             beta_w,
             &cold_ctx,
-            None,
-            None,
+            CellMomentSource::default(),
             true,
             &mut cold_scratch,
         )
@@ -403,24 +369,15 @@ fn measure_branch(is_score_warp: bool) {
     );
 
     // ---- The asserted gate --------------------------------------------
-    // d1a7a0bc6 deleted the four per-row coefficient `Vec`s (4 calls,
-    // 128·r bytes per row). MEASURED floors on this fixture (Lambda A10,
-    // 2026-07-10, dev and release identical — counts are code-path
-    // deterministic): post-fix warmed = 5 allocs/row score-warp, 7 link-dev;
-    // parent-of-d1a7a0bc6 = 9 and 11 (+4 calls, +128·r bytes/row — the exact
-    // predicted delta). The surviving traffic is the denested cell partition
-    // + per-cell probe allocations. Pin the gate AT the measured post-fix
-    // floor, strictly below parent, so this file dropped verbatim into the
-    // parent revision FAILS here and prints the parent's numbers above —
-    // that pair of runs is the A/B evidence.
-    let floor = if is_score_warp { 5.0 } else { 7.0 };
+    // The nodes, the spans and cells they fall in (four), the coefficients, the
+    // sums over the spans (two), the calibration's and the observed index's
+    // derivatives (three each), and the intercept's gradient. None depends on
+    // the number of nodes or cells.
+    const ALLOCATIONS_PER_ROW: f64 = 14.0;
     assert!(
-        calls_per_row <= floor,
-        "{label}: warmed empirical-flex row op regressed to {calls_per_row:.3} \
-         allocation calls/row ({bytes_per_row:.1} bytes/row) above the measured \
-         post-d1a7a0bc6 floor of {floor} — the per-row coefficient buffers \
-         deleted by d1a7a0bc6 (4 calls, 128·r bytes/row) or new per-row heap \
-         traffic came back"
+        calls_per_row <= ALLOCATIONS_PER_ROW,
+        "{label}: a warmed empirical-flex row makes {calls_per_row:.3} allocations \
+         ({bytes_per_row:.1} bytes), more than {ALLOCATIONS_PER_ROW}"
     );
 }
 

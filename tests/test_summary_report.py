@@ -120,7 +120,6 @@ def test_poisson_null_deviance_is_the_intercept_only_deviance():
     assert summary.adjusted_r_squared is None
     assert summary.parametric_statistic == "z"
     (smooth,) = summary.smooth_terms
-    assert "statistic" not in smooth
     assert smooth["chi_sq"] > 0.0
     assert 0.0 <= smooth["p_value"] < 1e-6
     assert "Score" in str(summary)

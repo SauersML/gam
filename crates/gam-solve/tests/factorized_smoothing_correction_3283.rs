@@ -3,9 +3,9 @@
 //! branch used to publish the conditional standard errors and nothing else: no
 //! smoothing-parameter correction and no typed reason for its absence, so every
 //! default uncertainty surface fell back to the conditional law. It now
-//! assembles the same first-order correction the dense branch does, keeps it as
-//! its square-root factor `B` (`C = B·Bᵀ`, `p × r`), and publishes the
-//! corrected standard errors of `Vp = Vb + B·Bᵀ` beside the conditional ones.
+//! publishes the first-order correction, which the dense branch keeps beside its
+//! averaged one, as the square-root factor `B` (`C = B·Bᵀ`, `p × r`), and the
+//! standard errors of `Vb + B·Bᵀ` beside the conditional ones.
 //!
 //! This test lives in its own binary because it reserves the process-wide
 //! memory governor down to the factorized regime, which would starve any test
@@ -80,7 +80,7 @@ fn fit(y: &Array1<f64>, x: &Array2<f64>) -> ExternalOptimResult {
 }
 
 #[test]
-fn factorized_fit_publishes_the_smoothing_correction_the_dense_fit_publishes_3283() {
+fn factorized_fit_publishes_the_first_order_correction_of_the_dense_fit_3283() {
     let (y, x) = harmonic_design();
 
     let dense = fit(&y, &x);
@@ -88,15 +88,11 @@ fn factorized_fit_publishes_the_smoothing_correction_the_dense_fit_publishes_328
         .covariance_conditional
         .as_ref()
         .expect("at full budget the fit publishes its dense conditional covariance");
-    let corrected = dense
-        .covariance_corrected
-        .as_ref()
-        .expect("at full budget the fit publishes its dense corrected covariance");
     let dense_inference = dense.inference.as_ref().expect("the dense fit publishes inference");
     let dense_correction = dense_inference
-        .smoothing_correction
+        .smoothing_correction_first_order
         .as_ref()
-        .expect("the dense fit publishes its smoothing correction");
+        .expect("the dense fit keeps its first-order correction");
     assert!(
         dense_inference.smoothing_correction_factorized.is_none(),
         "a fit that published its covariance carries no factorized correction"
@@ -179,15 +175,16 @@ fn factorized_fit_publishes_the_smoothing_correction_the_dense_fit_publishes_328
         // one, whatever the two solves' rounding. What separates the gaps is
         // rounding in reading them back: each factorized variance is a
         // correctly rounded square root then a square (≤ 1.5ε relative), its
-        // corrected sum one more addition (ε/2), and the dense `Vp_ii` one
+        // corrected sum one more addition (ε/2), and the dense sum one
         // addition (ε/2): at most 4ε of the larger corrected variance. Forming
         // the two gaps and their difference here rounds once each, ε/2 of each
         // gap and of the result.
+        let dense_corrected = conditional[[index, index]] + dense_correction[[index, index]];
         let factorized_corrected = published.standard_errors[index].powi(2);
         let factorized_conditional = conditional_errors[index].powi(2);
-        let corrected_gap = factorized_corrected - corrected[[index, index]];
+        let corrected_gap = factorized_corrected - dense_corrected;
         let conditional_gap = factorized_conditional - conditional[[index, index]];
-        let scale = factorized_corrected.max(corrected[[index, index]]);
+        let scale = factorized_corrected.max(dense_corrected);
         let residue = (corrected_gap - conditional_gap).abs();
         let rounding = 4.0 * f64::EPSILON * scale
             + f64::EPSILON * (corrected_gap.abs() + conditional_gap.abs());
@@ -197,7 +194,7 @@ fn factorized_fit_publishes_the_smoothing_correction_the_dense_fit_publishes_328
             "coefficient {index}: corrected gap {corrected_gap:.6e} against conditional gap \
              {conditional_gap:.6e} (factorized corrected {factorized_corrected:.17e}, dense \
              {:.17e})",
-            corrected[[index, index]]
+            dense_corrected
         );
     }
     eprintln!(

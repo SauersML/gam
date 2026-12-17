@@ -1444,7 +1444,6 @@ dependencies = [
  "cudarc",
  "faer",
  "gam-linalg",
- "gam-problem",
  "gam-runtime",
  "gam-workspace-hack",
  "libloading",
@@ -1461,9 +1460,7 @@ version = "0.3.157"
 dependencies = [
  "faer",
  "gam-linalg",
- "gam-math",
  "gam-problem",
- "gam-runtime",
  "gam-workspace-hack",
  "log",
  "ndarray",
@@ -1619,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "gam-pyffi"
-version = "0.1.276"
+version = "0.1.277"
 dependencies = [
  "arrow",
  "gam",

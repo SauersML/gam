@@ -8,10 +8,10 @@
 //! that point was the first evaluation (`max|γ| = 0.238` against `τ = 0.126`),
 //! while the published optimum's verdict declines (`0.066`), so an `m = 8`
 //! block was integrated at every later inner solution, about 142 s each on the
-//! isotropic Smolyak route (job 1246493).
+//! isotropic Smolyak route.
 //!
 //! Two small Poisson fits, each from starts `ρ = −6` and `ρ = 3`, measured
-//! before the repair (job 1250999) and after it (job 1251000):
+//! before the repair and after it:
 //!
 //! - `y ~ s(x, k=8) + s(z, k=8)` on seed 7: the verdict engages at the start
 //!   `−6` and declines at the optimum (`max|γ| = 0.083` against `τ = 0.173`).

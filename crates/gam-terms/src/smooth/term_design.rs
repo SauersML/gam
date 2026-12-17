@@ -22,7 +22,7 @@ use crate::basis::{
     MeasureJetIdentifiability, OneDimensionalBoundary, SphericalSplineIdentifiability,
     orthogonality_transform_for_design,
 };
-use gam_linalg::matrix::{CoefficientTransformOperator, RandomEffectOperator};
+use gam_linalg::matrix::RandomEffectOperator;
 use ndarray::ArrayView1;
 
 /// Empirical L² mass of a scalar basis function under the uniform measure on
@@ -1880,11 +1880,11 @@ fn penalties_in_collection_chart(
     }
     let candidates =
         penalty_candidates_under_collection_gauge(active_penalties, coefficient_gauge)?;
-    // A gauge rebuilt a B-spline ridge in the collection chart; charge it as the
-    // frozen replay of this chart does, so fit and rebuild agree.
+    // The ridge of a one-dimensional smooth belongs to the chart it is placed in,
+    // and the frozen replay builds it there; so does the fit.
     let candidates = match bspline_null_ridge {
         Some(spec) if coefficient_gauge.is_some() => {
-            crate::basis::charge_placed_bspline_null_ridge_along_mean_slope(
+            crate::basis::with_placed_curve_ridge(
                 candidates,
                 spec,
                 placed_metadata,
@@ -2918,40 +2918,62 @@ fn build_parametric_constraint_block_for_term(
     Ok(c)
 }
 
+/// `X·T` stored sparse, when so many rows of `X` are empty that the product
+/// stays below the density of a sparse term collection: a smooth gated to one
+/// level of a factor.
+fn row_sparse_product(
+    x: &SparseColMat<usize, f64>,
+    transform: &Array2<f64>,
+) -> Option<DesignMatrix> {
+    let (symbolic, entries) = x.parts();
+    let mut place = vec![usize::MAX; x.nrows()];
+    for &row in symbolic.row_idx() {
+        place[row] = 0;
+    }
+    let mut rows = Vec::new();
+    for (row, place) in place.iter_mut().enumerate() {
+        if *place == 0 {
+            *place = rows.len();
+            rows.push(row);
+        }
+    }
+    if rows.len() as f64 > BLOCK_SPARSE_MAX_DENSITY * x.nrows() as f64 {
+        return None;
+    }
+    let mut occupied = Array2::<f64>::zeros((rows.len(), x.ncols()));
+    for (column, mut values) in occupied.columns_mut().into_iter().enumerate() {
+        for entry in symbolic.col_ptr()[column]..symbolic.col_ptr()[column + 1] {
+            values[place[symbolic.row_idx()[entry]]] = entries[entry];
+        }
+    }
+    let product = fast_ab(&occupied, transform);
+    Some(sparse_columns(
+        x.nrows(),
+        product.ncols(),
+        (0..=product.ncols()).map(|column| column * rows.len()).collect(),
+        rows.repeat(product.ncols()),
+        product.t().iter().copied().collect(),
+    ))
+}
+
+/// `X·T` for a term's design. It stays an operator over `X`, whose cross-product
+/// is `Tᵀ(XᵀWX)T`: no dense copy of a sparse `X` or of `X·T` is made.
 pub fn apply_smooth_transform_to_design(
     design_local: DesignMatrix,
     transform: &Array2<f64>,
     termname: &str,
 ) -> Result<DesignMatrix, BasisError> {
-    match design_local {
-        DesignMatrix::Dense(inner) => {
-            let op = CoefficientTransformOperator::new(inner, transform.clone()).map_err(|e| {
-                BasisError::InvalidInput(format!(
-                    "smooth identifiability transform failed for term '{termname}': {e}"
-                ))
-            })?;
-            Ok(DesignMatrix::Dense(
-                gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)),
-            ))
-        }
-        DesignMatrix::Sparse(inner) => {
-            // The same lazy `X · T` as the dense arm, over the sparse inner: `apply` is
-            // `X (T v)` through the sparse matvec and `diag_xtw_x` is `Tᵀ (XᵀWX) T` from
-            // the sparse cross-product, so no n×p dense copy exists. An operator-backed
-            // inner never populates the operator's `X · T` cache.
-            let inner = gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(DesignMatrix::Sparse(
-                inner,
-            )));
-            let op = CoefficientTransformOperator::new(inner, transform.clone()).map_err(|e| {
-                BasisError::InvalidInput(format!(
-                    "smooth identifiability transform failed for term '{termname}': {e}"
-                ))
-            })?;
-            Ok(DesignMatrix::Dense(
-                gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)),
-            ))
-        }
+    if let Some(product) = design_local
+        .as_sparse()
+        .and_then(|sparse| row_sparse_product(sparse, transform))
+    {
+        return Ok(product);
     }
+    crate::basis::lazy_charted_design(design_local, transform).map_err(|e| {
+        BasisError::InvalidInput(format!(
+            "smooth identifiability transform failed for term '{termname}': {e}"
+        ))
+    })
 }
 
 fn design_constraint_cross(
@@ -3026,12 +3048,8 @@ fn frozen_global_orthogonality(termspec: &SmoothTermSpec) -> Option<&Array2<f64>
 /// The collection build and the outer search's rebuild of a single term both come here, so a
 /// rebuilt term is in its collection's gauge.
 ///
-/// The restriction of a null-space ridge is not the ridge of the restricted null space: the
-/// gauge `Z` drops directions and does not preserve norms, so `Zᵀ R Z` would also charge
-/// directions the curvature penalties charge (#1266, #1476). Each ridge is therefore rebuilt
-/// on the null space of the restricted curvature, which is the sum over the term's `Primary`
-/// penalties: `bs="sz"` has one for every level. A term with none, such as a Wahba sphere on
-/// two centers, is null everywhere, and its restricted ridge is right as it stands.
+/// Each null-space ridge is rebuilt on the null space of the restricted curvature
+/// ([`crate::basis::rebuild_null_ridges`]).
 fn penalty_candidates_under_collection_gauge(
     active_penalties: &[ActivePenalty],
     coefficient_gauge: Option<&gam_problem::Gauge>,
@@ -3060,35 +3078,8 @@ fn penalty_candidates_under_collection_gauge(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let is_ridge = |candidate: &PenaltyCandidate| {
-        matches!(candidate.source, PenaltySource::DoublePenaltyNullspace)
-    };
-    if coefficient_gauge.is_none() || !candidates.iter().any(is_ridge) {
-        return Ok(candidates);
-    }
-    let physical = |candidate: &PenaltyCandidate| {
-        candidate.matrix.scaled(candidate.normalization_scale, "smooth penalty in its own units")
-    };
-    let curvature = candidates
-        .iter()
-        .filter(|candidate| matches!(candidate.source, PenaltySource::Primary))
-        .map(physical)
-        .collect::<Result<Vec<_>, _>>()?;
-    if curvature.is_empty() {
-        return Ok(candidates);
-    }
-    let curvature = ConstructiveQuadratic::sum(&curvature, "curvature of a smooth")?;
-    for candidate in candidates.iter_mut().filter(|candidate| is_ridge(candidate)) {
-        let ridge =
-            crate::basis::rebuild_metric_consistent_ridge(&curvature, &physical(candidate)?)?;
-        // Curvature of full rank leaves nothing to shrink, and the filter drops a zero.
-        (candidate.matrix, candidate.normalization_scale) = match ridge {
-            Some(ridge) => {
-                let (_, scale) = normalize_penalty_in_constrained_space(ridge.dense())?;
-                (ridge.scaled(1.0 / scale, "normalized null-space ridge")?, scale)
-            }
-            None => (ConstructiveQuadratic::zero(curvature.nrows()), 1.0),
-        };
+    if coefficient_gauge.is_some() {
+        crate::basis::rebuild_null_ridges(&mut candidates)?;
     }
     Ok(candidates)
 }
@@ -3170,7 +3161,7 @@ fn maybe_smooth_identifiability_transform(
 /// rather than on a claim about the family (#2747).
 ///
 /// Tensor-product and B-spline bases instead apply a realized-design sum-to-zero
-/// at basis-build time (`apply_sum_to_zero_constraint`), so they already satisfy
+/// at basis-build time (`sum_to_zero_transform`), so they already satisfy
 /// the invariant and must NOT be double-constrained — they return `false`.
 ///
 /// The remaining bases are excluded, each for a concrete reason:

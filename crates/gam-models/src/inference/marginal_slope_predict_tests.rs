@@ -57,7 +57,7 @@ fn saved_runtime_from_deviation_runtime(
 }
 
 #[test]
-fn bernoulli_marginal_slope_predictor_rejects_structurally_invalid_or_unknown_runtime_kernel() {
+fn a_saved_deviation_block_with_an_unknown_kernel_or_a_short_row_is_refused() {
     let seed = array![-1.5, -0.2, 0.6, 1.4];
     let prepared = crate::bms::build_score_warp_deviation_block_from_seed(
         &seed,
@@ -69,36 +69,11 @@ fn bernoulli_marginal_slope_predictor_rejects_structurally_invalid_or_unknown_ru
     )
     .expect("production score-warp runtime");
     let production_runtime = saved_runtime_from_deviation_runtime(&prepared.runtime);
-    let score_only = BernoulliMarginalSlopePredictor {
-        beta_marginal: array![0.8],
-        beta_slope: array![1.6],
-        beta_score_warp: Some(array![0.7, -0.4]),
-        beta_link_dev: None,
-        base_link: InverseLink::Standard(gam_problem::types::StandardLink::Probit),
-        z_column: "z".to_string(),
-        latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
-        latent_measure: LatentMeasureKind::StandardNormal,
-        baseline_marginal: 0.0,
-        baseline_slope: 0.0,
-        covariance: None,
-        score_warp_runtime: Some(SavedCompiledFlexBlock {
-            kernel: "OldQuadrature".to_string(),
-            ..production_runtime.clone()
-        }),
-        // existing field-init order (link_deviation_runtime is the next).
-        link_deviation_runtime: None,
-        gaussian_frailty_sd: None,
-        latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
-        residual_repair: None,
-        beta_residual: None,
-        latent_z_conditional_calibration: None,
+    let unknown_kernel = SavedCompiledFlexBlock {
+        kernel: "OldQuadrature".to_string(),
+        ..production_runtime.clone()
     };
-    let err = score_only
-        .score_warp_runtime
-        .as_ref()
-        .unwrap()
-        .design(&array![0.0])
-        .unwrap_err();
+    let err = unknown_kernel.validate_exact_replay_contract().unwrap_err();
     assert!(err.to_string().contains("DenestedCubicTransport"));
 
     let err = crate::bms::build_score_warp_deviation_block_from_seed(
@@ -114,11 +89,13 @@ fn bernoulli_marginal_slope_predictor_rejects_structurally_invalid_or_unknown_ru
 
     let mut structurally_invalid = production_runtime.clone();
     structurally_invalid.span_c0[0].pop();
-    let err = structurally_invalid.design(&array![0.0]).unwrap_err();
+    let err = structurally_invalid.validate_exact_replay_contract().unwrap_err();
     assert!(err.to_string().contains("c0 row 0 has width"));
 
-    let cubic = production_runtime;
-    assert!(cubic.design(&array![0.0]).is_ok());
+    production_runtime
+        .validate_exact_replay_contract()
+        .expect("the block a fit saves");
+    assert!(production_runtime.design(&array![0.0]).is_ok());
 }
 
 #[test]
@@ -267,6 +244,10 @@ fn bernoulli_marginal_slope_predictor_uses_local_empirical_latent_law() {
             nodes: vec![-0.4, 0.6, 2.4],
             weights: vec![0.20, 0.35, 0.45],
         },
+        EmpiricalZGrid {
+            nodes: vec![-1.0, 1.0],
+            weights: vec![0.5, 0.5],
+        },
     ];
     let predictor = BernoulliMarginalSlopePredictor {
         beta_marginal: array![0.2],
@@ -278,12 +259,12 @@ fn bernoulli_marginal_slope_predictor_uses_local_empirical_latent_law() {
         latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
         latent_measure: LatentMeasureKind::LocalEmpirical {
             feature_cols: vec![0],
-            input_scales: None,
+            input_scales: vec![1.0],
             centers: vec![vec![-1.0], vec![1.0]],
             grids: grids.clone(),
             top_k: 1,
             bandwidth: 0.25,
-            mixture: crate::bms::LocalLawMixture::default(),
+            floor: 0.25,
             train_row_mixtures: std::sync::Arc::new(Vec::new()),
         },
         baseline_marginal: 0.0,
@@ -313,8 +294,14 @@ fn bernoulli_marginal_slope_predictor_uses_local_empirical_latent_law() {
         .predict_eta_and_time_tangent(&input, &Array1::ones(2), &Array1::zeros(2))
         .expect("local empirical q tangent");
 
-    for (row, grid) in grids.iter().enumerate() {
-        let expected_intercept = empirical_intercept(0.2, 0.9, 1.0, &grid.nodes, &grid.weights)
+    // Each row sits on its own centre, eight bandwidths from the other: its law is
+    // that centre's at weight 1 and the pooled one at the floor 0.25, over 1.25.
+    for (row, grid) in grids[..2].iter().enumerate() {
+        let nodes = [&grid.nodes[..], &grids[2].nodes].concat();
+        let own = grid.weights.iter().map(|w| w / 1.25);
+        let pooled = grids[2].weights.iter().map(|w| 0.25 * w / 1.25);
+        let weights: Vec<f64> = own.chain(pooled).collect();
+        let expected_intercept = empirical_intercept(0.2, 0.9, 1.0, &nodes, &weights)
             .expect("expected empirical intercept");
         assert!((eta[row] - expected_intercept).abs() <= 1e-10);
         assert!((chain_eta[row] - eta[row]).abs() <= 1e-12);

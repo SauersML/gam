@@ -50,8 +50,7 @@ from ._api import (
     validate_formula,
 )
 from ._compare import compare_models
-from ._event_history import EventHistoryModel, fit_event_history
-from ._joint_events import JointEventModel, fit_joint_event_model, load_joint_event_model
+from ._event_history import EventHistoryModel, EventHistoryPredictor, fit_event_history
 from ._model import Model, competing_risks_cif
 from ._multinomial import MultinomialModel
 from ._response_geometry import ResponseGeometryModel
@@ -59,7 +58,7 @@ from ._response_geometry import ResponseGeometryModel
 __all__ = [
     "CtnStage1",
     "EventHistoryModel",
-    "JointEventModel",
+    "EventHistoryPredictor",
     "Model",
     "MultinomialModel",
     "ResponseGeometryModel",
@@ -69,9 +68,7 @@ __all__ = [
     "competing_risks_cif",
     "fit",
     "fit_event_history",
-    "fit_joint_event_model",
     "load",
-    "load_joint_event_model",
     "loads",
     "validate_formula",
 ]

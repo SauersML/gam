@@ -273,7 +273,7 @@ impl Gauge {
 
     /// The sum-to-zero (centering) section as a first-class single-block
     /// gauge. `z` is the `(k × (k−1))` reparametrisation matrix returned by
-    /// `terms::basis::duchon_thinplate::apply_sum_to_zero_constraint`
+    /// `terms::basis::duchon_thinplate::sum_to_zero_transform`
     /// (an orthonormal basis for `null(cᵀ)`, `c = Bᵀw` the weighted column
     /// sums): the constrained design is `B_c = B · z`, so on the model
     /// `η = B · β_raw = B_c · θ = B · z · θ` the raw coefficients lift back

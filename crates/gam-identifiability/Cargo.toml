@@ -15,9 +15,7 @@ warnings = "deny"
 [dependencies]
 faer = "0.24.4"
 gam-linalg = { path = "../gam-linalg", version = "=0.3.157" }
-gam-math = { path = "../gam-math", version = "=0.3.157" }
 gam-problem = { path = "../gam-problem", version = "=0.3.157" }
-gam-runtime = { path = "../gam-runtime", version = "=0.3.157" }
 log = "0.4.29"
 ndarray = { version = "0.17.2", features = ["serde", "rayon"] }
 rayon = "1.12.0"

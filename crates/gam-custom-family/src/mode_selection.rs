@@ -116,6 +116,8 @@ pub(crate) enum ModeStart {
     /// The accepted incumbent's mode, continued along its branch where the continuation covers
     /// the solve.
     Incumbent,
+    /// The walk's own mode, beside a canonical seed in the incumbent's place (#2349).
+    Walk,
     /// The fit's fixed start at this index.
     FixedSeed(usize),
 }
@@ -124,6 +126,7 @@ impl std::fmt::Display for ModeStart {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Incumbent => write!(f, "incumbent"),
+            Self::Walk => write!(f, "walk"),
             Self::FixedSeed(index) => write!(f, "fixed seed {index}"),
         }
     }

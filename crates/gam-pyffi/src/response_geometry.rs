@@ -67,6 +67,11 @@ impl PyResponseGeometryModel {
         &self.model.template().payload().training_table_kind
     }
 
+    #[getter]
+    fn inference_notes(&self) -> Vec<String> {
+        self.model.template().payload().inference_notes.clone()
+    }
+
     /// See [`gam_predict::model_frame::positional_headers`].
     fn positional_headers(&self, width: usize) -> PyResult<Vec<String>> {
         gam_predict::model_frame::model_positional_headers(self.model.template(), width)

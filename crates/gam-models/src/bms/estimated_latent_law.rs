@@ -578,12 +578,6 @@ pub(crate) struct LocalLawResolution {
     pub(crate) floor: f64,
 }
 
-impl LocalLawResolution {
-    fn mixture(self) -> LocalLawMixture {
-        LocalLawMixture::VanishingAtTruncation { floor: self.floor }
-    }
-}
-
 /// A local law before any row's mixture (gam#2926): the kept context columns
 /// and their scales, every row's scaled point, and the contexts' centres and
 /// laws with the pooled law last. [`Self::into_kind`] mixes every training row
@@ -653,19 +647,18 @@ impl LocalLawParts {
                     &self.row_neighbours(row)?,
                     pooled,
                     self.top_k,
-                    resolution.bandwidth,
-                    resolution.mixture(),
+                    resolution,
                 )
             })
             .collect::<Result<Vec<_>, String>>()?;
         let kind = LatentMeasureKind::LocalEmpirical {
             feature_cols: self.feature_cols,
-            input_scales: Some(self.input_scales),
+            input_scales: self.input_scales,
             centers: self.centers,
             grids: self.grids,
             top_k: self.top_k,
             bandwidth: resolution.bandwidth,
-            mixture: resolution.mixture(),
+            floor: resolution.floor,
             train_row_mixtures: Arc::new(train_row_mixtures),
         };
         kind.validate("estimated local latent law")?;
@@ -725,8 +718,7 @@ impl HeldOutLocalLaw {
             self.neighbours(position)?,
             self.grids.len() - 1,
             self.top_k,
-            resolution.bandwidth,
-            resolution.mixture(),
+            resolution,
         )?;
         combine_empirical_grids(&self.grids, &mixture)
     }
@@ -911,24 +903,19 @@ pub(crate) fn local_law_parts(
 /// computes every training row's mixture with it, and by prediction, which
 /// computes a new row's.
 ///
-/// Under [`LocalLawMixture::NearestNormalized`] the weights are kernel values
-/// relative to the nearest centre (so the nearest is exactly 1 and the mixture
-/// never underflows as a whole), renormalised over the `top_k`. Under
-/// [`LocalLawMixture::VanishingAtTruncation`] a kept centre's weight is its
-/// kernel value `K(d) = exp(−d²/2h²)` less the `(top_k + 1)`-th centre's, which
-/// is zero exactly where the centre enters or leaves the top `top_k`, and the
-/// pooled law — the grid after the context grids — enters at the weight
-/// `floor`, so the normaliser never vanishes and every weight is continuous in
-/// the point.
+/// A kept centre's weight is its kernel value `K(d) = exp(−d²/2h²)` less the
+/// `(top_k + 1)`-th centre's, which is zero exactly where the centre enters or
+/// leaves the top `top_k`, and the pooled law — the grid after the context
+/// grids — enters at the weight `floor`, so the normaliser never vanishes and
+/// every weight is continuous in the point.
 pub(crate) fn local_empirical_mixture_for_point(
     point: &[f64],
     centers: &[Vec<f64>],
     top_k: usize,
-    bandwidth: f64,
-    mixture: LocalLawMixture,
+    resolution: LocalLawResolution,
 ) -> Result<Vec<(usize, f64)>, String> {
     let neighbours = nearest_centres(point, centers, top_k)?;
-    mixture_from_neighbours(&neighbours, centers.len(), top_k, bandwidth, mixture)
+    mixture_from_neighbours(&neighbours, centers.len(), top_k, resolution)
 }
 
 /// The `top_k + 1` centres nearest `point` as `(centre, squared distance)`,
@@ -978,8 +965,7 @@ pub(crate) fn mixture_from_neighbours(
     neighbours: &[(usize, f64)],
     pooled: usize,
     top_k: usize,
-    bandwidth: f64,
-    mixture: LocalLawMixture,
+    resolution: LocalLawResolution,
 ) -> Result<Vec<(usize, f64)>, String> {
     if neighbours.is_empty() {
         return Err("local empirical latent law has no centers".to_string());
@@ -987,43 +973,30 @@ pub(crate) fn mixture_from_neighbours(
     if top_k == 0 {
         return Err("local empirical latent law top_k must be positive".to_string());
     }
+    let LocalLawResolution { bandwidth, floor } = resolution;
     if !(bandwidth.is_finite() && bandwidth > 0.0) {
         return Err(format!(
             "local empirical latent law bandwidth must be finite and positive, got {bandwidth}"
         ));
     }
-    let bw2 = bandwidth * bandwidth;
+    if !(floor.is_finite() && floor > 0.0) {
+        return Err(format!(
+            "local empirical latent law pooled floor must be finite and positive, got {floor}"
+        ));
+    }
+    let kernel = |d2: f64| (-0.5 * d2 / (bandwidth * bandwidth)).exp();
     let k = top_k.min(neighbours.len());
+    let truncation = neighbours.get(k).map_or(0.0, |&(_, d2)| kernel(d2));
     let mut weights = Vec::with_capacity(k + 1);
-    let mut total = 0.0;
-    match mixture {
-        LocalLawMixture::NearestNormalized => {
-            let d2_nearest = neighbours[0].1;
-            for &(idx, d2) in neighbours.iter().take(k) {
-                let weight = (-0.5 * (d2 - d2_nearest) / bw2).exp();
-                weights.push((idx, weight));
-                total += weight;
-            }
-        }
-        LocalLawMixture::VanishingAtTruncation { floor } => {
-            if !(floor.is_finite() && floor > 0.0) {
-                return Err(format!(
-                    "local empirical latent law pooled floor must be finite and positive, got {floor}"
-                ));
-            }
-            let kernel = |d2: f64| (-0.5 * d2 / bw2).exp();
-            let truncation = neighbours.get(k).map_or(0.0, |&(_, d2)| kernel(d2));
-            for &(idx, d2) in neighbours.iter().take(k) {
-                let weight = kernel(d2) - truncation;
-                if weight > 0.0 {
-                    weights.push((idx, weight));
-                    total += weight;
-                }
-            }
-            weights.push((pooled, floor));
-            total += floor;
+    let mut total = floor;
+    for &(idx, d2) in neighbours.iter().take(k) {
+        let weight = kernel(d2) - truncation;
+        if weight > 0.0 {
+            weights.push((idx, weight));
+            total += weight;
         }
     }
+    weights.push((pooled, floor));
     if !(total.is_finite() && total > 0.0) {
         return Err(
             "local empirical latent law mixture has non-positive total weight".to_string(),
@@ -1105,11 +1078,15 @@ mod tests {
         }
     }
 
-    /// `(α, p̂)` of a row at `point` under `rule`.
-    fn row_anchor(layout: &Layout, point: &[f64], rule: LocalLawMixture) -> (f64, f64) {
+    /// `(α, p̂)` of a row at `point`.
+    fn row_anchor(layout: &Layout, point: &[f64]) -> (f64, f64) {
         let (q, slope, z) = (-0.3, 1.2, 0.4);
+        let resolution = LocalLawResolution {
+            bandwidth: 0.5,
+            floor: 1.0e-3,
+        };
         let weights =
-            local_empirical_mixture_for_point(point, &layout.centers, layout.top_k, 0.5, rule)
+            local_empirical_mixture_for_point(point, &layout.centers, layout.top_k, resolution)
                 .expect("mixture");
         let law = combine_empirical_grids(&layout.grids, &weights).expect("row law");
         let alpha = anchor(&law, q, slope);
@@ -1124,7 +1101,6 @@ mod tests {
         origin: [f64; 2],
         direction: [f64; 2],
         h: f64,
-        rule: LocalLawMixture,
     ) -> (f64, f64) {
         let norm = (direction[0] * direction[0] + direction[1] * direction[1]).sqrt();
         let at = |s: f64| {
@@ -1136,8 +1112,8 @@ mod tests {
         let mut worst = (0.0_f64, 0.0_f64);
         for step in 0..=200 {
             let s = -0.02 + 0.0002 * step as f64;
-            let (alpha_left, p_left) = row_anchor(layout, &at(s - 0.5 * h), rule);
-            let (alpha_right, p_right) = row_anchor(layout, &at(s + 0.5 * h), rule);
+            let (alpha_left, p_left) = row_anchor(layout, &at(s - 0.5 * h));
+            let (alpha_right, p_right) = row_anchor(layout, &at(s + 0.5 * h));
             worst.0 = worst.0.max((alpha_right - alpha_left).abs() / h);
             worst.1 = worst.1.max((p_right - p_left).abs() / h);
         }
@@ -1153,56 +1129,36 @@ mod tests {
     /// `top_k = 2` mixture; the circumcentre `(0.5, 0.5)` is equidistant from all
     /// three, so every truncated weight there is zero; and the centre of a
     /// regular pentagon is equidistant from all five, the same tie for
-    /// `top_k = 4`. Under the floored vanishing rule the largest difference
-    /// quotient of `α` and `p̂` on each path must not grow as the step shrinks
-    /// tenfold. Under the legacy rule it grows like `1/h` at the swap, which is
-    /// what shows the paths do cross one.
+    /// `top_k = 4`. The largest difference quotient of `α` and `p̂` on each path
+    /// must not grow as the step shrinks tenfold.
     #[test]
     fn local_law_is_continuous_across_swaps_and_ties_2926() {
-        let floored = LocalLawMixture::VanishingAtTruncation {
-            floor: 1.0e-3,
-        };
         let cases = [
             ("rank 2/3 swap, top_k=2", triangle(), [0.2, 0.2], [0.0, 1.0]),
             ("three-way tie, top_k=2", triangle(), [0.5, 0.5], [1.0, 0.37]),
             ("five-way tie, top_k=4", pentagon(), [0.0, 0.0], [1.0, 0.0]),
         ];
         for (label, layout, origin, direction) in &cases {
-            let (alpha_coarse, p_coarse) = path_quotients(layout, *origin, *direction, 1e-4, floored);
-            let (alpha_fine, p_fine) = path_quotients(layout, *origin, *direction, 1e-5, floored);
+            let (alpha_coarse, p_coarse) = path_quotients(layout, *origin, *direction, 1e-4);
+            let (alpha_fine, p_fine) = path_quotients(layout, *origin, *direction, 1e-5);
             eprintln!(
                 "[2926 continuity] {label}: max |Δα|/h h=1e-4 {alpha_coarse:.4} h=1e-5 \
                  {alpha_fine:.4} | max |Δp̂|/h h=1e-4 {p_coarse:.4} h=1e-5 {p_fine:.4}"
             );
             assert!(
                 alpha_fine <= 1.1 * alpha_coarse + 1e-6 && p_fine <= 1.1 * p_coarse + 1e-6,
-                "{label}: the floored rule's difference quotients must not grow as the step \
+                "{label}: the difference quotients must not grow as the step \
                  shrinks: |Δα|/h {alpha_coarse} -> {alpha_fine}, |Δp̂|/h {p_coarse} -> {p_fine}"
             );
         }
         let swap = triangle();
-        let (legacy_coarse, _) = path_quotients(
-            &swap,
-            [0.2, 0.2],
-            [0.0, 1.0],
-            1e-4,
-            LocalLawMixture::NearestNormalized,
-        );
-        let (legacy_fine, _) = path_quotients(
-            &swap,
-            [0.2, 0.2],
-            [0.0, 1.0],
-            1e-5,
-            LocalLawMixture::NearestNormalized,
-        );
-        eprintln!(
-            "[2926 continuity] legacy rule at the swap: max |Δα|/h h=1e-4 {legacy_coarse:.1} \
-             h=1e-5 {legacy_fine:.1}"
-        );
-        assert!(
-            legacy_fine > 5.0 * legacy_coarse,
-            "control: the legacy rule must jump at the swap, or this path does not cross one; \
-             |Δα|/h {legacy_coarse} -> {legacy_fine}"
+        let second_nearest = |s: f64| {
+            nearest_centres(&[0.2, 0.2 + s], &swap.centers, swap.top_k).expect("centres")[1].0
+        };
+        assert_ne!(
+            second_nearest(-1e-5),
+            second_nearest(1e-5),
+            "control: the first path must cross a swap at rank top_k"
         );
     }
 

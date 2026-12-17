@@ -3,11 +3,7 @@ use super::family::{
     resolve_deviation_operator_orders,
 };
 use super::*;
-
-// Cross-block identifiability install for flex (deviation) blocks: the
-// channel-aware structural rank gate, then
-// `identifiability::families::compiler::compile` for the W-metric Gram and the
-// kept-direction selector V (`audit_and_compile_flex_candidate`).
+use gam_identifiability::residual::directions_beyond_anchors;
 
 /// Outcome of [`install_bms_flex_block_on_total_jacobian`].
 ///
@@ -25,7 +21,7 @@ pub enum FlexCompileOutcome {
     FullyAliased { reason: String },
 }
 
-/// Structured warning surfaced by the BMS family when a candidate flex
+/// Structured warning surfaced by a marginal-slope fit when a candidate flex
 /// block is fully aliased by its anchor union and gets dropped.
 #[derive(Clone, Debug)]
 pub struct CrossBlockIdentifiabilityWarning {
@@ -42,156 +38,6 @@ impl CrossBlockIdentifiabilityWarning {
             self.candidate_label, self.anchor_summary, self.reason
         )
     }
-}
-
-/// Verdict of [`audit_and_compile_flex_candidate`].
-enum CandidateCompile {
-    /// The candidate keeps `compiled.t_lw.ncols() > 0` directions.
-    Kept {
-        compiled: gam_identifiability::families::compiler::CompiledBlock,
-        joint_rank: usize,
-        dropped: usize,
-    },
-    FullyAliased {
-        reason: String,
-    },
-}
-
-/// Audit one flex candidate against its anchor union and compile its kept
-/// directions, in the row metric `row_metric`.
-///
-/// `anchor_columns[k]` and `candidate_columns` are the per-row η-Jacobian
-/// columns the audit judges: `∂η_i/∂β` for each block. The channel-aware audit
-/// is the structural rank gate; `compile` then builds the W-metric Gram of the
-/// candidate residualised against the anchors and returns the right selector
-/// `V` of its resolved directions (`t_lw`).
-fn audit_and_compile_flex_candidate(
-    anchor_columns: &[Array2<f64>],
-    candidate_columns: &Array2<f64>,
-    row_metric: &Array1<f64>,
-) -> Result<CandidateCompile, String> {
-    use gam_identifiability::audit::audit_identifiability_channel_aware;
-    use gam_identifiability::families::bernoulli::{
-        BernoulliDenseDesignOperator, BernoulliRowHessian,
-    };
-    use gam_identifiability::families::compiler::{BlockOrder, RowJacobianOperator, compile};
-
-    let n = candidate_columns.nrows();
-    let p_candidate = candidate_columns.ncols();
-    if row_metric.len() != n {
-        return Err(format!(
-            "cross-block identifiability: row metric length {} does not match candidate row count {}",
-            row_metric.len(),
-            n,
-        ));
-    }
-    for (i, &w) in row_metric.iter().enumerate() {
-        if !w.is_finite() || w < 0.0 {
-            return Err(format!(
-                "cross-block identifiability: row metric [{i}] = {w} is not finite/non-negative",
-            ));
-        }
-    }
-    let mut d_total = 0usize;
-    for block in anchor_columns {
-        if block.nrows() != n {
-            return Err(format!(
-                "cross-block identifiability: anchor has {} rows, candidate has {}",
-                block.nrows(),
-                n,
-            ));
-        }
-        d_total += block.ncols();
-    }
-
-    let mut operators: Vec<std::sync::Arc<dyn RowJacobianOperator>> =
-        Vec::with_capacity(anchor_columns.len() + 1);
-    let mut ordering: Vec<BlockOrder> = Vec::with_capacity(anchor_columns.len() + 1);
-    for dense in anchor_columns {
-        operators.push(std::sync::Arc::new(BernoulliDenseDesignOperator::new(
-            dense.clone(),
-        )));
-        ordering.push(BlockOrder::Marginal);
-    }
-    operators.push(std::sync::Arc::new(BernoulliDenseDesignOperator::new(
-        candidate_columns.clone(),
-    )));
-    ordering.push(BlockOrder::LinkDev);
-    let row_hess = BernoulliRowHessian::from_row_weights(row_metric.clone());
-
-    // Structural rank gate. The specs only carry names, columns and gauge
-    // priorities; no penalties or log-lambdas are needed.
-    let dense_spec = |name: String, columns: &Array2<f64>, gauge_priority| {
-        crate::custom_family::ParameterBlockSpec {
-            name,
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                columns.clone(),
-            )),
-            offset: Array1::<f64>::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::<f64>::zeros(0),
-            initial_beta: None,
-            gauge_priority,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
-        }
-    };
-    let mut specs = Vec::with_capacity(anchor_columns.len() + 1);
-    for (idx, dense) in anchor_columns.iter().enumerate() {
-        specs.push(dense_spec(
-            format!("anchor_{idx}"),
-            dense,
-            super::block_specs::GAUGE_PRIORITY_ANCHOR,
-        ));
-    }
-    specs.push(dense_spec(
-        "candidate_flex".to_string(),
-        candidate_columns,
-        super::block_specs::GAUGE_PRIORITY_CANDIDATE_FLEX,
-    ));
-    let audit = audit_identifiability_channel_aware(&specs, &operators, &row_hess)
-        .map_err(|e| format!("cross-block identifiability audit failed: {e}"))?;
-    let aliased_reason = || {
-        format!(
-            "candidate flex basis ({p_candidate} cols) has zero directions remaining after \
-             W-metric residualisation against the anchor union ({d_total} anchor cols) at the \
-             {n} training rows: every direction of the candidate's η-Jacobian is reproducible \
-             by the anchor union up to numerical tolerance. Drop the flex block or remove the \
-             anchor term that reproduces its argument; knot count is NOT the relevant lever \
-             for this failure mode.",
-        )
-    };
-    if audit.fatal && audit.blocks.last().map(|b| b.effective_dim).unwrap_or(0) == 0 {
-        return Ok(CandidateCompile::FullyAliased {
-            reason: aliased_reason(),
-        });
-    }
-
-    let compiled = compile(&operators, &row_hess, &ordering).map_err(|e| {
-        format!(
-            "cross-block identifiability: compile failed (n={n}, d_total={d_total}, p_c={p_candidate}): {e}",
-        )
-    })?;
-    let joint_rank = compiled.joint_rank;
-    let dropped = compiled.dropped.len();
-    let candidate_compiled = compiled
-        .blocks
-        .into_iter()
-        .last()
-        .ok_or_else(|| "cross-block identifiability: compile returned no blocks".to_string())?;
-    let k_kept = candidate_compiled.t_lw.ncols();
-    if k_kept == 0 {
-        return Ok(CandidateCompile::FullyAliased {
-            reason: aliased_reason(),
-        });
-    }
-    Ok(CandidateCompile::Kept {
-        compiled: candidate_compiled,
-        joint_rank,
-        dropped,
-    })
 }
 
 /// Rebuild a reparameterised candidate block's design, penalties and seed.
@@ -236,9 +82,8 @@ fn rebuild_reparameterised_block(
 /// inside the calibration integral at latent nodes, where no anchor row exists,
 /// so a basis carrying a per-row anchor subtraction would not be the function
 /// the objective evaluates. Identifiability of the kept directions against the
-/// anchors is the audit's rank statement, not a subtraction. The survival
-/// marginal-slope rows read the basis the same way; that family passes the
-/// basis at the pilot's own arguments as the Jacobian.
+/// anchors is the rank statement of the residual, not a subtraction. The survival
+/// marginal-slope rows read the basis the same way, at their exit index.
 ///
 /// * `candidate_jacobian` — `∂η/∂β_candidate` at the training rows (n × p).
 /// * `anchor_jacobians` — the same for every anchor block.
@@ -264,33 +109,34 @@ pub(crate) fn install_bms_flex_block_on_total_jacobian(
             candidate_jacobian.ncols(),
         ));
     }
-    let anchors: Vec<Array2<f64>> = anchor_jacobians
-        .iter()
-        .filter(|block| block.ncols() > 0)
-        .cloned()
-        .collect();
-    let (compiled, joint_rank, dropped) =
-        match audit_and_compile_flex_candidate(&anchors, candidate_jacobian, fisher_row_metric)? {
-            CandidateCompile::FullyAliased { reason } => {
-                return Ok(FlexCompileOutcome::FullyAliased { reason });
-            }
-            CandidateCompile::Kept {
-                compiled,
-                joint_rank,
-                dropped,
-            } => (compiled, joint_rank, dropped),
-        };
-    candidate
-        .runtime
-        .select_directions(&compiled.t_lw)?;
+    let rows = candidate_jacobian.nrows();
+    let views: Vec<ArrayView2<'_, f64>> =
+        anchor_jacobians.iter().map(|block| block.view()).collect();
+    let anchors = if views.is_empty() {
+        Array2::zeros((rows, 0))
+    } else {
+        ndarray::concatenate(ndarray::Axis(1), &views)
+            .map_err(|error| format!("cross-block identifiability: anchor Jacobians: {error}"))?
+    };
+    let directions = directions_beyond_anchors(&anchors, candidate_jacobian, fisher_row_metric)?;
+    if directions.ncols() == 0 {
+        return Ok(FlexCompileOutcome::FullyAliased {
+            reason: format!(
+                "the flex basis has zero directions remaining: the {} anchor columns reproduce \
+                 its whole η-Jacobian ({p_candidate} columns) at the {rows} training rows. Drop \
+                 the flex block or the anchor term that reproduces its argument; the number of \
+                 knots does not change this",
+                anchors.ncols(),
+            ),
+        });
+    }
+    candidate.runtime.select_directions(&directions)?;
     let new_design = candidate.runtime.design(design_argument)?;
     let new_p = rebuild_reparameterised_block(candidate, candidate_cfg, new_design)?;
     log::debug!(
         "[BMS cross-block identifiability] flex block reparameterised on its total η-Jacobian: \
-         kept {new_p}/{p_candidate} directions (anchor cols={}, training rows={}, \
-         joint_rank={joint_rank}, dropped_by_audit={dropped})",
-        anchors.iter().map(|a| a.ncols()).sum::<usize>(),
-        candidate_jacobian.nrows(),
+         kept {new_p}/{p_candidate} directions (anchor cols={}, training rows={rows})",
+        anchors.ncols(),
     );
     Ok(FlexCompileOutcome::Reparameterised)
 }
@@ -473,21 +319,6 @@ pub(super) fn validate_spec(
     }
     if spec.slope_offset.iter().any(|&value| !value.is_finite()) {
         return Err("bernoulli-marginal-slope requires finite slope offsets".to_string());
-    }
-    if let Some(jac) = spec.score_influence_jacobian.as_ref() {
-        // #461: the absorbed Stage-1 influence Jacobian J = ∂z/∂θ₁ must be an
-        // n×p₁ matrix of finite entries co-indexed with the training rows.
-        if jac.nrows() != n {
-            return Err(format!(
-                "bernoulli-marginal-slope score_influence_jacobian has {} rows, expected {n}",
-                jac.nrows()
-            ));
-        }
-        if jac.iter().any(|&value| !value.is_finite()) {
-            return Err(
-                "bernoulli-marginal-slope score_influence_jacobian must be finite".to_string(),
-            );
-        }
     }
     require_probit_marginal_slope_link(&spec.base_link, "bernoulli-marginal-slope")?;
     spec.frailty.validate_for_marginal_slope()?;

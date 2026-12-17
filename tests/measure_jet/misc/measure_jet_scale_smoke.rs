@@ -162,7 +162,7 @@ fn measure_jet_build_scale_smoke_200k_rows() {
         eps_band.len()
     );
 
-    // Shape sanity: every row designed against the m−1 sum-to-zero columns.
+    // The affine columns replace as many directions of the representers.
     assert_eq!(built.design.nrows(), N_ROWS);
-    assert_eq!(built.design.ncols(), N_CENTERS - 1);
+    assert_eq!(built.design.ncols(), N_CENTERS);
 }

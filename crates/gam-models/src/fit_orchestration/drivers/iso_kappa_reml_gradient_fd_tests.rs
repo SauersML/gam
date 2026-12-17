@@ -3818,15 +3818,13 @@ fn iso_kappa_gradient_is_certified_six_e_folds_past_the_box_2461() {
 /// stopped including it — `RhoPrior::default()` is now `Flat` — so the gate is
 /// turned around to pin the property that replaced it, rather than deleted.
 ///
-/// Why this direction is the one worth pinning. Every rail path in
+/// Why this direction is the one worth pinning. The measured rail certificate in
 /// `rho_optimizer::run` decides by asking whether `ĉ = −e^ρ·∂V/∂ρ` is CONSTANT
-/// over a probe run (`try_certify_asymptote_rail` #2348 Inc 1,
-/// `detect_wrong_rail_pullback` #2392). That law is a
+/// over a probe run (`try_certify_asymptote_rail` #2348 Inc 1). That law is a
 /// statement about a REML/LAML criterion, whose λ=∞ face gives
 /// `∂V/∂ρ = O(e^{−ρ})`. A ρ-prior whose gradient survives into the tail makes
 /// `ĉ` divergent and no coordinate can ever be certified at an asymptote — one
-/// `Default` disabled the face certificate AND the pullback that repairs a
-/// coordinate stuck on the wrong bound.
+/// `Default` disabled the face certificate.
 ///
 /// Measured under the fixed default (same fixture, same ladder, A10):
 ///

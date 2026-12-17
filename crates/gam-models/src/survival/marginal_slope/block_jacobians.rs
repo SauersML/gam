@@ -646,7 +646,6 @@ mod tests {
         let state = crate::custom_family::FamilyLinearizationState {
             beta: &beta,
             family_scalars: Some(scalars),
-            channel_hessian: None,
             probit_frailty_scale: 0.8,
         };
         let jacobian = crate::custom_family::BlockEffectiveJacobian::effective_jacobian_rows(
@@ -717,14 +716,12 @@ mod tests {
         let time_state = crate::custom_family::FamilyLinearizationState {
             beta: &time_beta,
             family_scalars: Some(scalars.clone()),
-            channel_hessian: None,
             probit_frailty_scale: 0.8,
         };
         let marginal_beta = [11.0];
         let marginal_state = crate::custom_family::FamilyLinearizationState {
             beta: &marginal_beta,
             family_scalars: Some(scalars),
-            channel_hessian: None,
             probit_frailty_scale: 0.8,
         };
         let actual_time = crate::custom_family::BlockEffectiveJacobian::effective_jacobian_rows(

@@ -117,7 +117,6 @@ fn build_problem(n: usize, flex: bool) -> (Array2<f64>, BernoulliMarginalSlopeTe
         score_warp,
         link_dev,
         latent_z_policy: gam_test_support::synthetic::exploratory_fit_weighted_latent_z_policy(),
-        score_influence_jacobian: None,
         residual: None,
         outer_start_levels: None,
         declared_latent_law: None,

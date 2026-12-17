@@ -6,7 +6,6 @@
 //! declared unit score variance, through [`ResidualBlockRuntime::fit`]) and, on
 //! a global-empirical law, the grid and its build record.
 
-use super::hessian_paths::{new_cell_moment_cache_stats, new_cell_moment_lru_cache};
 use super::residual_repair::{ResidualBlockRuntime, ResidualRepairSpec};
 use super::residual_repair_kernel::ResidualDriveKernel;
 use super::*;
@@ -141,8 +140,6 @@ impl Fixture {
             score_warp: None,
             link_dev: None,
             policy: policy.clone(),
-            cell_moment_lru: new_cell_moment_lru_cache(&policy),
-            cell_moment_cache_stats: new_cell_moment_cache_stats(),
             intercept_warm_starts: None,
             outer_start_levels: None,
         };

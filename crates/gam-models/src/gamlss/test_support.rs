@@ -182,14 +182,8 @@ pub(crate) fn order2_ln_gamma<const K: usize>(
 /// jet (#4252).
 #[inline]
 pub(crate) fn stirling_gap_jet_stack(x: f64) -> [f64; 5] {
-    let derivatives = gam_math::special::stirling_gap_derivative_stack(x, 4);
-    [
-        gam_math::special::stirling_gap(x),
-        derivatives[0],
-        derivatives[1],
-        derivatives[2],
-        derivatives[3],
-    ]
+    let (gap, [first, second, third, fourth, _]) = gam_math::special::stirling_gap_stack(x, 4);
+    [gap, first, second, third, fourth]
 }
 
 /// `[L₁, L₁′, L₁″, L₁‴, L₁⁗]` of `L₁(x) = ln(1 + x) − x` at `x`, with

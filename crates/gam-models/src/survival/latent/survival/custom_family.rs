@@ -123,31 +123,10 @@ impl CustomFamily for LatentSurvivalFamily {
         true
     }
 
-    /// Route the pre-fit identifiability audit CHANNEL-AWARE across the latent
-    /// survival blocks. The time-transform baseline `q(a)`, the frailty mean
-    /// `μ = Xβ`, and the learnable log-σ scale are three STRUCTURALLY DISTINCT
-    /// outputs — block-diagonal entries of the true joint Jacobian
-    /// `blkdiag(X_time, X_mean, X_logσ)`, full rank `Σ p_b`. The blocks are
-    /// hand-built (no `jacobian_callback`), so without this the flat single-
-    /// channel audit runs.
-    ///
-    /// That flat audit is fatal for a learnable scale: the `log_sigma` block's
-    /// design is a single structural constant-of-ones column (`eta = design·β`
-    /// broadcasts the scalar log-σ to every row — see `build_log_sigma_blockspec`).
-    /// The flat RRQR sees that constant as a repeated shared basis and mistakes
-    /// it for a cross-block ALIAS with the `mean` intercept, then — because the
-    /// log-σ block carries the lowest gauge priority — attributes the drop to
-    /// `log_sigma[0]` and demotes it below the rank tolerance. That both FREEZES
-    /// the frailty scale at its seed (the only handle on σ is deleted) and leaves
-    /// the reduced spec width one short of the family's raw joint Hessian, so the
-    /// outer LAML logdet aborts with `joint exact-newton Hessian validation …:
-    /// got (p+1)×(p+1), expected p×p`. The mean intercept and log-σ are NOT
-    /// aliased: they parameterise the frailty MEAN and VARIANCE respectively and
-    /// are jointly identified; the collinearity is an artefact of auditing a
-    /// nonlinear scale channel as if it were a linear predictor. Placing each
-    /// block on its own output channel makes the audit see the genuine
-    /// block-diagonal structure. Mirrors
-    /// `SurvivalLocationScaleFamily::output_channel_assignment`.
+    /// The time baseline `q(a)`, the frailty mean `μ = Xβ` and the learnable log σ
+    /// are three separate outputs. The log-σ design is one column of ones, which on
+    /// a shared channel would read as an alias of the mean intercept and be dropped,
+    /// freezing the frailty scale at its seed.
     fn output_channel_assignment(&self, specs: &[ParameterBlockSpec]) -> Option<Vec<usize>> {
         Some(
             specs
@@ -187,29 +166,7 @@ impl CustomFamily for LatentSurvivalFamily {
     }
 
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let (ll, joint_gradient, hess_time, hess_mean, hess_log_sigma) =
-            self.evaluate_exact_newton_block_diagonals(block_states)?;
-        let block_ranges = self.joint_block_ranges();
-        let mut blockworking_sets = vec![
-            BlockWorkingSet::ExactNewton {
-                gradient: joint_gradient.slice(s![block_ranges[0].clone()]).to_owned(),
-                hessian: SymmetricMatrix::Dense(hess_time),
-            },
-            BlockWorkingSet::ExactNewton {
-                gradient: joint_gradient.slice(s![block_ranges[1].clone()]).to_owned(),
-                hessian: SymmetricMatrix::Dense(hess_mean),
-            },
-        ];
-        if let (Some(range), Some(hessian)) = (block_ranges.get(2).cloned(), hess_log_sigma) {
-            blockworking_sets.push(BlockWorkingSet::ExactNewton {
-                gradient: joint_gradient.slice(s![range]).to_owned(),
-                hessian: SymmetricMatrix::Dense(hessian),
-            });
-        }
-        Ok(FamilyEvaluation {
-            log_likelihood: ll,
-            blockworking_sets,
-        })
+        self.evaluate_blocks(block_states)
     }
 
     /// The scalar the joint-Newton accept test evaluates at the TRIAL β.
@@ -235,61 +192,13 @@ impl CustomFamily for LatentSurvivalFamily {
     /// which is the `rejects[model,likelihood,objective,feasibility] = [0,0,2,0]`
     /// partition at trust radius `1e-12` this family was filed on.
     ///
-    /// So it evaluates the row expression of the gradient hook through
-    /// `latent_survival_row_primary_value` and sums it through the same
-    /// deterministic reduction: the two scalars are bit-identical and `b ≡ 0`.
-    /// The value backend builds the gradient hook's kernel bundle and evaluates one
-    /// term list instead of `K + K(K+1)/2` normalised moments.
+    /// So it evaluates the row expression of the gradient hook
+    /// ([`LatentRowFamily::row_value`]) and sums it through the same deterministic
+    /// reduction: the two scalars are bit-identical and `b ≡ 0`. The value backend
+    /// builds the gradient hook's kernel bundle and evaluates one term list instead
+    /// of `K + K(K+1)/2` normalised moments.
     fn log_likelihood_only(&self, block_states: &[ParameterBlockState]) -> Result<f64, String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
-        let q_right = self.time_q_right(block_states)?;
-        let sigma = self.latent_sd(block_states)?;
-        let include_log_sigma = self.joint_slices().log_sigma.is_some();
-        // The SAME chunked reduction `evaluate_exact_newton_joint_gradient_dense`
-        // uses. A different summation order over the same per-row values would
-        // reintroduce `b` at `n·ε`, which is small but is still a systematic
-        // constant of the ladder rather than noise.
-        let total = deterministic_latent_survival_row_reduction(
-            self.event_target.len(),
-            CompensatedRowSum::default,
-            |row_idx, acc| {
-                let wi = weights.at(row_idx);
-                if wi == 0.0 {
-                    return Ok(());
-                }
-                let row = self.build_row_at(
-                    row_idx,
-                    q_entry[row_idx],
-                    q_exit[row_idx],
-                    qdot_exit[row_idx],
-                    q_right[row_idx],
-                )?;
-                let row_ll = latent_survival_row_primary_value(
-                    &self.quadctx,
-                    &row,
-                    LatentSurvivalPrimaryPoint {
-                        q_entry: q_entry[row_idx],
-                        q_exit: q_exit[row_idx],
-                        qdot_exit: qdot_exit[row_idx],
-                        q_right: q_right[row_idx],
-                        mu: mu[row_idx],
-                        sigma,
-                    },
-                    include_log_sigma,
-                )?;
-                acc.add(checked_weighted_row_value(
-                    wi,
-                    row_ll,
-                    row_idx,
-                    "log likelihood",
-                )?);
-                Ok(())
-            },
-            |total_acc, chunk_acc| total_acc.add(chunk_acc.value()),
-        )?;
-        require_finite_likelihood_scalar(total.value(), "log likelihood")
+        self.summed_log_likelihood(block_states)
     }
 
     fn block_linear_constraints(
@@ -311,12 +220,53 @@ impl CustomFamily for LatentSurvivalFamily {
         }
         if block_idx == Self::BLOCK_TIME {
             Ok(self
-                .time_linear_constraints
-                .clone()
-                .map(ConstraintSet::Dense))
+                .time_derivative_guard_rows
+                .as_ref()
+                .map(|rows| ConstraintSet::Dense(rows.constraints.clone())))
         } else {
             Ok(None)
         }
+    }
+
+    /// A chart axis moves the guard's offsets `o_D`, and with them the bounds alone.
+    fn block_linear_constraint_psi_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        block_index: usize,
+        psi_index: usize,
+    ) -> Result<Option<ConstraintSet>, String> {
+        let (geometry, axis) = self.baseline_theta_family_axis(hyper_layout, psi_index)?;
+        latent_time_guard_motion(
+            self.time_derivative_guard_rows.as_ref(),
+            block_states,
+            specs,
+            block_index == Self::BLOCK_TIME,
+            geometry.derivative_offset_exit_theta.column(axis),
+        )
+    }
+
+    fn block_linear_constraint_psi_second_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        block_index: usize,
+        psi_index_i: usize,
+        psi_index_j: usize,
+    ) -> Result<Option<ConstraintSet>, String> {
+        let (geometry, axis_i) = self.baseline_theta_family_axis(hyper_layout, psi_index_i)?;
+        let (_, axis_j) = self.baseline_theta_family_axis(hyper_layout, psi_index_j)?;
+        latent_time_guard_motion(
+            self.time_derivative_guard_rows.as_ref(),
+            block_states,
+            specs,
+            block_index == Self::BLOCK_TIME,
+            geometry
+                .derivative_offset_exit_theta_theta
+                .slice(s![.., axis_i, axis_j]),
+        )
     }
 
     fn exact_newton_joint_hessian(
@@ -640,65 +590,14 @@ impl CustomFamily for LatentBinaryFamily {
     }
 
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let (log_likelihood, gradient, hessian) =
-            self.evaluate_exact_newton_joint_dense(block_states)?;
-        let slices = self.joint_slices();
-        let block = |range: std::ops::Range<usize>| BlockWorkingSet::ExactNewton {
-            gradient: gradient.slice(s![range.clone()]).to_owned(),
-            hessian: SymmetricMatrix::Dense(hessian.slice(s![range.clone(), range]).to_owned()),
-        };
-        Ok(FamilyEvaluation {
-            log_likelihood,
-            blockworking_sets: vec![block(slices.time), block(slices.mean)],
-        })
+        self.evaluate_blocks(block_states)
     }
 
-    /// Same contract as [`LatentSurvivalFamily::log_likelihood_only`], and the
-    /// same repair (#2714): this is the trial end of the trust ratio's numerator
-    /// and `evaluate_exact_newton_joint_dense` is the base end, so the row
-    /// log-survival both of them start from has to be ONE function.
-    ///
-    /// Latent-binary rows are right-censored, whose term lists reach only
-    /// `k = 0`, where the two bases agree bit-for-bit — so the gap here was not
-    /// the basis but the composition: `unloaded_offset + num − den` associates
-    /// differently from `(num − den) + unloaded_offset`, and `ln(m·q̇)` differently
-    /// from `ln m + ln q̇`. One ulp per row is still a systematic constant of the
-    /// backtracking ladder rather than noise, and there is no reason to carry two
-    /// spellings of one row expression.
+    /// Same contract as [`LatentSurvivalFamily::log_likelihood_only`] (#2714): the
+    /// trial end of the trust ratio's numerator reads the row function and the
+    /// summation order of its base end.
     fn log_likelihood_only(&self, block_states: &[ParameterBlockState]) -> Result<f64, String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-binary")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, mu) = self.split_time_eta(block_states)?;
-        let mut ll = CompensatedRowSum::default();
-        for i in 0..self.event_target.len() {
-            let wi = weights.at(i);
-            if wi == 0.0 {
-                continue;
-            }
-            let row = self.build_right_censored_row_at(i, q_entry[i], q_exit[i])?;
-            let row_log_survival = latent_survival_row_primary_value(
-                &self.quadctx,
-                &row,
-                LatentSurvivalPrimaryPoint {
-                    q_entry: q_entry[i],
-                    q_exit: q_exit[i],
-                    qdot_exit: 1.0,
-                    q_right: q_exit[i],
-                    mu: mu[i],
-                    sigma: self.latent_sd,
-                },
-                false,
-            )?;
-            let binary_log_lik =
-                binary_log_likelihood_from_log_survival(row_log_survival, self.event_target[i])?;
-            ll.add(checked_weighted_row_value(
-                wi,
-                binary_log_lik,
-                i,
-                "binary log likelihood",
-            )?);
-        }
-        require_finite_likelihood_scalar(ll.value(), "binary log likelihood")
+        self.summed_log_likelihood(block_states)
     }
 
     fn block_linear_constraints(
@@ -720,12 +619,53 @@ impl CustomFamily for LatentBinaryFamily {
         }
         if block_idx == Self::BLOCK_TIME {
             Ok(self
-                .time_linear_constraints
-                .clone()
-                .map(ConstraintSet::Dense))
+                .time_derivative_guard_rows
+                .as_ref()
+                .map(|rows| ConstraintSet::Dense(rows.constraints.clone())))
         } else {
             Ok(None)
         }
+    }
+
+    /// A chart axis moves the guard's offsets `o_D`, and with them the bounds alone.
+    fn block_linear_constraint_psi_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        block_index: usize,
+        psi_index: usize,
+    ) -> Result<Option<ConstraintSet>, String> {
+        let (geometry, axis) = self.baseline_theta_family_axis(hyper_layout, psi_index)?;
+        latent_time_guard_motion(
+            self.time_derivative_guard_rows.as_ref(),
+            block_states,
+            specs,
+            block_index == Self::BLOCK_TIME,
+            geometry.derivative_offset_exit_theta.column(axis),
+        )
+    }
+
+    fn block_linear_constraint_psi_second_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        block_index: usize,
+        psi_index_i: usize,
+        psi_index_j: usize,
+    ) -> Result<Option<ConstraintSet>, String> {
+        let (geometry, axis_i) = self.baseline_theta_family_axis(hyper_layout, psi_index_i)?;
+        let (_, axis_j) = self.baseline_theta_family_axis(hyper_layout, psi_index_j)?;
+        latent_time_guard_motion(
+            self.time_derivative_guard_rows.as_ref(),
+            block_states,
+            specs,
+            block_index == Self::BLOCK_TIME,
+            geometry
+                .derivative_offset_exit_theta_theta
+                .slice(s![.., axis_i, axis_j]),
+        )
     }
 
     fn exact_newton_joint_hessian(
@@ -771,8 +711,8 @@ impl CustomFamily for LatentBinaryFamily {
                 block_states.len()
             ));
         }
-        self.evaluate_exact_newton_joint_dense(block_states)
-            .map(|(log_likelihood, gradient, _)| {
+        self.evaluate_exact_newton_joint_gradient_dense(block_states)
+            .map(|(log_likelihood, gradient)| {
                 Some(ExactNewtonJointGradientEvaluation {
                     log_likelihood,
                     gradient,

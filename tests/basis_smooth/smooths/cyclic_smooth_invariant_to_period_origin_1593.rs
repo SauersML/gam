@@ -22,8 +22,8 @@
 //! to the declared origin). A whole-knot seam shift SHOULD be invariant by
 //! construction, so this test LOCKS THAT IN as a green guard.
 //!
-//! A SUB-knot shift is deliberately not in the set. `cyclic_knot_anchor` anchors
-//! the knots at the declared `period_start`: translation equivariance (data and
+//! A SUB-knot shift is deliberately not in the set. The knots are
+//! anchored at the declared `period_start`: translation equivariance (data and
 //! domain shifted together reproduce the design) and sub-knot seam invariance
 //! (origin re-declared for fixed data) are provably incompatible for any anchor
 //! that is a function of `(start, period)`, and production chose translation

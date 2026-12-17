@@ -520,7 +520,6 @@ pub(crate) fn fit_standard_model_on_design(
         wiggle_knots: None,
         wiggle_degree: None,
         wiggle_penalty_metadata: None,
-        wiggle_saved_index_shift: None,
     };
 
     let Some(wiggle) = request.wiggle else {
@@ -559,29 +558,9 @@ pub(crate) fn fit_standard_model_on_design(
     )?;
     let wiggle_penalty_metadata = selected_wiggle_basis.penalty_metadata.clone();
 
-    // A penalized, monotone-constrained link-offset spline shrinks to zero at
-    // large smoothing, so the no-wiggle pilot fit (`result`) is the *exact*
-    // large-`λ` limit of the wiggle model — the wiggle model contains the
-    // baseline as a limiting case. The wiggle refit is a coupled joint
-    // Newton solve (`BinomialMeanWiggleFamily`) on top of that pilot; on the
-    // hardest binomial regimes it can still fail to certify KKT convergence:
-    // the I-spline warp `q = η + B(η)·β_w` can drive the linear predictor
-    // toward link saturation, where the per-cycle data curvature collapses
-    // and the joint trust region shrinks faster than the active-set QP can
-    // pin the binding monotonicity rows (gam#872).
-    //
-    // #1596: when that solve does not converge we now surface the failure
-    // LOUDLY (see the `Err` arm below) instead of silently returning the
-    // no-wiggle baseline. The baseline IS the large-`λ` limit, so falling back
-    // to it produces a finite, valid fit — but a `link(type=flexible(...))`
-    // request answered with a model bit-identical to the fixed base link, with
-    // no signal that the warp never engaged, is a silent contract violation:
-    // the caller cannot tell a genuinely-flat learned link from a non-converged
-    // one. The divergence failure mode (the unconditional Jeffreys/Firth
-    // augmentation blowing the augmented objective up to ~1e9 on this path) is
-    // fixed at the root by `BinomialMeanWiggleFamily::joint_jeffreys_term_required
-    // = false`; the loud `Err` below catches the residual trust-region/active-set
-    // non-convergence that the root fix cannot.
+    // The pilot is this model at infinitely strong smoothing. Where the refit does not converge
+    // the answer is still an error: the pilot would be a fit with the base link, handed over
+    // without a word to somebody who asked for a learned one (#1596).
     let mut solved = match fit_binomial_mean_wiggle_terms_with_selected_basis(
         request.data.view(),
         &result.resolvedspec,
@@ -595,18 +574,6 @@ pub(crate) fn fit_standard_model_on_design(
     ) {
         Ok(solved) => solved,
         Err(e) => {
-            // The flexible/learnable link the formula asked for could not be
-            // fitted: the coupled link-wiggle joint Newton solve failed to
-            // certify convergence. Previously this arm silently `return
-            // Ok(result)` with the *no-wiggle baseline* (the large-smoothing
-            // limit), so a `link(type=flexible(...))` request returned a model
-            // bit-identical to the fixed base link, with no signal to the
-            // caller — the warp never engaged but the fit looked successful
-            // (#1596). Returning the baseline as if the request were honored is
-            // a silent contract violation. Surface the non-convergence LOUDLY
-            // (a real `Err` the caller sees), matching how the SAS / mixture
-            // adaptive-link paths now report startup-validation failures
-            // (#1571/#1572). The fit is NOT silently downgraded.
             log::debug!("[linkwiggle] binomial mean link-wiggle joint solve did not converge ({e})");
             return Err(FitFailure::raised(gam_problem::FailureCategory::Convergence, format!(
                 "flexible/learnable link requested via link(type=flexible(...)) / \
@@ -649,7 +616,6 @@ pub(crate) fn fit_standard_model_on_design(
         wiggle_knots: Some(solved.wiggle_knots),
         wiggle_degree: Some(solved.wiggle_degree),
         wiggle_penalty_metadata: Some(wiggle_penalty_metadata),
-        wiggle_saved_index_shift: solved.saved_index_shift,
     })
 }
 
@@ -1345,7 +1311,13 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
         if let Some(cov) = inference.beta_covariance_frequentist.as_mut() {
             rescale_covariance_coordinates(cov, &row_factors);
         }
-        if let Some(correction) = inference.smoothing_correction.as_mut() {
+        for correction in [
+            inference.smoothing_correction.as_mut(),
+            inference.smoothing_correction_first_order.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             rescale_covariance_coordinates(correction, &row_factors);
         }
         if let Some(se) = inference.factorized_standard_errors.as_mut() {
@@ -1489,7 +1461,7 @@ fn publish_raw_gaussian_location_scale_predictors(
                 degree,
                 penalty_metadata: None,
                 beta: beta.clone(),
-                frozen_index_beta: None,
+                centred: false,
             };
             let share = runtime
                 .contribution(&eta_location)
@@ -2675,25 +2647,45 @@ fn survival_bound_truncated_posterior(
     Ok(Some(geometry))
 }
 
-/// `N(β_unc, Σ)` restricted to the fit's cone, for the ambient covariance `Σ`
-/// of one covariance definition (conditional `Vb` or corrected `Vp`). The
-/// truncation is rebuilt AT `Σ` — its own lift `ΣAᵀW⁻¹` and orthant moments at
-/// `W = AΣAᵀ` — because a lift derived from another covariance is not a
-/// projector for this one; it is assembled in the sum-of-Grams form whose
-/// diagonal cannot cancel below zero (#2705).
-fn survival_truncated_covariance(
-    geometry: &gam_solve::constrained_posterior::ConstrainedPosteriorGeometry,
-    ambient: &Array2<f64>,
-) -> Result<Array2<f64>, String> {
-    let center = geometry.unconstrained_center()?;
-    match gam_solve::constrained_posterior::constrained_posterior_correction_from_covariance(
-        ambient,
-        center,
-        &geometry.constraints,
-    )? {
-        Some(correction) => correction.truncated_covariance_psd(ambient, &geometry.constraints),
-        None => Ok(ambient.clone()),
-    }
+/// The penalties of a survival fit in the form the average over their strengths reads. One that
+/// restrains nothing keeps its place among the strengths.
+fn survival_canonical_penalties(
+    penalty_blocks: &[PenaltyBlock],
+    p: usize,
+) -> Result<Vec<gam_terms::construction::CanonicalPenalty>, String> {
+    penalty_blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| {
+            let width = block.range.len();
+            let canonical = if width == 0 {
+                None
+            } else {
+                gam_terms::construction::canonicalize_penalty_spec_declared(
+                    &gam_terms::PenaltySpec::Block {
+                        local: block.matrix.clone(),
+                        col_range: block.range.clone(),
+                        structure_hint: None,
+                        op: None,
+                    },
+                    p,
+                    index,
+                    block.nullspace_dim,
+                    "survival smoothing correction",
+                )
+                .map_err(|error| error.to_string())?
+            };
+            Ok(canonical.unwrap_or_else(|| gam_terms::construction::CanonicalPenalty {
+                root: Array2::zeros((0, width)).into_shared(),
+                col_range: block.range.clone(),
+                total_dim: p,
+                nullity: width,
+                local: Array2::zeros((width, width)).into_shared(),
+                positive_eigenvalues: Vec::new(),
+                op: None,
+            }))
+        })
+        .collect()
 }
 
 fn survival_unified_fit_result(
@@ -2701,6 +2693,8 @@ fn survival_unified_fit_result(
     lambdas: Array1<f64>,
     summary: &gam_solve::pirls::WorkingModelPirlsResult,
     state: &gam_solve::pirls::WorkingState,
+    // The same coefficients without the penalties.
+    likelihood: &gam_solve::pirls::WorkingState,
     training_sample_size: usize,
     // Value identity of the rows this fit read — its entry times, exit times,
     // event codes and weights (Refs #4556). It travels beside the row count
@@ -2801,20 +2795,9 @@ fn survival_unified_fit_result(
         survival_transformation_edf(state, penalty_blocks)?;
     assert_eq!(edf_by_block.len(), lambdas.len());
     assert_eq!(penalty_block_trace.len(), lambdas.len());
-    // The data curvature beside `H` (gam#3346): the penalized Hessian is the
-    // observed information plus `S(λ) = Σ_k λ_k S_k` with no ridge (#2901), in
-    // the identity gauge's raw block coordinates, so `X'W_H X = H − S(λ)`. The
-    // smooth-term score test reads it; without it every survival smooth row was
-    // published with no p-value (gam#3568).
-    let mut weighted_gram = penalized_hessian.clone();
-    for block in penalty_blocks {
-        if block.lambda > 0.0 && !block.range.is_empty() {
-            let range = block.range.clone();
-            weighted_gram
-                .slice_mut(ndarray::s![range.clone(), range])
-                .scaled_add(-block.lambda, &block.matrix);
-        }
-    }
+    // The data curvature beside `H` (gam#3346), from its own rows: `H − S(λ)` loses its digits
+    // under a strength near its limit. The smooth-term score test reads it.
+    let weighted_gram = likelihood.hessian.to_dense();
 
     // #2373 defect C: a converged single-cause transformation/weibull survival
     // fit carries the full observed-information penalized Hessian
@@ -2834,7 +2817,7 @@ fn survival_unified_fit_result(
     // itself. Its mean — not the mode — is what the fit publishes, and its
     // covariance is the truncated one. With no cone row within reach of the
     // ambient law the truncation is invisible and nothing changes.
-    let mut constrained_posterior = match coefficient_lower_bounds {
+    let constrained_posterior = match coefficient_lower_bounds {
         Some(lower_bounds) => survival_bound_truncated_posterior(
             &ambient_conditional,
             &beta,
@@ -2845,7 +2828,7 @@ fn survival_unified_fit_result(
         None => None,
     };
     let covariance_conditional = match constrained_posterior.as_ref() {
-        Some(geometry) => survival_truncated_covariance(geometry, &ambient_conditional)?,
+        Some(geometry) => geometry.covariance(&ambient_conditional)?,
         None => ambient_conditional.clone(),
     };
     // Standard errors derive from this matrix (#2955) under the one gate that
@@ -2882,17 +2865,18 @@ fn survival_unified_fit_result(
     // compute. The sibling conditional covariance right above was persisted for
     // the same reason under #2373; this is the other half of that fix.
     //
-    // A fit whose lambda WAS selected publishes `Vp = Vb + C`, the first-order
-    // rho-uncertainty correction `C = A·V_ρ·Aᵀ`, `A = Vb·U`, from the analytic
-    // LAML rho-Hessian the certificate judged (#2912). Column k of `U` is
-    // `∂(S_λ β̂)/∂ρ_k = λ_k S_k β̂` over block k's range, in the identity-gauge
-    // coordinates `Vb` lives in, and railed coordinates carry no finite
-    // rho-variance (#2337 Thm 2.3); the custom-family mint goes through the same
-    // helper, which drops directions under the certificate's gradient floor. A
+    // A fit whose lambda WAS selected publishes `Vp = Vb + C`, the correction
+    // averaged over every lambda (`gam_solve::strength_average`), with `V_ρ` from
+    // the analytic LAML rho-Hessian the certificate judged (#2912). A lambda at
+    // its limit has no finite rho-variance (#2337 Thm 2.3), but the data still
+    // allow it smaller values, and the average carries those. The first-order
+    // correction `A·V_ρ·Aᵀ`, `A = Vb·U`, stays beside it for the corrected degrees
+    // of freedom. Column k of `U` is `∂(S_λ β̂)/∂ρ_k = λ_k S_k β̂` over block k's
+    // range, in the identity-gauge coordinates `Vb` lives in. A
     // refused interior keeps the typed absence: handing back `Vb` under a
     // corrected request would silently under-report every interval.
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
-    let (smoothing_corrected, smoothing_correction_absence) = if lambda_is_fixed {
+    let (smoothing_corrected, mut smoothing_correction_absence) = if lambda_is_fixed {
         (None, None)
     } else {
         // `A = Vb·U` is the sensitivity of the UNTRUNCATED law's centre, so the
@@ -2914,30 +2898,44 @@ fn survival_unified_fit_result(
                         .scaled_add(lambdas[coordinate], &s_beta);
                 }
                 let no_gradient = Array1::<f64>::zeros(0);
-                match gam_custom_family::first_order_smoothing_correction(
-                    &ambient_conditional,
-                    &u_mat,
+                let gradient = outer_gradient.as_ref().unwrap_or(&no_gradient);
+                let failed =
+                    |reason: String| format!("survival transformation smoothing correction: {reason}");
+                match gam_custom_family::identified_theta_covariance(
                     outer_hessian,
-                    outer_gradient.as_ref().unwrap_or(&no_gradient),
+                    gradient,
                     &excluded,
-                    // gam#3229: this mint assembles `U` from `lambdas[coordinate] * S_beta`
-                    // per block range and never forms the drift MATRICES `D_k = lambda_k S_k`
-                    // the curvature half contracts, so it carries the first-order term only.
-                    &[],
-                )
-                .map_err(|reason| {
-                    format!("survival transformation smoothing correction: {reason}")
-                })? {
-                    Ok((correction, active_rank)) => (
-                        Some((
-                            correction,
+                ) {
+                    Ok((rho_covariance, active_rank)) => {
+                        let response = ambient_conditional.dot(&u_mat);
+                        let mut first_order = response.dot(&rho_covariance).dot(&response.t());
+                        gam_linalg::matrix::symmetrize_in_place(&mut first_order);
+                        let averaged = gam_solve::strength_average::QuadraticFit {
+                            gram: &weighted_gram,
+                            response: &(weighted_gram.dot(&beta) - &likelihood.gradient),
+                            penalties: &survival_canonical_penalties(penalty_blocks, beta.len())
+                                .map_err(failed)?,
+                            strengths: &lambdas,
+                            noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
+                        }
+                        .averaged_correction(&ambient_conditional, &rho_covariance)
+                        .map_err(failed)?;
+                        let first_order_method =
                             gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
                                 active_rank,
                                 rho_dimension: lambdas.len(),
-                            },
-                        )),
-                        None,
-                    ),
+                            };
+                        let (correction, method) = match averaged {
+                            Some(averaged) => (
+                                averaged,
+                                gam_solve::model_types::SmoothingCorrectionMethod::AveragedOverStrengths {
+                                    rho_dimension: lambdas.len(),
+                                },
+                            ),
+                            None => (first_order.clone(), first_order_method),
+                        };
+                        (Some((correction, method, first_order, first_order_method)), None)
+                    }
                     Err(absence) => (None, Some(absence)),
                 }
             }
@@ -2957,76 +2955,32 @@ fn survival_unified_fit_result(
             _ => (None, None),
         }
     };
-    // A constrained posterior's smoothing-corrected law is the θ-mixture of its
-    // node truncations (gam#3229), the object the custom-family routes publish
-    // through `attach_smoothing_mixture`: its covariance is the corrected
-    // covariance and a predictor reads its law, so the interval and the standard
-    // error describe one posterior. The drift of `H` along `ρ_k` is `λ_k S_k`
-    // over block k's range, in the identity gauge `H` lives in. A mixture the
-    // nodes cannot form leaves the first-order truncation below in place.
-    let mut mixture_covariance = None;
-    if let (false, Some(geometry), Some(_), Some(outer_hessian), Some(certificate)) = (
-        lambda_is_fixed,
-        constrained_posterior.as_mut(),
-        smoothing_corrected.as_ref(),
-        outer_hessian.as_ref(),
-        criterion_certificate.as_ref(),
-    ) && outer_hessian.nrows() == penalty_blocks.len()
-    {
-        let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-        for rail in certificate.stationarity.rails() {
-            if !excluded.contains(&rail.index) {
-                excluded.push(rail.index);
-            }
-        }
-        let p = beta.len();
-        let drifts: Vec<Array2<f64>> = penalty_blocks
-            .iter()
-            .enumerate()
-            .map(|(coordinate, block)| {
-                let mut drift = Array2::<f64>::zeros((p, p));
-                drift
-                    .slice_mut(s![block.range.clone(), block.range.clone()])
-                    .scaled_add(lambdas[coordinate], &block.matrix);
-                drift
-            })
-            .collect();
-        let no_gradient = Array1::<f64>::zeros(0);
-        match gam_custom_family::attach_smoothing_mixture(
-            geometry,
-            penalized_hessian.as_array(),
-            &drifts,
-            outer_hessian,
-            outer_gradient.as_ref().unwrap_or(&no_gradient),
-            &excluded,
-            0,
-        )
-        .map_err(|reason| format!("survival transformation smoothing mixture: {reason}"))?
-        {
-            None => {
-                mixture_covariance = geometry
-                    .smoothing_mixture()
-                    .and_then(|mixture| mixture.covariance().cloned());
-            }
-            Some(absence) => log::debug!(
-                "[smoothing-correction] survival transformation publishes the first-order \
-                 truncation: {absence}"
-            ),
-        }
-    }
+    // A constrained posterior's corrected law is the Gaussian of covariance `Vb + C` and the
+    // same slope at the mode, truncated once.
     let covariance_corrected = if lambda_is_fixed {
         Some(covariance_conditional.clone())
-    } else if mixture_covariance.is_some() {
-        mixture_covariance
     } else {
-        let ambient_corrected = smoothing_corrected
-            .as_ref()
-            .map(|(correction, _)| &ambient_conditional + correction);
-        match (ambient_corrected, constrained_posterior.as_ref()) {
-            (Some(ambient), Some(geometry)) => {
-                Some(survival_truncated_covariance(geometry, &ambient)?)
+        match (smoothing_corrected.as_ref(), constrained_posterior.as_ref()) {
+            (Some((correction, ..)), Some(geometry)) => {
+                let truncated = geometry
+                    .slope_at_mode(penalized_hessian.as_array(), 1.0)
+                    .and_then(|slope| {
+                        geometry.smoothing_corrected(&ambient_conditional, correction, &slope)
+                    })
+                    .and_then(|(ambient, law)| law.covariance(&ambient));
+                match truncated {
+                    Ok(truncated) => Some(truncated),
+                    Err(detail) => {
+                        smoothing_correction_absence = Some(
+                            gam_solve::model_types::SmoothingCorrectionAbsence::ConstrainedTruncationRefused {
+                                detail,
+                            },
+                        );
+                        None
+                    }
+                }
             }
-            (ambient, _) => ambient,
+            (terms, _) => terms.map(|(correction, ..)| &ambient_conditional + correction),
         }
     };
     covariance_corrected
@@ -3042,18 +2996,14 @@ fn survival_unified_fit_result(
         penalty_block_trace,
         edf_rank_bound,
         edf_total,
-        // This lane computes only the first-order correction, so its retained
-        // first-order pair is its primary pair, as on the custom-family lane.
-        smoothing_correction: smoothing_corrected
-            .as_ref()
-            .map(|(correction, _)| correction.clone()),
-        smoothing_correction_method: smoothing_corrected.as_ref().map(|(_, method)| *method),
+        smoothing_correction: smoothing_corrected.as_ref().map(|(correction, ..)| correction.clone()),
+        smoothing_correction_method: smoothing_corrected.as_ref().map(|&(_, method, ..)| method),
         smoothing_correction_first_order: smoothing_corrected
             .as_ref()
-            .map(|(correction, _)| correction.clone()),
+            .map(|(_, _, first_order, _)| first_order.clone()),
         smoothing_correction_method_first_order: smoothing_corrected
             .as_ref()
-            .map(|(_, method)| *method),
+            .map(|&(.., method)| method),
         smoothing_correction_absence,
         penalized_hessian: penalized_hessian.clone(),
         reparam_qs: None,
@@ -3108,7 +3058,6 @@ fn survival_unified_fit_result(
         reml_score: Some(reml_score),
         stable_penalty_term: state.penalty_term,
         penalized_objective: Some(penalized_objective),
-        used_device: false,
         // The OUTER counts come from the smoothing selection, NOT the inner PIRLS
         // `summary` (#2301 defect D). When a certificate is present its projected
         // stationarity residual is the outer gradient; a fixed-outer fit (no
@@ -3265,31 +3214,8 @@ fn fit_cause_specific_survival_transformation_custom(
             );
             nullspace_dims.push(block.nullspace_dim);
         }
-        // Cause-specific blocks share the same time-basis design `x_exit`
-        // (the same I-spline evaluated at the same observed event times), so
-        // the joint design carries K block-pairs of (near-)identical
-        // columns. The model is identifiable because the cause-specific
-        // likelihood routes each cause to disjoint risk sets and
-        // event-indicator masks
-        // (`CauseSpecificRoystonParmarFamily::likelihood_blocks_uncoupled =
-        // true`), but the identifiability audit operates on the unweighted
-        // joint design. With every cause carrying the same `gauge_priority`
-        // and no Jacobian callback to declare channel ownership, the audit's
-        // `hard_alias_pair` gate fires on the strongest cross-block pair and
-        // refuses the full-rank fit even when `joint_rank == p_total`.
-        //
-        // Mirror the multinomial-class block convention: assign descending
-        // priorities (cause 0 highest, cause K-1 lowest) so the audit's
-        // `pa != pb` filter on cross-block alias pairs always succeeds, and
-        // attach an `AdditiveBlockJacobian` with `own_output = cause` so the
-        // channel-aware audit treats each cause's contribution as occupying
-        // its own output-channel rows. The Jacobian callback also takes the
-        // canonical-gauge orthogonalisation pass out of play (the
-        // family-owned-geometry guard defers when any block exposes a
-        // callback), so the shared near-aliased column is not residualised
-        // into a degenerate near-zero column behind the family's back; the
-        // penalty + line search at solve time still resolves any residual
-        // near-collinearity.
+        // The causes share one time-basis design, but the likelihood sends each to
+        // its own risk set and event mask, so each gets its own output channel.
         let cause_priority =
             100u8.saturating_add(u8::try_from(cause_count - cause).unwrap_or(u8::MAX));
         let cause_jacobian = std::sync::Arc::new(AdditiveBlockJacobian {
@@ -4285,9 +4211,10 @@ pub(crate) fn fit_survival_transformation_model(
         checkpoint_persisted.then_some(persistent_warm_start_key.as_str()),
     )
     .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Convergence, reason))?;
-    let state = model
-        .update_state(&beta)
-        .map_err(|err| FitFailure::from(err).context("failed to evaluate survival optimum"))?;
+    let failed = |error: gam_solve::estimate::EstimationError| {
+        FitFailure::from(error).context("failed to evaluate survival optimum")
+    };
+    let state = model.update_state(&beta).map_err(failed)?;
     let lambdas = Array1::from_iter(penalty_blocks.iter().map(|block| block.lambda));
     // The fit reports the criterion the smoothing selection minimizes, read at the
     // published mode, so fits of the same rows can be compared by their marginal
@@ -4304,6 +4231,9 @@ pub(crate) fn fit_survival_transformation_model(
         .map_err(|error| {
             FitFailure::from(error).context("survival criterion at the fitted mode")
         })?;
+    model.set_penalty_lambdas(&vec![0.0; lambdas.len()]).map_err(failed)?;
+    let likelihood = model.update_state(&beta).map_err(failed)?;
+    model.set_penalty_lambdas(&lambdas.to_vec()).map_err(failed)?;
     let fitted_baseline_cfg =
         if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
             let time_beta = beta
@@ -4337,6 +4267,7 @@ pub(crate) fn fit_survival_transformation_model(
         lambdas,
         &summary,
         &state,
+        &likelihood,
         spec.age_exit.len(),
         survival_identity,
         &penalty_blocks,

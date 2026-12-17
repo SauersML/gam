@@ -21,13 +21,13 @@ use crate::estimate::EstimationError;
 use faer::Side;
 use faer::sparse::SparseColMat;
 use gam_linalg::faer_ndarray::{
-    FaerEigh, FaerLinalgError, FaerSymmetricFactor, array1_to_col_matmut,
+    FaerEigh, FaerLinalgError, FaerQr, FaerSymmetricFactor, array1_to_col_matmut,
 };
 use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
 use gam_linalg::sparse_exact::dense_to_sparse_symmetric_upper;
 use gam_linalg::utils::{StableSolver, array_is_finite, inf_norm};
 use gam_problem::{Coefficients, GlmLikelihoodSpec, InverseLink};
-use ndarray::{ArcArray1, Array1, Array2, ArrayView1};
+use ndarray::{ArcArray1, Array1, Array2, ArrayView1, Axis};
 use std::sync::Arc;
 
 /// Once-built, hyperparameter-invariant length-`n` row carrier for a
@@ -415,11 +415,14 @@ fn refined_solution(
 /// Minimum-norm penalized least squares on the numerically identified subspace
 /// of `H = XᵀWX + S_λ`, for an H that a strict Cholesky refused (#2901 V22).
 ///
-/// With `H = V Λ Vᵀ` and the rounding band `τ = p·ε·‖H‖₂`, the identified
-/// directions are those with `λ_i > τ`:
+/// The rank is decided on `C = D⁻¹HD⁻¹`, whose diagonal is one. On `H` itself a
+/// strong penalty raises the rounding band above every direction that only the
+/// data determine, and the cut would take those out of the fit. With
+/// `C = V Λ Vᵀ`, `u_i = D⁻¹v_i` and the band `τ = p·ε·‖C‖₂`, the null space of `H`
+/// is `N = span{u_i : λ_i ≤ τ}`, and
 ///
-///   β   = Σ_{λ_i > τ} v_i (v_iᵀ r) / λ_i,
-///   EDF = tr(H⁺ XᵀWX) = rank − tr(H⁺ S_λ) = rank − Σ_{λ_i > τ} v_iᵀ S_λ v_i / λ_i.
+///   β   = (I − P_N) Σ_{λ_i > τ} u_i (u_iᵀ r) / λ_i,
+///   EDF = tr(H⁺ XᵀWX) = rank − Σ_{λ_i > τ} u_iᵀ S_λ u_i / λ_i.
 ///
 /// No ridge is added and no eigenvalue is floored. An eigenvalue below `−τ` is
 /// material indefiniteness, which `XᵀWX + S_λ` with non-negative weights cannot
@@ -429,30 +432,37 @@ fn minimum_norm_pls_solve(
     rhs: &Array1<f64>,
     penalty: &PirlsPenalty,
 ) -> Result<(Array1<f64>, f64), EstimationError> {
-    let p = penalized_hessian.nrows();
-    let (eigenvalues, eigenvectors) = penalized_hessian
+    let (scaled, scale) = gam_linalg::decision::equilibrate_gram(penalized_hessian);
+    let (eigenvalues, mut directions) = scaled
         .eigh(Side::Lower)
         .map_err(EstimationError::LinearSystemSolveFailed)?;
     let spectral_radius = eigenvalues
         .iter()
         .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-    let rounding_band = f64::EPSILON * p as f64 * spectral_radius;
+    let rounding_band = f64::EPSILON * eigenvalues.len() as f64 * spectral_radius;
     let min_eigenvalue = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
     if !(min_eigenvalue >= -rounding_band) {
         return Err(EstimationError::HessianNotPositiveDefinite { min_eigenvalue });
     }
-    let mut beta = Array1::<f64>::zeros(p);
-    let mut rank = 0usize;
+    for (mut row, &unit) in directions.rows_mut().into_iter().zip(&scale) {
+        row /= unit;
+    }
+    let (kept, null): (Vec<usize>, Vec<usize>) =
+        (0..eigenvalues.len()).partition(|&k| eigenvalues[k] > rounding_band);
+    let mut beta = Array1::<f64>::zeros(rhs.len());
     let mut penalty_trace = 0.0;
-    for (k, &lambda) in eigenvalues.iter().enumerate() {
-        if lambda <= rounding_band {
-            continue;
-        }
-        rank += 1;
-        let v = eigenvectors.column(k);
-        beta.scaled_add(v.dot(rhs) / lambda, &v);
-        let root_v = penalty.root.dot(&v);
-        penalty_trace += root_v.dot(&root_v) / lambda;
+    for &k in &kept {
+        let u = directions.column(k);
+        beta.scaled_add(u.dot(rhs) / eigenvalues[k], &u);
+        let root_u = penalty.root.dot(&u);
+        penalty_trace += root_u.dot(&root_u) / eigenvalues[k];
+    }
+    if !null.is_empty() {
+        let (basis, _) = directions
+            .select(Axis(1), &null)
+            .qr()
+            .map_err(EstimationError::LinearSystemSolveFailed)?;
+        beta = &beta - &basis.dot(&basis.t().dot(&beta));
     }
     if !array_is_finite(&beta) || !penalty_trace.is_finite() {
         return Err(EstimationError::LinearSystemSolveFailed(
@@ -461,14 +471,46 @@ fn minimum_norm_pls_solve(
             },
         ));
     }
-    let edf = (rank as f64 - penalty_trace).clamp(0.0, rank as f64);
-    Ok((beta, edf))
+    let rank = kept.len() as f64;
+    Ok((beta, (rank - penalty_trace).clamp(0.0, rank)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ndarray::array;
+
+    /// A penalty of 9e16 on one column puts the rounding band of the assembled matrix at 120, above
+    /// the 50 that the data give each wave. Two equal columns make the matrix singular, so the
+    /// waves are kept or lost by the rank decision.
+    #[test]
+    fn a_strong_penalty_beside_two_equal_columns_leaves_the_other_columns_alone() {
+        let (n, p) = (100, 6);
+        let x = Array2::from_shape_fn((n, p), |(row, col)| {
+            let angle = std::f64::consts::PI * (row as f64 + 0.5) / n as f64;
+            (angle * col.saturating_sub(1) as f64).cos()
+        });
+        let y = x.dot(&array![1.0, 2.0, 2.0, -1.0, 0.5, 5.0]);
+        let mut root = Array2::<f64>::zeros((1, p));
+        root[[0, p - 1]] = 3e8;
+        let penalty = PirlsPenalty { gram: root.t().dot(&root), root };
+        let fit = solve_penalized_least_squares_implicit(
+            &DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x)),
+            None,
+            y.view(),
+            Array1::ones(n).view(),
+            Array1::zeros(n).view(),
+            &penalty,
+            None,
+        )
+        .expect("the penalized solve");
+        // The shortest solution splits the level evenly.
+        let expected = array![1.5, 1.5, 2.0, -1.0, 0.5, 0.0];
+        let found = fit.beta.as_ref();
+        let miss = (found - &expected).fold(0.0_f64, |worst, gap| worst.max(gap.abs()));
+        assert!(miss < 1e-12, "coefficients {found} for {expected}, edf {}", fit.edf);
+        assert!((fit.edf - 4.0).abs() < 1e-12, "edf {}", fit.edf);
+    }
 
     /// At `λ = e³⁶` only the straight line is left that second differences do not see, and two
     /// sums give that line. A single solve of the assembled system misses it by about 1e-2 in the

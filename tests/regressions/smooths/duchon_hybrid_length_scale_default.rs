@@ -17,7 +17,7 @@
 //! origin.
 //!
 //! Fix: for the hybrid + cubic-default case the request layer resolves the
-//! smallest admissible *integer* `(nullspace, s)` via `resolve_duchon_orders`,
+//! smallest admissible *integer* `(nullspace, s)`,
 //! honoring the collocation order of the default operator penalties. This
 //! recovers the canonical thin-plate smoothness order `m = ⌊d/2⌋ + 1` and agrees
 //! with the fractional cubic default for odd `d`.

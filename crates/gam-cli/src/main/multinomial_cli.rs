@@ -2,33 +2,28 @@ use super::*;
 
 use gam::families::multinomial::{
     MultinomialFitRequest, MultinomialSavedModel, MultinomialSpreadDecline,
-    SAVED_MULTINOMIAL_KIND, fit_penalized_multinomial_formula,
+    fit_penalized_multinomial_formula,
     predict_multinomial_formula, predict_multinomial_formula_with_se,
 };
 use gam_problem::saved_model::{saved_model_header, write_saved_model};
 
-/// Whether the file at `path` holds a multinomial model, read from the header of the document. A
-/// file that cannot be read answers `false`: the caller's own load reports the error.
-pub(crate) fn is_multinomial_model_file(path: &Path) -> bool {
-    std::fs::read(path).is_ok_and(|bytes| {
-        saved_model_header(&bytes)
-            .is_ok_and(|header| header.kind.as_deref() == Some(SAVED_MULTINOMIAL_KIND))
-    })
+/// The kind of the saved model at `path`. A file that cannot be read has none: the caller's own load
+/// reports the error.
+pub(crate) fn saved_model_kind(path: &Path) -> Option<String> {
+    saved_model_header(&std::fs::read(path).ok()?).ok()?.kind
 }
 
-/// Reject a multinomial model at the entry of a post-fit command that has no
-/// multinomial path (`diagnose` / `sample` / `generate` / `report`). The Python
-/// surface exposes only `fit`/`predict`/`summary` for the multinomial family, so
-/// this is a clean parity boundary rather than a deferral — it turns the
-/// otherwise-cryptic `SavedModel` JSON parse failure into a directed message.
-pub(crate) fn reject_multinomial_model(path: &Path, command: &str) -> Result<(), String> {
-    if is_multinomial_model_file(path) {
-        return Err(format!(
-            "`gam {command}` does not support multinomial models; multinomial supports `fit` and \
-             `predict` (per-class softmax probabilities)"
-        ));
-    }
-    Ok(())
+/// Refuse a model with several outputs at the entry of a command that reads only scalar models. The
+/// Python package has the same commands for these models.
+pub(crate) fn refuse_multi_output_model(path: &Path, command: &str) -> Result<(), String> {
+    let (kind, supported) = match saved_model_kind(path).as_deref() {
+        Some(SAVED_MULTINOMIAL_KIND) => (SAVED_MULTINOMIAL_KIND, "`fit` and `predict`"),
+        Some(SAVED_RESPONSE_GEOMETRY_KIND) => {
+            (SAVED_RESPONSE_GEOMETRY_KIND, "`fit`, `predict` and `summary`")
+        }
+        _ => return Ok(()),
+    };
+    Err(format!("`gam {command}` does not support {kind} models; they support {supported}"))
 }
 
 fn load_multinomial_model(path: &Path) -> Result<MultinomialSavedModel, String> {

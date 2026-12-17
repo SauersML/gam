@@ -1989,6 +1989,8 @@ mod tests {
         route: Option<SiteMotionRoute>,
         m: [Array2<f64>; 4],
         g: [Array1<f64>; 4],
+        /// The multipliers of a mode the rows hold at every `θ`: `g(θ) = A(θ)ᵀμ(θ)` takes the place of `g`.
+        multipliers: Option<[Array1<f64>; 4]>,
         v: [Array1<f64>; 4],
     }
 
@@ -2014,6 +2016,7 @@ mod tests {
                 route: None,
                 m: [m0, m1, m2, m12],
                 g: [g0, array![0.2, -0.1, 0.05], array![-0.1, 0.3, 0.0], array![0.05, 0.05, -0.02]],
+                multipliers: None,
                 v: [beta, array![0.0, 0.0, 0.3], array![0.0, 0.0, -0.2], array![0.0, 0.0, 0.1]],
             }
         }
@@ -2079,6 +2082,49 @@ mod tests {
             }
         }
 
+        /// The moving family with a constrained mode at every `θ`. At `θ = 0` its gradient is `g`'s.
+        fn moving_at_a_mode(corner: f64) -> Self {
+            let mut family = Self::moving(corner);
+            family.multipliers = Some([
+                array![1.25, 3.0, 0.0],
+                array![0.15, -0.1, 0.0],
+                array![-0.1, 0.2, 0.0],
+                array![0.05, 0.03, 0.0],
+            ]);
+            family
+        }
+
+        fn gradient_at(&self, theta: [f64; 2]) -> Array1<f64> {
+            match &self.multipliers {
+                Some(mu) => Self::at(&self.a, theta).t().dot(&Self::at(mu, theta)),
+                None => Self::at(&self.g, theta),
+            }
+        }
+
+        fn gradient_rate(&self, theta: [f64; 2], k: usize) -> Array1<f64> {
+            match &self.multipliers {
+                Some(mu) => {
+                    Self::rate(&self.a, theta, k).t().dot(&Self::at(mu, theta))
+                        + Self::at(&self.a, theta).t().dot(&Self::rate(mu, theta, k))
+                }
+                None => Self::rate(&self.g, theta, k),
+            }
+        }
+
+        /// `∂²g/∂θ_k∂θ_l` at `θ = 0`.
+        fn gradient_pair_rate(&self, k: usize, l: usize) -> Array1<f64> {
+            let theta = [0.0, 0.0];
+            match &self.multipliers {
+                Some(mu) => {
+                    Self::pair_rate(&self.a, k, l).t().dot(&mu[0])
+                        + Self::rate(&self.a, theta, k).t().dot(&Self::rate(mu, theta, l))
+                        + Self::rate(&self.a, theta, l).t().dot(&Self::rate(mu, theta, k))
+                        + self.a[0].t().dot(&Self::pair_rate(mu, k, l))
+                }
+                None => Self::pair_rate(&self.g, k, l),
+            }
+        }
+
         /// The same family with its linearized fixed point solved by `route`.
         fn through(mut self, route: SiteMotionRoute) -> Self {
             self.route = Some(route);
@@ -2090,7 +2136,7 @@ mod tests {
                 &Self::at(&self.a, theta),
                 &self.bounds_at(theta),
                 &Self::at(&self.v, theta),
-                &Self::at(&self.g, theta),
+                &self.gradient_at(theta),
                 &Self::at(&self.m, theta),
             )
             .unwrap_or_else(|refusal| panic!("θ = {theta:?}: {refusal}"));
@@ -2129,7 +2175,7 @@ mod tests {
             let m_rate = Self::rate(&self.m, theta, k);
             let motion = ConeLaplaceMotion {
                 mode_response: Self::rate(&self.v, theta, k),
-                gradient_rate: Self::rate(&self.g, theta, k),
+                gradient_rate: self.gradient_rate(theta, k),
                 precision_rate_on_mean: m_rate.dot(term.mean_offset()),
                 precision_rate_on_normals: m_rate.dot(term.normal_solves()),
                 constraint_rate: self.row_motion(theta, k),
@@ -2158,7 +2204,7 @@ mod tests {
             let m_pair = Self::pair_rate(&self.m, k, l);
             let pair = ConeLaplacePairMotion {
                 mode_response: Self::pair_rate(&self.v, k, l),
-                gradient_rate: Self::pair_rate(&self.g, k, l),
+                gradient_rate: self.gradient_pair_rate(k, l),
                 precision_rate_on_loads: m_pair.dot(&term.pair_loads()),
                 constraint_rate: self.row_pair_motion(k, l),
             };
@@ -2320,13 +2366,14 @@ mod tests {
     /// Both derivatives where the curvature along the normals is lifted: below `−κ` of the
     /// multipliers' own, past the fold of the continuation, and past the point where `M + AᵀT̃A` at
     /// the starting sites is indefinite. Rows at rest, moving, and three over two directions, whose
-    /// multipliers are only fixed as the shortest ones.
+    /// multipliers are only fixed as the shortest ones. The lift reads the multipliers of `g = Aᵀμ`, so
+    /// the moving rows hold the mode at every `θ`.
     #[test]
     fn both_derivatives_hold_where_the_normal_curvature_is_lifted_3173() {
         for corner in [-0.2, -1.5, -9.0] {
             for (label, family) in [
                 ("rows at rest", Family::new(corner)),
-                ("moving rows", Family::moving(corner)),
+                ("moving rows", Family::moving_at_a_mode(corner)),
                 ("dependent rows", Family::dependent(corner)),
             ] {
                 assert!(family.term([0.0, 0.0]).lifted.is_some(), "{label}, M11 {corner}: nothing was lifted");

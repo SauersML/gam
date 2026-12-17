@@ -2,10 +2,8 @@
 //! works as the Bernoulli marginal-slope (BMS) surface backend, exactly like
 //! the duchon/matern backbones do.
 //!
-//! Pattern mirrored from `tests/marginal_slope_neyman_orthogonal_reference.rs`
-//! (the shipped `fit_from_formula` + `FitConfig{family, slope_formula,
-//! z_column}` arm, its SplitMix64 data law, and its Sim-B truth-recovery
-//! bound): a known smooth marginal surface alpha(x1, x2) plus a planted
+//! The fit goes through `fit_from_formula` with `FitConfig{family,
+//! slope_formula, z_column}`: a known smooth marginal surface alpha(x1, x2) plus a planted
 //! slope surface beta(x1) = 0.2 + 0.9*x1 drive a single principled
 //! Bernoulli-probit draw per row on the latent driver z ~ N(0,1), which is
 //! handed to Stage 2 directly as the `z` column. Both the marginal and the

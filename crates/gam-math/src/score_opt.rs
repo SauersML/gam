@@ -517,109 +517,23 @@ pub enum ScoreSearchError<E> {
 /// spends at most `D` subdivisions per cell it finally certifies, because each
 /// one halves the cell it is working in.
 ///
-/// So the whole traversal costs at most `D` times the size of the certified
-/// decomposition, and the budget is that product with the decomposition
-/// allowed `2 D` cells — twice as many certified cells as the domain has
-/// resolvable binary levels. Measured on #2546's cascade: every terminating
-/// search on that surface spent 33–39 subdivisions at `D = 32`, i.e. about `D`,
-/// against a budget of `2 D² = 2048`; the non-terminating one passes 40 000
-/// with its bracket still halving cleanly at every node. The margin over the
-/// deepest currently-successful search is ~60x, so the budget is invisible to
-/// every search that converges and is reached in under a second by one that
-/// does not.
+/// So a search that certifies `C` cells spends at most `C·D` subdivisions. `D` is
+/// geometry; `C` cannot be known in advance, and the budget allows for `8 D`
+/// cells. Measured at `D = 32`: the converging searches of a residual cascade
+/// certify about one cell (33 to 39 subdivisions), the widest decomposition met,
+/// of an order-one smoothing spline, had 65 to 128 cells, and no multiplier
+/// between 8 and 128 let another search finish.
 ///
-/// gam#2614 — that ~60x margin is NOT general, and the `2 D` cell allowance is
-/// the reason. The `D` factor is derived: no cell survives more than `D`
-/// halvings before it is narrower than `resolution`. The cell allowance is an
-/// assumption about how many cells a criterion's certified decomposition
-/// contains, which is exactly what the search cannot know in advance.
-///
-/// Read the calibration above again: spending about `D` subdivisions IN TOTAL,
-/// at `D` per certified cell, means that surface's decomposition was about ONE
-/// cell. The `2 D` allowance (64 cells at `D = 32`) was never exercised there,
-/// so the quoted margin is headroom over a single-cell case.
-///
-/// Measured since, at the same `D = 32`, which is why the multiplier below is 8
-/// and not 2. Bisected across the FULL `spline_scan` set:
-///
-/// ```text
-///   2 D² (  64 cells)  order_one_scan_matches_dense_random_walk_posterior refused
-///   4 D² ( 128 cells)  passes
-///   8 D² ( 256 cells)  passes          <- shipped
-/// 128 D² (4096 cells)  passes, and NO further test passes
-/// ```
-///
-/// That search is not going deeper than `D` per cell — the depth bound is a hard
-/// geometric fact. It isolates structure over a decomposition of 65–128 cells,
-/// wider than the `2 D` allowance anticipated, so against that surface the older
-/// "~60x margin" was negative. Nothing above `8 D²` buys another passing test.
-///
-/// A larger allowance does NOT repair the other scan refusals, and raising it
-/// past this point actively HIDES their cause. At `128 D²` the budget message
-/// disappears entirely and
-/// `state_snapshot_round_trips_predict_and_training_sample_size_bit_for_bit` —
-/// which exhausted the budget at both 2048 and 8192 — instead reports
-/// `OptimumResolutionFlat` on a bracket `2.15e-6` wide, about twice the endpoint
-/// `eval_err` of `~9.6e-7`. The budget was masking a score-RESOLUTION floor.
-/// Likewise `weighted_scan_dgp_2300_search_terminates_in_bounded_evaluations`
-/// fails identically at every multiplier tested, because its certificates carry
-/// `eval_err ~1e-6` while the search requests `resolution = 1.49e-8`.
-///
-/// So: three of the four `spline_scan` failures are evaluation-conditioning, not
-/// cell shortage, and no allowance reaches them. Do not raise this constant
-/// further expecting it to fix them — it converts a budget refusal into a
-/// resolution refusal and gains no coverage.
+/// Raising it is therefore no repair for a refusal (#2614). Where the certified
+/// evaluation error reaches the requested resolution, no cell can be separated,
+/// and a larger budget only turns the refusal into an unresolved cell. Where the
+/// value enclosure is too wide, no cell can be retired: a rank-deficient cascade
+/// design was refused at every requested resolution from `1.5e-8` to `1e-3`, and
+/// certified at each of them once its enclosure took the centred form.
 ///
 /// A degenerate domain still gets a budget of at least one subdivision: the
 /// bound is a backstop against unbounded breadth, never a refusal of the first
 /// split.
-///
-/// # The request, not the budget, is what actually binds (#2614, measured 0731)
-///
-/// Callers pass `f64::EPSILON.sqrt()` (`1.4901161193847656e-8`) as the requested
-/// resolution — a MACHINE constant. The achievable certified evaluation error is
-/// a property of the problem and varies by more than forty times between callers:
-///
-/// | caller | `evaluation_error` | `requested_resolution` | terminal bracket |
-/// |---|---|---|---|
-/// | `gam-solve` spline_scan | `9.741e-7` | `1.490e-8` | — |
-/// | `gam-predict` weighted scan | `2.302e-8` | `1.490e-8` | `~4.8e-8` ≈ 2 × eval_err |
-///
-/// In both the error EXCEEDS the request, and `gam-predict` terminates at almost
-/// exactly twice its own evaluation error — the floor you would predict, since
-/// inside that width the endpoint enclosures overlap and no comparison is
-/// decidable. In both the derivative enclosure straddles zero, so even the sign
-/// of the slope is undecidable there.
-///
-/// A fixed `sqrt(EPSILON)` request cannot be right for both. The resolution
-/// should be derived from the evaluator's certified error at the working point
-/// rather than pinned to a machine constant.
-///
-/// # That recommendation is NOT the repair for a budget refusal, measured
-///
-/// It was taken as one, and the discriminator says otherwise. On a rank-deficient
-/// cascade design (36 rows, 1725 columns, 33 modes on a 40.6-wide domain) that
-/// refused here at 8193/8192 subdivisions, the same search was run at four
-/// requested resolutions spanning five orders — `1.49e-8`, `1e-6`, `1e-4`,
-/// `1e-3` — and **every one refused**, the terminal cell merely walking down the
-/// domain (`-16.79`, `-18.51`, `-20.08`, `-20.59`) as the request coarsened.
-/// Matching the request to the evaluator's error bought nothing there.
-///
-/// What bound that search was the ENCLOSURE, one level down: the score's value
-/// range was a natural interval extension, first order in the cell width with
-/// constant `rank` (`33.0·w`, over six decades) against an exact `|f'|` of
-/// `1.15e-5`. `resolution_flat_region` reads that range, so no cell could be
-/// retired at any request. With the centred form in
-/// [`AffineRemlProfile::enclose`] the same design certifies in 0.4 s at every
-/// one of those four requests.
-///
-/// The two `spline_scan` refusals named above also both PASS now
-/// (`cargo test -p gam-solve --lib`, 1898 of 1901, and neither is among the
-/// three reds). So the table above stands as a measurement of a real
-/// mismatch — a machine constant is still the wrong source for a
-/// problem-dependent tolerance — but the failures it was written to explain are
-/// gone, and it should not be cited as the cause of a fresh one without a
-/// discriminator like the ladder above.
 pub(crate) fn subdivision_budget(lo: f64, hi: f64, resolution: f64) -> (usize, u32) {
     let width = hi - lo;
     if !(width.is_finite() && width > 0.0 && resolution.is_finite() && resolution > 0.0) {
@@ -1517,7 +1431,7 @@ where
 /// The derivative bound is what makes the verdict reachable for an oracle that
 /// builds its value range from endpoint balls. That range already holds both
 /// endpoints' forward error, so `U-L` exceeds `2 rho` at every positive width
-/// and the diameter alone never retires a cell. On the spline scan's
+/// and the diameter alone never retires a cell. On a smoothing spline's
 /// near-interpolation tail the derivative's own rounding floor straddles zero
 /// as well, so those cells could be neither retired, sign-excluded nor
 /// dominated, and the search subdivided them until its budget ran out (#2902
@@ -5215,7 +5129,7 @@ mod tests {
 
     /// #2902 row 3: a plateau whose derivative oracle carries a rounding floor far
     /// above the exact slope, and whose value ranges are built from endpoint
-    /// balls, as the spline scan's near-interpolation tail is. No cell there can
+    /// balls, as on a smoothing spline's near-interpolation tail. No cell there can
     /// be sign-excluded, isolated or dominated, and every value diameter exceeds
     /// twice the value error, so the diameter test alone leaves the search
     /// subdividing until its budget runs out. The derivative bound retires the
