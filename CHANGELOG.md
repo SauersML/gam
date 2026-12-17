@@ -1,10 +1,8 @@
 ## Unreleased
 
-- **Yes/no and count fits no longer solve for a model without penalties** (gam#4595). After its
-  search every fit looked for a second, lower optimum where all smoothing is gone. There a yes/no
-  fit separates some of its rows, and the attempt took hundreds of steps, often longer than the rest
-  of the fit. A second-order expansion at the optimum now rules that point out first. The check for
-  too small a basis also runs once per fit instead of twice, and several times faster for wide models.
+- **The check for too small a basis runs on the final fit only** (gam#4595). It also ran on every
+  size a growing smooth only tried, where nobody reads it. For yes/no and count fits it now works
+  over pairs of rows where that takes less arithmetic than working over pairs of columns.
 - **A measure-jet smooth of two or more variables keeps its default size.** A fit starts most smooths
   small and gives them more functions while the data ask for them. That needs every size to contain
   the one before, which no size of `mjs()` does, because it moves its centers to the middle of the

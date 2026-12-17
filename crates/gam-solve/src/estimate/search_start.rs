@@ -1,12 +1,9 @@
 //! Where the λ search starts: the data curvature at the cold P-IRLS start, and
-//! the start point read from it. And whether a second search is worth its start.
+//! the start point read from it.
 
-use super::reml::penalty_logdet::PenaltyPseudologdet;
-use super::reml::outer_eval::reml_robust_jeffreys_link;
 use super::rho_domain::PenaltyRangeGrams;
 use super::*;
-use gam_linalg::matrix::{FiniteSignedWeightsView, xt_diag_x_signed};
-use gam_problem::{OrderedRhoBounds, ResolvedLikelihoodScale};
+use gam_problem::OrderedRhoBounds;
 
 impl RemlState<'_> {
     /// The row weights `W` of the data curvature `XᵀWX` that the λ search's
@@ -114,75 +111,5 @@ impl RemlState<'_> {
             }
         }
         Some(rho)
-    }
-
-    /// How far the criterion at `face` lies above the one at the certified optimum
-    /// `rho`, with the log-likelihood expanded to second order at the optimum's `β̂`:
-    /// the difference between the two points of
-    ///
-    /// ```text
-    /// min_β [½(β − β̂)ᵀXᵀWX(β − β̂) + (β − β̂)ᵀS_ρ̂β̂ + ½βᵀS_ρβ] + ½log|XᵀWX + S_ρ| − ½log|S_ρ|₊
-    /// ```
-    ///
-    /// One factorization in place of the inner solve at the face. Without its penalties a
-    /// binomial fit separates some of its rows, `β̂` runs off, and that solve takes hundreds
-    /// of steps (#4595). What decides are the determinants: every direction a penalty
-    /// held costs half the log of its data curvature over what is left of the penalty, and
-    /// the likelihood seldom gains as much there.
-    ///
-    /// `None` where the expansion does not stand in for the solve: a dispersion that is not
-    /// one, a sparse factorization, constraints, a Jeffreys term, or a curvature that is not
-    /// positive definite.
-    pub(crate) fn modelled_rise(
-        &self,
-        rho: &Array1<f64>,
-        face: &Array1<f64>,
-    ) -> Result<Option<f64>, EstimationError> {
-        let scale = self.config.likelihood.resolved_scale();
-        if !matches!(scale, Ok(ResolvedLikelihoodScale::Unit))
-            || self.fit_prices_constrained_laplace()
-            || reml_robust_jeffreys_link(&self.config).is_some()
-        {
-            return Ok(None);
-        }
-        let bundle = self.obtain_eval_bundle(rho)?;
-        if bundle.sparse_exact.is_some() {
-            return Ok(None);
-        }
-        let solved = bundle.pirls_result.as_ref();
-        let mode = solved.reparam_result.qs.dot(solved.beta_transformed.as_ref());
-        let curvature = FiniteSignedWeightsView::try_new(solved.finalweights.view())
-            .and_then(|weights| xt_diag_x_signed(self.x(), weights))
-            .map_err(EstimationError::InvalidInput)?
-            .to_dense();
-        let penalties = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
-        // `S_ρβ̂`, the factor of `XᵀWX + S_ρ`, and what the criterion adds to the fit.
-        let at = |rho: &Array1<f64>| -> Result<Option<_>, EstimationError> {
-            let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
-            let mut penalty = Array2::<f64>::zeros(curvature.dim());
-            for (part, &lambda) in penalties.iter().zip(&lambdas) {
-                part.accumulate_weighted(&mut penalty, lambda);
-            }
-            let Ok(factor) = (&curvature + &penalty).cholesky(Side::Lower) else {
-                return Ok(None);
-            };
-            let log_det: f64 = factor.diag().iter().map(|pivot| 2.0 * pivot.ln()).sum();
-            let penalty_log_det = PenaltyPseudologdet::from_penalties(&penalties, &lambdas, self.p)
-                .map_err(EstimationError::InvalidInput)?
-                .value();
-            let prior = self.evaluate_configured_rho_prior(rho).cost;
-            let volume = 0.5 * (log_det - penalty_log_det) + prior;
-            Ok(Some((penalty.dot(&mode), factor, volume)))
-        };
-        let (Some((held, _, volume)), Some((left, factor, face_volume))) = (at(rho)?, at(face)?)
-        else {
-            return Ok(None);
-        };
-        // The step from `β̂` to the minimum at the face gains `½gᵀ(XᵀWX + S)⁻¹g`.
-        let force = &left - &held;
-        let fit = 0.5 * (mode.dot(&force) - force.dot(&factor.solvevec(&force)));
-        let rise = fit + face_volume - volume;
-        log::debug!("[OUTER] the criterion at the face is modelled {rise:.6e} above the optimum");
-        Ok(rise.is_finite().then_some(rise))
     }
 }

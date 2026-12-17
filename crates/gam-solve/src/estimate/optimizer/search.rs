@@ -6,7 +6,7 @@ use crate::estimate::evaluation::materialize_link_outer_hessian;
 use crate::estimate::external_options::resolved_external_inverse_link;
 use crate::estimate::reml::reml_outer_engine::EvalMode;
 use crate::estimate::rho_domain::{PenaltyRangeGrams, ResolvabilityDomain, precision_box};
-use crate::model_types::{FaceProbe, FaceSearch, FaceValue};
+use crate::model_types::FaceProbe;
 use crate::rho_optimizer::{
     InnerProgressFeedback, OuterEvalOrder, OuterProblem, OuterResult, SeedOutcome,
     probe_face_for_a_lower_basin,
@@ -83,8 +83,7 @@ impl SearchProblem<'_> {
 
     /// Search ρ from one start, then from the least-penalized face when the
     /// criterion there is below the certified optimum (#1561). A continued
-    /// search starts at a certified optimum and is not probed. Nor is a face
-    /// that [`RemlState::modelled_rise`] puts above the optimum.
+    /// search starts at a certified optimum and is not probed.
     pub(super) fn over_rho(
         &self,
         state: &mut RemlState<'_>,
@@ -107,19 +106,9 @@ impl SearchProblem<'_> {
         if corrected || domain.lower.is_empty() {
             return Ok((certified, None));
         }
-        let face = self.least_penalized_face(certified.rho.view());
-        if certified_optimum(&certified)
-            && let Some(rise) = state.modelled_rise(&certified.rho, &face)?
-            && rise >= 0.0
-        {
-            let probe = FaceProbe {
-                face_rho: face.to_vec(),
-                face: FaceValue::Modelled { rise },
-                certified_criterion: certified.final_value,
-                second_search: FaceSearch::NotRun,
-            };
-            return Ok((certified, Some(probe)));
-        }
+        // The energy of a ridge that ended below that would hide every gain of the others.
+        let mut face = self.least_penalized.clone();
+        face.zip_mut_with(&certified.rho, |edge, &rho| *edge = edge.min(rho));
         probe_face_for_a_lower_basin(
             state,
             certified,
