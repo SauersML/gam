@@ -391,8 +391,9 @@ pub trait IndependentOuterSearch<F> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoefficientModeRefusal {
     /// The objective falls below the mode along a boundary the coefficient
-    /// space approaches without reaching, so the posterior's infimum is not a
-    /// mode and these data do not identify the fitted point (gam#3003).
+    /// space approaches without reaching, so the fitted point is not the optimum
+    /// (gam#3003). Another point may still be one: this is no verdict on the
+    /// data (gam#3209).
     NotIdentified {
         /// The family's certificate, rendered for the error message.
         reason: String,
@@ -2231,6 +2232,23 @@ pub trait CustomFamily {
     ///   block-diagonal default).
     fn outer_default_trustworthy_for_joint_hessian(&self, specs: &[ParameterBlockSpec]) -> bool {
         specs.len() <= 1 || self.likelihood_blocks_uncoupled() || self.has_explicit_joint_hessian()
+    }
+
+    /// The family whose joint Hessian the criterion's log-determinant reads, with all its
+    /// derivatives, where that is not this family's own (gam#2748).
+    ///
+    /// The mode, its score and its response to the outer coordinates stay this family's; the
+    /// difference between the two Hessians enters through that response alone. A family answers
+    /// `Some` when its Hessian has a term that can cancel the curvature at the mode without
+    /// making the likelihood any wider, which the Laplace term would price as width. Both
+    /// families supply a joint Hessian workspace with its first derivative, and a ψ workspace if a
+    /// ψ moves a design. Neither arms the Jeffreys term, rescales its curvature or supplies an
+    /// outer Hessian of its own.
+    fn criterion_curvature_family(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
     }
 
     /// Optional scale-aware exact joint curvature for the outer REML calculus.

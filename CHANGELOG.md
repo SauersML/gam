@@ -1,11 +1,40 @@
 ## Unreleased
 
+- **The check for level stretches of the criterion takes fewer trials.** Before a fit is certified,
+  gam follows the criterion along every smoothing parameter that shows no minimum. It now reads from
+  the terms each slope is the sum of how far no slope can show, and leaves out the way beyond a limit
+  the parameter has practically reached. With an earlier form of this change a binary fit with two
+  flexible blocks on 6,000 rows took 248 s instead of 1,284, with the same predictions (one run each).
+- **A smooth keeps its straight line where its rows leave a gap.** In `s(x, by=g)`, a level whose rows
+  cover only part of `x` lost the functions that none of its rows reach, and with them the straight
+  line. Beyond its rows its curve then ran flat. In 12 simulated fits of a line that rises by 2, with
+  noise 0.1 and one level seen only up to x = 0.4, the default smooth was off by 0.94 (root mean
+  square) over the rest of the range, and is now off by 0.03. Where the level has rows the curves
+  change little. `x + s(x)` with a gap in `x` had the same fault. A function is now left out only when
+  neither the rows nor a penalty say anything about it.
+- **A smooth's basis no longer grows for a gain that cannot be seen.** A fit with default bases was
+  fitted again with larger ones for any gain of evidence above the least its criterion resolves. The
+  smooths of a fit may now give up log evidence of a hundredth of its degrees of freedom together:
+  the fit's own error is about half a unit for each degree of freedom, and this is what 1 % more of
+  that error is worth. A Gaussian fit with 20 smooths and 10,000 rows takes 8.1 seconds instead of
+  21.0, a yes/no fit with four smooths 4.5 instead of 10.2, with the same error against the truth.
+- **A smooth beside a penalized slope gets the same basis in any unit of the slope's covariate.** On a
+  covariate of size 1e8, such as a position in base pairs, the smooth's own penalties were taken for
+  zero when the size of its basis was chosen, so the size could be wrong.
 - **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
   the constraints one after another and used to subtract each from the covariance of the rest. With
   more constraints than free directions one of them can have next to no variance left, and the rule
   divided by it. In three interval-censored fits on 300 simulated rows the rule then worked with a
   covariance that was wrong by 0.1 to 9 variances. gam refused those fits; a smaller error of this kind
   would have gone unnoticed. The rule now turns the coordinates instead, which loses nothing.
+- **A binomial fit with a learned link no longer runs into a place that is not there.** The search
+  for the smoothing parameters of `link(type=flexible(...))` weighs how wide the likelihood is around
+  the fitted coefficients, by its curvature at that one point. Part of that curvature comes from the
+  link bending with the index. It can cancel the rest at the point though the likelihood is no
+  wider, and the criterion then fell without limit. Such fits were refused, or certified on the way
+  down (#2748). The criterion now leaves that part out. For given smoothing parameters the
+  coefficients and their standard errors are the same; the smoothing parameters chosen, and so the
+  fits with a learned link, change.
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
@@ -137,7 +166,8 @@
 
 - **A split-conformal band is centred on the point it is published with.** Under a curved link it was
   built around the plug-in mean while the table reported the posterior mean. Its scale now reads each
-  row's prior weight, and it also applies to residual-cascade models. A full-conformal set outside the
+  row's prior weight, so a weighted model needs its weight column in the calibration rows and in the
+  new ones. It also applies to residual-cascade models. A full-conformal set outside the
   training range is built on the same clipped covariates as its point.
 
 - **Full-conformal sets of Poisson fits end, and binomial fits with several strengths certify.** A
