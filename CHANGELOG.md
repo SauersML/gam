@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **The p-value of a slope or smooth no longer loses its power beside a smooth with many knots.** The
+  test removed every column of the other smooths from the data. A smooth that had grown to 27 columns
+  on 40 rows left almost nothing to test with, and a slope of three standard errors came out at
+  p = 0.55 instead of 0.004. The roughest bends of the other smooths now keep their fitted penalty in
+  the test. Beside smooths of the starting size nothing changes. The fits themselves were right.
 - **A search for the smoothing no longer gives up while its steps still earn something.** Each step was
   compared with the rounding of the criterion, and two steps below it in a row ended the search.
   Steps that are kept short can stay below it although the way ahead is still long. `y ~ matern(x,
