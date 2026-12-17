@@ -155,7 +155,8 @@
 
 - **A split-conformal band is centred on the point it is published with.** Under a curved link it was
   built around the plug-in mean while the table reported the posterior mean. Its scale now reads each
-  row's prior weight, and it also applies to residual-cascade models. A full-conformal set outside the
+  row's prior weight, so a weighted model needs its weight column in the calibration rows and in the
+  new ones. It also applies to residual-cascade models. A full-conformal set outside the
   training range is built on the same clipped covariates as its point.
 
 - **Full-conformal sets of Poisson fits end, and binomial fits with several strengths certify.** A
