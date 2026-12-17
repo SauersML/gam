@@ -130,22 +130,14 @@ impl QuadraticFit<'_> {
     /// coefficients are reported at their mode, so the average's distance from it belongs to their
     /// variance.
     ///
-    /// `constrained` names the coefficients that a constraint within reach acts on, and is empty
-    /// without one. The fits along a line don't know the constraint. A weaker penalty lets them run
-    /// further across it, and the average would take that distance for an uncertainty of the
-    /// constrained fit, whose intervals could then miss their own estimate. The strengths of these
-    /// coefficients have no average. The `response` of a constrained fit is `Hβ̂`: the constraints
-    /// keep pushing as they do at its mode, and every line runs through it.
-    ///
     /// `None` where an average misses its precision. A fit is not lost over that: it publishes the
     /// first-order correction and names that method.
     pub fn averaged_correction(
         &self,
         inverse: &Array2<f64>,
         rho_covariance: &Array2<f64>,
-        constrained: &[bool],
     ) -> Result<Option<Array2<f64>>, String> {
-        match self.smoothing_correction(inverse, rho_covariance, constrained) {
+        match self.smoothing_correction(inverse, rho_covariance) {
             Ok(correction) => Ok(Some(correction)),
             Err(missed @ LineError::Unresolved { .. }) => {
                 log::warn!("{FIRST_ORDER_ONLY} The reason: {missed}");
@@ -159,7 +151,6 @@ impl QuadraticFit<'_> {
         &self,
         inverse: &Array2<f64>,
         rho_covariance: &Array2<f64>,
-        constrained: &[bool],
     ) -> Result<Array2<f64>, LineError<String>> {
         let refused = |error: ndarray::ShapeError| LineError::Point(error.to_string());
         let p = inverse.nrows();
@@ -175,9 +166,7 @@ impl QuadraticFit<'_> {
         let mut images = Array2::<f64>::zeros((p, 0));
         for (index, penalty) in self.penalties.iter().enumerate().take(searched) {
             let columns = penalty.col_range.clone();
-            let held = constrained.get(columns.clone()).is_some_and(|held| held.contains(&true));
-            let average = if held { None } else { self.averaged_over(index)? };
-            let Some(mut average) = average else {
+            let Some(mut average) = self.averaged_over(index)? else {
                 let force = penalty.local.dot(&mode.slice(s![columns.clone()]));
                 let slope = inverse.slice(s![.., columns]).dot(&force) * -self.strengths[index];
                 slopes.column_mut(index).assign(&slope);

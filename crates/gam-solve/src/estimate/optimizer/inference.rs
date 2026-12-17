@@ -597,22 +597,15 @@ impl CoefficientCovariance {
     /// ([`crate::strength_average`]). A fit without noise has no density to average with and keeps
     /// the first-order correction, and so does one whose average misses its precision.
     ///
-    /// The average is over fits without constraints. `constrained` is the conditional posterior and
-    /// the `s·H⁻¹` it truncates. Where its draws meet a constraint, a weaker penalty would let the
-    /// free fit run further across it, and the average would take that distance for an uncertainty
-    /// of the constrained fit: its intervals could then miss their own estimate. The first-order
-    /// correction reads only how the coefficients move at `ρ̂`, and stays. A constraint out of reach
-    /// changes nothing.
+    /// `constrained` is the conditional posterior and the `s·H⁻¹` it truncates. Where its draws meet
+    /// a constraint the first-order correction stays
+    /// ([`ConstrainedPosteriorGeometry::averaged_correction`]).
     fn average_over_strengths(
         &mut self,
         fit: &AcceptedFit<'_, '_>,
         dispersion: &FittedDispersion,
         constrained: Option<(&ConstrainedPosteriorGeometry, &Array2<f64>)>,
     ) -> Result<(), EstimationError> {
-        let out_of_reach = |law: &ConstrainedPosteriorGeometry| matches!(law.correction(), Ok(None));
-        if constrained.is_some_and(|(posterior, _)| !out_of_reach(posterior)) {
-            return Ok(());
-        }
         let (Some(ambient), Some(rho_covariance), false) = (
             constrained.map(|(_, untruncated)| untruncated).or(self.conditional.as_ref()),
             &self.rho_covariance,
@@ -620,21 +613,22 @@ impl CoefficientCovariance {
         ) else {
             return Ok(());
         };
-        let averaged = averaged_smoothing_correction(
-            fit.state,
-            fit.pirls,
-            fit.lambdas,
-            dispersion.covariance_scale,
-            fit.hessian,
-            &(ambient / dispersion.covariance_scale),
-            rho_covariance,
-        )?;
-        let unmoved = Array1::zeros(ambient.nrows());
-        let reached = averaged.as_ref().zip(constrained).is_some_and(|(averaged, (posterior, _))| {
-            let widened = posterior.smoothing_corrected(ambient, averaged, &unmoved);
-            !widened.is_ok_and(|(_, law)| out_of_reach(&law))
-        });
-        if averaged.is_some() && !reached {
+        let average = || {
+            averaged_smoothing_correction(
+                fit.state,
+                fit.pirls,
+                fit.lambdas,
+                dispersion.covariance_scale,
+                fit.hessian,
+                &(ambient / dispersion.covariance_scale),
+                rho_covariance,
+            )
+        };
+        let averaged = match constrained {
+            Some((posterior, _)) => posterior.averaged_correction(ambient, average)?,
+            None => average()?,
+        };
+        if averaged.is_some() {
             self.first_order_correction = std::mem::replace(&mut self.correction, averaged);
             self.correction_method = Some(SmoothingCorrectionMethod::AveragedOverStrengths {
                 rho_dimension: fit.rho.len(),
