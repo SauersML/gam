@@ -24,8 +24,12 @@ instead of dropping them. Only a fit refused as unconverged
 Every tolerance is a multiple of the Monte Carlo standard error across
 replicates. The multiple is the two-sided normal quantile at the declared
 family-wise false-alarm rate, Bonferroni-split over the four assertions (two
-per family). Coverage that is too HIGH fails exactly like coverage that is too
-low: a conservative band is a calibration defect, not a safety margin.
+per family). The coverage has a lower limit only: ``V_c`` averages over the
+smoothing parameters, and such a band covers 95% on average over curves as rough
+as the prior expects, so smooth curves like these are covered more often. How
+wide the band may be is held by ``MEAN_VARIANCE_RATIO_LIMIT`` in
+``test_smoothing_correction_first_order.py``, on the same curves. The two
+surfaces must still agree with each other from both sides.
 """
 
 from __future__ import annotations
@@ -148,5 +152,5 @@ def test_sample_mean_intervals_cover_like_predict(family: str) -> None:
     )
     warnings.warn(report, stacklevel=1)
 
-    assert abs(cover - _LEVEL) <= _Z * cover_se, report
+    assert cover >= _LEVEL - _Z * cover_se, report
     assert abs(gap) <= _Z * gap_se, report

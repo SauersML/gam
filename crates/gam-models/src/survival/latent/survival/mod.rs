@@ -21,7 +21,7 @@ use crate::custom_family::{
     BlockWorkingSet, BlockwiseFitOptions, ConstraintSet, CustomFamily,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, fit_custom_family_arming_on_evidence,
-    fit_custom_family_fixed_log_lambdas,
+    fit_custom_family_fixed_log_lambda_warm_start,
 };
 use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
 use crate::fit_orchestration::FitFailure;
@@ -773,36 +773,29 @@ pub(crate) fn fit_latent_survival_terms(
         // The surrogate reads interval rows at `L` only, so the (unused)
         // `q_right` channel cannot drift the fit; leaving the right design/mass
         // in place is harmless (no interval row remains to read it).
-        // Fixed-λ surrogate: no outer smoothing loop runs here, and the inner
-        // solve is convergence-gated inside `fit_custom_family_fixed_log_lambdas`,
-        // so the assembled surrogate fit is (vacuously) outer-converged.
-        let warm_fit = fit_custom_family_fixed_log_lambdas(&warm_family, &blocks, options, None)
-            .map_err(|surrogate_error| {
-                // The surrogate's solver error, carried whole (#2937).
-                FitFailure::from(surrogate_error).context(format!(
-                    "latent interval warm start: the {surrogate_name} surrogate fit failed \
-                     (so the interval fit cannot be safely warm-started; the surrogate has an \
-                     interior optimum and should converge — investigate the surrogate, not the \
-                     interval kernel)"
-                ))
-            })?;
-        let warm_beta_usable = warm_fit
-            .block_states
-            .iter()
-            .any(|s| s.beta.iter().all(|v| v.is_finite()) && s.beta.iter().any(|&v| v != 0.0));
-        if !warm_beta_usable {
+        // A start reads the surrogate's mode at the blocks' own log λ and nothing of its
+        // posterior.
+        let (warm_betas, converged, cycles) =
+            fit_custom_family_fixed_log_lambda_warm_start(&warm_family, &blocks, options).map_err(
+                |surrogate_error| {
+                    // The surrogate's solver error, carried whole (#2937).
+                    FitFailure::from(surrogate_error).context(format!(
+                        "latent interval warm start: the {surrogate_name} surrogate fit failed \
+                         (so the interval fit cannot be safely warm-started; the surrogate has an \
+                         interior optimum and should converge — investigate the surrogate, not the \
+                         interval kernel)"
+                    ))
+                },
+            )?;
+        if !converged || warm_betas.iter().flatten().all(|&v| v == 0.0) {
             return Err(FitFailure::numerical(format!(
-                "latent interval warm start: the {surrogate_name} surrogate returned a \
-                 degenerate (non-finite or all-zero) β across every block; the warm start \
-                 cannot seed the interval fit. This indicates the surrogate's time-block \
-                 design is rank-deficient or the inner solve stalled at the seed — \
-                 investigate the surrogate before retrying the interval fit."
+                "latent interval warm start: the {surrogate_name} surrogate has no usable mode \
+                 after {cycles} cycles (converged: {converged}, otherwise every coefficient is \
+                 zero), so it cannot start the interval fit"
             )));
         }
-        for (block, state) in blocks.iter_mut().zip(warm_fit.block_states.iter()) {
-            if state.beta.iter().all(|v| v.is_finite()) {
-                block.initial_beta = Some(state.beta.clone());
-            }
+        for (block, beta) in blocks.iter_mut().zip(warm_betas) {
+            block.initial_beta = Some(beta);
         }
     }
     // The baseline chart is a set of family-owned outer coordinates selected
