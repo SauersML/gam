@@ -109,16 +109,15 @@ impl Prediction {
             .map(|(_, values)| values.as_slice())
     }
 
-    /// Notes the rows whose `point` is not a number.
-    fn with_missing_means_noted(mut self, point: &str) -> Self {
+    /// Notes the rows whose `point` is not a number, those wider than `limit`.
+    fn with_missing_means_noted(mut self, point: &str, limit: f64) -> Self {
         let values = self.column(point).unwrap_or_default();
         let (missing, rows) = (values.iter().filter(|value| value.is_nan()).count(), values.len());
         if missing > 0 {
             self.missing_mean_note = Some(format!(
                 "{missing} of {rows} rows {} no posterior mean: the training data say so little about \
-                 them that the linear predictor has a posterior standard deviation above {}",
-                if missing == 1 { "has" } else { "have" },
-                PosteriorCenter::WIDEST
+                 them that the linear predictor has a posterior standard deviation above {limit}",
+                if missing == 1 { "has" } else { "have" }
             ));
         }
         self
@@ -235,7 +234,10 @@ pub fn predict_table(
         in_row_chunks(rows, chunk, |rows| pass.predict(rows))
     })
     .map_err(|error| format!("prediction failed: {error}"))?
-    .map(|prediction| prediction.with_missing_means_noted(model.prediction_point_column()))
+    .map(|prediction| {
+        let limit = PosteriorCenter::widest_predicted(&predictor.law().spec);
+        prediction.with_missing_means_noted(model.prediction_point_column(), limit)
+    })
 }
 
 fn transformation_normal_rows(
@@ -575,12 +577,13 @@ mod tests {
         let note = |mean: Vec<f64>| {
             let columns = vec![("posterior_mean".to_string(), mean)];
             Prediction { columns, ..Prediction::default() }
-                .with_missing_means_noted("posterior_mean")
+                .with_missing_means_noted("posterior_mean", 2.0)
                 .missing_mean_note
         };
         assert_eq!(note(vec![0.2, 0.3]), None);
         let found = note(vec![0.2, f64::NAN, 0.3]).expect("a note");
         assert!(found.starts_with("1 of 3 rows has no posterior mean"), "{found}");
+        assert!(found.ends_with("above 2"), "{found}");
     }
 
     /// A dense chunk of a wide design is no larger than one of a narrow design.

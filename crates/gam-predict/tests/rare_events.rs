@@ -93,13 +93,17 @@ fn a_fit_of_one_or_two_events_adds_up_or_is_refused() {
             let count = events.len();
             match predicted(&model) {
                 Ok(found) => {
-                    // A row without a mean entered the centre by its score at the coefficients.
-                    let total: f64 = found
-                        .mean
-                        .iter()
-                        .zip(&found.mean_plugin)
-                        .map(|(&mean, &plugin)| if mean.is_nan() { plugin } else { mean })
-                        .sum();
+                    // The centre of a rate is also sought along rows too wide for a mean of their own,
+                    // up to a limit. A wider one enters by its score at the coefficients.
+                    let shift = model.fit.posterior_shift().expect("a centre").expect("a mode");
+                    let center = &found.eta + &model.design.design.dot(shift);
+                    let spread = &found.credible.as_ref().expect("its band").eta_standard_error;
+                    let entered = |row: usize| match (found.mean[row], spread[row]) {
+                        (mean, _) if mean.is_finite() => mean,
+                        (_, wide) if wide > PosteriorCenter::WIDEST => found.mean_plugin[row],
+                        (_, wide) => (center[row] + 0.5 * wide * wide).exp(),
+                    };
+                    let total: f64 = (0..rows).map(entered).sum();
                     let share = total / count as f64;
                     assert!((share - 1.0).abs() < 1e-2, "{family}, {rows} rows, {count}: {share}");
                 }
@@ -116,21 +120,21 @@ fn a_fit_of_one_or_two_events_adds_up_or_is_refused() {
     assert!(unfitted < 4, "no Poisson fit is left");
 }
 
-/// One row far outside the data has a predictor of standard deviation 40. Its probability has a mean
-/// and a band; its rate has neither, and every other row keeps its own.
+/// One row far outside the data has a predictor of standard deviation 3 or 40. Its probability has a
+/// mean and a band; its rate has neither, and every other row keeps its own.
 #[test]
 fn a_row_that_is_hardly_known_does_not_touch_the_others() {
-    for family in ["binomial", "poisson"] {
+    for (family, width) in [("binomial", 3.0), ("binomial", 40.0), ("poisson", 3.0), ("poisson", 40.0)] {
         let model = fitted(family, 300, &[40, 130, 170, 220, 285]).expect("a fit");
         let known = predicted(&model).expect("every row has a mean");
         assert!(known.mean.iter().all(|mean| mean.is_finite()), "{family}");
         let known_band = known.credible.expect("its band");
         let (far, spread) = (7, known_band.eta_standard_error[7]);
         let mut design = model.design.design.to_dense();
-        design.row_mut(far).mapv_inplace(|value| value * 40.0 / spread);
+        design.row_mut(far).mapv_inplace(|value| value * width / spread);
         let found = predicted_at(&model, design.into()).expect("the other rows have a mean");
         let band = found.credible.expect("its band");
-        assert!((band.eta_standard_error[far] / 40.0 - 1.0).abs() < 1e-8, "{family}");
+        assert!((band.eta_standard_error[far] / width - 1.0).abs() < 1e-8, "{family}");
         assert!(found.mean_plugin[far].is_finite(), "{family}");
         for values in [&found.mean, &band.standard_error, &band.lower, &band.upper] {
             let value = values[far];

@@ -2,12 +2,13 @@
 
 - **One row the data say little about no longer stops a prediction.** A model with a link such as
   logit or log refused every prediction as soon as the linear predictor of one training row had a
-  posterior standard deviation above 8, as in a group without events. Such a row now has no posterior
-  mean and no band: they are NaN, `mean_plugin` and the linear predictor stay, and every other row is
-  predicted. Python warns with `GamInferenceWarning` and keeps the reason in the table's
-  `missing_mean_note`; `gam predict` prints it as a note. Prediction is still refused where every
-  training row is like that. The limit of 8 is where a mean counts as unknown. It promises no accuracy
-  for the rows below it. Inverse and square-root links have no such limit.
+  posterior standard deviation above 8, as in a group without events. Under logit and probit every row
+  is now predicted. Under log and cloglog a row above 2 has no posterior mean and no band: they are
+  NaN, `mean_plugin` and the linear predictor stay, and every other row is predicted. Python warns
+  with `GamInferenceWarning` and keeps the reason in the table's `missing_mean_note`; `gam predict`
+  prints it as a note. Prediction is still refused where every training row is above 8. Against exact
+  posteriors of simulated groups, predictions within these limits missed by less than half their
+  standard error. Inverse and square-root links have no such limit.
 - **A complementary log-log model with few events predicts.** The search for the posterior's centre
   ended with "saturated Bernoulli row inconsistent with response" where a row without an event could
   have a probability that rounds to one. It now reads the slope of the log likelihood itself.
@@ -1469,9 +1470,8 @@
   - Single predictions do not come closer to the true risk. In the same fits the 95% bands cover it in
     90% of the rows, where they covered it in 93%, and the log loss rises by 0.003.
   - A logit or probit model predicts every row, however little is known about it. Under a log or
-    cloglog link one or two events may say too little for a mean: a linear predictor with a posterior
-    standard deviation above 8 would be known to no better than a factor of 3000 either way. Where
-    every row is like that, the prediction refuses and names the events, as in "no posterior mean can
+    cloglog link one or two events may say too little for a mean. Where the linear predictor of every
+    row has a posterior standard deviation above 8, the prediction refuses and names the events, as in "no posterior mean can
     be computed from 1 event in 50 rows". One such model had predicted 7e37 events. The fit itself
     and its summary are still available.
   - Fits with inequality constraints or with the Firth penalty still average around the fitted

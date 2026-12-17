@@ -308,7 +308,7 @@ pub struct PosteriorPrediction {
     pub eta: Array1<f64>,
     pub mean_plugin: Array1<f64>,
     /// `E[μ]` under the conditional posterior, whatever bands are asked for. Not a number, like
-    /// every band of the row, where the row is wider than [`PosteriorCenter::widest_averaged`].
+    /// every band of the row, where the row is wider than [`PosteriorCenter::widest_predicted`].
     pub mean: Array1<f64>,
     pub score_derivative: Option<ScoreDerivative>,
     /// `None` for a point that integrates no covariance.
@@ -325,7 +325,7 @@ pub struct Posterior<'a> {
     law: ResolvedFamilyStrategy,
     /// The centre of the coefficient posterior less the published coefficients.
     shift: Option<&'a Array1<f64>>,
-    /// The largest standard deviation of a linear predictor that centre was sought for.
+    /// The largest standard deviation of a linear predictor that is given a mean.
     widest: f64,
     /// The point's covariance first and the bands' last, one entry when they are the same. In a
     /// constrained fit each has the inequality-truncated law of the active coefficients beside it.
@@ -353,7 +353,7 @@ pub fn with_posterior<T>(
     let integrates = spec.has_curved_mean();
     let shift = fit.posterior_shift()?;
     let widest = if shift.is_some() {
-        PosteriorCenter::widest_averaged(spec)
+        PosteriorCenter::widest_predicted(spec)
     } else {
         f64::INFINITY
     };
@@ -461,8 +461,8 @@ impl Posterior<'_> {
             }),
         })
         .collect();
-        // A row wider than the centre was sought for has no mean. It passes the averages as if it
-        // were certain, and is blanked behind them.
+        // A row that is too wide has no mean. It passes the averages as if it were certain, and is
+        // blanked behind them.
         let unknown: Vec<usize> = posteriors.first().map_or_else(Vec::new, |posterior| {
             let spread = posterior.standard_error.iter().enumerate();
             spread.filter(|&(_, &spread)| spread > self.widest).map(|(row, _)| row).collect()

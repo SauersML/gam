@@ -2036,11 +2036,9 @@ pub enum PosteriorCenter {
 }
 
 impl PosteriorCenter {
-    /// The largest posterior standard deviation of a linear predictor whose mean is averaged under a
-    /// link with a limit, in the predictor's own units: a mean known to no better than a factor
-    /// `e⁸ ≈ 3000` either way is not known. It bounds no error of the averages below it. The centre
-    /// is not sought along a wider predictor, so such a row has no posterior mean, whatever the
-    /// others have.
+    /// The largest posterior standard deviation of a linear predictor along which the centre is sought
+    /// under a link with a limit, in the predictor's own units. A wider row says next to nothing about
+    /// the coefficients it shares with the others.
     pub const WIDEST: f64 = 8.0;
 
     /// [`Self::WIDEST`], or infinity where every width is averaged. A logistic or a probit mean is a
@@ -2056,6 +2054,24 @@ impl PosteriorCenter {
         } else {
             Self::WIDEST
         }
+    }
+
+    /// The largest posterior standard deviation of a linear predictor that is given a posterior mean.
+    ///
+    /// Compared with exact posteriors of groups of 5 to 1000 rows, a logistic or probit mean misses by
+    /// less than half the standard error printed beside it at any width. Under a link whose score
+    /// grows as fast as `e^η` that holds up to 2, a factor of seven either way. At 3 a complementary
+    /// log-log mean of a group without events misses by a whole standard error, and a rate beyond the
+    /// data is three times too large.
+    pub fn widest_predicted(family: &gam_problem::LikelihoodSpec) -> f64 {
+        use gam_problem::{InverseLink, StandardLink};
+        let exponential = matches!(
+            family.link,
+            InverseLink::Standard(StandardLink::Log | StandardLink::CLogLog | StandardLink::LogLog)
+                | InverseLink::LatentCLogLog(_)
+        );
+        let averaged = Self::widest_averaged(family);
+        if exponential && averaged.is_finite() { 2.0 } else { averaged }
     }
 }
 
