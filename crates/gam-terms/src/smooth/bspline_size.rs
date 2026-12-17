@@ -1066,6 +1066,8 @@ mod tests {
             (9.0, Scale::known(1.0)),
             // The profiled scale falls below this bound where the curve follows the wave.
             (60.0, Scale::at_least(0.1)),
+            // And above the second of these where the curve misses it.
+            (60.0, Scale::between(0.1, 0.3)),
         ] {
             let response = x.mapv(|x| (frequency * x).sin() + 0.3 * (7919.0 * x).cos());
             let data = WorkingData { response: response.view(), weights: weights.view(), scale };

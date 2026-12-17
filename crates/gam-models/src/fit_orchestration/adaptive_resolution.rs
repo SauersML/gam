@@ -28,7 +28,8 @@ use rayon::prelude::*;
 ///   two smoothing priors on nested spaces rather than a difference of two
 ///   unrelated improper-prior normalizers;
 /// * the candidate's ceiling lies below the incumbent's floor
-///   ([`CriterionBounds`]); a difference inside their errors is not evidence
+///   ([`CriterionBounds`]), both at the scale that the rows show
+///   ([`certified_gain`]); a difference inside their errors is not evidence
 ///   and the smaller basis stands;
 /// * a refit that does not CONVERGE certifies nothing either, so it closes the
 ///   attempt on that same rule and the certified incumbent stands (#4529). It
@@ -237,13 +238,12 @@ fn certified_refinement(
                 }
                 continue;
             }
-            let ceiling = fit_criterion_bounds(candidate_standard)?.map(|bounds| bounds.ceiling);
-            let improves = ceiling.is_some_and(|ceiling| ceiling < current_bounds.floor);
+            let gain = certified_gain(current_standard, current_bounds, candidate_standard)?;
+            let improves = gain.is_some_and(|gain| gain > 0.0);
             let verdict = format!(
-                "{} -> {} columns, criterion at least {} -> at most {ceiling:?}: {}",
+                "{} -> {} columns, criterion at least {gain:?} lower: {}",
                 current_standard.design.design.ncols(),
                 candidate_standard.design.design.ncols(),
-                current_bounds.floor,
                 if improves { "certified better" } else { "not better" },
             );
             log_refinements(&attempt, &verdict);
@@ -358,17 +358,32 @@ fn partial_response(result: &StandardFitResult, term: usize) -> Option<(Array1<f
 ///
 /// An estimated one still holds the signal that this basis is too small for, so every size
 /// profiles its own. The weights' own estimate is a constant factor. Counts often vary more than
-/// a Poisson law says. Held at one, larger sizes would follow that excess as if it were the curve.
+/// their law says, up to once for each trial. Held at one, larger sizes would follow that excess
+/// as if it were the curve.
 fn working_scale(result: &StandardFitResult) -> gam_terms::smooth::Scale {
     use gam_terms::smooth::Scale;
-    let family = result.fit.likelihood_family.as_ref().map(|family| &family.response);
     if result.fit.likelihood_scale.wald_scale_is_estimated() {
         Scale::PROFILED
-    } else if matches!(family, Some(ResponseFamily::Poisson)) {
-        Scale::at_least(1.0)
     } else {
-        Scale::known(1.0)
+        Scale::between(1.0, result.most_trials)
     }
+}
+
+/// The scale that the rows of `result` show around its fit and that its criterion leaves out.
+fn excess_scale(result: &StandardFitResult) -> Result<f64, WorkflowError> {
+    if result.fit.likelihood_scale.wald_scale_is_estimated() {
+        return Ok(1.0);
+    }
+    let mode = result.fit.artifacts.pirls.as_ref();
+    let edf = result.fit.edf_total().or(mode.map(|mode| mode.edf));
+    let rows = result.working_misses().zip(result.working_weights());
+    let Some(((missed, weights), edf)) = rows.zip(edf) else {
+        let reason = "a fit reached the choice of its basis without its working rows";
+        return Err(raised_fit_failure(FailureCategory::Invariant, reason));
+    };
+    let squares = (&missed * &missed).dot(&weights);
+    let freedom = result.fit.training_sample_size() as f64 - edf;
+    Ok(working_scale(result).hold(squares / freedom))
 }
 
 fn working_data<'a>(
@@ -538,6 +553,29 @@ fn fit_criterion_bounds(
         .map_err(|reason| raised_fit_failure(FailureCategory::Invariant, reason))?;
     let strengths = result.fit.lambdas.len();
     Ok(value.and_then(|value| criterion_bounds(value, certificate, strengths)))
+}
+
+/// How far the criterion of `candidate` lies below that of `current` at least, at the scale that
+/// the rows show. `None` where the bounds of the candidate are unknown.
+///
+/// Rows that vary `φ` times as much as their law says carry `1/φ` of its evidence, and a penalty
+/// counts beside them in the same unit. Without that a larger basis is better for following the
+/// excess. Both fits take `φ` from the candidate: a wave that only the larger basis follows is
+/// noise around the smaller one.
+fn certified_gain(
+    current: &StandardFitResult,
+    current_bounds: CriterionBounds,
+    candidate: &StandardFitResult,
+) -> Result<Option<f64>, WorkflowError> {
+    let Some(bounds) = fit_criterion_bounds(candidate)? else {
+        return Ok(None);
+    };
+    let misfit = |fit: &UnifiedFitResult| {
+        0.5 * fit.stable_penalty_term - fit.log_likelihood_at_mode()
+    };
+    let excess = 1.0 - excess_scale(candidate)?.recip();
+    let followed = excess * (misfit(&current.fit) - misfit(&candidate.fit));
+    Ok(Some(current_bounds.floor - bounds.ceiling - followed))
 }
 
 /// The terms of `attempt` whose realized refinement in `candidate` does not
@@ -1027,9 +1065,10 @@ mod adaptive_spatial_resolution_tests {
     use super::{
         AdaptiveRefinement, AdaptiveResolution, Dataset, FitConfig, FormulaFitResult,
         OuterCriterionCertificate, OuterStationarityCertificate, ScoredSize, StandardFitResult,
-        adaptive_refinements, asks_for_a_larger_size, chain_proposal, complete_fit,
-        criterion_bounds, fit_once, joint_refinement_prefix, partial_response, refit_start,
-        sizes_within, smooth_alone, standard_result, working_data,
+        adaptive_refinements, asks_for_a_larger_size, certified_gain, chain_proposal, complete_fit,
+        criterion_bounds, excess_scale, fit_criterion_bounds, fit_once, joint_refinement_prefix,
+        partial_response, refit_start, sizes_within, smooth_alone, standard_result, working_data,
+        working_scale,
     };
     use csv::StringRecord;
     use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
@@ -1330,37 +1369,98 @@ mod adaptive_spatial_resolution_tests {
         assert!(size.is_some_and(|size| (20..=140).contains(&size)), "{size:?}");
     }
 
-    /// Counts that vary more than a Poisson law says ask for no larger basis, and a wave that the
-    /// first one misses still gets the size that carries it.
+    /// A family, and a response from its predictor and a number between zero and one.
+    type Drawn = (&'static str, fn(f64, f64) -> f64);
+
+    /// Counts with about four times the variance of a Poisson law.
+    const SCATTERED_COUNTS: Drawn =
+        ("poisson", |eta, turn| ((1.5 + eta).exp() * 3.0 * turn * turn).round());
+
+    /// Shares out of ten trials, with about eight times the variance of a binomial law.
+    const SCATTERED_SHARES: Drawn = ("binomial", |eta, turn| {
+        let mean = (1.0 + (-eta).exp()).recip();
+        if turn < 0.8 * mean {
+            1.0
+        } else if turn < 1.2 * mean {
+            0.5
+        } else {
+            0.0
+        }
+    });
+
+    /// 1,500 rows of `drawn` around `waves` periods, those of a binomial law with weight ten,
+    /// and their fit with `knots`.
+    fn scattered(drawn: Drawn, waves: f64, knots: Option<usize>) -> (Dataset, FormulaFitResult) {
+        let (family, response) = drawn;
+        let weight = if family == "binomial" { 10.0 } else { 1.0 };
+        let rows = (0..1500).map(|i| {
+            let x = (f64::from(i) + 0.5) / 1500.0;
+            let turn = (0.618_033_988_749_895 * f64::from(i * i)).fract();
+            let y = response((std::f64::consts::TAU * waves * x).sin(), turn);
+            StringRecord::from([y, x, weight].map(|value| value.to_string()).to_vec())
+        });
+        let headers = ["y", "x", "trials"].map(String::from).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
+            .expect("encode the rows");
+        let config = FitConfig {
+            family: Some(family.to_string()),
+            weight_column: Some("trials".to_string()),
+            adaptive_resolution: Some(vec![knots.map(AdaptiveResolution::InternalKnots)]),
+            evidence_only: true,
+            ..FitConfig::default()
+        };
+        let outcome = fit_once("y ~ s(x)", &data, &config).expect("the rows fit");
+        (data, outcome)
+    }
+
+    /// Rows that vary more than their law says ask for no larger basis, and a wave that the first
+    /// one misses still gets the size that carries it.
     #[test]
     fn extra_variance_of_counts_asks_for_no_refit() {
-        let asked = |waves: f64| {
-            let rows = (0..1500).map(|i| {
-                let x = (f64::from(i) + 0.5) / 1500.0;
-                let mean = (1.5 + (std::f64::consts::TAU * waves * x).sin()).exp();
-                let turn = (0.618_033_988_749_895 * f64::from(i * i)).fract();
-                // The factor has mean one, and the counts about four times the Poisson variance.
-                let y = (mean * 3.0 * turn * turn).round();
-                StringRecord::from(vec![y.to_string(), x.to_string()])
-            });
-            let headers = ["y", "x"].map(String::from).to_vec();
-            let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
-                .expect("encode the counts");
-            let config = FitConfig {
-                family: Some("poisson".to_string()),
-                adaptive_resolution: Some(Vec::new()),
-                evidence_only: true,
-                ..FitConfig::default()
-            };
-            let outcome = fit_once("y ~ s(x)", &data, &config).expect("the counts fit");
+        let asked = |drawn: Drawn, waves: f64| {
+            let (data, outcome) = scattered(drawn, waves, None);
             let fit = standard_result(&outcome).expect("a standard fit");
             let found = adaptive_refinements(fit, &data, &mut [usize::MAX], &mut Vec::new());
             let found = found.expect("a matching term list");
             found.first().and_then(|refinement| refinement.proposed.scalar())
         };
-        assert_eq!(asked(1.0), None);
-        let size = asked(12.0);
-        assert!(size.is_some_and(|size| (20..=140).contains(&size)), "{size:?}");
+        for drawn in [SCATTERED_COUNTS, SCATTERED_SHARES] {
+            assert_eq!(asked(drawn, 1.0), None, "{}", drawn.0);
+            let size = asked(drawn, 12.0);
+            assert!(size.is_some_and(|size| (20..=140).contains(&size)), "{}: {size:?}", drawn.0);
+        }
+    }
+
+    /// Nor does a refit keep a larger basis for following that excess, as it did when it was
+    /// judged at the variance of the law. One that follows a wave is kept.
+    #[test]
+    fn extra_variance_of_counts_keeps_no_larger_basis() {
+        let gains = |drawn: Drawn, waves: f64, knots: usize| {
+            let [small, large] = [9, knots].map(|knots| scattered(drawn, waves, Some(knots)).1);
+            let [small, large] =
+                [&small, &large].map(|fit| standard_result(fit).expect("a standard fit"));
+            let bounds = |fit| fit_criterion_bounds(fit).expect("a criterion").expect("its error");
+            let (floor, ceiling) = (bounds(small).floor, bounds(large).ceiling);
+            let gain = certified_gain(small, bounds(small), large).expect("the same rows");
+            (floor - ceiling, gain.expect("bounds of the larger fit"))
+        };
+        for drawn in [SCATTERED_COUNTS, SCATTERED_SHARES] {
+            let (at_one, gain) = gains(drawn, 1.0, 159);
+            assert!(at_one > 0.0 && gain < 0.0, "{}: {at_one} and {gain}", drawn.0);
+            let (at_one, gain) = gains(drawn, 12.0, 79);
+            assert!(at_one > gain && gain > 0.0, "{}: {at_one} and {gain}", drawn.0);
+        }
+    }
+
+    /// Yes/no rows say nothing of their variance, whatever their weights are.
+    #[test]
+    fn yes_no_rows_have_the_scale_of_their_law() {
+        let answers: Drawn =
+            ("binomial", |eta, turn| f64::from(u8::from(turn * (1.0 + (-eta).exp()) < 1.0)));
+        let (_, outcome) = scattered(answers, 1.0, None);
+        let fit = standard_result(&outcome).expect("a standard fit");
+        assert_eq!(working_scale(fit), gam_terms::smooth::Scale::known(1.0));
+        assert_eq!(excess_scale(fit).expect("working rows"), 1.0);
     }
 
     /// The ridge of a harmonic sphere holds every coefficient, so it shapes the curve. The score

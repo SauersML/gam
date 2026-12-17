@@ -163,6 +163,10 @@ pub struct StandardFitResult {
     pub wiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
     /// The rows of a learned link's fit in its index.
     pub learned_link_rows: Option<crate::gamlss::WorkingRows>,
+    /// The most trials behind one row of the response: one for a yes/no row, and no limit for a
+    /// Poisson count, the limit of ever more trials. A row varies at most so many times as much
+    /// as its law says, and does where all its trials agree.
+    pub most_trials: f64,
 }
 
 impl StandardFitResult {

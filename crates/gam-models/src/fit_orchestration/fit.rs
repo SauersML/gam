@@ -401,6 +401,21 @@ fn record_binomial_trial_counts(
             && y.iter().any(|&value| value > 0.0 && value < 1.0);
 }
 
+/// [`StandardFitResult::most_trials`] of a `fit` that has its trial counts recorded.
+fn most_trials(
+    fit: &UnifiedFitResult,
+    family: &LikelihoodSpec,
+    weights: ArrayView1<'_, f64>,
+) -> f64 {
+    match family.response {
+        ResponseFamily::Poisson => f64::INFINITY,
+        ResponseFamily::Binomial if fit.artifacts.binomial_trial_counts => {
+            weights.iter().copied().fold(1.0, f64::max)
+        }
+        _ => 1.0,
+    }
+}
+
 /// Record the working linear model the summary's score tests read, on the fit's
 /// own rows at its penalized mode, in the frame of the design's columns.
 fn record_working_model(
@@ -539,6 +554,7 @@ pub(crate) fn fit_standard_model(
         }
     }
     let mut result = StandardFitResult {
+        most_trials: most_trials(&fitted.fit, &request.family, request.weights.view()),
         saved_link_state: fitted.fit.fitted_link.clone(),
         fit: fitted.fit,
         design: fitted.design,

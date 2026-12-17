@@ -29,7 +29,7 @@ pub(super) type Lanes = [f64; LANES];
 
 /// The bounds of the scale that the weights of working data leave out. Between them it is
 /// profiled from the squares that a curve leaves.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scale {
     least: f64,
     most: f64,
@@ -39,11 +39,20 @@ impl Scale {
     pub const PROFILED: Self = Self::at_least(0.0);
 
     pub const fn known(scale: f64) -> Self {
-        Self { least: scale, most: scale }
+        Self::between(scale, scale)
     }
 
     pub const fn at_least(least: f64) -> Self {
-        Self { least, most: f64::INFINITY }
+        Self::between(least, f64::INFINITY)
+    }
+
+    pub const fn between(least: f64, most: f64) -> Self {
+        Self { least, most }
+    }
+
+    /// The scale for rows whose squares say `profiled`.
+    pub fn hold(&self, profiled: f64) -> f64 {
+        profiled.max(self.least).min(self.most)
     }
 }
 
@@ -56,7 +65,7 @@ pub(super) struct Noise {
 
 impl Noise {
     pub(super) fn scale(&self, misfit: f64) -> f64 {
-        (misfit / self.freedom).max(self.bounds.least).min(self.bounds.most)
+        self.bounds.hold(misfit / self.freedom)
     }
 
     /// Twice the negative log likelihood that `misfit` leaves, increasing in it.
@@ -209,7 +218,11 @@ pub(super) trait SizeScore: Sync {
         let pitch = (b.misfit - a.misfit).max(0.0) / growth;
         let base = a.misfit.min(b.misfit);
         let beside = |tangent: f64, fall: f64, from: f64, to: f64| {
-            let profiled = fall * (base - pitch) / (pitch * (noise.freedom - fall));
+            // Between its bounds the cost grows more slowly than `fall` at every place if there
+            // are no more degrees of freedom than that.
+            let spare = noise.freedom - fall;
+            let profiled =
+                if spare > 0.0 { fall * (base - pitch) / (pitch * spare) } else { f64::INFINITY };
             let at_bound = |scale: f64| fall * scale / pitch;
             let turn = profiled.max(at_bound(noise.bounds.least)).min(at_bound(noise.bounds.most));
             let at = |t: f64| 0.5 * (noise.cost(base + pitch * t.exp_m1()) + tangent - fall * t);
