@@ -2712,7 +2712,7 @@ fn survival_unified_fit_result(
     // range, in the identity-gauge coordinates `Vb` lives in. A
     // refused interior keeps the typed absence: handing back `Vb` under a
     // corrected request would silently under-report every interval. Where draws meet the baseline
-    // cone the first-order correction is the published one
+    // cone, the strengths of the baseline keep the first-order correction
     // (`ConstrainedPosteriorGeometry::averaged_correction`).
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
     let (smoothing_corrected, mut smoothing_correction_absence) = if lambda_is_fixed {
@@ -2752,7 +2752,7 @@ fn survival_unified_fit_result(
                         let factor = ambient_conditional.dot(&u_mat).dot(&inverted.root);
                         let mut first_order = factor.dot(&factor.t());
                         gam_linalg::matrix::symmetrize_in_place(&mut first_order);
-                        let average = || {
+                        let average = |walls: Option<&gam_solve::strength_average::Walls>| {
                             let penalties = survival_canonical_penalties(penalty_blocks, beta.len())?;
                             gam_solve::strength_average::QuadraticFit {
                                 gram: &weighted_gram,
@@ -2761,11 +2761,11 @@ fn survival_unified_fit_result(
                                 strengths: &lambdas,
                                 noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                             }
-                            .averaged_correction(&ambient_conditional, &inverted.inverse())
+                            .averaged_correction(&ambient_conditional, &inverted.inverse(), walls)
                         };
                         let averaged = match constrained_posterior.as_ref() {
                             Some(law) => law.averaged_correction(&ambient_conditional, average),
-                            None => average(),
+                            None => average(None),
                         }
                         .map_err(failed)?;
                         use gam_solve::model_types::SmoothingCorrectionMethod;
