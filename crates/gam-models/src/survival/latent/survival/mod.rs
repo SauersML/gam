@@ -347,6 +347,8 @@ struct PreparedLatentTimeBlock {
     /// `q_right` channel is always well-defined (and unused for non-interval
     /// rows).
     design_right: Array2<f64>,
+    /// [`guarded_by_time`] of the time designs.
+    guard_design: DesignMatrix,
     derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     penalties: Vec<Array2<f64>>,
     initial_beta: Option<Array1<f64>>,
@@ -636,12 +638,6 @@ pub(crate) fn fit_latent_survival_terms(
     let mean_offset =
         mean_design.compose_offset(spec.mean_offset.view(), "latent-survival mean block")?;
     let resolvedspec = freeze_term_collection_from_design(&spec.meanspec, &mean_design)?;
-    let time_prepared = prepare_latent_time_block(
-        &spec.time_block,
-        spec.time_design_right.as_ref(),
-        spec.derivative_guard,
-    )?;
-
     let n = spec.event_target.len();
     let time_offset_right = match spec.time_offset_right.as_ref() {
         Some(offset) => {
@@ -655,6 +651,13 @@ pub(crate) fn fit_latent_survival_terms(
         }
         None => Array1::zeros(n),
     };
+    let time_prepared = prepare_latent_time_block(
+        &spec.time_block,
+        spec.time_design_right.as_ref(),
+        &time_offset_right,
+        &spec.event_target,
+        spec.derivative_guard,
+    )?;
     let unloaded_mass_right = if spec.unloaded_mass_right.is_empty() {
         Array1::zeros(n)
     } else {
@@ -811,7 +814,7 @@ pub(crate) fn fit_latent_survival_terms(
             &family,
             &blocks,
             &spec.meanspec,
-            &spec.time_block,
+            &time_prepared.guard_design,
             spec.derivative_guard,
             &chart,
             options,
@@ -844,6 +847,9 @@ trait LatentBaselineChartFamily: CustomFamily + Clone + Send + Sync + 'static {
         time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     ) -> Self;
 
+    /// The rows' event codes, which say whose time guard also holds a rise.
+    fn event_codes(&self) -> &Array1<u8>;
+
     /// The chart point this family was realized at.
     fn chart_point(
         &self,
@@ -869,6 +875,10 @@ impl LatentBaselineChartFamily for LatentSurvivalFamily {
         }
         family.baseline_theta_rows = Some(geometry);
         family
+    }
+
+    fn event_codes(&self) -> &Array1<u8> {
+        &self.event_target
     }
 
     fn chart_point(
@@ -898,6 +908,10 @@ impl LatentBaselineChartFamily for LatentBinaryFamily {
         family
     }
 
+    fn event_codes(&self) -> &Array1<u8> {
+        &self.event_target
+    }
+
     fn chart_point(
         &self,
     ) -> Option<&Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>> {
@@ -911,7 +925,7 @@ impl LatentBaselineChartFamily for LatentBinaryFamily {
 fn realize_latent_chart_point<F: LatentBaselineChartFamily>(
     seed_family: &F,
     seed_blocks: &[ParameterBlockSpec],
-    time_block_input: &TimeBlockInput,
+    guard_design: &DesignMatrix,
     derivative_guard: f64,
     chart: &crate::survival::construction::LatentSurvivalFrozenOffsetChart,
     theta: &Array1<f64>,
@@ -926,8 +940,13 @@ fn realize_latent_chart_point<F: LatentBaselineChartFamily>(
     }
     let geometry = chart.evaluate(&theta.slice(s![rho_dim..]).to_owned())?;
     let guard_rows = time_derivative_guard_rows(
-        &time_block_input.design_derivative_exit,
-        &geometry.derivative_offset_exit,
+        guard_design,
+        &guarded_by_time(
+            seed_family.event_codes(),
+            geometry.derivative_offset_exit.view(),
+            geometry.offset_exit.view(),
+            geometry.offset_right.view(),
+        ),
         derivative_guard,
     )?;
     let mut blocks = seed_blocks.to_vec();
@@ -964,7 +983,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
     seed_family: &F,
     seed_blocks: &[ParameterBlockSpec],
     meanspec: &TermCollectionSpec,
-    time_block_input: &TimeBlockInput,
+    guard_design: &DesignMatrix,
     derivative_guard: f64,
     chart: &crate::survival::construction::LatentSurvivalFrozenOffsetChart,
     options: &BlockwiseFitOptions,
@@ -1003,7 +1022,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
         );
 
     let realize = |theta: &Array1<f64>| {
-        realize_latent_chart_point(seed_family, seed_blocks, time_block_input, derivative_guard, chart, theta)
+        realize_latent_chart_point(seed_family, seed_blocks, guard_design, derivative_guard, chart, theta)
     };
     let check_designs = |specs: &[TermCollectionSpec], designs: &[TermCollectionDesign]| {
         if specs.len() == 1 && designs.len() == 1 {
@@ -1193,7 +1212,13 @@ pub(crate) fn fit_latent_binary_terms(
     let mean_offset =
         mean_design.compose_offset(spec.mean_offset.view(), "latent-binary mean block")?;
     let resolvedspec = freeze_term_collection_from_design(&spec.meanspec, &mean_design)?;
-    let time_prepared = prepare_latent_time_block(&spec.time_block, None, spec.derivative_guard)?;
+    let time_prepared = prepare_latent_time_block(
+        &spec.time_block,
+        None,
+        &Array1::zeros(spec.event_target.len()),
+        &spec.event_target,
+        spec.derivative_guard,
+    )?;
 
     let family = LatentBinaryFamily {
         event_target: spec.event_target.clone(),
@@ -1236,7 +1261,7 @@ pub(crate) fn fit_latent_binary_terms(
                 &family,
                 &blocks,
                 &spec.meanspec,
-                &spec.time_block,
+                &time_prepared.guard_design,
                 spec.derivative_guard,
                 &chart,
                 options,
@@ -1401,9 +1426,29 @@ fn validate_latent_binary_inputs(
     }
 }
 
+/// What the time guard keeps above its floor, read off one set of time channels:
+/// the rate `q̇` at every exit and, on an interval row, the rise `q(R) − q(L)`. The
+/// likelihood `log[S(L) − S(R)]` exists only where `q` rises from `L` to `R`, which
+/// the rates at the exits alone do not give.
+fn guarded_by_time(
+    event_codes: &Array1<u8>,
+    rate: ArrayView1<'_, f64>,
+    left: ArrayView1<'_, f64>,
+    right: ArrayView1<'_, f64>,
+) -> Array1<f64> {
+    let rises = event_codes
+        .iter()
+        .enumerate()
+        .filter(|(_, code)| **code == LATENT_SURVIVAL_EVENT_INTERVAL)
+        .map(|(row, _)| right[row] - left[row]);
+    rate.iter().copied().chain(rises).collect()
+}
+
 fn prepare_latent_time_block(
     input: &TimeBlockInput,
     design_right: Option<&DesignMatrix>,
+    offset_right: &Array1<f64>,
+    event_codes: &Array1<u8>,
     derivative_guard: f64,
 ) -> Result<PreparedLatentTimeBlock, LatentSurvivalError> {
     let design_entry = input
@@ -1438,11 +1483,24 @@ fn prepare_latent_time_block(
         }
         None => design_exit.clone(),
     };
-    let derivative_guard_rows = time_derivative_guard_rows(
-        &input.design_derivative_exit,
-        &input.derivative_offset_exit,
-        derivative_guard,
-    )?;
+    let guard_offset = guarded_by_time(
+        event_codes,
+        input.derivative_offset_exit.view(),
+        input.offset_exit.view(),
+        offset_right.view(),
+    );
+    let mut guard_design = Array2::zeros((guard_offset.len(), design_exit.ncols()));
+    for (column, mut guarded) in guard_design.columns_mut().into_iter().enumerate() {
+        guarded.assign(&guarded_by_time(
+            event_codes,
+            design_derivative_exit.column(column),
+            design_exit.column(column),
+            design_right.column(column),
+        ));
+    }
+    let guard_design = DesignMatrix::from(guard_design);
+    let derivative_guard_rows =
+        time_derivative_guard_rows(&guard_design, &guard_offset, derivative_guard)?;
     let initial_beta = match derivative_guard_rows.as_ref() {
         // `project_onto_linear_constraints` validates that any supplied
         // `initial_beta` matches `design_exit.ncols()`; surface a mismatch as a
@@ -1460,6 +1518,7 @@ fn prepare_latent_time_block(
         design_exit,
         design_derivative_exit,
         design_right,
+        guard_design,
         derivative_guard_rows,
         penalties: input.penalties.clone(),
         initial_beta,
@@ -4051,14 +4110,14 @@ fn latent_baseline_theta_family_axis(
     }
 }
 
-/// The time guard's motion `(0, −∂o_D/s)` when a chart axis or a pair of them
-/// moves the derivative offsets at `offset_rate` (gam#3171).
+/// The time guard's motion `(0, −∂o/s)` when a chart axis or a pair of them
+/// moves the guarded offsets at `offset_rate` (gam#3171).
 fn latent_time_guard_motion(
     guard: Option<&TimeDerivativeGuardRows>,
     block_states: &[ParameterBlockState],
     specs: &[ParameterBlockSpec],
     is_time_block: bool,
-    offset_rate: ArrayView1<'_, f64>,
+    offset_rate: &Array1<f64>,
 ) -> Result<Option<ConstraintSet>, String> {
     if specs.len() != block_states.len() {
         return Err(format!(
@@ -4069,7 +4128,7 @@ fn latent_time_guard_motion(
     }
     Ok(guard
         .filter(|_| is_time_block)
-        .map(|rows| ConstraintSet::Dense(rows.offset_motion(offset_rate))))
+        .map(|rows| ConstraintSet::Dense(rows.offset_motion(offset_rate.view()))))
 }
 
 /// A latent-binary row's NLL channels along one primary direction `u`, from one

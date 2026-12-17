@@ -243,7 +243,12 @@ impl CustomFamily for LatentSurvivalFamily {
             block_states,
             specs,
             block_index == Self::BLOCK_TIME,
-            geometry.derivative_offset_exit_theta.column(axis),
+            &guarded_by_time(
+                &self.event_target,
+                geometry.derivative_offset_exit_theta.column(axis),
+                geometry.offset_exit_theta.column(axis),
+                geometry.offset_right_theta.column(axis),
+            ),
         )
     }
 
@@ -263,9 +268,12 @@ impl CustomFamily for LatentSurvivalFamily {
             block_states,
             specs,
             block_index == Self::BLOCK_TIME,
-            geometry
-                .derivative_offset_exit_theta_theta
-                .slice(s![.., axis_i, axis_j]),
+            &guarded_by_time(
+                &self.event_target,
+                geometry.derivative_offset_exit_theta_theta.slice(s![.., axis_i, axis_j]),
+                geometry.offset_exit_theta_theta.slice(s![.., axis_i, axis_j]),
+                geometry.offset_right_theta_theta.slice(s![.., axis_i, axis_j]),
+            ),
         )
     }
 
@@ -642,7 +650,12 @@ impl CustomFamily for LatentBinaryFamily {
             block_states,
             specs,
             block_index == Self::BLOCK_TIME,
-            geometry.derivative_offset_exit_theta.column(axis),
+            &guarded_by_time(
+                &self.event_target,
+                geometry.derivative_offset_exit_theta.column(axis),
+                geometry.offset_exit_theta.column(axis),
+                geometry.offset_right_theta.column(axis),
+            ),
         )
     }
 
@@ -662,9 +675,12 @@ impl CustomFamily for LatentBinaryFamily {
             block_states,
             specs,
             block_index == Self::BLOCK_TIME,
-            geometry
-                .derivative_offset_exit_theta_theta
-                .slice(s![.., axis_i, axis_j]),
+            &guarded_by_time(
+                &self.event_target,
+                geometry.derivative_offset_exit_theta_theta.slice(s![.., axis_i, axis_j]),
+                geometry.offset_exit_theta_theta.slice(s![.., axis_i, axis_j]),
+                geometry.offset_right_theta_theta.slice(s![.., axis_i, axis_j]),
+            ),
         )
     }
 
