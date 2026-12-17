@@ -50,7 +50,7 @@ pub use crate::survival::location_scale::SurvivalCovariateTermBlockTemplate;
 pub(crate) use crate::marginal_slope_shared::{
     ObservedDenestedCellPartials,
     build_denested_partition_cells as shared_denested_partition_cells,
-    chunked_row_reduction, eval_coeff4_at, first_parameter_directional_order2_terms,
+    chunked_row_reduction, first_parameter_directional_order2_terms,
     observed_denested_cell_partials as shared_observed_denested_cell_partials,
     outer_weighted_rows, parameter_block_specs_match_rows,
     probit_frailty_scale, psi_derivative_location, scale_coeff4,
