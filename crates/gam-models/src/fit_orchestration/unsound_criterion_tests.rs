@@ -65,8 +65,8 @@ fn a_criterion_known_worse_than_one_half_is_told_in_every_result() {
 
         note_unsound_criterion(&mut payload);
         note_unsound_criterion(&mut payload);
-        let told = payload.inference_notes.iter().filter(|note| note.contains("only to ±24.900"));
-        assert_eq!(told.count(), usize::from(!sound), "{:?}", payload.inference_notes);
+        let notes = payload.inference_notes.iter().filter(|note| note.contains("only to ±24.900"));
+        assert_eq!(notes.count(), usize::from(!sound), "{:?}", payload.inference_notes);
 
         let model = FittedModel::from_payload(payload);
         let summary = saved_model_summary(&model).expect("a summary");
