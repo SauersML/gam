@@ -54,6 +54,7 @@ fn a_criterion_known_worse_than_one_half_is_told_in_every_result() {
         "{:?}",
         fitted.inference_notes
     );
+    assert!(fitted.fit_result.as_ref().expect("a fit").convergence_evidence().certified());
     let saved = serde_json::to_value(&fitted).expect("a saved model");
 
     for (error, sound) in [(Some(0.1), true), (Some(0.5), true), (Some(24.9), false), (None, true)] {

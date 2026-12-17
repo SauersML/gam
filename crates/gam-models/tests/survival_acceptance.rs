@@ -38,6 +38,8 @@ mod moving_law_certificate_2926;
 mod score_units;
 #[path = "survival_acceptance/timewiggle_seed_3061.rs"]
 mod timewiggle_seed_3061;
+#[path = "survival_acceptance/unsound_criterion_3209.rs"]
+mod unsound_criterion_3209;
 #[path = "survival_acceptance/weibull_scaffold_direct_sum_1561.rs"]
 mod weibull_scaffold_direct_sum_1561;
 
