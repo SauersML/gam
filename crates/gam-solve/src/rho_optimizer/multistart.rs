@@ -1066,7 +1066,7 @@ impl OuterProblem {
             // The winner's payload stays on the ledger beside this run, as a finished seed's does.
             let (mut walked, walked_lane) = Self::run_seed_problems(
                 governor,
-                context,
+                &format!("{context}, walk from the multistart's winner"),
                 serial_available_bytes,
                 working_set_bytes,
                 vec![best.rho.clone()],
