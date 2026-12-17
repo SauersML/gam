@@ -1351,7 +1351,7 @@ pub(crate) struct JointPosteriorAssembly {
     /// mode, whose properness is decided elsewhere.
     pub(crate) improper_penalty_null_posterior:
         Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>,
-    /// Beside every covariance but a boundary mode's.
+    /// Beside every covariance.
     pub(crate) likelihood: Option<LikelihoodQuadratic>,
 }
 
@@ -1701,7 +1701,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         .iter()
         .map(|spec| spec.design.ncols())
         .collect::<Vec<_>>();
-    let quadratic = |likelihood_score: &Array1<f64>| LikelihoodQuadratic {
+    let quadratic = |gram: &Array2<f64>, likelihood_score: &Array1<f64>| LikelihoodQuadratic {
         mode: mode.clone(),
         gram: gram.clone(),
         response: gram.dot(&mode) + likelihood_score + &jeffreys_gradient,
@@ -1725,157 +1725,70 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
             // At a free mode the score of `ℓ + Φ` is that of the penalties.
             likelihood = options
                 .compute_covariance
-                .then(|| quadratic(&(&penalty_score - &jeffreys_gradient)));
+                .then(|| quadratic(&gram, &(&penalty_score - &jeffreys_gradient)));
             (covariance, None, None)
         }
         Some(constraints) => {
             let constraints = constraints.to_dense()?;
-            // #2442: this route reaches the truncated posterior only through
-            // `Σ = (H + S_λ + H_Φ + H_completion)⁻¹`, so it needs a PROPER
-            // ambient Gaussian.
-            // A constrained mode is not obliged to supply one. Constrained
-            // optimality requires `dᵀHd > 0` only along the FEASIBLE cone —
-            // copositivity — and the Gaussian location-scale observed
-            // information is structurally indefinite off it (its per-row
-            // block `[[κ, 2rκ],[2rκ, 2r²κ]]` has determinant `−2r²κ² < 0`,
-            // the case #2387 documents). There the cone-truncated posterior
-            // still EXISTS and is proper; this decomposition simply cannot
-            // reach its moments.
+            // The truncated posterior is reached through `Σ = (H + S_λ + H_Φ + H_completion)⁻¹`, so
+            // the precision has to be positive definite. A constrained mode is only bound to have
+            // one that is so on the face of its binding rows: across them the multipliers hold it
+            // (#2442, #979). There the curvature is raised to its size, as the criterion does, and
+            // the law cut off at the constraints stays the one every constrained fit has (#4638).
             //
-            // So decline the COVARIANCE CHANNEL, not the fit. The
-            // optimization converged and its coefficients are honest; a
-            // derived quantity being unreachable by one particular route is
-            // not a fit-quality failure, and promoting it to one deletes a
-            // converged model.
-            //
-            // Do NOT substitute the active-face reduction here. It is the
-            // `λ → ∞` endpoint of the very formula below and reports exactly
-            // zero variance in every constraint-normal direction — the #748
-            // fabrication this path exists to remove. A visible decline
-            // beats a silent wrong number.
+            // Do NOT substitute the active-face reduction. It reports exactly zero variance in
+            // every constraint-normal direction (#748).
+            let likelihood_score = terminal_likelihood_score(
+                preferred_workspace,
+                preferred_working_sets,
+                preferred_likelihood_score,
+                specs,
+                states,
+            );
+            let raised = likelihood_score
+                .as_ref()
+                .map_err(|error| error.to_string())
+                .and_then(|score| {
+                    gam_solve::constrained_posterior::raised_precision(
+                        &constraints.a,
+                        &constraints.b,
+                        &mode,
+                        &(&penalty_score - score - &jeffreys_gradient),
+                        &precision,
+                    )
+                    .map_err(|refusal| refusal.to_string())
+                });
+            let decline = |reason: String| {
+                gam_solve::constrained_posterior::ConePosteriorMomentDecline::at_converged_mode(
+                    precision.view(),
+                    &constraints,
+                    &mode,
+                    reason,
+                )
+                .map_err(CustomFamilyError::trial_point)
+            };
+            let law = match &raised {
+                Ok(Some(raised)) => &raised.precision,
+                Ok(None) | Err(_) => &precision,
+            };
             let ambient = match spd_covariance_from_precision(
-                &precision,
+                law,
                 "ambient constrained-posterior precision H + S_λ + H_Φ + H_completion",
             ) {
                 Ok(ambient) => ambient,
                 Err(reason) => {
-                    // #2442/#2529: the decline above is decided on the AMBIENT
-                    // precision, but the quantity that decides whether there is
-                    // anything to compute is a different one — whether `H` is
-                    // strictly copositive on the recession cone `{Ad ≥ 0}`. Ask
-                    // it here, exactly, so the decline names what it was decided
-                    // against instead of only reporting the absence of a
-                    // covariance. Two outcomes are genuinely different:
-                    // an UNREACHABLE proper posterior (this route's limitation,
-                    // #2529's quadrature) and an IMPROPER one.
-                    //
-                    // #979: a proved-improper certificate is a statement about the
-                    // QUADRATIC approximation on the cone. It says nothing against
-                    // the true posterior or against the converged mode, so refusing
-                    // the fit threw away a certified stationary point (600×10:
-                    // In(H) = (32, 0, 1), copositive minimum -5.33). Both outcomes
-                    // keep the mode under one typed decline that carries the
-                    // certificate and the rows the mode binds; every covariance
-                    // consumer refuses by that decline's summary.
-                    let mut decline =
-                        gam_solve::constrained_posterior::ConePosteriorMomentDecline::at_converged_mode(
-                            precision.view(),
-                            &constraints,
-                            &mode,
-                            // Display boundary (gam#2689): gam-solve's decline
-                            // carries the reason as text.
-                            reason.to_string(),
-                        )
-                        .map_err(CustomFamilyError::trial_point)?;
-                    // #979 ruling (c): at a boundary mode the constraint-normal
-                    // coordinates are held by the KKT multipliers, not by the
-                    // curvature the improper certificate reads, so a local law can
-                    // exist where the quadratic one does not. It is published only
-                    // under its own certificate, with the multipliers read off the
-                    // same terminal score the proper route centres on.
-                    //
-                    // Only a PROVED-improper quadratic is approximated. A proper
-                    // cone posterior (#2635: indefinite ambient, copositive cone)
-                    // is a truncated Gaussian whose moments exist and are this
-                    // route's to reach, and an undecided certificate is no proof
-                    // that they do not exist.
-                    let approximation = if decline.properness.is_proper() == Some(false) {
-                        terminal_likelihood_score(
-                            preferred_workspace,
-                            preferred_working_sets,
-                            preferred_likelihood_score,
-                            specs,
-                            states,
-                        )
-                        .map_err(|error| {
-                            gam_solve::constrained_posterior::BoundaryModeRefusal::from(
-                                error.to_string(),
-                            )
-                        })
-                        .and_then(|likelihood_score| {
-                            let penalized_gradient =
-                                &penalty_score - &likelihood_score - &jeffreys_gradient;
-                            gam_solve::constrained_posterior::BoundaryModeApproximation::at_converged_mode(
-                                precision.view(),
-                                &constraints,
-                                &mode,
-                                &penalized_gradient,
-                            )
-                        })
-                    } else {
-                        Err(gam_solve::constrained_posterior::BoundaryModeRefusal::from(
-                            "the cone-truncated posterior is not proved improper, so its \
-                             truncated Gaussian is the estimand"
-                                .to_string(),
-                        ))
-                    };
-                    match approximation {
-                        Ok(approximation) => {
-                            log::debug!(
-                                "[custom-family covariance] constrained fit converged with an \
-                                 improper quadratic posterior on its cone ({}); publishing the \
-                                 certified {} (#979)",
-                                decline.summary(),
-                                approximation.summary()
-                            );
-                            let covariance = options
-                                .compute_covariance
-                                .then(|| approximation.covariance());
-                            let reported = approximation.mean.clone();
-                            let constrained = gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::with_boundary_approximation(
-                                constraints,
-                                mode,
-                                decline,
-                                approximation,
-                            );
-                            constrained.validate_for_dimension(p)?;
-                            return Ok(JointPosteriorAssembly {
-                                covariance_conditional: covariance,
-                                geometry: FitGeometry {
-                                    coefficient_gauge: gam_problem::gauge::Gauge::identity(
-                                        &block_widths,
-                                    ),
-                                    penalized_hessian: precision.into(),
-                                    constrained_posterior: Some(constrained),
-                                    working,
-                                },
-                                reported_beta: Some(reported),
-                                improper_penalty_null_posterior: None,
-                                likelihood: None,
-                            });
-                        }
-                        Err(refusal) => {
-                            log::debug!(
-                                "[custom-family covariance] constrained fit converged, but its \
-                                 ambient posterior precision is not positive definite ({reason}); \
-                                 retaining the converged constrained MODE under a typed \
-                                 posterior-moment decline (#2635, #979): {}; no boundary-mode \
-                                 approximation: {refusal}",
-                                decline.summary()
-                            );
-                            decline.boundary_approximation_refusal = Some(refusal);
-                        }
-                    }
+                    // The optimization converged and its coefficients are honest, so the fit stays
+                    // and only its covariance is declined, under a certificate that says whether
+                    // the quadratic is improper on the cone. Every moment consumer refuses by it.
+                    let decline = decline(match &raised {
+                        Ok(_) => reason.to_string(),
+                        Err(refusal) => format!("{reason}; its curvature could not be raised: {refusal}"),
+                    })?;
+                    log::debug!(
+                        "[custom-family covariance] constrained fit converged without posterior \
+                         moments (#2635, #979): {}",
+                        decline.summary()
+                    );
                     let constrained =
                         gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::with_decline(
                             constraints,
@@ -1900,16 +1813,29 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
                     });
                 }
             };
-            let likelihood_score = terminal_likelihood_score(
-                preferred_workspace,
-                preferred_working_sets,
-                preferred_likelihood_score,
-                specs,
-                states,
-            )?;
+            let likelihood_score = likelihood_score?;
+            let mut added_curvature = None;
+            if let Ok(Some(raised)) = raised {
+                let evidence = decline(format!(
+                    "its curvature across the binding constraints is negative, down to {:.3e} of the \
+                     squared multipliers",
+                    raised.lowest
+                ))?;
+                log::debug!(
+                    "[custom-family covariance] the curvature across the binding constraints was \
+                     raised to its size (#4638): {}",
+                    evidence.summary()
+                );
+                gram += &(&raised.precision - &precision);
+                precision = raised.precision;
+                added_curvature = Some(gam_solve::constrained_posterior::AddedCurvature {
+                    lowest: raised.lowest,
+                    evidence,
+                });
+            }
             let penalized_gradient = &penalty_score - &likelihood_score - &jeffreys_gradient;
             let unconstrained_center = &mode - &ambient.dot(&penalized_gradient);
-            likelihood = Some(quadratic(&likelihood_score));
+            likelihood = Some(quadratic(&gram, &likelihood_score));
             let correction =
                 gam_solve::constrained_posterior::constrained_posterior_correction_from_covariance(
                     &ambient,
@@ -1922,7 +1848,8 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
                     mode,
                     unconstrained_center,
                     correction,
-                );
+                )
+                .with_added_curvature(added_curvature);
             constrained.validate_for_dimension(p)?;
             let reported = constrained.posterior_mean()?;
             let covariance = if options.compute_covariance {
@@ -2992,13 +2919,13 @@ mod required_covariance_tests {
         }
     }
 
-    /// #979 ruling (c): where the quadratic is proved improper but the multiplier holds
-    /// the bound coordinate (`M = diag(−1, 2)` under `β₀ ≥ 0` at `(0, 0.5)`, score
-    /// `(−100, 0)` so `μ = 100`), the certified boundary-mode law is published. Its mean
-    /// and covariance must be what the assembly reports, so the fit saves a mean and
-    /// never the mode relabelled as one.
+    /// Where the quadratic is proved improper but the multiplier holds the bound coordinate
+    /// (`M = diag(−1, 2)` under `β₀ ≥ 0` at `(0, 0.5)`, score `(−100, 0)` so `μ = 100`), the law
+    /// has the curvature's size, `diag(1, 2)`, and is cut off at the bound (#979, #4638). Its mean
+    /// and covariance are what the assembly reports, the saved precision is the law's own, and the
+    /// evidence that arms the Jeffreys refit stays with it.
     #[test]
-    fn a_certified_boundary_mode_reports_its_mean_and_covariance_not_the_mode() {
+    fn a_mode_held_by_its_multiplier_reports_a_mean_and_covariance_not_the_mode() {
         let (specs, states, per_block, unpenalized_indefinite_on_the_face) =
             cone_improper_constrained_fixture();
         assert_eq!(
@@ -3026,41 +2953,43 @@ mod required_covariance_tests {
             None,
             Some(&retained),
         )
-        .expect("a multiplier of 100 against a normal curvature of -1 certifies the boundary-mode law");
+        .expect("a multiplier of 100 holds the bound coordinate against a curvature of -1");
         let constrained = assembly
             .geometry
             .constrained_posterior
             .as_ref()
             .expect("the fitted cone identity must survive");
+        assert!(constrained.decline().is_none(), "the law is a reportable posterior");
+        let added = constrained
+            .added_curvature
+            .as_ref()
+            .expect("the posterior says that its curvature was raised");
+        assert!((added.lowest + 1e-4).abs() <= 1e-15, "-1 against 100², got {}", added.lowest);
+        assert_eq!(added.evidence.properness.is_proper(), Some(false));
+        assert!(constrained.moment_evidence().is_some(), "the Jeffreys refit reads the evidence here");
+        assert_eq!(assembly.geometry.penalized_hessian.as_array(), &array![[1.0, 0.0], [0.0, 2.0]]);
+
+        // `t ≥ 0` with density `e^{−100t − t²/2}`: the mean is `1/(a + 2/(a + 3/(a + …)))` at
+        // `a = 100`, and the variance `1 − a·mean − mean²`.
+        let rate = 100.0_f64;
+        let tail = (2..40).rev().fold(rate, |inner, k| rate + f64::from(k) / inner);
+        let mean = 1.0 / tail;
+        let variance = 1.0 - rate * mean - mean * mean;
+        let reported = assembly.reported_beta.as_ref().expect("the law has a mean");
+        assert_eq!(Some(reported), constrained.posterior_mean().ok().as_ref());
         assert!(
-            constrained.decline().is_none(),
-            "a certified boundary-mode law is a reportable posterior"
-        );
-        let mean = constrained
-            .posterior_mean()
-            .expect("the boundary-mode law has a mean");
-        assert_eq!(
-            assembly.reported_beta.as_ref(),
-            Some(&mean),
-            "the reported coefficients must be the approximation's mean, not the mode"
-        );
-        assert!(
-            (mean[0] - 0.01).abs() <= 1e-14 && (mean[1] - 0.5).abs() <= 1e-14,
-            "E[β] = β̂ + P/μ = (0.01, 0.5), got {mean:?}"
+            (reported[0] - mean).abs() <= 1e-9 && (reported[1] - 0.5).abs() <= 1e-14,
+            "E[β] = ({mean}, 0.5), got {reported:?}"
         );
         let covariance = assembly
             .covariance_conditional
             .as_ref()
-            .expect("compute_covariance publishes the boundary-mode covariance");
+            .expect("compute_covariance publishes the law's covariance");
         assert!(
-            (covariance[[0, 0]] - 1e-4).abs() <= 1e-16
+            (covariance[[0, 0]] - variance).abs() <= 1e-8
                 && (covariance[[1, 1]] - 0.5).abs() <= 1e-14
-                && covariance[[0, 1]].abs() <= 1e-16,
-            "Cov[β] = diag(1/μ², 1/2), got {covariance:?}"
-        );
-        assert!(
-            constrained.unconstrained_center().is_err() && constrained.correction().is_err(),
-            "the boundary-mode law has no cone-truncated ambient centre or correction"
+                && covariance[[0, 1]].abs() <= 1e-14,
+            "Cov[β] = diag({variance:e}, 1/2), got {covariance:?}"
         );
     }
 

@@ -103,7 +103,7 @@
 //! mode it was evaluated on. It therefore takes the caller's row rates `(ȧ_i, ḃ_i)` at the caller's
 //! scale and divides them by that row's norm there, a constant rescaling that leaves `L` unchanged.
 
-use super::normal_lift::{BindingFace, ConvergedSites, LiftedPosterior, NormalLift, NormalLiftRate};
+use super::normal_lift::{BindingFace, ConvergedSites, LiftedPosterior, NormalLift, NormalLiftRate, RaisedPrecision};
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerArrayView, FaerCholesky, FaerLu, array1_to_col_matmut};
 use gam_math::gaussian_reciprocal::half_line_gaussian_log_jet;
@@ -695,6 +695,37 @@ fn distinct_unit_rows(rows: &Array2<f64>, bounds: &Array1<f64>, beta: &Array1<f6
     DistinctRows { units, slacks, slack_bands, sources, norms }
 }
 
+impl DistinctRows {
+    fn at_zero_slack(&self) -> Vec<usize> {
+        (0..self.units.len()).filter(|&i| self.slacks[i] <= self.slack_bands[i]).collect()
+    }
+
+    fn face<'a>(&self, zero: &[usize], multipliers: &'a Array1<f64>, p: usize) -> BindingFace<'a> {
+        BindingFace {
+            rows: stack_rows(&self.units, zero, p),
+            sources: zero.iter().map(|&i| self.sources[i]).collect(),
+            norms: zero.iter().map(|&i| self.norms[i]).collect(),
+            multipliers,
+        }
+    }
+}
+
+/// [`RaisedPrecision`] at the mode `beta` of `F` under `rows · β ≥ bounds`, with `gradient = ∇F(β̂)`
+/// and `precision = ∇²F(β̂)`. `None` where the precision is positive definite and stays as it is,
+/// refused where it is not so on the face of the binding rows.
+pub fn raised_precision(
+    rows: &Array2<f64>,
+    bounds: &Array1<f64>,
+    beta: &Array1<f64>,
+    gradient: &Array1<f64>,
+    precision: &Array2<f64>,
+) -> Result<Option<RaisedPrecision>, ConeLaplaceRefusal> {
+    let distinct = distinct_unit_rows(rows, bounds, beta);
+    let zero = distinct.at_zero_slack();
+    let multipliers = zero_slack_multipliers(&stack_rows(&distinct.units, &zero, beta.len()), gradient)?;
+    RaisedPrecision::at(precision, &distinct.face(&zero, &multipliers, beta.len()))
+}
+
 /// What EP reads at one mode, over every distinct row.
 #[derive(Clone, Copy)]
 struct ModeInputs<'a> {
@@ -957,17 +988,12 @@ impl ConeLaplace {
         }
         let horizon = slack_horizon()?;
         let distinct = distinct_unit_rows(rows, bounds, beta);
-        let (units, slacks, slack_bands) = (&distinct.units, &distinct.slacks, &distinct.slack_bands);
+        let (units, slacks) = (&distinct.units, &distinct.slacks);
         let total = units.len();
         // The boundary start: rows at zero slack with a positive multiplier.
-        let zero: Vec<usize> = (0..total).filter(|&i| slacks[i] <= slack_bands[i]).collect();
+        let zero = distinct.at_zero_slack();
         let multipliers = zero_slack_multipliers(&stack_rows(units, &zero, p), gradient)?;
-        let face = BindingFace {
-            rows: stack_rows(units, &zero, p),
-            sources: zero.iter().map(|&i| distinct.sources[i]).collect(),
-            norms: zero.iter().map(|&i| distinct.norms[i]).collect(),
-            multipliers: &multipliers,
-        };
+        let face = distinct.face(&zero, &multipliers, p);
         let lift = NormalLift::at(precision, face, gradient)?;
         let lifted_precision = lift.as_ref().map(|lift| precision + &lift.added_precision());
         let precision = lifted_precision.as_ref().unwrap_or(precision);
@@ -2354,6 +2380,44 @@ mod tests {
     }
 
     /// A face that is not a strict minimum has no Laplace term, whatever its binding rows hold.
+    /// Off the face `|X|` takes the place of `X`, with its eigenvectors, and nothing else moves
+    /// (gam#4638).
+    #[test]
+    fn a_raised_precision_has_the_size_of_the_curvature_off_the_face_4638() {
+        let rows = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let (bounds, beta) = (array![0.0, 0.0, -5.0], array![0.0, 0.0, 0.3]);
+        let multipliers = [2.0, 3.0];
+        let gradient = array![multipliers[0], multipliers[1], 0.0];
+        let precision = array![[-1.0, 2.5, 0.4], [2.5, 1.5, -0.7], [0.4, -0.7, 2.0]];
+        let off_the_face = |m: &Array2<f64>| {
+            Array2::from_shape_fn((2, 2), |(i, j)| {
+                (m[[i, j]] - m[[i, 2]] * m[[2, j]] / m[[2, 2]]) / (multipliers[i] * multipliers[j])
+            })
+        };
+        let raised = raised_precision(&rows, &bounds, &beta, &gradient, &precision)
+            .expect("the precision is positive on the face")
+            .expect("the precision is indefinite");
+        assert!(raised.precision.cholesky(Side::Lower).is_ok(), "{:?}", raised.precision);
+        for k in 0..3 {
+            assert!((raised.precision[[2, k]] - precision[[2, k]]).abs() <= 1e-14, "the face moved");
+        }
+        let (own, size) = (off_the_face(&precision), off_the_face(&raised.precision));
+        let (squares, expected) = (size.dot(&size), own.dot(&own));
+        for (got, want) in squares.iter().zip(expected.iter()) {
+            assert!((got - want).abs() <= 1e-12, "|X|² = {squares:?}, X² = {expected:?}");
+        }
+        let (mean, determinant) = (0.5 * (own[[0, 0]] + own[[1, 1]]), own[[0, 0]] * own[[1, 1]] - own[[0, 1]].powi(2));
+        let lowest = mean - (mean * mean - determinant).sqrt();
+        assert!((raised.lowest - lowest).abs() <= 1e-12, "lowest {} against {lowest}", raised.lowest);
+
+        let definite = array![[4.0, 1.0, 0.0], [1.0, 3.0, 0.0], [0.0, 0.0, 2.0]];
+        let kept = raised_precision(&rows, &bounds, &beta, &gradient, &definite);
+        assert!(matches!(kept, Ok(None)), "a positive definite precision stays as it is: {kept:?}");
+        let on_the_face = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -2.0]];
+        let refused = raised_precision(&rows, &bounds, &beta, &gradient, &on_the_face);
+        assert!(refused.is_err(), "no multiplier holds the third coordinate: {refused:?}");
+    }
+
     #[test]
     fn negative_curvature_on_the_face_is_refused_by_name_2765() {
         let m = array![[1.0, 0.0], [0.0, -0.1]];

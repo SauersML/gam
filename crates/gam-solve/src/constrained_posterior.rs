@@ -154,8 +154,6 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-mod boundary_mode;
-pub use boundary_mode::{BoundaryModeApproximation, BoundaryModeCertificate, BoundaryModeRefusal};
 mod cone_normalizer;
 pub use cone_normalizer::{
     ConeCoordinateMotion, ConeDriftWeight, ConeFirstOrder, ConeNormalizer, ConeNormalizerRefusal,
@@ -165,8 +163,9 @@ mod cone_laplace;
 mod normal_lift;
 pub use cone_laplace::{
     ConeLaplace, ConeLaplaceFirstOrder, ConeLaplaceMotion, ConeLaplacePairMotion, ConeLaplaceRefusal,
-    ConeRowMotion,
+    ConeRowMotion, raised_precision,
 };
+pub use normal_lift::RaisedPrecision;
 
 /// Relative accuracy demanded of the orthant-moment cubature, measured against
 /// the PRE-TRUNCATION scale `sd_i = sqrt(W_ii)` so the criterion is invariant
@@ -598,11 +597,6 @@ pub struct ConePosteriorMomentDecline {
     /// persisted before it existed.
     #[serde(default)]
     pub active_rows: Vec<usize>,
-    /// Why no boundary-mode approximation replaced this decline, with the measured
-    /// certificate (such as its overturn tail mass) when it got that far. `None` when no
-    /// approximation was attempted, and on declines persisted before it existed.
-    #[serde(default)]
-    pub boundary_approximation_refusal: Option<boundary_mode::BoundaryModeRefusal>,
 }
 
 impl ConePosteriorMomentDecline {
@@ -641,20 +635,13 @@ impl ConePosteriorMomentDecline {
             ambient_precision_failure,
             properness,
             active_rows,
-            boundary_approximation_refusal: None,
         })
     }
 
     pub fn summary(&self) -> String {
-        let refusal = self
-            .boundary_approximation_refusal
-            .as_ref()
-            .map_or_else(String::new, |refusal| {
-                format!("; no boundary-mode approximation: {refusal}")
-            });
         format!(
             "ambient covariance route declined ({}); {}; the converged mode binds constraint \
-             row(s) {:?}{refusal}",
+             row(s) {:?}",
             self.ambient_precision_failure,
             self.properness.summary(),
             self.active_rows,
@@ -685,18 +672,6 @@ fn validate_decline(
             decline.active_rows
         ));
     }
-    if let Some(certificate) = decline
-        .boundary_approximation_refusal
-        .as_ref()
-        .and_then(|refusal| refusal.certificate.as_ref())
-        && !(0.0..=1.0).contains(&certificate.overturn_tail_mass)
-    {
-        return Err(format!(
-            "constrained posterior moment decline records a boundary-mode refusal whose overturn \
-             tail mass {:e} is not a probability",
-            certificate.overturn_tail_mass
-        ));
-    }
     decline.properness.validate(dimension, constraint_count)
 }
 
@@ -705,13 +680,6 @@ fn validate_decline(
 pub enum ConstrainedPosteriorMomentStatus {
     Available,
     Declined(ConePosteriorMomentDecline),
-    /// The quadratic model is improper on the cone and the certified boundary-mode law
-    /// supplies the moments instead (#979, ruling (c)). `decline` keeps the evidence the
-    /// ambient route was abandoned on.
-    BoundaryApproximation {
-        decline: ConePosteriorMomentDecline,
-        approximation: BoundaryModeApproximation,
-    },
 }
 
 /// Persisted identity of an inequality-truncated Laplace posterior.
@@ -741,6 +709,20 @@ pub struct ConstrainedPosteriorGeometry {
     /// `None` when no mean was published and on geometry saved before it existed.
     #[serde(default)]
     pub mode_log_likelihood: Option<f64>,
+    /// Set where the fit's own curvature is negative across its binding constraints and these
+    /// moments are those of the raised precision ([`RaisedPrecision`]).
+    #[serde(default)]
+    pub added_curvature: Option<AddedCurvature>,
+}
+
+/// The curvature a constrained posterior was given along its binding normals (gam#4638).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AddedCurvature {
+    /// The lowest curvature there before, in units of the squared multipliers. Its size is what the
+    /// law has now. Beyond about one the spread along that normal is a size and no estimate.
+    pub lowest: f64,
+    /// Why the fit's own curvature gives no moments.
+    pub evidence: ConePosteriorMomentDecline,
 }
 
 impl ConstrainedPosteriorGeometry {
@@ -757,6 +739,7 @@ impl ConstrainedPosteriorGeometry {
             correction,
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            added_curvature: None,
         }
     }
 
@@ -772,38 +755,27 @@ impl ConstrainedPosteriorGeometry {
             correction: None,
             moment_status: ConstrainedPosteriorMomentStatus::Declined(decline),
             mode_log_likelihood: None,
+            added_curvature: None,
         }
     }
 
-    /// The certified boundary-mode law (#979, ruling (c)). The ambient centre and the
-    /// truncation correction describe a cone-truncated Gaussian this fit does not have,
-    /// so neither is stored.
-    pub fn with_boundary_approximation(
-        constraints: LinearInequalityConstraints,
-        mode: Array1<f64>,
-        decline: ConePosteriorMomentDecline,
-        approximation: BoundaryModeApproximation,
-    ) -> Self {
-        Self {
-            constraints,
-            mode,
-            unconstrained_center: None,
-            correction: None,
-            moment_status: ConstrainedPosteriorMomentStatus::BoundaryApproximation {
-                decline,
-                approximation,
-            },
-            mode_log_likelihood: None,
+    pub fn with_added_curvature(mut self, added: Option<AddedCurvature>) -> Self {
+        self.added_curvature = added;
+        self
+    }
+
+    /// Why the fit's own curvature gives no moments, whether or not a law stands in for it.
+    pub fn moment_evidence(&self) -> Option<&ConePosteriorMomentDecline> {
+        match &self.moment_status {
+            ConstrainedPosteriorMomentStatus::Available => self.added_curvature.as_ref().map(|added| &added.evidence),
+            ConstrainedPosteriorMomentStatus::Declined(decline) => Some(decline),
         }
     }
 
-    /// Why this fit reports no posterior moments, if it reports none. A certified
-    /// boundary-mode law is a reportable posterior, so it declines nothing here; its
-    /// improper-quadratic evidence stays on [`ConstrainedPosteriorMomentStatus`].
+    /// Why this fit reports no posterior moments, if it reports none.
     pub fn decline(&self) -> Option<&ConePosteriorMomentDecline> {
         match &self.moment_status {
-            ConstrainedPosteriorMomentStatus::Available
-            | ConstrainedPosteriorMomentStatus::BoundaryApproximation { .. } => None,
+            ConstrainedPosteriorMomentStatus::Available => None,
             ConstrainedPosteriorMomentStatus::Declined(decline) => Some(decline),
         }
     }
@@ -820,12 +792,6 @@ impl ConstrainedPosteriorGeometry {
                 "constrained posterior has no ambient centre because its moments were declined: {}",
                 decline.summary(),
             )),
-            ConstrainedPosteriorMomentStatus::BoundaryApproximation { approximation, .. } => {
-                Err(format!(
-                    "constrained posterior has no ambient centre: its moments come from the {}",
-                    approximation.summary(),
-                ))
-            }
         }
     }
 
@@ -836,13 +802,6 @@ impl ConstrainedPosteriorGeometry {
                 "constrained posterior has no moment correction because its moments were declined: {}",
                 decline.summary(),
             )),
-            ConstrainedPosteriorMomentStatus::BoundaryApproximation { approximation, .. } => {
-                Err(format!(
-                    "constrained posterior has no truncation correction: its moments come from \
-                     the {}",
-                    approximation.summary(),
-                ))
-            }
         }
     }
 
@@ -854,17 +813,11 @@ impl ConstrainedPosteriorGeometry {
                 self.unconstrained_center.as_mut()?,
                 self.correction.as_mut(),
             )),
-            ConstrainedPosteriorMomentStatus::Declined(_)
-            | ConstrainedPosteriorMomentStatus::BoundaryApproximation { .. } => None,
+            ConstrainedPosteriorMomentStatus::Declined(_) => None,
         }
     }
 
     pub fn posterior_mean(&self) -> Result<Array1<f64>, String> {
-        if let ConstrainedPosteriorMomentStatus::BoundaryApproximation { approximation, .. } =
-            &self.moment_status
-        {
-            return Ok(approximation.mean.clone());
-        }
         let center = self.unconstrained_center()?;
         Ok(self
             .correction()?
@@ -979,6 +932,15 @@ impl ConstrainedPosteriorGeometry {
                         self.unconstrained_center.as_ref().map(Array1::len),
                     ));
                 }
+                if let Some(added) = &self.added_curvature {
+                    if !(added.lowest < 0.0 && added.lowest.is_finite()) {
+                        return Err(format!(
+                            "constrained posterior was given curvature where its own is {:e}, which is not negative",
+                            added.lowest
+                        ));
+                    }
+                    validate_decline(&added.evidence, dimension, self.constraints.a.nrows())?;
+                }
             }
             ConstrainedPosteriorMomentStatus::Declined(decline) => {
                 if self.unconstrained_center.is_some() || self.correction.is_some() {
@@ -988,27 +950,6 @@ impl ConstrainedPosteriorGeometry {
                     );
                 }
                 validate_decline(decline, dimension, self.constraints.a.nrows())?;
-            }
-            ConstrainedPosteriorMomentStatus::BoundaryApproximation {
-                decline,
-                approximation,
-            } => {
-                if self.unconstrained_center.is_some() || self.correction.is_some() {
-                    return Err(
-                        "a boundary-mode constrained posterior must not carry cone-truncated \
-                         ambient moments"
-                            .to_string(),
-                    );
-                }
-                let q = self.constraints.a.nrows();
-                validate_decline(decline, dimension, q)?;
-                approximation.validate(dimension, q)?;
-                if approximation.active_rows != decline.active_rows {
-                    return Err(format!(
-                        "boundary-mode approximation binds rows {:?} but its decline records {:?}",
-                        approximation.active_rows, decline.active_rows
-                    ));
-                }
             }
         }
         if let Some(correction) = self.correction.as_ref() {
@@ -4449,6 +4390,7 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            added_curvature: None,
         };
         let (lower, upper) = constrained_projection_equal_tailed_interval(
             &covariance,
@@ -4505,6 +4447,7 @@ mod tests {
                 correction: Some(correction),
                 moment_status: ConstrainedPosteriorMomentStatus::Available,
                 mode_log_likelihood: None,
+                added_curvature: None,
                 };
             let (lower, upper) = constrained_projection_equal_tailed_interval(
                 &covariance,
@@ -4589,6 +4532,7 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            added_curvature: None,
         };
         let contrasts = array![
             [1.0, 0.0, 0.0],
@@ -6061,6 +6005,7 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            added_curvature: None,
         };
         let (low, high) = constrained_projection_equal_tailed_interval(
             &covariance,

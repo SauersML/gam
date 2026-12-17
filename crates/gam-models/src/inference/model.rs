@@ -5589,7 +5589,6 @@ mod tests {
                         reason: "fixture: the cone-truncated posterior is improper".to_string(),
                     },
                     active_rows: vec![0],
-                    boundary_approximation_refusal: None,
                 },
             )),
             working: None,

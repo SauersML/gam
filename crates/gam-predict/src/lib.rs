@@ -5075,7 +5075,6 @@ mod tests {
                     reason: "the pinned certificate".to_string(),
                 },
                 active_rows: Vec::new(),
-                boundary_approximation_refusal: None,
             },
         ));
         assert!(fit.beta_covariance_corrected().is_some());
