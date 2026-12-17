@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A learned link beside smooths of default size takes one fit less.** The size of the smooths is
+  chosen by fitting the model at several sizes. The fit at the chosen size was then done once more,
+  although it was already complete.
+
 - **A survival prediction long before the first event no longer fails on its accuracy.** There the
   baseline is a straight line in log time, and nearly all of the uncertainty comes from the rare
   baselines that are almost flat. The average met too few of them, however many points it took, and

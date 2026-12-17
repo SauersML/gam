@@ -158,8 +158,10 @@ pub(crate) fn materialize_standard<'a>(
     options.resource_policy = policy.clone();
     // A Gaussian identity fit is exact in its coefficients, so its evidence is
     // the fit it returns. Under constraints it is not: the moments of the
-    // truncated posterior can cost more than the search.
+    // truncated posterior can cost more than the search. A learned link's joint
+    // fit always ends with its posterior, so it too is the fit it returns.
     options.evidence_only = config.evidence_only
+        && linkwiggle.is_none()
         && (!family.is_gaussian_identity() || spec.has_constrained_terms())
         && spec
             .smooth_terms
@@ -292,5 +294,23 @@ mod linkwiggle_link_tests {
             request.wiggle.is_some(),
             "the explicit linkwiggle(...) term must reach the fit"
         );
+    }
+
+    /// A fit that stops at its evidence is run once more in full at the size it chose. A learned
+    /// link's fit is already complete there.
+    #[test]
+    fn a_learned_link_is_not_fitted_twice_at_the_size_it_chose() {
+        let data = binary_dataset();
+        let sizing = FitConfig { evidence_only: true, ..binomial() };
+        for (formula, stops_early) in
+            [("b ~ s(x)", true), ("b ~ s(x) + link(type=flexible(probit))", false)]
+        {
+            let model = materialize(formula, &data, &sizing).expect(formula);
+            let FitRequest::Standard(request) = model.request else {
+                panic!("`{formula}` must be a standard request");
+            };
+            assert_eq!(request.wiggle.is_none(), stops_early, "`{formula}`");
+            assert_eq!(request.options.evidence_only, stops_early, "`{formula}`");
+        }
     }
 }
