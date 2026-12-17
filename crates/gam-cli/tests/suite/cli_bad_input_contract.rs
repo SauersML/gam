@@ -24,22 +24,17 @@ fn cli_fit_bad_inputs_exit_with_their_category_and_name_the_offending_input() {
 /// Each mistake is refused before the fit, with what to do about it.
 #[test]
 fn a_fit_refuses_common_mistakes_with_the_way_out() {
-    let scratch = tempfile::tempdir().expect("scratch directory");
-    let path = |name: &str| scratch.path().join(name).to_str().expect("UTF-8 path").to_string();
-    let (good, semicolons, hole) = (path("good.csv"), path("semicolons.csv"), path("hole.csv"));
-    std::fs::write(&good, "y,x\n1,1\n2,2\n3,4\n").expect("write fixture");
-    std::fs::write(&semicolons, "y;x\n1;1\n2;2\n3;4\n").expect("write fixture");
-    std::fs::write(&hole, "y,x\n1,1\n2,\n3,4\n").expect("write fixture");
-    let (model, no_folder) = (path("model.gam"), path("missing/model.gam"));
+    let scratch = Scratch::new();
+    scratch.write("good.csv", "y,x\n1,1\n2,2\n3,4\n");
+    scratch.write("semicolons.csv", "y;x\n1;1\n2;2\n3;4\n");
+    scratch.write("hole.csv", "y,x\n1,1\n2,\n3,4\n");
     for (data, formula, out, expected) in [
-        ("y ~ x", good.as_str(), &model, "the data file comes first"),
-        (good.as_str(), "y ~ x", &no_folder, "does not exist"),
-        (semicolons.as_str(), "y ~ x", &model, "tabs or semicolons"),
-        (hole.as_str(), "y ~ x", &model, "no value at row 2, column 'x'"),
+        ("y ~ x", "good.csv", "model.gam", "the data file comes first"),
+        ("good.csv", "y ~ x", "missing/model.gam", "does not exist"),
+        ("semicolons.csv", "y ~ x", "model.gam", "tabs or semicolons"),
+        ("hole.csv", "y ~ x", "model.gam", "no value at row 2, column 'x'"),
     ] {
-        let output = gam(&["fit", data, formula, "--out", out]);
-        let error = stderr(&output);
-        assert!(!output.status.success(), "{data} {formula}: {error}");
+        let error = scratch.refused(&["fit", data, formula, "--out", out]);
         assert!(error.contains(expected), "{data} {formula}: {error}");
     }
 }

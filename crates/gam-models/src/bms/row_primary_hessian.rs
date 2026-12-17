@@ -1160,7 +1160,6 @@ impl BernoulliMarginalSlopeFamily {
         plan: &RowPrimaryHessianCachePlan,
     ) -> Result<RowPrimaryEvalCache, String> {
         let n = self.y.len();
-        let r = cache.primary.total;
         if !plan.materialize {
             let tiled_budget_bytes = plan
                 .global_pin_budget_bytes
