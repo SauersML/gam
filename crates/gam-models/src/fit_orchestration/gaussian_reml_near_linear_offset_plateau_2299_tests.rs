@@ -78,9 +78,6 @@ fn fit_near_linear_with_offset(n: usize, seed: u64) -> Result<StandardFitResult,
         offset_column: Some("offset".to_string()),
         ..FitConfig::default()
     };
-    // The nonzero offset routes this to the dense outer-REML path (the exact O(n)
-    // spline scan bails on any nonzero offset), so this exercises exactly the
-    // stalling surface — no explicit forcing needed.
     match fit_from_formula("y ~ smooth(x)", &ds, &cfg).map_err(|error| error.to_string())? {
         FitResult::Standard(standard) => Ok(standard),
         _ => Err("expected a Standard fit from a single-smooth Gaussian formula".to_string()),

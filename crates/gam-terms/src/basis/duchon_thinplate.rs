@@ -1,7 +1,6 @@
 use super::*;
 
 use super::invariant_tie_break::resolve_sorted_profile_tie;
-use gam_linalg::lanczos::{SymmetricExtremeLanczosOptions, symmetric_extreme_lanczos_eigenpairs};
 
 /// Cross-disease Duchon basis cache.
 ///
@@ -235,34 +234,14 @@ fn duchon_spectral_kernel_chart(
         nullspace_order,
         aniso_log_scales,
     )?;
-    let dim = center_kernel.nrows();
-
-    // Match mgcv::slanczos' deliberately tiny deterministic LCG exactly. The
-    // start vector selects a finite-precision Krylov chart, so using merely
-    // another deterministic random sequence needlessly rotates the truncated
-    // approximation away from the reference even when knots and rank match.
-    let mut state = 1_u64;
-    let mut start = vec![0.0_f64; dim];
-    for value in &mut start {
-        state = (state * 106 + 1283) % 6075;
-        *value = state as f64 / 6075.0 - 0.5;
-    }
-    let check_every = (rank / 2).max(10).min((dim / 10).max(1));
-
-    let pairs = symmetric_extreme_lanczos_eigenpairs(
-        dim,
-        &start,
-        SymmetricExtremeLanczosOptions {
-            target_rank: rank,
-            max_steps: 128,
-            check_every,
-            relative_residual_tol: f64::EPSILON.sqrt(),
-            breakdown_tol: 1e-14,
-        },
-        |q, image| gam_linalg::faer_ndarray::symmetric_matvec_into(&center_kernel, q, image),
-    )
-    .map_err(BasisError::InvalidInput)?;
-    let selected = pairs.eigenvectors;
+    // The whole spectrum: an isotropic kernel on a grid has repeated eigenvalues,
+    // and a Krylov space from one start vector holds one eigenvector of each.
+    let (eigenvalues, eigenvectors) =
+        FaerEigh::eigh(&center_kernel, Side::Lower).map_err(BasisError::LinalgError)?;
+    let mut leading: Vec<usize> = (0..eigenvalues.len()).collect();
+    leading.sort_by(|&i, &j| eigenvalues[j].abs().total_cmp(&eigenvalues[i].abs()));
+    leading.truncate(rank);
+    let selected = eigenvectors.select(Axis(1), &leading);
 
     let mut centers_centered = centers.to_owned();
     for axis in 0..centers.ncols() {
@@ -276,10 +255,7 @@ fn duchon_spectral_kernel_chart(
     let spectral_constraint =
         kernel_constraint_nullspace_from_matrix(polynomial_in_eigenspace.view())?;
     let kernel_transform = fast_ab(&selected, &spectral_constraint);
-    let mut diagonal = Array2::<f64>::zeros((rank, rank));
-    for (index, &eigenvalue) in pairs.eigenvalues.iter().enumerate() {
-        diagonal[[index, index]] = eigenvalue;
-    }
+    let diagonal = Array2::from_diag(&eigenvalues.select(Axis(0), &leading));
     let reduced = fast_ab(
         &fast_atb(&spectral_constraint, &diagonal),
         &spectral_constraint,
@@ -294,6 +270,37 @@ fn duchon_spectral_kernel_chart(
 #[cfg(test)]
 mod duchon_spectral_basis_tests {
     use super::*;
+
+    /// A square grid and its kernel do not change when the axes are swapped, so the
+    /// retained space must not either. It does when one vector of a repeated
+    /// eigenvalue is missing.
+    #[test]
+    fn a_grids_low_rank_space_treats_its_axes_alike() {
+        let side = 6;
+        let centers = Array2::from_shape_fn((side * side, 2), |(row, axis)| {
+            (if axis == 0 { row / side } else { row % side }) as f64 / (side - 1) as f64
+        });
+        for rank in [6, 10] {
+            let transform = duchon_spectral_kernel_chart(
+                centers.view(),
+                None,
+                0.0,
+                DuchonNullspaceOrder::Linear,
+                None,
+                rank,
+            )
+            .expect("low-rank chart")
+            .kernel_transform;
+            let projector = transform.dot(&transform.t());
+            let swapped = |row: usize| (row % side) * side + row / side;
+            for i in 0..side * side {
+                for j in 0..side * side {
+                    let gap = (projector[[i, j]] - projector[[swapped(i), swapped(j)]]).abs();
+                    assert!(gap < 1e-8, "rank {rank}: entry ({i}, {j}) moves by {gap:.3e}");
+                }
+            }
+        }
+    }
 
     fn asymmetric_centers() -> Array2<f64> {
         Array2::from_shape_fn((24, 4), |(row, axis)| {
@@ -795,13 +802,14 @@ fn build_duchon_basis_uncached(
             "Duchon",
         )?;
         let design = if let Some(z) = identifiability_transform.as_ref() {
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(fast_ab(
-                &basis, z,
-            )))
+            transform_leading_columns(basis, z)?
         } else {
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(basis))
+            basis
         };
-        (design, identifiability_transform)
+        (
+            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
+            identifiability_transform,
+        )
     };
     // The Duchon penalty is a HILBERT SCALE of pure function-penalties, each a
     // plain block with its own REML λ (REML deselects what the data don't need):
@@ -1412,8 +1420,59 @@ fn data_metric_design_gram(kernel_block: ArrayView2<'_, f64>) -> Array2<f64> {
         }
         std::cmp::Ordering::Equal
     });
-    let sorted = kernel_block.select(Axis(0), &order);
-    symmetrize_penalty(&fast_atb(&sorted, &sorted))
+    gam_linalg::pairwise_reduce::par_deterministic_block_fold_by_work(
+        n.div_ceil(DESIGN_CROSS_CHUNK_SIZE),
+        DESIGN_CROSS_CHUNK_SIZE,
+        |blocks| {
+            let start = blocks.start * DESIGN_CROSS_CHUNK_SIZE;
+            let end = (blocks.end * DESIGN_CROSS_CHUNK_SIZE).min(n);
+            let sorted = kernel_block.select(Axis(0), &order[start..end]);
+            gam_linalg::faer_ndarray::with_nested_parallel(|| fast_ata(&sorted))
+        },
+        |left, right| left + right,
+    )
+    .unwrap_or_else(|| Array2::zeros((kernel_block.ncols(), kernel_block.ncols())))
+}
+
+/// `[A | B]` becomes `[A·t | B]`, where `A` is the leading `t.nrows()` columns.
+///
+/// The product replaces `A` a block of rows at a time. A spatial design over many
+/// rows is the largest array of a fit, and a second one beside it can be what
+/// does not fit into memory. `t` must not have more columns than rows.
+pub(crate) fn transform_leading_columns(
+    mut design: Array2<f64>,
+    t: &Array2<f64>,
+) -> Result<Array2<f64>, BasisError> {
+    let (rows, width) = design.dim();
+    let (old, new) = t.dim();
+    if new > old || old > width || !design.is_standard_layout() {
+        crate::bail_dim_basis!(
+            "a {old} x {new} transform does not fit in place into a row-major design of {width} columns"
+        );
+    }
+    design
+        .axis_chunks_iter_mut(Axis(0), DESIGN_CROSS_CHUNK_SIZE)
+        .into_par_iter()
+        .for_each(|mut block| {
+            let product = gam_linalg::faer_ndarray::with_nested_parallel(|| {
+                fast_ab(&block.slice(s![.., ..old]), t)
+            });
+            block.slice_mut(s![.., ..new]).assign(&product);
+        });
+    if new == old {
+        return Ok(design);
+    }
+    // Close the gap that the dropped columns leave in every row.
+    let kept = width - old + new;
+    let (mut values, offset) = design.into_raw_vec_and_offset();
+    for row in 0..rows {
+        let start = offset.unwrap_or(0) + row * width;
+        values.copy_within(start..start + new, row * kept);
+        values.copy_within(start + old..start + width, row * kept + new);
+    }
+    values.truncate(rows * kept);
+    Array2::from_shape_vec((rows, kept), values)
+        .map_err(|error| BasisError::InvalidInput(error.to_string()))
 }
 
 /// Selects which radial penalty eigenmodes to expose as basis columns.
@@ -1679,23 +1738,9 @@ pub(crate) fn duchon_resolve_radial_chart(
     // reparam-independent). So rotate `raw`'s kernel block by `V` in place
     // rather than re-evaluating the kernel — the same model space the un-fused
     // rebuild would produce.
-    let rotated_kernel = fast_ab(&raw.basis.slice(s![.., 0..kernel_cols]), &v);
-    let poly_block = raw.basis.slice(s![.., kernel_cols..]);
-    let mut fused = Array2::<f64>::zeros((
-        raw.basis.nrows(),
-        rotated_kernel.ncols() + poly_block.ncols(),
-    ));
-    fused
-        .slice_mut(s![.., 0..rotated_kernel.ncols()])
-        .assign(&rotated_kernel);
-    if poly_block.ncols() > 0 {
-        fused
-            .slice_mut(s![.., rotated_kernel.ncols()..])
-            .assign(&poly_block);
-    }
     Ok(DuchonResolvedRadialChart {
+        basis: transform_leading_columns(raw.basis, &v)?,
         reparam: Some(v),
-        basis: fused,
     })
 }
 
@@ -2472,9 +2517,13 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
     let data = data_centered.view();
     let knots = knots_centered.view();
 
-    // K block: radial basis evaluations data -> knots
-    let mut kernel_block = Array2::<f64>::zeros((n, k));
-    let kernel_result: Result<(), BasisError> = kernel_block
+    // [K | P]: radial basis evaluations data -> knots, then all TPS null-space
+    // monomials of total degree < m.
+    let mut basis = Array2::<f64>::zeros((n, k + poly_cols));
+    basis
+        .slice_mut(s![.., k..])
+        .assign(&thin_plate_polynomial_block(data));
+    let kernel_result: Result<(), BasisError> = basis
         .axis_iter_mut(Axis(0))
         .into_par_iter()
         .enumerate()
@@ -2491,9 +2540,6 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
         });
     kernel_result?;
 
-    // P block: all TPS null-space monomials of total degree < m.
-    let poly_block = thin_plate_polynomial_block(data);
-
     // Omega block on knots
     let mut omega = Array2::<f64>::zeros((k, k));
     let length_scale_sq = length_scale * length_scale;
@@ -2509,7 +2555,7 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
     // Enforce TPS side-constraint P(knots)^T α = 0 by projecting onto
     // the nullspace of P(knots)^T.
     let z = thin_plate_kernel_constraint_nullspace(knots_raw, &mut workspace.cache)?;
-    let kernel_constrained = fast_ab(&kernel_block, &z);
+    basis = transform_leading_columns(basis, &z)?;
     let omega_constrained = {
         let zt_o = fast_atb(&z, &omega);
         symmetrize_penalty(&fast_ab(&zt_o, &z))
@@ -2537,7 +2583,7 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
         omega_constrained.nrows()
     );
 
-    let constrained_kernel_cols = kernel_constrained.ncols();
+    let constrained_kernel_cols = z.ncols();
 
     // Radial penalty eigenspace reparameterization. Eigendecompose
     // Ω_constrained = V Λ V' and rotate the radial design columns into the
@@ -2573,23 +2619,13 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
         // rather than the cliff-less raw knot-Gram spectrum that lets REML buy
         // near-free wiggle on near-linear data. G_c = (K Z)ᵀ (K Z).
         // Canonical row order so the Gram is row-permutation invariant (#1378).
-        let design_gram = data_metric_design_gram(kernel_constrained.view());
+        let design_gram = data_metric_design_gram(basis.slice(s![.., ..constrained_kernel_cols]));
         thin_plate_radial_reparam_data_metric(&omega_constrained, &design_gram)?
     };
     let kernel_cols = radial_eigvals.len();
     let total_cols = kernel_cols + poly_cols;
 
-    let kernel_rotated = if kernel_cols == 0 {
-        Array2::<f64>::zeros((n, 0))
-    } else {
-        fast_ab(&kernel_constrained, &radial_reparam)
-    };
-
-    let mut basis = Array2::<f64>::zeros((n, total_cols));
-    basis
-        .slice_mut(s![.., 0..kernel_cols])
-        .assign(&kernel_rotated);
-    basis.slice_mut(s![.., kernel_cols..]).assign(&poly_block);
+    basis = transform_leading_columns(basis, &radial_reparam)?;
 
     let mut penalty_bending = Array2::<f64>::zeros((total_cols, total_cols));
     for i in 0..kernel_cols {
@@ -2642,12 +2678,6 @@ pub(crate) fn active_thin_plate_penalty_derivatives(
         })
         .collect()
 }
-
-// The dense per-pair ThinPlate ψ-derivative builder used to live here. It has
-// been replaced by `build_thin_plate_scalar_design_psi_derivatives`, which
-// drives the same math through the shared scalar streaming infrastructure
-// (`build_scalar_design_psi_derivatives_shared`) so large-scale TPS terms no
-// longer materialize dense `(n × p)` first/second derivative arrays.
 
 pub fn build_thin_plate_penalty_psi_derivativeswithworkspace(
     centers: ArrayView2<'_, f64>,
@@ -2963,22 +2993,15 @@ pub fn build_thin_plate_penalty_psi_derivativeswithworkspace(
     Ok((s_psi_out, s_psi_psi_out, ridge_psi, ridge_pp))
 }
 
-/// Build the design ψ-derivatives for a Thin-Plate Spline term via the shared
-/// scalar streaming infrastructure that Duchon already uses at large scale.
-///
-/// At small `n` this materializes both the first and second derivative arrays
-/// just like the legacy dense path; at large scale the policy elects
-/// streaming and both arrays come back as zero-sized — only an
-/// `ImplicitDesignPsiDerivative` is returned, and downstream consumers
-/// (`spatial_log_kappa_hyper_dirs_frominfo_list`) dispatch matvecs through it
-/// instead of materializing dense `(n × p)` arrays per axis.
+/// The design ψ-derivatives of a Thin-Plate Spline term, as the shared scalar
+/// operator.
 pub(crate) fn build_thin_plate_scalar_design_psi_derivatives(
     data: ArrayView2<'_, f64>,
     centers: ArrayView2<'_, f64>,
     spec: &ThinPlateBasisSpec,
     identifiability_transform: Option<&Array2<f64>>,
     workspace: &mut BasisWorkspace,
-) -> Result<ScalarDesignPsiDerivatives, BasisError> {
+) -> Result<ImplicitDesignPsiDerivative, BasisError> {
     let z_kernel = thin_plate_kernel_constraint_nullspace(centers, &mut workspace.cache)?;
     let constrained_kernel_cols = z_kernel.ncols();
     let kernel_transform = if let Some(v) = spec.radial_reparam.as_ref() {
@@ -2993,20 +3016,13 @@ pub(crate) fn build_thin_plate_scalar_design_psi_derivatives(
     } else {
         z_kernel
     };
-    let kernel_cols = kernel_transform.ncols();
-    let poly_cols = thin_plate_polynomial_basis_dimension(data.ncols());
-    let p_after_pad = kernel_cols + poly_cols;
-    let p_final = identifiability_transform
-        .map(|zf| zf.ncols())
-        .unwrap_or(p_after_pad);
     build_scalar_design_psi_derivatives_shared(
         data,
         centers,
         None,
-        p_final,
         Some(kernel_transform),
         identifiability_transform.cloned(),
-        poly_cols,
+        thin_plate_polynomial_basis_dimension(data.ncols()),
         RadialScalarKind::ThinPlate {
             length_scale: spec.length_scale,
             dim: data.ncols(),
@@ -3049,7 +3065,7 @@ pub(crate) fn build_thin_plate_basis_log_kappa_derivativeswithworkspace(
     if derivative_spec.radial_reparam.is_none() {
         derivative_spec.radial_reparam = radial_reparam;
     }
-    let scalar = build_thin_plate_scalar_design_psi_derivatives(
+    let design_operator = build_thin_plate_scalar_design_psi_derivatives(
         data,
         centers.view(),
         &derivative_spec,
@@ -3081,255 +3097,41 @@ pub(crate) fn build_thin_plate_basis_log_kappa_derivativeswithworkspace(
         &primarysecond_derivative,
         &nullspacesecond_derivative,
     )?;
-    Ok(BasisPsiDerivativeBundle {
-        first: BasisPsiDerivativeResult {
-            design_derivative: scalar.design_first,
-            penalties_derivative,
-            implicit_operator: None,
-        },
-        second: BasisPsiSecondDerivativeResult {
-            designsecond_derivative: scalar.design_second_diag,
-            penaltiessecond_derivative,
-            implicit_operator: None,
-        },
-        implicit_operator: scalar.implicit_operator,
-    })
+    Ok(BasisPsiDerivativeBundle::operator_backed(
+        design_operator,
+        penalties_derivative,
+        penaltiessecond_derivative,
+    ))
 }
 
-/// Applies a sum-to-zero constraint to a basis matrix for model identifiability.
+/// Orthonormal basis `Z` of the coefficients `β` with `crossᵀβ = 0`.
 ///
-/// This is achieved by reparameterizing the basis to be orthogonal to the weighted intercept.
-/// In GAMs, this constraint removes the confounding between the intercept and smooth functions.
-/// For weighted models (e.g., GLM-IRLS), the constraint is B^T W 1 = 0 instead of B^T 1 = 0.
-///
-/// # Arguments
-/// * `basis_matrix`: An `ArrayView2<f64>` of the original, unconstrained basis matrix.
-/// * `weights`: Optional weights for the constraint. If None, uses unweighted constraint.
-///
-/// # Returns
-/// A tuple containing:
-/// - The new, constrained basis matrix (with `k - rank(c)` columns).
-/// - The transformation matrix `Z` used to create it.
-pub fn apply_sum_to_zero_constraint(
-    basis_matrix: ArrayView2<f64>,
-    weights: Option<ArrayView1<f64>>,
-) -> Result<(Array2<f64>, Array2<f64>), BasisError> {
-    let n = basis_matrix.nrows();
-    let k = basis_matrix.ncols();
-    if k < 2 {
-        return Err(BasisError::InsufficientColumnsForConstraint { found: k });
+/// With `cross = Bᵀw` these are the smooths `Bβ` whose `w`-weighted sum over the
+/// observations is zero, and `ZZᵀ` is the orthogonal projector onto them.
+pub(crate) fn sum_to_zero_transform(cross: &Array1<f64>) -> Result<Array2<f64>, BasisError> {
+    if cross.len() < 2 {
+        return Err(BasisError::InsufficientColumnsForConstraint { found: cross.len() });
     }
+    constraint_nullspace(&cross.view().insert_axis(Axis(1)), "sum_to_zero_transform")
+}
 
-    // c = B^T w (weighted constraint) or B^T 1 (unweighted constraint)
-    let constraintvector = match weights {
-        Some(w) => {
-            if w.len() != n {
-                return Err(BasisError::WeightsDimensionMismatch {
-                    expected: n,
-                    found: w.len(),
-                });
-            }
-            w.to_owned()
-        }
-        None => Array1::<f64>::ones(n),
-    };
-    let c = basis_matrix.t().dot(&constraintvector); // shape k
-
-    // Orthonormal basis for nullspace of c^T from a pivoted QR of the k×1
-    // constraint matrix.
-    let mut c_mat = Array2::<f64>::zeros((k, 1));
-    c_mat.column_mut(0).assign(&c);
-    let (z, rank) = rrqr_nullspace_basis(&c_mat).map_err(BasisError::LinalgError)?;
-    if rank >= k {
+/// Orthonormal basis of the coefficients `β` with `crossᵀβ = 0`, an error when
+/// only zero is left.
+pub(crate) fn constraint_nullspace(
+    cross: &ArrayView2<'_, f64>,
+    site: &'static str,
+) -> Result<Array2<f64>, BasisError> {
+    let (nullspace, rank) = rrqr_nullspace_basis(cross).map_err(BasisError::LinalgError)?;
+    if nullspace.ncols() == 0 {
         return Err(BasisError::ConstraintNullspaceCollapsed {
-            site: "apply_sum_to_zero_constraint",
+            site,
             cross_rank: rank,
-            coeff_dim: k,
-            cross_frobenius: c.iter().map(|v| v * v).sum::<f64>().sqrt(),
-            gram_spectrum: "not computed (structural rank collapse before Gram eigendecomposition)"
-                .to_string(),
+            coeff_dim: cross.nrows(),
+            cross_frobenius: cross.iter().map(|v| v * v).sum::<f64>().sqrt(),
+            gram_spectrum: "not computed (the constraints leave no coefficient free)".to_string(),
         });
     }
-    if rank == 0 {
-        // Already orthogonal to the intercept constraint; keep full basis unchanged.
-        return Ok((basis_matrix.to_owned(), Array2::eye(k)));
-    }
-
-    let gauge = gam_problem::Gauge::sum_to_zero(z);
-    let constrained = gauge.restrict_design(&basis_matrix);
-    let z = gauge.block_transform(0);
-    Ok((constrained, z))
-}
-
-/// Build a sum-to-zero reparametrization for a sparse basis.
-///
-/// Returns `(B_c, Z)` where `Z` is an **orthonormal** basis for `null(c^T)`
-/// with `c = B^T w` (the weighted column sums of `B`), and
-/// `B_c = B Z` is the constrained design matrix.
-///
-/// Because `Z` has orthonormal columns, `Z Zᵀ` is the canonical
-/// orthogonal projector onto `null(cᵀ)` — i.e. it is idempotent and
-/// `cᵀ Z Zᵀ = 0`, so any vector projected by `Z Zᵀ` still satisfies the
-/// sum-to-zero constraint. The previous "drop the pivot column" trick
-/// produced a valid null-space basis but with non-orthogonal, non-unit
-/// columns, breaking the projector identities downstream code may rely on.
-///
-/// `Z` is dense `(k × (k-1))`; consequently `B_c = B Z` is returned as a
-/// dense matrix even when `B` is sparse. Callers that previously relied on
-/// the constrained basis being sparse should wrap the result in
-/// `DenseDesignMatrix`.
-pub(crate) fn apply_sum_to_zero_constraint_sparse(
-    basis_matrix: &SparseColMat<usize, f64>,
-    weights: Option<ArrayView1<f64>>,
-) -> Result<(Array2<f64>, Array2<f64>), BasisError> {
-    let n = basis_matrix.nrows();
-    let k = basis_matrix.ncols();
-    if k < 2 {
-        return Err(BasisError::InsufficientColumnsForConstraint { found: k });
-    }
-
-    let constraint_weights = match weights {
-        Some(w) => {
-            if w.len() != n {
-                return Err(BasisError::WeightsDimensionMismatch {
-                    expected: n,
-                    found: w.len(),
-                });
-            }
-            w.to_owned()
-        }
-        None => Array1::<f64>::ones(n),
-    };
-
-    // c = Bᵀ w (k-vector of weighted column sums) computed directly from the
-    // CSC storage.
-    let mut c = Array1::<f64>::zeros(k);
-    let (symbolic, values) = basis_matrix.parts();
-    let col_ptr = symbolic.col_ptr();
-    let row_idx = symbolic.row_idx();
-    for col in 0..k {
-        let mut sum = 0.0;
-        for idx in col_ptr[col]..col_ptr[col + 1] {
-            sum += values[idx] * constraint_weights[row_idx[idx]];
-        }
-        c[col] = sum;
-    }
-
-    // Orthonormal basis for null(cᵀ) via a column-pivoted QR of the k×1
-    // constraint matrix — exactly the same construction used by the dense
-    // path `apply_sum_to_zero_constraint`. This guarantees ZᵀZ = I and hence
-    // that ZZᵀ is the canonical orthogonal projector onto null(cᵀ).
-    let mut c_mat = Array2::<f64>::zeros((k, 1));
-    c_mat.column_mut(0).assign(&c);
-    let (z, rank) = rrqr_nullspace_basis(&c_mat).map_err(BasisError::LinalgError)?;
-    if rank >= k {
-        return Err(BasisError::ConstraintNullspaceCollapsed {
-            site: "apply_sum_to_zero_constraint_sparse",
-            cross_rank: rank,
-            coeff_dim: k,
-            cross_frobenius: c.iter().map(|v| v * v).sum::<f64>().sqrt(),
-            gram_spectrum: "not computed (structural rank collapse before Gram eigendecomposition)"
-                .to_string(),
-        });
-    }
-    if rank == 0 {
-        // Constraint is numerically zero (e.g. weights produced cᵀ ≈ 0):
-        // the basis already lies in null(cᵀ), so the constrained basis is
-        // the dense materialization of B with Z = I.
-        let mut dense_b = Array2::<f64>::zeros((n, k));
-        for col in 0..k {
-            for idx in col_ptr[col]..col_ptr[col + 1] {
-                dense_b[[row_idx[idx], col]] = values[idx];
-            }
-        }
-        return Ok((dense_b, Array2::eye(k)));
-    }
-
-    // Constrained basis B_c = B Z. Iterate columns of Z and apply B as a
-    // sparse-times-dense-vector product per column. Result is dense
-    // `(n × (k-1))` since Z is dense.
-    let kc = z.ncols();
-    let mut constrained = Array2::<f64>::zeros((n, kc));
-    for out_col in 0..kc {
-        let z_col = z.column(out_col);
-        let mut dst = constrained.column_mut(out_col);
-        for src_col in 0..k {
-            let coeff = z_col[src_col];
-            if coeff == 0.0 {
-                continue;
-            }
-            for idx in col_ptr[src_col]..col_ptr[src_col + 1] {
-                dst[row_idx[idx]] += coeff * values[idx];
-            }
-        }
-    }
-
-    Ok((constrained, z))
-}
-
-/// Reparameterizes a basis matrix so its columns are orthogonal (with optional weights)
-/// to a supplied constraint matrix.
-///
-/// Let:
-/// - `B` be the raw basis (`n x k`)
-/// - `C` be the constraint matrix (`n x q`)
-/// - `W` be diagonal weights (`n x n`), or identity when `weights=None`
-///
-/// We seek a transformed basis `B_c = B K` (`n x k_c`) such that:
-///   `B_c^T W C = 0`.
-///
-/// Expanding:
-///   `B_c^T W C = (B K)^T W C = K^T (B^T W C)`.
-///
-/// So it is enough to choose columns of `K` in `null((B^T W C)^T)`.
-/// This implementation computes:
-///   `M = B^T W C` (`k x q`)
-/// and extracts a basis for `null(M^T)` via column-pivoted Householder QR.
-///
-/// The result enforces orthogonality by construction while retaining the largest possible
-/// smooth subspace under the given constraints.
-pub(crate) fn applyweighted_orthogonality_constraint(
-    basis_matrix: ArrayView2<f64>,
-    constraint_matrix: ArrayView2<f64>,
-    weights: Option<ArrayView1<f64>>,
-) -> Result<(Array2<f64>, Array2<f64>), BasisError> {
-    let n = basis_matrix.nrows();
-    let k = basis_matrix.ncols();
-    if constraint_matrix.nrows() != n {
-        return Err(BasisError::ConstraintMatrixRowMismatch {
-            basisrows: n,
-            constraintrows: constraint_matrix.nrows(),
-        });
-    }
-    if k == 0 {
-        return Err(BasisError::InsufficientColumnsForConstraint { found: 0 });
-    }
-    let q = constraint_matrix.ncols();
-    if q == 0 {
-        return Ok((basis_matrix.to_owned(), Array2::eye(k)));
-    }
-
-    // Form W*C by row scaling because W is diagonal.
-    let mut weighted_constraints = constraint_matrix.to_owned();
-    if let Some(w) = weights {
-        if w.len() != n {
-            return Err(BasisError::WeightsDimensionMismatch {
-                expected: n,
-                found: w.len(),
-            });
-        }
-        for (mut row, &weight) in weighted_constraints.axis_iter_mut(Axis(0)).zip(w.iter()) {
-            row *= weight;
-        }
-    }
-
-    // M = B^T W C. Its transpose M^T has nullspace directions in coefficient space
-    // that produce basis columns orthogonal to C under the W-inner product.
-    let constraint_cross = basis_matrix.t().dot(&weighted_constraints); // k×q
-    let gram = fast_ata(&basis_matrix);
-    let transform = orthogonality_transform_from_cross_and_gram(&constraint_cross, &gram)?;
-    let basis_orthonormal = fast_ab(&basis_matrix, &transform);
-    Ok((basis_orthonormal, transform))
+    Ok(nullspace)
 }
 
 /// Compute Greville abscissae for a B-spline basis.
@@ -3405,85 +3207,33 @@ pub(crate) fn compute_greville_abscissae(
     Ok(g)
 }
 
-/// Compute the constraint transform Z using Greville abscissae (geometric constraints).
+/// Orthonormal basis `Z` of the spline coefficients with no constant and no
+/// linear part, from the knots alone.
 ///
-/// This creates a transform that removes constant and linear trends from spline
-/// coefficients based purely on knot geometry, without reference to observed data.
-/// This makes Z constant w.r.t. model parameters β, ensuring dZ/dβ = 0 exactly,
-/// which enables exact analytic gradients.
-///
-/// # Mathematical Background
-/// For B-splines, a linear function f(x) = a + bx has coefficients c_j = a + b·G_j
-/// where G_j are the Greville abscissae. Therefore, constraining the coefficient
-/// vector θ to satisfy:
-///   - Σ θ_j = 0  (orthogonal to constants)
-///   - Σ θ_j·G_j = 0  (orthogonal to linear in Greville coordinates)
-/// removes the ability to represent any linear function.
-///
-/// # Arguments
-/// * `knot_vector` - Full knot vector
-/// * `degree` - B-spline degree
-///
-/// # Returns
-/// The k × (k-2) transform Z mapping constrained coefficients to raw ones.
-/// No penalty is formed here: callers restrict the basis's own function-space
-/// roughness candidates through Z (`restrict_penalty_candidates`).
+/// `a + bx` has coefficients `a + b·G_j` at the Greville abscissae `G`, so `Zᵀ1 = 0`
+/// and `ZᵀG = 0`. With a chart `β = T·θ` the same two conditions are put on `θ`.
 pub(crate) fn compute_geometric_constraint_transform(
     knot_vector: &Array1<f64>,
     degree: usize,
+    chart: Option<&Array2<f64>>,
 ) -> Result<Array2<f64>, BasisError> {
-    // 1. Compute Greville abscissae
-    let g = compute_greville_abscissae(knot_vector, degree)?;
-    let k = g.len();
-
+    let greville = compute_greville_abscissae(knot_vector, degree)?;
+    let k = greville.len();
     if k < 3 {
         return Err(BasisError::InsufficientColumnsForConstraint { found: k });
     }
-
-    // 2. Build constraint matrix C_geom (2 × k)
-    // Row 0: all ones (intercept constraint)
-    // Row 1: Greville abscissae (linear constraint)
-    let mut c_geom = Array2::<f64>::zeros((2, k));
-    for j in 0..k {
-        c_geom[[0, j]] = 1.0;
-        c_geom[[1, j]] = g[j];
-    }
-
-    // 3. Standardize linear row for numerical conditioning. The abscissae spread
-    // above their rounding band (`compute_greville_abscissae` refuses less), so the
-    // centered values are not all zero and their stable norm is positive even when
-    // the squares underflow.
-    let g_mean = g.mean().unwrap_or(0.0);
-    let g_std = stable_euclidean_norm(g.iter().map(|&x| x - g_mean)) / (k as f64).sqrt();
-    for j in 0..k {
-        c_geom[[1, j]] = (c_geom[[1, j]] - g_mean) / g_std;
-    }
-
-    // 4. Column-pivoted QR on C_geom^T; the trailing Q columns span null(C_geom).
-    let (z, rank) = rrqr_nullspace_basis(&c_geom.t()).map_err(BasisError::LinalgError)?;
-    if rank >= k {
-        return Err(BasisError::ConstraintNullspaceCollapsed {
-            site: "compute_geometric_constraint_transform",
-            cross_rank: rank,
-            coeff_dim: k,
-            cross_frobenius: f64::NAN,
-            gram_spectrum: "not computed (structural rank collapse before Gram eigendecomposition)"
-                .to_string(),
-        });
-    }
-
-    if z.ncols() == 0 {
-        return Err(BasisError::ConstraintNullspaceCollapsed {
-            site: "compute_geometric_constraint_transform",
-            cross_rank: 0,
-            coeff_dim: k,
-            cross_frobenius: f64::NAN,
-            gram_spectrum: "not computed (structural rank collapse before Gram eigendecomposition)"
-                .to_string(),
-        });
-    }
-
-    Ok(z)
+    // The abscissae spread above their rounding band
+    // (`compute_greville_abscissae` refuses less), so the deviation is positive.
+    let mean = greville.sum() / k as f64;
+    let deviation = stable_euclidean_norm(greville.iter().map(|&x| x - mean)) / (k as f64).sqrt();
+    let cross = Array2::from_shape_fn((k, 2), |(row, column)| {
+        if column == 0 { 1.0 } else { (greville[row] - mean) / deviation }
+    });
+    let cross = match chart {
+        Some(chart) => fast_atb(chart, &cross),
+        None => cross,
+    };
+    constraint_nullspace(&cross.view(), "compute_geometric_constraint_transform")
 }
 
 /// Result of auto-deriving a clamped B-spline knot vector from 1-D data.
@@ -4128,6 +3878,48 @@ mod retained_radial_indices_tests {
 }
 
 #[cfg(test)]
+mod in_place_design_tests {
+    use super::*;
+
+    /// More than two blocks of rows, the last one incomplete, in storage that
+    /// begins one row before the first element.
+    fn design() -> Array2<f64> {
+        Array2::from_shape_fn((2 * DESIGN_CROSS_CHUNK_SIZE + 38, 7), |(row, column)| {
+            ((row * 7 + column) as f64 * 0.37).sin()
+        })
+        .slice_move(s![1.., ..])
+    }
+
+    fn largest_difference(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
+        assert_eq!(a.dim(), b.dim());
+        (a - b).iter().fold(0.0, |largest, v| v.abs().max(largest))
+    }
+
+    #[test]
+    fn in_place_transform_is_the_product_and_keeps_the_other_columns() {
+        let design = design();
+        for (leading, kept) in [(5, 5), (5, 3), (5, 0), (0, 0)] {
+            let t = Array2::from_shape_fn((leading, kept), |(i, j)| ((i * 3 + j) as f64).cos());
+            let product = design.slice(s![.., ..leading]).dot(&t);
+            let others = design.slice(s![.., leading..]);
+            let expected = ndarray::concatenate![Axis(1), product.view(), others];
+            let got = transform_leading_columns(design.clone(), &t).expect("a narrower transform");
+            assert!(largest_difference(&got, &expected) <= 1e-14);
+            assert_eq!(got.slice(s![.., kept..]), others);
+        }
+        assert!(transform_leading_columns(design, &Array2::zeros((5, 6))).is_err());
+    }
+
+    #[test]
+    fn data_metric_gram_has_the_same_bits_in_any_row_order() {
+        let design = design();
+        let gram = data_metric_design_gram(design.view());
+        assert_eq!(gram, data_metric_design_gram(design.slice(s![..;-1, ..])));
+        assert!(largest_difference(&gram, &design.t().dot(&design)) <= 1e-10);
+    }
+}
+
+#[cfg(test)]
 mod gc_spectrum_diag_1757_tests {
     // ROOT-2 measurement for the perf cluster (#1757 duchon / #1689 thin-plate):
     // does the design Gram Gc = KᵀK (radial kernel evaluated at the selected
@@ -4532,5 +4324,5 @@ mod range_floor_psi_jet_tests {
 }
 
 #[cfg(test)]
-mod sum_to_zero_sparse_projector_idempotence_tests;
+mod sum_to_zero_projector_idempotence_tests;
 

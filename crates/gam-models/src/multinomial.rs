@@ -4,8 +4,7 @@
 //! the inner-loop Newton solver for a multi-class GAM at fixed smoothing
 //! parameters λ, using the canonical multinomial-logit likelihood
 //! ([`MultinomialLogitLikelihood`]) and the existing dense block-Fisher
-//! assembly in [`gam_solve::pirls::dense_block_xtwx`] /
-//! `gam_solve::pirls::dense_block_xtwy`.
+//! assembly in [`gam_solve::pirls::dense_block_xtwx`].
 //!
 //! # What this module does
 //!
@@ -89,6 +88,7 @@ use gam_data::{
     ColumnKindTag, DataError, DataSchema, EncodedDataset, UnseenCategoryPolicy,
     project_encoded_to_schema,
 };
+use gam_problem::saved_model::{SavedModelError, read_saved_model_bytes, saved_model_text};
 use gam_problem::{
     FixedLambdaCheckpoint, FixedLambdaResidualKind, FixedLambdaSolverStage, FixedLambdaStallReason,
     FixedLambdaStationarityEvidence, ResponseColumnKind,
@@ -98,7 +98,7 @@ use gam_solve::estimate::SmoothPValueUnavailable;
 /// predict surface names the same enum `gam-predict` and the CLI do rather than
 /// reaching across crates for it.
 pub use gam_solve::model_types::InferenceCovarianceMode;
-use gam_terms::inference::formula_dsl::parse_formula;
+use gam_terms::inference::formula_dsl::{parse_formula, parsed_term_column_names};
 use gam_terms::inference::smooth_test::SmoothTestResult;
 use gam_terms::smooth::{
     PenaltyBlockInfo, TermCollectionDesign, TermCollectionSpec, build_term_collection_design,
@@ -107,6 +107,7 @@ use gam_terms::term_builder::resolve_role_col;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayView3};
 use opt::{BacktrackConfig, backtracking_line_search};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Formula-adapter penalty calibration for multinomial softmax REML.
@@ -2052,6 +2053,7 @@ fn penalty_component_label(info: Option<&PenaltyBlockInfo>, pen_idx: usize) -> S
             Some(format!("separable {penalized_margins:?}"))
         }
         Some(PenaltySource::TensorGlobalRidge) => Some("ridge".to_string()),
+        Some(PenaltySource::MeasureJetScale { level }) => Some(format!("scale {level}")),
         Some(PenaltySource::Other(s)) => Some(s.clone()),
     };
     match role {
@@ -2474,7 +2476,8 @@ impl MultinomialSavedModel {
     ///     Var_ρ( E[p_c|ρ] ) = gᵀ (J V_ρ Jᵀ) g = gᵀ C g
     /// ```
     ///
-    /// with `C` exactly the matrix [`Self::smoothing_correction`] carries. That
+    /// with `C` to first order the matrix [`Self::smoothing_correction`] carries,
+    /// which is averaged over `ρ`. That
     /// is the response-scale statement of `V_c = V_cond + C`: the same
     /// correction, contracted through the same delta-method Jacobian the rest of
     /// the library uses on the response scale, with no new constant and no new
@@ -2628,6 +2631,11 @@ impl MultinomialSavedModel {
                     for b in 0..m {
                         variance += jacobian[a] * gram[[a, b]] * jacobian[b];
                     }
+                }
+                if !variance.is_finite() {
+                    crate::bail_invalid_estim!(
+                        "the smoothing correction of class {class} is not finite at prediction row {row}"
+                    );
                 }
                 // `C` is PSD by construction (`J V_ρ Jᵀ` with `V_ρ` PSD), so a
                 // negative quadratic form here is round-off on a direction the
@@ -3041,106 +3049,44 @@ fn format_g(value: f64, significant: usize) -> String {
     }
 }
 
-/// On-disk `model_class` discriminator for a persisted multinomial model. Kept
-/// as a single constant so every producer / consumer of the envelope agrees on
-/// the tag without a scattered string literal.
-pub const MULTINOMIAL_MODEL_CLASS: &str = "multinomial";
-/// Exact multinomial persistence schema. Version 2 requires the canonical
-/// per-component lambda labels and training-table provenance; version 3 adds
-/// each smooth term's structural penalties, which the score test of
-/// [`MultinomialSavedModel::smooth_significance`] is referred to (#3569); version 4
-/// replaces the training column names by the training schema.
-/// Successful deserialization therefore yields a complete current model
-/// without repair.
-pub(crate) const MULTINOMIAL_MODEL_FORMAT_VERSION: u32 = 4;
+/// The kind of a saved multinomial model.
+pub const SAVED_MULTINOMIAL_KIND: &str = "multinomial";
+/// The version of its saved form. Every change of [`MultinomialSavedModel`] raises it.
+const SAVED_MULTINOMIAL_VERSION: u64 = 5;
 
-/// Round-trip persistence envelope for a fitted multinomial model. The
-/// `model_class` discriminator lets a loader tell a multinomial payload apart
-/// from the scalar `FittedModel` JSON before deserialising the whole struct.
-///
-/// This is the single definition of the multinomial on-disk format, shared by
-/// the Python FFI (`fit_multinomial_formula` / `predict_multinomial_formula`)
-/// and the `gam` CLI (`gam fit --family multinomial` / `gam predict`), so a
-/// model persisted by one surface loads in the other.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MultinomialModelEnvelope {
-    pub model_class: String,
-    pub format_version: u32,
-    pub saved: MultinomialSavedModel,
+impl MultinomialSavedModel {
+    /// The columns a prediction reads.
+    pub fn prediction_required_columns(&self) -> Result<BTreeSet<String>, String> {
+        let parsed = parse_formula(&self.formula).map_err(|error| error.to_string())?;
+        let mut columns = BTreeSet::new();
+        parsed_term_column_names(&parsed.terms, &mut columns);
+        Ok(columns)
+    }
+
+    /// The saved document of this model.
+    pub fn to_saved_bytes(&self) -> Result<Vec<u8>, SavedModelError> {
+        self.validate().map_err(inconsistent)?;
+        saved_model_text(SAVED_MULTINOMIAL_KIND, SAVED_MULTINOMIAL_VERSION, self)
+            .map(String::into_bytes)
+    }
+
+    /// The model in a saved document.
+    pub fn from_saved_bytes(bytes: &[u8]) -> Result<Self, SavedModelError> {
+        let model: Self =
+            read_saved_model_bytes(bytes, SAVED_MULTINOMIAL_KIND, SAVED_MULTINOMIAL_VERSION)?;
+        model.validate().map_err(inconsistent)?;
+        Ok(model)
+    }
 }
 
-impl MultinomialModelEnvelope {
-    /// Wrap a fitted model with the canonical `model_class` tag.
-    pub fn new(saved: MultinomialSavedModel) -> Result<Self, EstimationError> {
-        saved.validate()?;
-        Ok(Self {
-            model_class: MULTINOMIAL_MODEL_CLASS.to_string(),
-            format_version: MULTINOMIAL_MODEL_FORMAT_VERSION,
-            saved,
-        })
-    }
-
-    /// Serialize to the canonical JSON byte payload.
-    pub fn to_json_bytes(&self) -> Result<Vec<u8>, EstimationError> {
-        self.saved.validate()?;
-        serde_json::to_vec(self).map_err(|err| {
-            EstimationError::InvalidInput(format!("failed to serialize multinomial model: {err}"))
-        })
-    }
-
-    /// Parse an envelope from JSON bytes, validating the `model_class`
-    /// discriminator so a non-multinomial payload is rejected with a clear
-    /// error rather than silently mis-predicted.
-    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, EstimationError> {
-        // Gate on the envelope header (`model_class` + `format_version`) *before*
-        // deserializing the versioned `saved` body. The header parse ignores the
-        // body, so a payload that predates a field which has since become
-        // required (e.g. `saved.formula`) is rejected on the version gate rather
-        // than on whatever inner field is now missing — the version check is the
-        // contract that tells a caller their payload is stale, and it must fire
-        // first regardless of how the body schema has since evolved.
-        #[derive(Deserialize)]
-        struct EnvelopeHeader {
-            #[serde(default)]
-            model_class: Option<String>,
-            #[serde(default)]
-            format_version: Option<u32>,
-        }
-        let header: EnvelopeHeader = serde_json::from_slice(bytes).map_err(|err| {
-            EstimationError::InvalidInput(format!("failed to deserialize multinomial model: {err}"))
-        })?;
-        match header.model_class.as_deref() {
-            Some(MULTINOMIAL_MODEL_CLASS) => {}
-            other => {
-                return Err(EstimationError::InvalidInput(format!(
-                    "multinomial model: model_class = {other:?}, expected {MULTINOMIAL_MODEL_CLASS:?}",
-                )));
-            }
-        }
-        match header.format_version {
-            Some(MULTINOMIAL_MODEL_FORMAT_VERSION) => {}
-            Some(version) => {
-                return Err(EstimationError::InvalidInput(format!(
-                    "multinomial model: format_version = {version}, expected {MULTINOMIAL_MODEL_FORMAT_VERSION}",
-                )));
-            }
-            None => {
-                return Err(EstimationError::InvalidInput(format!(
-                    "multinomial model: format_version is absent (unversioned payload), expected {MULTINOMIAL_MODEL_FORMAT_VERSION}",
-                )));
-            }
-        }
-        let envelope: Self = serde_json::from_slice(bytes).map_err(|err| {
-            EstimationError::InvalidInput(format!("failed to deserialize multinomial model: {err}"))
-        })?;
-        envelope.saved.validate()?;
-        Ok(envelope)
+fn inconsistent(error: EstimationError) -> SavedModelError {
+    SavedModelError::Inconsistent {
+        reason: error.to_string().into(),
     }
 }
 
 #[cfg(test)]
-mod multinomial_persistence_contract_tests {
+mod format_g_tests {
     use super::*;
 
     #[test]
@@ -3155,17 +3101,6 @@ mod multinomial_persistence_contract_tests {
         assert_eq!(format_g(0.00001, 4), "1e-05");
         assert_eq!(format_g(0.0, 6), "0");
         assert_eq!(format_g(f64::NAN, 4), "nan");
-    }
-
-    #[test]
-    fn unversioned_payload_is_rejected() {
-        let payload = br#"{"model_class":"multinomial","saved":{}}"#;
-        let error = MultinomialModelEnvelope::from_json_bytes(payload)
-            .expect_err("unversioned multinomial persistence must not be guessed");
-        assert!(
-            error.to_string().contains("format_version"),
-            "unexpected persistence error: {error}"
-        );
     }
 }
 
@@ -3417,9 +3352,6 @@ fn reject_unsupported_multinomial_config(config: &FitConfig) -> Result<(), Estim
         crate::bail_invalid_estim!(
             "slope_formula/z_column is not supported for the multinomial family"
         );
-    }
-    if config.transformation_normal {
-        crate::bail_invalid_estim!("transformation_normal conflicts with the multinomial family");
     }
     if config.expectile_tau.is_some() {
         crate::bail_invalid_estim!("expectile_tau requires the expectile family");

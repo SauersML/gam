@@ -320,7 +320,7 @@ fn geometry_error(error: opt::RiemannianTrustRegionError<GeometryError>) -> Geom
 mod tests {
     use super::*;
     use crate::EuclideanManifold;
-    use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+    use ndarray::{Array1, Array2, ArrayView1};
 
     struct IndefiniteLine;
 
@@ -350,20 +350,6 @@ mod tests {
             Ok(&p_to.to_owned() - &p_from)
         }
 
-        fn parallel_transport(
-            &self,
-            point_along: ArrayView2<'_, f64>,
-            vec: ArrayView1<'_, f64>,
-        ) -> GeometryResult<Array1<f64>> {
-            assert_eq!(
-                point_along.ncols(),
-                1,
-                "IndefiniteLine transport paths are one-dimensional"
-            );
-            assert_eq!(vec.len(), 1, "IndefiniteLine tangents are one-dimensional");
-            Ok(vec.to_owned())
-        }
-
         fn metric_tensor(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Array2<f64>> {
             assert_eq!(point.len(), 1, "IndefiniteLine points are one-dimensional");
             Ok(ndarray::array![[-1.0]])
@@ -376,25 +362,6 @@ mod tests {
         ) -> GeometryResult<Array1<f64>> {
             assert_eq!(point.len(), 1, "IndefiniteLine points are one-dimensional");
             Ok(tangent.mapv(|value| -value))
-        }
-
-        fn sectional_curvature(
-            &self,
-            point: ArrayView1<'_, f64>,
-            tangent_pair: (ArrayView1<'_, f64>, ArrayView1<'_, f64>),
-        ) -> GeometryResult<f64> {
-            assert_eq!(point.len(), 1, "IndefiniteLine points are one-dimensional");
-            assert_eq!(
-                tangent_pair.0.len(),
-                1,
-                "IndefiniteLine tangents are one-dimensional"
-            );
-            assert_eq!(
-                tangent_pair.1.len(),
-                1,
-                "IndefiniteLine tangents are one-dimensional"
-            );
-            Ok(0.0)
         }
     }
 
@@ -652,19 +619,6 @@ mod tests {
                 Ok(&p_to.to_owned() - &p_from)
             }
 
-            fn parallel_transport(
-                &self,
-                point_along: ArrayView2<'_, f64>,
-                vec: ArrayView1<'_, f64>,
-            ) -> GeometryResult<Array1<f64>> {
-                assert_eq!(
-                    point_along.ncols(),
-                    4,
-                    "OverflowingMetric transport paths are four-dimensional"
-                );
-                Ok(vec.to_owned())
-            }
-
             fn metric_tensor(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Array2<f64>> {
                 assert_eq!(point.len(), 4, "OverflowingMetric points are four-dimensional");
                 Ok(Array2::from_diag(&ndarray::array![
@@ -679,25 +633,6 @@ mod tests {
             ) -> GeometryResult<Array1<f64>> {
                 assert_eq!(point.len(), 4, "OverflowingMetric points are four-dimensional");
                 Ok(ndarray::array![9.0e307, -9.0e307, 9.0e307, -9.0e307] * &tangent)
-            }
-
-            fn sectional_curvature(
-                &self,
-                point: ArrayView1<'_, f64>,
-                tangent_pair: (ArrayView1<'_, f64>, ArrayView1<'_, f64>),
-            ) -> GeometryResult<f64> {
-                assert_eq!(point.len(), 4, "OverflowingMetric points are four-dimensional");
-                assert_eq!(
-                    tangent_pair.0.len(),
-                    4,
-                    "OverflowingMetric tangents are four-dimensional"
-                );
-                assert_eq!(
-                    tangent_pair.1.len(),
-                    4,
-                    "OverflowingMetric tangents are four-dimensional"
-                );
-                Ok(0.0)
             }
 
             fn riemannian_gradient(

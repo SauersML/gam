@@ -89,19 +89,16 @@ fn public_materializer_types_empty_and_duplicate_column_errors() {
         schema: DataSchema { columns: vec![] },
         column_kinds: vec![ColumnKindTag::Continuous; 2],
     };
-    for (data, column, problem) in [
-        (empty, "<table>", "no observations"),
-        (duplicate, "x", "duplicate name"),
-    ] {
-        let error = match materialize("x ~ 1", &data, &FitConfig::default()) {
-            Err(error) => error,
-            Ok(_) => panic!("invalid table must not materialize a fit request"),
-        };
-        assert!(
-            matches!(&error, WorkflowError::InvalidData { column: actual, .. } if actual == column)
-        );
-        assert!(error.to_string().contains(problem));
-    }
+    let refusal = |data: &EncodedDataset| match materialize("x ~ 1", data, &FitConfig::default()) {
+        Err(error) => error,
+        Ok(_) => panic!("invalid table must not materialize a fit request"),
+    };
+    let error = refusal(&empty);
+    assert_eq!(error.to_string(), "the table has no rows");
+    assert_eq!(error.error_category(), gam_problem::ErrorCategory::Data);
+    let error = refusal(&duplicate);
+    assert!(matches!(&error, WorkflowError::InvalidData { column, .. } if column == "x"));
+    assert!(error.to_string().contains("duplicate name"));
 }
 
 /// A continuous table from named columns, for the response/weight matrix.

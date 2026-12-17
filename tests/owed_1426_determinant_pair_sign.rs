@@ -57,8 +57,7 @@ impl log::Log for CaptureLogger {
 
 static LOGGER: CaptureLogger = CaptureLogger;
 
-/// Deterministic LCG (the `tests/issue_1426_gammalog_recovery.rs` `LCG_SEED = 7`
-/// generator): Gamma(shape=2, scale) = −scale·(ln u1 + ln u2), μ(x)=exp(0.6 sin
+/// Deterministic LCG: Gamma(shape=2, scale) = −scale·(ln u1 + ln u2), μ(x)=exp(0.6 sin
 /// 2πx + 0.6). Reproduces the EDF≈24 overfit ship on this fixture.
 fn build_data(seed: u64, n: usize) -> gam::data::EncodedDataset {
     let mut state: u64 = seed;

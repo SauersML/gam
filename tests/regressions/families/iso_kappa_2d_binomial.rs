@@ -105,7 +105,7 @@ fn fit_geo_matern(n: usize, num_centers: usize) -> Result<Array1<f64>, String> {
     let offset = Array1::zeros(n);
     let kappa_options = SpatialLengthScaleOptimizationOptions::default();
     let result = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(x),
+        data: x.view(),
         y: std::sync::Arc::new(y),
         weights: std::sync::Arc::new(weights),
         offset: std::sync::Arc::new(offset),
@@ -119,7 +119,6 @@ fn fit_geo_matern(n: usize, num_centers: usize) -> Result<Array1<f64>, String> {
         wiggle: None,
         coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }))
     .map_err(|e| format!("{e:?}"))?;
     match result {

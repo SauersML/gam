@@ -185,7 +185,7 @@ def test_unsupported_values_raise_data_error_naming_column_and_row(
     ids=["numpy-ns", "numpy-day", "numpy-timedelta", "numpy-complex", "pandas-datetime", "pandas-timedelta"],
 )
 def test_a_declared_dtype_that_is_not_numbers_or_labels_is_a_data_error(table) -> None:
-    with pytest.raises(gamfit.errors.DataError, match="unsupported column dtype .* for column 'g'"):
+    with pytest.raises(gamfit.errors.DataError, match="column 'g' has the dtype .* convert it"):
         normalize_table(table)
 
 

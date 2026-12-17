@@ -55,7 +55,7 @@ the result IS a truncated law:
     // of the untruncated one. So the truncation belongs on `Vp`, applied last ...
     // the published matrix is a genuine truncated-Gaussian covariance
 
-``Model.diagnose(data, *, y=None, interval=0.95)`` exposes no ``covariance_mode``
+``Model.diagnose(data, *, interval=0.95)`` exposes no ``covariance_mode``
 at all, so its only escape is ``interval=None`` -- giving up the intervals.
 The split-conformal band's guarantee is distribution-free by construction
 (``docs/predictions.md:117-125``), so losing it to a Bayesian-covariance gate is

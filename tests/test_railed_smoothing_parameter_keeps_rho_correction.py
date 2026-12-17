@@ -7,10 +7,10 @@ linear terms at the infinite-smoothing rail. The outer certificate judges the
 judge the full matrix instead, met a roundoff-negative curvature on one
 saturated axis, refused the whole inverse, and the fit shipped with the
 conditional covariance only: every one of its default intervals silently lost
-the ``J V_ρ Jᵀ`` term.
+the uncertainty of the smoothing parameters.
 
 A railed axis carries zero ρ-variance exactly (``∂β̂/∂ρ_k = 0`` on a rail
-face), so the correction is formed on the interior directions and published.
+face). The average over that parameter still holds what the data allow.
 """
 
 from __future__ import annotations
@@ -101,7 +101,5 @@ def test_the_default_interval_is_wider_than_the_conditional_one(
         dtype=float,
     )
     assert np.all(np.isfinite(corrected)) and np.all(np.isfinite(conditional))
-    # `J V_ρ Jᵀ` is positive semidefinite, so no standard error shrinks, and a
-    # present correction moves them.
-    assert np.all(corrected >= conditional * (1.0 - 1e-12))
+    # A single one may shrink: an average over the smoothing parameters is no Gram.
     assert np.mean(corrected / conditional) > 1.0 + 1e-3

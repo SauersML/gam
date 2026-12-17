@@ -39,7 +39,7 @@ def _two_groups(family: str, n: int, seed: int, difference: bool) -> dict[str, A
     return {"x": x, "g": g, "y": y}
 
 
-def _rows(model: Any, *, level: float = 0.95, simultaneous: bool = True) -> list[dict[str, Any]]:
+def _rows(model: Any, *, level: float = 0.95, simultaneous: bool = True) -> dict[str, list[Any]]:
     return model.difference_smooth(
         view="x",
         group="g",
@@ -47,41 +47,25 @@ def _rows(model: Any, *, level: float = 0.95, simultaneous: bool = True) -> list
         n=GRID,
         level=level,
         simultaneous=simultaneous,
-        return_type="list",
     )
 
 
-def _column(rows: list[dict[str, Any]], key: str) -> np.ndarray:
-    return np.array([row[key] for row in rows], dtype=float)
+def _column(rows: dict[str, list[Any]], key: str) -> np.ndarray:
+    return np.array(rows[key], dtype=float)
 
 
-@pytest.mark.parametrize(
-    ("family", "seed", "publishes_corrected"),
-    [
-        ("binomial", 304_001, True),
-        # This fit types its smoothing correction unavailable, so it publishes
-        # the conditional covariance; the band used to refuse it outright.
-        ("poisson", 204_000, False),
-    ],
-)
-def test_band_is_priced_from_the_published_covariance(
-    family: str, seed: int, publishes_corrected: bool
-) -> None:
-    # The band's standard errors and row correlation come from the covariance
-    # the fit publishes: smoothing-corrected when the fit carries it,
-    # conditional when the correction is typed unavailable.
+@pytest.mark.parametrize(("family", "seed"), [("binomial", 304_001), ("poisson", 204_000)])
+def test_band_is_priced_from_the_published_covariance(family: str, seed: int) -> None:
+    # The band's standard errors and row correlation come from the covariance the fit publishes,
+    # which carries the smoothing correction for both fits.
     model = gamfit.fit(_two_groups(family, 400, seed, True), FORMULA, family=family)
     rows = _rows(model)
     grid = _column(rows, "x")
     design_a = model.design_matrix({"x": grid, "g": np.array(["A"] * GRID)})
     design_b = model.design_matrix({"x": grid, "g": np.array(["B"] * GRID)})
-    corrected = design_b.covariance_smoothing_corrected
-    assert (corrected is not None) == publishes_corrected
-    published = np.asarray(design_b.covariance_conditional if corrected is None else corrected)
-
-    expected_kind = "conditional" if corrected is None else "smoothing-corrected"
-    assert {row["covariance_kind"] for row in rows} == {expected_kind}
-    assert {row["covariance_corrected"] for row in rows} == {corrected is not None}
+    published = np.asarray(design_b.covariance_smoothing_corrected)
+    assert set(rows["covariance_kind"]) == {"smoothing-corrected"}
+    assert set(rows["covariance_corrected"]) == {True}
     contrast = np.asarray(design_b.matrix) - np.asarray(design_a.matrix)
     expected_se = np.sqrt(np.einsum("ij,jk,ik->i", contrast, published, contrast))
     np.testing.assert_allclose(_column(rows, "se"), expected_se, rtol=1e-9, atol=1e-12)

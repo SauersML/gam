@@ -49,21 +49,13 @@ pub enum SphereWahbaKernel {
     /// series for m=4. This is the user-facing default.
     #[default]
     Sobolev,
-    /// Finite truncated-spectral Sobolev kernel evaluated by the same
-    /// Legendre 3-term recurrence the GPU `s2_wahba_legendre_colmajor`
-    /// kernel runs in registers:
+    /// Finite truncated-spectral Sobolev kernel evaluated by the Legendre
+    /// 3-term recurrence:
     ///
     /// `K_L^{Sobolev}(γ) = Σ_{ℓ=1..L} c_ℓ · P_ℓ(cos γ)`,
     /// `c_0 = 0`, `c_ℓ = (2ℓ+1) / (4π · [ℓ(ℓ+1)]^m)`.
-    ///
-    /// This is the explicit parity target for the GPU kernel: at any
-    /// finite `lmax` the closed-form (or m=4-spectral-at-fixed-deep-L)
-    /// variants differ by the documented truncation error, while the GPU
-    /// matches this variant exactly to roundoff. Single-source: both CPU
-    /// and GPU use the same Legendre recurrence and the same c_ℓ array.
     SobolevTruncated {
-        /// Largest Legendre degree retained (≥ 1). Practical range
-        /// 5..200; GPU kernel uses LMAX as a compile-time `#define`.
+        /// Largest Legendre degree retained (≥ 1). Practical range 5..200.
         lmax: u16,
     },
 }

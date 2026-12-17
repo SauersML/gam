@@ -72,9 +72,7 @@ fn matern_spec(start: f64) -> TermCollectionSpec {
 fn fit_predict(start: f64, x: &Array1<f64>, y: &Array1<f64>, x_test: &Array1<f64>) -> (Vec<f64>, f64) {
     let n = x.len();
     let result = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(
-            x.view().insert_axis(Axis(1)).to_owned(),
-        ),
+        data: x.view().insert_axis(Axis(1)),
         y: Arc::new(y.clone()),
         weights: Arc::new(Array1::ones(n)),
         offset: Arc::new(Array1::zeros(n)),
@@ -92,7 +90,6 @@ fn fit_predict(start: f64, x: &Array1<f64>, y: &Array1<f64>, x_test: &Array1<f64
         wiggle: None,
         coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }))
     .unwrap_or_else(|e| panic!("matern fit started at range {start} must converge: {e:?}"));
     let FitResult::Standard(fit) = result else {

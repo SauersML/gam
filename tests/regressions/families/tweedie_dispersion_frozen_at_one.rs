@@ -9,7 +9,7 @@
 //! variance are. mgcv's `tw()` / statsmodels' Tweedie both estimate it.
 //!
 //! The original bug was rooted in `LikelihoodSpec::default_scale_metadata`
-//! (src/types.rs), which lumped `Tweedie` in with `Binomial | Poisson` and
+//! which lumped `Tweedie` in with `Binomial | Poisson` and
 //! returned `FixedDispersion { phi: 1.0 }`. The fix makes Tweedie use
 //! `EstimatedTweediePhi`, refreshed from converged-η Pearson residuals, so the
 //! IRLS weight and fitted coefficient covariance reflect the data's dispersion.

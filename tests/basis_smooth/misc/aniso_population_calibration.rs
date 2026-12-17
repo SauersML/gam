@@ -127,7 +127,7 @@ fn run_fit_predict(workdir: &Path, tag: &str, scale_dimensions: bool, csv_in: &P
     let mut fit = Command::new(gam::gam_binary!());
     fit.current_dir(env!("CARGO_MANIFEST_DIR"))
         .arg("fit")
-        .arg("--transformation-normal");
+        .args(["--family", "transformation-normal"]);
     if scale_dimensions {
         fit.arg("--scale-dimensions");
     }

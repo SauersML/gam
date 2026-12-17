@@ -125,14 +125,14 @@ impl GpuTestGate {
 /// fatal?* is the only question [`global_policy`] answers here.
 ///
 /// Reading the process policy for the availability question would be wrong, and
-/// not theoretically: `gam::gpu::configure_global_policy` is a first-writer-wins
-/// `OnceLock`, and `GpuRuntime::resolve(Off)` short-circuits to `Ok(None)`
+/// not theoretically: `gam::gpu::configure_global_policy` sets it for the whole
+/// process, and `GpuRuntime::resolve(Off)` short-circuits to `Ok(None)`
 /// *before probing any device*. Eleven test files set the policy to
 /// [`GpuPolicy::Off`], and one of them —
 /// `backend_status_and_policy_dispatch_are_consistent` — shares the
 /// `tests/arrow_gpu` binary with the gated tests here. Had this asked
-/// `resolve(global_policy())`, then on a host WITH a CUDA device, whenever that
-/// sibling won the race, every gated test in the binary would record
+/// `resolve(global_policy())`, then on a host WITH a CUDA device, once that
+/// sibling had run, every gated test in the binary would record
 /// "no CUDA device" and be counted as an absent-device skip. The count this
 /// module exists to make trustworthy would then be measuring test execution
 /// order, and the eventual "any no-cuda skip on a GPU runner is a failure" gate

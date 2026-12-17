@@ -144,8 +144,15 @@ fn solve_once(
     };
     let (problem, pilot) =
         SurvivalFitProblem::new(data, spec, kappa_options, compression_design, chosen_law)?;
+    // A fresh fit starts at the pooled baseline where the data have one, else at the pilot.
+    let start = match pooled_baseline_start(&problem.spec, &problem.marginal_design)
+        .map_err(FitFailure::numerical)?
+    {
+        Some([time, marginal]) => [time, marginal, Array1::zeros(pilot[2].len())],
+        None => pilot,
+    };
     let solved =
-        SurvivalFitSearch::new(&problem, data, options, kappa_options, hints, pilot).solve();
+        SurvivalFitSearch::new(&problem, data, options, kappa_options, hints, start).solve();
     let n = problem.spec.age_entry.len();
     let elapsed = started.elapsed().as_secs_f64();
     let mut solved = solved.inspect_err(|error| {
@@ -281,8 +288,7 @@ fn solve_once(
         time_wiggle_ncols,
         score_warp_runtime: extra.score_warp.map(|warp| warp.runtime),
         link_dev_runtime: extra.link_dev.map(|deviation| deviation.runtime),
-        influence_absorber_width: extra.influence.as_ref().map(|columns| columns.ncols()),
-        influence_absorber_design: extra.influence,
+        cross_block_warnings: extra.dropped,
     };
     Ok(SolvedFit::Fitted(Box::new(result), missed_anchors))
 }

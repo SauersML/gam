@@ -954,8 +954,8 @@ pub(crate) fn conditioning_gate_weight_fourth(
 /// Whether the Jeffreys term is provably the zero term at this Hessian. `dense` forms `H`, or
 /// declines with `None`.
 ///
-/// The conditioning gate is off once `λ_min` reaches both [`CONDITIONING_GATE_ABSOLUTE_CLEAR`] and
-/// [`CONDITIONING_GATE_RELATIVE_CLEAR`]`·λ_max`. `λ_max ≤ ‖H‖_F`, and a Cholesky factor of `H − τI`
+/// The conditioning gate is off once `λ_min` reaches both `CONDITIONING_GATE_ABSOLUTE_CLEAR` and
+/// `CONDITIONING_GATE_RELATIVE_CLEAR·λ_max`. `λ_max ≤ ‖H‖_F`, and a Cholesky factor of `H − τI`
 /// proves `λ_min ≥ τ` up to its backward error `γ·tr H` (Higham, *ASNA* 2nd ed., Thm 10.3), so one
 /// factorization decides. A few products with `H` cannot: a small Ritz residual places some
 /// eigenvalue near the Ritz value and says nothing about a smaller one. When the factorization
@@ -1154,7 +1154,7 @@ pub fn under_identified_subspace_in_metric(
     symmetrize_contiguous(&mut metric);
     let chol = metric.cholesky(Side::Lower).map_err(|e| {
         format!(
-            "under_identified_subspace_in_metric: the metric is not positive definite ({e}); a              gauge metric that is singular does not define which directions are unit-scale"
+            "under_identified_subspace_in_metric: the metric is not positive definite ({e}); a gauge metric that is singular does not define which directions are unit-scale"
         )
     })?;
     let lower = chol.lower_triangular();
@@ -6069,7 +6069,7 @@ mod tests {
             (
                 Array2::<f64>::eye(4) * 2.0,
                 0usize,
-                "a full-rank penalty reaches every direction, so nothing is left                  for the term to bound",
+                "a full-rank penalty reaches every direction, so nothing is left for the term to bound",
             ),
         ] {
             let p = s.nrows();

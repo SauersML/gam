@@ -193,7 +193,8 @@ const _: () = assert!(LATENT_EXACT_EXPANSION_ORDER3 == 15);
 const _: () = assert!(LATENT_EXACT_EXPANSION_ORDER4 == 111);
 const _: () = assert!(LATENT_EXACT_EXPANSION_CAPACITY == 112);
 
-/// Fixed, increasing-magnitude floating-point expansion.
+/// Increasing-magnitude floating-point expansion of at most
+/// [`LATENT_EXACT_EXPANSION_CAPACITY`] components.
 ///
 /// Each component is an exact binary64 and their real sum is the represented
 /// value TO WITHIN [`Self::unrepresentable_mass`]. `TwoSum` and FMA
@@ -202,10 +203,10 @@ const _: () = assert!(LATENT_EXACT_EXPANSION_CAPACITY == 112);
 /// moments wherever binary64 is capable of it. The sole rounding occurs in
 /// [`Self::certified_round`], which proves its cell against the components AND
 /// that mass.
-#[derive(Clone, Copy)]
+#[derive(Clone, Default)]
 struct LatentExactExpansion {
-    components: [f64; LATENT_EXACT_EXPANSION_CAPACITY],
-    len: usize,
+    /// Inline up to the longest third-order expansion.
+    components: SmallVec<[f64; LATENT_EXACT_EXPANSION_ORDER3 + 1]>,
     /// Outward upper bound on `|exact value − Σ components|` (gam#2714).
     ///
     /// `TwoSum` is exact for every finite pair, and `TwoProduct` is exact
@@ -238,12 +239,6 @@ impl LatentCertifiedCumulant {
 }
 
 impl LatentExactExpansion {
-    const ZERO: Self = Self {
-        components: [0.0; LATENT_EXACT_EXPANSION_CAPACITY],
-        len: 0,
-        unrepresentable_mass: 0.0,
-    };
-
     /// One subnormal ulp — the outward bound on a single FMA product residual
     /// that binary64 cannot represent (gam#2714).
     ///
@@ -275,19 +270,11 @@ impl LatentExactExpansion {
     }
 
     fn scalar(value: f64) -> Self {
-        if value == 0.0 {
-            Self::ZERO
-        } else {
-            let mut out = Self::ZERO;
-            out.components[0] = value;
-            out.len = 1;
-            out
+        let mut out = Self::default();
+        if value != 0.0 {
+            out.components.push(value);
         }
-    }
-
-    #[inline]
-    fn component(&self, index: usize) -> f64 {
-        self.components[index]
+        out
     }
 
     fn push_nonzero(&mut self, value: f64) -> Result<(), &'static str> {
@@ -297,11 +284,10 @@ impl LatentExactExpansion {
         if !value.is_finite() {
             return Err("an exact-expansion component became non-finite");
         }
-        if self.len == LATENT_EXACT_EXPANSION_CAPACITY {
+        if self.components.len() == LATENT_EXACT_EXPANSION_CAPACITY {
             return Err("the structurally bounded exact expansion exhausted its capacity");
         }
-        self.components[self.len] = value;
-        self.len += 1;
+        self.components.push(value);
         Ok(())
     }
 
@@ -370,21 +356,16 @@ impl LatentExactExpansion {
     ///
     /// `TwoSum` is exact for every finite pair, so the sum adds no
     /// unrepresentable mass of its own; the two operands' bounds simply add.
-    fn add(self, other: Self) -> Result<Self, &'static str> {
+    fn add(&self, other: &Self) -> Result<Self, &'static str> {
         let carried = Self::outward_bound(self.unrepresentable_mass + other.unrepresentable_mass)?;
-        if self.len == 0 {
+        let (a, b) = (&self.components, &other.components);
+        if a.is_empty() || b.is_empty() {
             return Ok(Self {
+                components: if a.is_empty() { b.clone() } else { a.clone() },
                 unrepresentable_mass: carried,
-                ..other
             });
         }
-        if other.len == 0 {
-            return Ok(Self {
-                unrepresentable_mass: carried,
-                ..self
-            });
-        }
-        if self.len + other.len > LATENT_EXACT_EXPANSION_CAPACITY {
+        if a.len() + b.len() > LATENT_EXACT_EXPANSION_CAPACITY {
             return Err("an exact-expansion sum exceeded its structural support bound");
         }
 
@@ -393,27 +374,24 @@ impl LatentExactExpansion {
         let take_left = |left_value: f64, right_value: f64| {
             left_value.abs() <= right_value.abs()
         };
-        let mut q = if take_left(self.component(left), other.component(right)) {
-            let value = self.component(left);
+        let mut q = if take_left(a[left], b[right]) {
+            let value = a[left];
             left += 1;
             value
         } else {
-            let value = other.component(right);
+            let value = b[right];
             right += 1;
             value
         };
-        let mut out = Self::ZERO;
+        let mut out = Self::default();
 
-        while left < self.len || right < other.len {
-            let next = if right == other.len
-                || (left < self.len
-                    && take_left(self.component(left), other.component(right)))
-            {
-                let value = self.component(left);
+        while left < a.len() || right < b.len() {
+            let next = if right == b.len() || (left < a.len() && take_left(a[left], b[right])) {
+                let value = a[left];
                 left += 1;
                 value
             } else {
-                let value = other.component(right);
+                let value = b[right];
                 right += 1;
                 value
             };
@@ -432,24 +410,27 @@ impl LatentExactExpansion {
     /// The incoming bound scales with the multiplier — `|exact − Σc| ≤ m` gives
     /// `|s·exact − Σ(s·c)| ≤ |s|·m` — and every product residual the format
     /// cannot hold adds its own [`Self::SUBNORMAL_ULP`] on top.
-    fn scale(self, scalar: f64) -> Result<Self, &'static str> {
-        if self.len == 0 || scalar == 0.0 {
-            return Ok(Self::ZERO);
+    fn scale(&self, scalar: f64) -> Result<Self, &'static str> {
+        let Some((&lowest, higher)) = self.components.split_first() else {
+            return Ok(Self::default());
+        };
+        if scalar == 0.0 {
+            return Ok(Self::default());
         }
-        if self.len * 2 > LATENT_EXACT_EXPANSION_CAPACITY {
+        if self.components.len() * 2 > LATENT_EXACT_EXPANSION_CAPACITY {
             return Err("a scaled exact expansion exceeded its structural support bound");
         }
 
         let mut unrepresentable =
             Self::outward_bound(self.unrepresentable_mass * scalar.abs())?;
         let (mut q, first_error, first_unrepresentable) =
-            Self::two_product(self.component(0), scalar)?;
+            Self::two_product(lowest, scalar)?;
         unrepresentable = Self::outward_bound(unrepresentable + first_unrepresentable)?;
-        let mut out = Self::ZERO;
+        let mut out = Self::default();
         out.push_nonzero(first_error)?;
-        for index in 1..self.len {
+        for &component in higher {
             let (product, product_error, product_unrepresentable) =
-                Self::two_product(self.component(index), scalar)?;
+                Self::two_product(component, scalar)?;
             unrepresentable = Self::outward_bound(unrepresentable + product_unrepresentable)?;
             let (sum, sum_error) = Self::two_sum(q, product_error)?;
             out.push_nonzero(sum_error)?;
@@ -490,7 +471,7 @@ impl LatentExactExpansion {
     /// and comparing those integers is therefore an exact, order-independent
     /// sign decision. It does not assume that a preceding error-free transform
     /// happened to retain a particular nonoverlap strength.
-    fn exact_sign_after_adding_scalar(self, scalar: f64) -> Result<f64, &'static str> {
+    fn exact_sign_after_adding_scalar(&self, scalar: f64) -> Result<f64, &'static str> {
         self.exact_sign_after_adding_scalars(scalar, 0.0)
     }
 
@@ -502,12 +483,12 @@ impl LatentExactExpansion {
     /// fixed-point accumulator, so nothing about the decision becomes a
     /// tolerance comparison.
     fn exact_sign_after_adding_scalars(
-        self,
+        &self,
         first: f64,
         second: f64,
     ) -> Result<f64, &'static str> {
         let ordering = exact_binary64_sum_sign(
-            self.components[..self.len]
+            self.components
                 .iter()
                 .copied()
                 .chain([first, second]),
@@ -561,17 +542,17 @@ impl LatentExactExpansion {
     /// `2^-970`, which is every expansion this routine could previously be
     /// handed at all — reduces each comparison to the one made before, so the
     /// returned value is bit-identical there.
-    fn certified_round(self) -> Result<f64, &'static str> {
+    fn certified_round(&self) -> Result<f64, &'static str> {
         let mass = self.unrepresentable_mass;
         if !(mass.is_finite() && mass >= 0.0) {
             return Err("an unrepresentable-mass bound left the finite nonnegative range");
         }
-        if self.len == 0 {
+        if self.components.is_empty() {
             return Self::certify_exact_sum_against_mass(0.0, mass);
         }
         let mut candidate = 0.0_f64;
-        for index in 0..self.len {
-            candidate += self.component(index);
+        for &component in &self.components {
+            candidate += component;
         }
         if !candidate.is_finite() {
             return Err("the exact cumulant is outside the finite binary64 range");
@@ -593,8 +574,8 @@ impl LatentExactExpansion {
         // one.
         let mut walked = 0usize;
         loop {
-            let residual = self.add(Self::scalar(-candidate))?;
-            if residual.len == 0 {
+            let residual = self.add(&Self::scalar(-candidate))?;
+            if residual.components.is_empty() {
                 return Self::certify_exact_sum_against_mass(candidate, mass);
             }
             let residual_sign = residual.exact_sign_after_adding_scalar(0.0)?;
@@ -621,7 +602,7 @@ impl LatentExactExpansion {
             // is inside it too only if the mass binary64 could not carry fits
             // in what is left (gam#2714). `mass == 0` makes the widened
             // comparison the same exact-sign call as the plain one.
-            let cell_holds_the_mass = move |residual: Self| -> Result<f64, &'static str> {
+            let cell_holds_the_mass = || -> Result<f64, &'static str> {
                 let widened = residual
                     .exact_sign_after_adding_scalars(boundary_offset, residual_sign * mass)?;
                 if widened == -residual_sign {
@@ -635,10 +616,10 @@ impl LatentExactExpansion {
                 .partial_cmp(&0.0)
             {
                 Some(std::cmp::Ordering::Less) if residual_sign > 0.0 => {
-                    return cell_holds_the_mass(residual);
+                    return cell_holds_the_mass();
                 }
                 Some(std::cmp::Ordering::Greater) if residual_sign < 0.0 => {
-                    return cell_holds_the_mass(residual);
+                    return cell_holds_the_mass();
                 }
                 Some(std::cmp::Ordering::Equal) if mass != 0.0 => {
                     // The components land exactly on the midpoint, so the
@@ -719,6 +700,13 @@ struct LatentKernelPrimaryDirection {
     dqd: f64,
     dmu: f64,
     dtau: f64,
+}
+
+impl LatentKernelPrimaryDirection {
+    /// Whether the kernel stays put along this direction.
+    fn is_zero(&self) -> bool {
+        self.dq == 0.0 && self.dqd == 0.0 && self.dmu == 0.0 && self.dtau == 0.0
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -892,9 +880,8 @@ type LatentTermBuffer = SmallVec<[LatentKernelPrimaryTerm; LATENT_TERM_INLINE_CA
 /// These are structural bounds, not tolerances: the rung bound keeps every
 /// falling-factorial coefficient an exact f64 integer (`|s(12,1)| = 11! =
 /// 39916800`), and the other two size the accumulation table. A term list that
-/// exceeds any of them routes to the rung basis instead, which is always
-/// available.
-const LATENT_A_BASIS_MAX_RUNG: usize = 12;
+/// exceeds any of them is summed over the rungs, which are always available.
+const LATENT_A_BASIS_MAX_RUNG: usize = KERNEL_MAX_RUNG;
 const LATENT_A_BASIS_MAX_TAU_EXP: usize = 12;
 const LATENT_A_BASIS_MAX_QDOT_POWER: usize = 4;
 
@@ -928,13 +915,59 @@ const fn latent_falling_factorial_table()
 const LATENT_FALLING_FACTORIAL: [[i64; LATENT_A_BASIS_MAX_RUNG + 1];
     LATENT_A_BASIS_MAX_RUNG + 1] = latent_falling_factorial_table();
 
+/// One evaluated kernel term list: the signed log magnitude of the sum, and the
+/// logarithm of its rounding error in units of the machine epsilon.
+struct LatentKernelSum {
+    log_abs: f64,
+    sign: f64,
+    log_error: f64,
+}
+
+/// The terms of a kernel sum in one basis. A term's error is its magnitude
+/// times one rounding plus the size of the logarithms it is exponentiated from.
+#[derive(Default)]
+struct LatentKernelSummands {
+    log_mags: SmallVec<[f64; LATENT_TERM_INLINE_CAPACITY]>,
+    signs: SmallVec<[f64; LATENT_TERM_INLINE_CAPACITY]>,
+    log_errors: SmallVec<[f64; LATENT_TERM_INLINE_CAPACITY]>,
+}
+
+impl LatentKernelSummands {
+    fn push(&mut self, log_mag: f64, sign: f64, log_cancellation: f64, log_size: f64) {
+        if log_mag == f64::NEG_INFINITY {
+            return;
+        }
+        self.log_mags.push(log_mag);
+        self.signs.push(sign);
+        self.log_errors
+            .push(log_mag + log_cancellation + log_size.ln_1p());
+    }
+
+    fn sum(&self) -> LatentKernelSum {
+        let (log_abs, sign) = signed_log_sum_exp(&self.log_mags, &self.signs);
+        LatentKernelSum {
+            log_abs,
+            sign,
+            log_error: positive_log_sum_exp(&self.log_errors),
+        }
+    }
+}
+
 /// Evaluate one latent kernel term list as a signed log magnitude.
 ///
-/// Shared by the packed order-two production path and the multi-direction
-/// oracle so the two cannot drift in either the basis they use or the
-/// accumulation order they use it in.
+/// A list can be summed over the rungs `K_k` or over the derivatives `∂_a^j K_0`
+/// (#2610). The two are related by an exact integer change of basis, so they are
+/// the same number with different rounding: the rungs cancel among each other as
+/// `σ` grows, the derivatives are each one integral with an absolute error of
+/// order `ε`, which is large next to `σ^j ∂_a^j K_0` when `σ` is small. Both sums
+/// carry their own error, and the smaller one decides. An even derivative that
+/// happens to pass through zero is therefore no reason to leave the derivative
+/// basis: what counts is its error next to the whole sum (#2566).
+///
+/// The choice depends only on the term list and the kernel values, so the value,
+/// gradient and curvature lifts of one row read the same list the same way.
 fn latent_kernel_evaluate_terms(
-    bundle: &LogLognormalKernelBundle,
+    bundle: &LogLognormalKernelBundle<'_>,
     state: LatentKernelPrimaryState,
     terms: &[LatentKernelPrimaryTerm],
     context: &str,
@@ -951,63 +984,60 @@ fn latent_kernel_evaluate_terms(
         });
     }
     let log_qdot = if needs_qdot { state.qdot.ln() } else { 0.0 };
-    if let Some(sum) = latent_kernel_evaluate_terms_in_a_basis(bundle, state, terms, log_qdot) {
-        return Ok(sum);
-    }
-    let mut log_mags = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
-    let mut signs = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
-    for term in terms {
-        if term.coeff == 0.0 {
-            continue;
-        }
-        log_mags.push(
+    let rungs = latent_kernel_sum_over_rungs(bundle, state, terms, log_qdot);
+    let best = match latent_kernel_sum_over_a_derivatives(bundle, state, terms, log_qdot) {
+        Some(direct) if direct.log_error < rungs.log_error => direct,
+        _ => rungs,
+    };
+    Ok((best.log_abs, best.sign))
+}
+
+fn latent_kernel_sum_over_rungs(
+    bundle: &LogLognormalKernelBundle<'_>,
+    state: LatentKernelPrimaryState,
+    terms: &[LatentKernelPrimaryTerm],
+    log_qdot: f64,
+) -> LatentKernelSum {
+    let mut summands = LatentKernelSummands::default();
+    for term in terms.iter().filter(|term| term.coeff != 0.0) {
+        let k = term.k as f64;
+        let log_kernel = bundle.get(term.k);
+        // `log K_k` is this prefix plus the log-survival at a shifted location,
+        // two numbers of order `k²σ²` whose sum is of order one.
+        let prefix = k * state.mu + 0.5 * (k * state.sigma).powi(2);
+        summands.push(
             term.coeff.abs().ln()
                 + term.q_exp as f64 * state.q
                 + term.tau_exp as f64 * state.log_sigma_factor
                 + term.qdot_power as f64 * log_qdot
-                + bundle.get(term.k),
+                + log_kernel,
+            term.coeff.signum(),
+            0.0,
+            prefix.abs() + (log_kernel - prefix).abs(),
         );
-        signs.push(term.coeff.signum());
     }
-    if log_mags.is_empty() {
-        return Ok((f64::NEG_INFINITY, 0.0));
-    }
-    Ok(signed_log_sum_exp(&log_mags, &signs))
+    summands.sum()
 }
 
-/// The same term list evaluated in the `∂_a^j K_0` basis, or `None` when that
-/// basis is unavailable for this bundle or this term list (#2610).
+/// The same term list over `∂_a^j K_0`, or `None` when this bundle has no such
+/// derivatives or the list leaves the table below.
 ///
-/// The rung basis and this one are related by an exact integer change of basis,
-/// so this is not an approximation — it is the same sum with the cancellation
-/// performed on the COEFFICIENTS instead of on the values. That is the whole
-/// repair. `∂_{log σ} K_0` reaches the rung basis as `σ²(−mK_1 + m²K_2)`, whose
-/// two summands agree to `~1/(120σ²)` of their own size; in this basis the
-/// identical quantity is `σ² ∂_a² K_0`, one entry, because the `∂_a` coefficient
-/// cancels ANALYTICALLY when like powers are collected. Past `log σ ≈ 5.4` that
-/// is the difference between a curvature and its roundoff.
-///
-/// Requires `q_exp == k` on every term. That is not a restriction in practice:
-/// the differentiation rules shift `q_exp` and `k` in lockstep, and every base
-/// term the row expression builds starts on the diagonal, so the whole
-/// derivative tree stays there. A term off the diagonal routes to the rung
-/// basis rather than being handled approximately.
-fn latent_kernel_evaluate_terms_in_a_basis(
-    bundle: &LogLognormalKernelBundle,
+/// Requires `q_exp == k` on every term. The differentiation rules shift `q_exp`
+/// and `k` in lockstep, and every base term the row expression builds starts on
+/// the diagonal, so the whole derivative tree stays there.
+fn latent_kernel_sum_over_a_derivatives(
+    bundle: &LogLognormalKernelBundle<'_>,
     state: LatentKernelPrimaryState,
     terms: &[LatentKernelPrimaryTerm],
     log_qdot: f64,
-) -> Option<(f64, f64)> {
-    let tower = bundle.log_scaled_a_derivatives.as_ref()?;
+) -> Option<LatentKernelSum> {
+    let derivatives = bundle.a_derivatives()?;
     let mut max_rung = 0usize;
     let mut max_tau_exp = 0usize;
     let mut max_qdot_power = 0usize;
-    for term in terms {
-        if term.coeff == 0.0 {
-            continue;
-        }
+    for term in terms.iter().filter(|term| term.coeff != 0.0) {
         if term.q_exp != term.k
-            || term.k >= tower.len()
+            || term.k > derivatives.order
             || term.k > LATENT_A_BASIS_MAX_RUNG
             || term.tau_exp > LATENT_A_BASIS_MAX_TAU_EXP
             || term.qdot_power > LATENT_A_BASIS_MAX_QDOT_POWER
@@ -1019,53 +1049,54 @@ fn latent_kernel_evaluate_terms_in_a_basis(
         max_qdot_power = max_qdot_power.max(term.qdot_power);
     }
     // One accumulator per `(qdot_power, tau_exp, j)` monomial. Terms sharing a
-    // cell share every factor except the integer coefficient, so collecting them
-    // here is where the analytic cancellation happens — exactly, in integers
-    // scaled by one common power of σ.
+    // cell share every factor except the coefficient, so collecting them here is
+    // where the analytic cancellation happens. A step along `log σ` brings `σ²`
+    // together with `∂_a²`, and a row starts without a `σ`, so the cells with
+    // `j < tau_exp` are zero and stay empty. Summing them would not give zero: the
+    // coefficients of an exact event carry its unloaded hazard, and what their
+    // rounding leaves is multiplied by `σ^{tau_exp − j}`.
     let rung_stride = max_rung + 1;
     let tau_stride = max_tau_exp + 1;
     let mut coefficients =
         SmallVec::<[f64; 256]>::from_elem(0.0, (max_qdot_power + 1) * tau_stride * rung_stride);
-    for term in terms {
-        if term.coeff == 0.0 {
-            continue;
-        }
+    for term in terms.iter().filter(|term| term.coeff != 0.0) {
         let rung_parity = if term.k % 2 == 0 { 1.0 } else { -1.0 };
         let cell = (term.qdot_power * tau_stride + term.tau_exp) * rung_stride;
-        for power in 0..=term.k {
-            let stirling = LATENT_FALLING_FACTORIAL[term.k][power];
-            if stirling != 0 {
-                coefficients[cell + power] += rung_parity * term.coeff * stirling as f64;
-            }
+        for power in term.tau_exp..=term.k {
+            coefficients[cell + power] +=
+                rung_parity * term.coeff * LATENT_FALLING_FACTORIAL[term.k][power] as f64;
         }
     }
-    let mut log_mags = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
-    let mut signs = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
+    let mut summands = LatentKernelSummands::default();
     for qdot_power in 0..=max_qdot_power {
         for tau_exp in 0..=max_tau_exp {
             for power in 0..=max_rung {
                 let coefficient =
                     coefficients[(qdot_power * tau_stride + tau_exp) * rung_stride + power];
-                let entry = tower[power];
-                if coefficient == 0.0 || entry.sign == 0.0 {
+                if coefficient == 0.0 {
                     continue;
                 }
-                // `tower` holds `σ^j ∂_a^j K_0`, so the stored `σ^j` is divided
-                // back out alongside the term's own `σ^{tau_exp}`.
-                log_mags.push(
+                let entry = derivatives.scaled_mu_derivatives[power];
+                if entry.sign == 0.0 {
+                    // An empty or exactly cancelled integral has no error to
+                    // compare.
+                    return None;
+                }
+                // The entry holds `σ^j ∂_a^j K_0`, so its `σ^j` is divided out
+                // alongside the term's own `σ^{tau_exp}`.
+                summands.push(
                     coefficient.abs().ln()
                         + (tau_exp as f64 - power as f64) * state.log_sigma_factor
                         + qdot_power as f64 * log_qdot
                         + entry.log_abs,
+                    coefficient.signum() * entry.sign,
+                    entry.log_cancellation,
+                    entry.log_abs.abs(),
                 );
-                signs.push(coefficient.signum() * entry.sign);
             }
         }
     }
-    if log_mags.is_empty() {
-        return Some((f64::NEG_INFINITY, 0.0));
-    }
-    Some(signed_log_sum_exp(&log_mags, &signs))
+    Some(summands.sum())
 }
 
 #[inline]
@@ -1216,7 +1247,79 @@ mod tests_multidir_kernel {
 
     use super::tests_kernel_recurrence::latent_kernel_differentiate_terms;
     use super::*;
-    use gam_math::jet_partitions::MultiDirJet as LatentMultiDirJet;
+
+    /// A jet along at most four distinct directions: `coeffs[mask]` is the
+    /// derivative along every direction whose bit is set in `mask`.
+    pub(super) struct LatentMultiDirJet {
+        pub(super) coeffs: Vec<f64>,
+    }
+
+    impl LatentMultiDirJet {
+        pub(super) fn constant(directions: usize, value: f64) -> Self {
+            let mut coeffs = vec![0.0; 1 << directions];
+            coeffs[0] = value;
+            Self { coeffs }
+        }
+
+        pub(super) fn coeff(&self, mask: usize) -> f64 {
+            self.coeffs[mask]
+        }
+
+        pub(super) fn add(&self, other: &Self) -> Self {
+            Self {
+                coeffs: self.coeffs.iter().zip(&other.coeffs).map(|(a, b)| a + b).collect(),
+            }
+        }
+
+        pub(super) fn sub(&self, other: &Self) -> Self {
+            self.add(&other.scale(-1.0))
+        }
+
+        pub(super) fn scale(&self, factor: f64) -> Self {
+            Self {
+                coeffs: self.coeffs.iter().map(|value| factor * value).collect(),
+            }
+        }
+
+        /// `f ∘ self` as the plain sum over the set partitions of each mask,
+        /// with `derivs[r] = f^{(r)}` at `self.coeff(0)`.
+        pub(super) fn compose_unary(&self, derivs: [f64; 5]) -> Self {
+            fn add_partitions(
+                jet: &[f64],
+                derivs: &[f64; 5],
+                rest: usize,
+                blocks: usize,
+                product: f64,
+                total: &mut f64,
+            ) {
+                if rest == 0 {
+                    *total += derivs[blocks] * product;
+                    return;
+                }
+                // The block that holds the lowest remaining direction.
+                let lowest = rest & rest.wrapping_neg();
+                let others = rest ^ lowest;
+                let mut joined = others;
+                loop {
+                    let block = lowest | joined;
+                    let product = product * jet[block];
+                    add_partitions(jet, derivs, rest ^ block, blocks + 1, product, total);
+                    if joined == 0 {
+                        break;
+                    }
+                    joined = (joined - 1) & others;
+                }
+            }
+            let coeffs = (0..self.coeffs.len())
+                .map(|mask| {
+                    let mut total = 0.0;
+                    add_partitions(&self.coeffs, &derivs, mask, 0, 1.0, &mut total);
+                    total
+                })
+                .collect();
+            Self { coeffs }
+        }
+    }
 
     fn latent_kernel_term_lists_for_directions(
         base_terms: &[LatentKernelPrimaryTerm],
@@ -1249,7 +1352,7 @@ mod tests_multidir_kernel {
     }
 
     pub(super) fn latent_kernel_sum_log_jet(
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         base_terms: &[LatentKernelPrimaryTerm],
         state: LatentKernelPrimaryState,
         directions: &[LatentKernelPrimaryDirection],
@@ -1261,7 +1364,7 @@ mod tests_multidir_kernel {
             .flat_map(|terms| terms.iter().map(|term| term.k))
             .max()
             .unwrap_or(0);
-        let bundle = log_kernel_bundle(quadctx, state.q.exp(), state.mu, state.sigma, max_k)
+        let bundle = kernels.log_kernel_bundle(state.q.exp(), state.mu, state.sigma, max_k)
             .map_err(|e| LatentSurvivalError::NumericalFailure {
                 reason: format!("{context} kernel evaluation failed: {e}"),
             })?;
@@ -1294,23 +1397,10 @@ mod tests_multidir_kernel {
             return Ok(out);
         }
 
-        // Independently grade the pre-cutover floating oracle against the exact
-        // rounded-moment polynomial. `MultiDirJet::compose_unary` supports at
-        // most four live slots here. Its K=4 pointed schedule walks 34 Dot2
-        // terms (10 rounded operations each), writes 17 compensated power
-        // outputs (5 operations each), and combines four powers in at most 32
-        // operations: 457 total. Smaller orders are strict subsets, so this is
-        // a structural uniform bound rather than an empirical multiplier.
-        const MULTIDIR_DOT2_TERMS_K4: usize = 34;
-        const MULTIDIR_DOT2_OPERATIONS: usize = 10;
-        const MULTIDIR_POWER_OUTPUTS_K4: usize = 17;
-        const MULTIDIR_POWER_OUTPUT_OPERATIONS: usize = 5;
-        const MULTIDIR_COMBINE_OPERATIONS: usize = 32;
-        const MULTIDIR_MAX_OPERATIONS: usize =
-            MULTIDIR_DOT2_TERMS_K4 * MULTIDIR_DOT2_OPERATIONS
-                + MULTIDIR_POWER_OUTPUTS_K4 * MULTIDIR_POWER_OUTPUT_OPERATIONS
-                + MULTIDIR_COMBINE_OPERATIONS;
-        const _: () = assert!(MULTIDIR_MAX_OPERATIONS == 457);
+        // Grade the floating-point composition against the exact rounded-moment
+        // polynomial. Four directions have 15 set partitions, and each costs at
+        // most four rounded multiplications and one addition.
+        const MULTIDIR_MAX_OPERATIONS: usize = 15 * (4 + 1);
         let operation_roundoff = MULTIDIR_MAX_OPERATIONS as f64 * f64::EPSILON;
         let gamma = LatentExactExpansion::next_up(
             operation_roundoff / (1.0 - operation_roundoff),
@@ -1492,7 +1582,8 @@ fn latent_certified_cumulants<const M: usize>(
         unresolved(mask, &format!("{reason} ({})", moment_span()))
     };
 
-    let mut exact_cumulants = [LatentExactExpansion::ZERO; M];
+    let mut exact_cumulants: [LatentExactExpansion; M] =
+        std::array::from_fn(|_| LatentExactExpansion::default());
     let mut certificates = [LatentCertifiedCumulant::ZERO; M];
     for mask in 1usize..M {
         if mask & !target_mask != 0 {
@@ -1515,7 +1606,7 @@ fn latent_certified_cumulants<const M: usize>(
                 let complement = mask ^ block;
                 let subtract = exact_cumulants[block]
                     .scale(-rounded_moments[complement])
-                    .and_then(|term| cumulant.add(term))
+                    .and_then(|term| cumulant.add(&term))
                     .map_err(|reason| unresolved_with_span(mask, reason))?;
                 cumulant = subtract;
                 let term_mass = LatentExactExpansion::next_up(
@@ -1551,17 +1642,6 @@ fn latent_certified_cumulants<const M: usize>(
     Ok(certificates)
 }
 
-/// A one-pass analytic lift of a latent kernel sum into an order-specific jet.
-///
-/// `suffixes` describes the nilpotent parts carried by the requested scalar:
-/// `[]` for the ordinary order-two base, `[u]` for the `OneSeed` epsilon part,
-/// and `[u]`, `[v]`, `[u,v]` for the three non-base `TwoSeed` parts.  For each
-/// part we differentiate the SAME kernel-term program in the canonical
-/// highest-slot-to-lowest-slot order used by the pre-cutover `MultiDirJet`
-/// subset cache. Every requested raw derivative is therefore assembled by the
-/// same recurrence, accumulation order, and signed-log reduction as its oracle.
-/// The expensive quadrature bundle is then evaluated ONCE at the maximum `k`
-/// required by the complete output instead of once per Hessian cell.
 /// The kernel rung ceiling one lift needs.
 ///
 /// Every emitted part carries a full order-two base, so the largest requested
@@ -1571,10 +1651,9 @@ fn latent_certified_cumulants<const M: usize>(
 /// term list is constructed.
 ///
 /// Extracted so the value-only lift and the order-two lift cannot drift: the
-/// bundle's `max_k` decides which rungs exist AND (through
-/// `log_scaled_a_derivative_tower`) how long the `∂_a` tower is, so two lifts
-/// that computed it differently would evaluate the same base term list on
-/// different data (#2714).
+/// bundle's `max_k` decides which rungs and which `∂_a` derivatives exist, so
+/// two lifts that computed it differently would evaluate the same base term list
+/// on different data (#2714).
 fn latent_kernel_sum_max_k<const K: usize>(
     base_terms: &[LatentKernelPrimaryTerm],
     primary_directions: &[LatentKernelPrimaryDirection; K],
@@ -1611,17 +1690,17 @@ fn latent_kernel_sum_max_k<const K: usize>(
 /// (`out[0].0.v = base_log_sum`). Sharing it with the value-only lift is what
 /// makes `log_likelihood_only` and the joint gradient evaluate ONE function of
 /// `β` rather than two implementations of one formula (#2714).
-fn latent_kernel_sum_base<const K: usize>(
-    quadctx: &QuadratureContext,
+fn latent_kernel_sum_base<'a, const K: usize>(
+    kernels: RowKernels<'a>,
     base_terms: &[LatentKernelPrimaryTerm],
     state: LatentKernelPrimaryState,
     primary_directions: &[LatentKernelPrimaryDirection; K],
     suffixes: &[&[LatentKernelPrimaryDirection]],
     context: &str,
-) -> Result<(LogLognormalKernelBundle, f64), LatentSurvivalError> {
+) -> Result<(LogLognormalKernelBundle<'a>, f64), LatentSurvivalError> {
     let max_k = latent_kernel_sum_max_k(base_terms, primary_directions, suffixes);
     let bundle =
-        log_kernel_bundle(quadctx, state.q.exp(), state.mu, state.sigma, max_k).map_err(|e| {
+        kernels.log_kernel_bundle(state.q.exp(), state.mu, state.sigma, max_k).map_err(|e| {
             LatentSurvivalError::NumericalFailure {
                 reason: format!("{context} kernel evaluation failed: {e}"),
             }
@@ -1636,8 +1715,15 @@ fn latent_kernel_sum_base<const K: usize>(
     Ok((bundle, base_log_sum))
 }
 
+/// A one-pass analytic lift of a latent kernel sum into an order-specific jet.
+///
+/// `suffixes` describes the nilpotent parts carried by the requested scalar:
+/// `[]` for the ordinary order-two base, `[u]` for the `OneSeed` epsilon part,
+/// and `[u]`, `[v]`, `[u,v]` for the three non-base `TwoSeed` parts. Each part
+/// differentiates the same kernel-term list, highest slot first. The kernels
+/// are integrated once, at the largest `k` any part needs.
 fn latent_kernel_sum_order2_parts<const K: usize>(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     base_terms: &[LatentKernelPrimaryTerm],
     state: LatentKernelPrimaryState,
     primary_directions: &[LatentKernelPrimaryDirection; K],
@@ -1649,7 +1735,7 @@ fn latent_kernel_sum_order2_parts<const K: usize>(
         "latent kernel lift supports one to eight order-two parts"
     );
     let (bundle, base_log_sum) = latent_kernel_sum_base(
-        quadctx,
+        kernels,
         base_terms,
         state,
         primary_directions,
@@ -1664,13 +1750,7 @@ fn latent_kernel_sum_order2_parts<const K: usize>(
     let normalized = |axes: &[LatentKernelPrimaryDirection],
                       suffix: &[LatentKernelPrimaryDirection]|
      -> Result<LatentSignedLog, LatentSurvivalError> {
-        let is_zero = |direction: &LatentKernelPrimaryDirection| {
-            direction.dq == 0.0
-                && direction.dqd == 0.0
-                && direction.dmu == 0.0
-                && direction.dtau == 0.0
-        };
-        if axes.iter().chain(suffix.iter()).any(is_zero) {
+        if axes.iter().chain(suffix.iter()).any(|direction| direction.is_zero()) {
             return Ok(LatentSignedLog::ZERO);
         }
         let terms = latent_kernel_term_sequence_inline(base_terms, axes, suffix);
@@ -1714,6 +1794,7 @@ fn latent_kernel_sum_order2_parts<const K: usize>(
         base_log_sum,
         parts,
         suffixes.len(),
+        primary_directions.map(|direction| !direction.is_zero()),
         context,
     )
 }
@@ -1727,11 +1808,13 @@ fn latent_kernel_sum_order2_parts<const K: usize>(
 /// become one table over the slots `(a, b, seeds…)` for
 /// [`latent_certified_cumulants`], with part `p`'s moments at `(p << 2) | j`.
 /// Each derivative is published only after its exact expansion has certified
-/// the unique rounded result.
+/// the unique rounded result. A primary this kernel does not depend on has only
+/// zero moments, so every cumulant with it is exactly zero; `live` marks the others.
 fn latent_kernel_signed_log_parts<const K: usize>(
     base_log_sum: f64,
     normalized_parts: [LatentSignedLogOrder2<K>; 8],
     part_count: usize,
+    live: [bool; K],
     context: &str,
 ) -> Result<[Order2<K>; 8], LatentSurvivalError> {
     assert!(matches!(part_count, 1 | 2 | 4 | 8));
@@ -1773,16 +1856,14 @@ fn latent_kernel_signed_log_parts<const K: usize>(
         }
     }
 
-    let gradient_mask = (seed_mask << 2) | 0b01;
     let hessian_mask = (seed_mask << 2) | 0b11;
-    for a in 0..K {
-        let composed = compose_log(moments_for(a, a), gradient_mask)?;
-        for part in 0..part_count {
-            out[part].0.g[a] = composed[(part << 2) | 0b01].value;
-        }
-        for b in a..K {
+    for a in (0..K).filter(|&a| live[a]) {
+        for b in (a..K).filter(|&b| live[b]) {
             let composed = compose_log(moments_for(a, b), hessian_mask)?;
             for part in 0..part_count {
+                if a == b {
+                    out[part].0.g[a] = composed[(part << 2) | 0b01].value;
+                }
                 out[part].0.h[a][b] = composed[(part << 2) | 0b11].value;
                 out[part].0.h[b][a] = out[part].0.h[a][b];
             }
@@ -1972,7 +2053,7 @@ trait LatentPrimaryJetBackend<const K: usize> {
 
     fn kernel_sum_log(
         &self,
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         base_terms: &[LatentKernelPrimaryTerm],
         state: LatentKernelPrimaryState,
         primary_directions: &[LatentKernelPrimaryDirection; K],
@@ -1996,7 +2077,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentOrder2Backend {
 
     fn kernel_sum_log(
         &self,
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         base_terms: &[LatentKernelPrimaryTerm],
         state: LatentKernelPrimaryState,
         primary_directions: &[LatentKernelPrimaryDirection; K],
@@ -2004,7 +2085,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentOrder2Backend {
     ) -> Result<Self::Jet, LatentSurvivalError> {
         let suffixes: [&[LatentKernelPrimaryDirection]; 1] = [&[]];
         let parts = latent_kernel_sum_order2_parts(
-            quadctx,
+            kernels,
             base_terms,
             state,
             primary_directions,
@@ -2055,7 +2136,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentValueBackend {
 
     fn kernel_sum_log(
         &self,
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         base_terms: &[LatentKernelPrimaryTerm],
         state: LatentKernelPrimaryState,
         primary_directions: &[LatentKernelPrimaryDirection; K],
@@ -2065,7 +2146,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentValueBackend {
         // `latent_kernel_sum_max_k` returns the same ceiling.
         let suffixes: [&[LatentKernelPrimaryDirection]; 1] = [&[]];
         let (_, base_log_sum) = latent_kernel_sum_base(
-            quadctx,
+            kernels,
             base_terms,
             state,
             primary_directions,
@@ -2094,7 +2175,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentOneSeedBackend<K> {
 
     fn kernel_sum_log(
         &self,
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         base_terms: &[LatentKernelPrimaryTerm],
         state: LatentKernelPrimaryState,
         primary_directions: &[LatentKernelPrimaryDirection; K],
@@ -2104,7 +2185,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentOneSeedBackend<K> {
         let seed_suffix = [seed];
         let suffixes: [&[LatentKernelPrimaryDirection]; 2] = [&[], &seed_suffix];
         let parts = latent_kernel_sum_order2_parts(
-            quadctx,
+            kernels,
             base_terms,
             state,
             primary_directions,
@@ -2140,7 +2221,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentTwoSeedBackend<K> {
 
     fn kernel_sum_log(
         &self,
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         base_terms: &[LatentKernelPrimaryTerm],
         state: LatentKernelPrimaryState,
         primary_directions: &[LatentKernelPrimaryDirection; K],
@@ -2156,7 +2237,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentTwoSeedBackend<K> {
         let suffixes: [&[LatentKernelPrimaryDirection]; 4] =
             [&[], &suffix_u, &suffix_v, &suffix_uv];
         let parts = latent_kernel_sum_order2_parts(
-            quadctx,
+            kernels,
             base_terms,
             state,
             primary_directions,
@@ -2193,7 +2274,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentThreeSeedBackend<K> {
 
     fn kernel_sum_log(
         &self,
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         base_terms: &[LatentKernelPrimaryTerm],
         state: LatentKernelPrimaryState,
         primary_directions: &[LatentKernelPrimaryDirection; K],
@@ -2223,7 +2304,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentThreeSeedBackend<K> {
             &suffix_uvw,
         ];
         let parts = latent_kernel_sum_order2_parts(
-            quadctx,
+            kernels,
             base_terms,
             state,
             primary_directions,

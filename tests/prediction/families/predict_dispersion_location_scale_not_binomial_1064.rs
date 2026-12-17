@@ -2,7 +2,7 @@
 //! location-scale (#913) models as binomial-location-scale.
 //!
 //! A fitted Gamma / NegativeBinomial / Beta / Tweedie dispersion model
-//! (`--family <fam>-log --predict-noise <formula>`) is a `ModelKind::LocationScale`
+//! (`--family <fam>-log --predict-noise <formula>`) is a location-scale
 //! with a *non-Gaussian* likelihood. Before the fix, `FittedModel::from_payload`
 //! / `predict_model_class` classified **any** non-Gaussian location-scale
 //! payload as `BinomialLocationScale`, so the saved dispersion model was

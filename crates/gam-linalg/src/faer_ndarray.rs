@@ -320,8 +320,7 @@ const EVD_DEPLOYMENT_DEGREE: usize = 24;
 /// `self_adjoint_eigen`, `col_piv_qr().solve_lstsq`, the sparse LLT), which read
 /// `faer::get_global_parallelism()` internally and have no per-call parallelism
 /// argument, and [`pool_parallelism`], which it collapses to `Par::Seq`. When such a solver runs from inside a
-/// Rayon worker (e.g. the topology race fans candidate fits into per-candidate
-/// pools via `run_topology_race_parallel`), faer's default `Par::rayon(0)`
+/// Rayon worker, faer's default `Par::rayon(0)`
 /// dispatches the factorization through its `spindle` barrier pool, which
 /// `rayon::scope`-spawns as many tasks as the pool has threads and waits for all
 /// of them at a barrier. Under thread oversubscription those worker slots are
@@ -1757,6 +1756,10 @@ pub struct FaerCholeskyFactor {
 }
 
 impl FaerCholeskyFactor {
+    pub fn nrows(&self) -> usize {
+        self.factor.nrows()
+    }
+
     pub fn solvevec(&self, rhs: &Array1<f64>) -> Array1<f64> {
         let mut rhs = rhs.to_owned();
         let mut rhsview = array1_to_col_matmut(&mut rhs);

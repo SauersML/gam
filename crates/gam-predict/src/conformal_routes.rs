@@ -128,18 +128,6 @@ pub fn full_conformal_prediction_columns(
             "conformal_level must be in (0, 1), got {conformal_level}"
         )));
     }
-    if model
-        .saved_spline_scan()
-        .map_err(|err| err.to_string())?
-        .is_some()
-    {
-        return Err(FullConformalError::Unsupported(
-            "exact full-conformal intervals require a penalised-spline (B-spline) model; \
-             this model was fit by the exact O(n) state-space scan. Refit with \
-             double_penalty=true to obtain the standard model that carries the frozen penalty."
-                .to_string(),
-        ));
-    }
     if let Some(weight_column) = model.weight_column.as_ref() {
         return Err(FullConformalError::PriorWeights {
             weight_column: weight_column.clone(),
@@ -259,7 +247,7 @@ pub fn full_conformal_prediction_columns(
                 y_labeled,
                 offset_labeled,
                 penalty.s_lambda().clone(),
-                penalty.penalty_count(),
+                Some(penalty.penalty_count()),
                 fit.beta.clone(),
             )?
             .with_components(penalty.components().to_vec())?;
@@ -341,7 +329,7 @@ pub fn full_conformal_prediction_columns(
 /// Split-conformal prediction columns.
 ///
 /// Runs the model-based full-uncertainty predictor on `test` (honouring
-/// `covariance_mode` and `observation_interval`), then replaces the
+/// `covariance_mode`), then replaces the
 /// response-scale `posterior_mean_lower` / `posterior_mean_upper` with the
 /// split-conformal interval `μ̂(x) ± q̂·s(x)` calibrated at `conformal_level`
 /// from the held-out labeled `calibration` fold. The fold carries its own design,
@@ -353,24 +341,10 @@ pub fn split_conformal_prediction_columns(
     calibration: &ConformalRows<'_>,
     conformal_level: f64,
     covariance_mode: Option<InferenceCovarianceMode>,
-    observation_interval: bool,
 ) -> Result<BTreeMap<String, Vec<f64>>, String> {
     if !(conformal_level.is_finite() && conformal_level > 0.0 && conformal_level < 1.0) {
         return Err(format!(
             "conformal_level must be in (0, 1), got {conformal_level}"
-        ));
-    }
-    // Split-conformal calibration is built on the dense predictor + fit_result,
-    // neither of which a scan-routed model carries. Point and posterior-interval
-    // prediction (the scan-aware predict path) work for these models, so direct
-    // users there rather than failing with the cryptic missing-resolved_termspec
-    // error (#1046).
-    if let Some((feature_column, _)) = model.saved_spline_scan().map_err(|err| err.to_string())? {
-        return Err(format!(
-            "s({feature_column}) is fit by the exact O(n) state-space spline scan, which \
-             does not carry the dense predictor split-conformal calibration needs. Use a \
-             posterior interval (scan-aware), or refit with double_penalty=true for \
-             conformal intervals."
         ));
     }
     if !matches!(model.predict_model_class(), PredictModelClass::Standard) {
@@ -395,7 +369,7 @@ pub fn split_conformal_prediction_columns(
     let uncertainty_options = PredictUncertaintyOptions {
         confidence_level: conformal_level,
         covariance_mode,
-        includeobservation_interval: observation_interval,
+        includeobservation_interval: false,
         conformal_level: Some(conformal_level),
         extrapolation_variance: model.extrapolation_variance(test.data, test.col_map)?,
         ..PredictUncertaintyOptions::default()
@@ -489,11 +463,5 @@ pub fn split_conformal_prediction_columns(
         "posterior_mean_upper".to_string(),
         prediction.mean_upper.to_vec(),
     );
-    if let (Some(obs_lower), Some(obs_upper)) =
-        (prediction.observation_lower, prediction.observation_upper)
-    {
-        columns.insert("observation_lower".to_string(), obs_lower.to_vec());
-        columns.insert("observation_upper".to_string(), obs_upper.to_vec());
-    }
     Ok(columns)
 }

@@ -178,7 +178,7 @@ pub use geometry::{
 pub use inference::hmc_io as hmc;
 pub use inference::{generative, model_comparison, probability, quadrature, sample};
 pub use solver::{
-    estimate, gaussian_reml, mixture_link, pirls, progress_log, topology_selector,
+    estimate, gaussian_reml, mixture_link, pirls, progress_log,
 };
 pub use terms::{basis, construction, term_builder};
 
@@ -208,6 +208,5 @@ pub use gam_models::fit_orchestration::{
     FitRequest, FitResult, FormulaFitResult, MaterializedModel, ResidualCascadeSignature,
     StandardFitRequest, StandardFitResult, SurvivalLocationScaleFitResult,
     SurvivalTransformationFitResult, WorkflowError, fit_residual_cascade_from_formula,
-    fit_spline_scan_from_formula, materialize, residual_cascade_fast_path,
-    residual_cascade_structural_signature, resolve_family,
+    materialize, residual_cascade_fast_path, residual_cascade_structural_signature, resolve_family,
 };

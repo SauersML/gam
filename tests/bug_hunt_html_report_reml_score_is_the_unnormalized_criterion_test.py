@@ -33,7 +33,7 @@ above reports ``null_dim == 1``, so the gap measured 2.188 in all six rows, but 
 two surfaces still disagreed on the one label they share.
 
 The comparable criterion is now one Rust function,
-``gam_solve::topology_selector::comparable_reml_score`` (reached through
+``gam_solve::estimate::comparable_reml_score`` (reached through
 ``UnifiedFitResult::comparable_reml_score``). The summary, ``compare_models``, and
 both report producers (``gam report`` and ``Model.report()``) read it, so the
 report's ``REML / LAML`` row is the criterion ``summary()`` calls ``reml_score``.

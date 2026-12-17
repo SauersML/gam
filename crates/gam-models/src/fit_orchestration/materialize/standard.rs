@@ -66,15 +66,6 @@ pub(crate) fn materialize_standard<'a>(
     let effective_linkwiggle =
         effectivelinkwiggle_formulaspec(parsed.linkwiggle.as_ref(), link_choice.as_ref());
 
-    let latent_prepared = prepare_standard_latent_coord(parsed, data, y.view(), config)?;
-    let (latent_dataset, latent_parsed, mut latent_coord) = match latent_prepared {
-        Some((dataset, parsed, coord)) => (Some(dataset), Some(parsed), Some(coord)),
-        None => (None, None, None),
-    };
-    let term_data = latent_dataset.as_ref().unwrap_or(data);
-    let term_parsed = latent_parsed.as_ref().unwrap_or(parsed);
-    let term_col_map = term_data.column_map();
-
     let policy = resolved_resource_policy(config, gam_runtime::resource::ProblemHints::default());
     // A row's weight counts that many observations only where the family reads
     // weights as frequencies; otherwise each positive-weight row counts once.
@@ -84,9 +75,9 @@ pub(crate) fn materialize_standard<'a>(
         weights.mapv(|w| if w > 0.0 { 1.0 } else { 0.0 })
     };
     let spec = build_termspec_with_geometry_and_overrides(
-        &term_parsed.terms,
-        term_data,
-        &term_col_map,
+        &parsed.terms,
+        data,
+        col_map,
         &mut inference_notes,
         config.scale_dimensions,
         &config.smooths,
@@ -98,22 +89,6 @@ pub(crate) fn materialize_standard<'a>(
                 observations: observations.view(),
             }),
     )?;
-
-    if let Some(coord) = latent_coord.as_mut() {
-        let resolved_idx = spec
-            .smooth_terms
-            .iter()
-            .position(|term| {
-                smooth_basis_feature_cols_for_latent(&term.basis)
-                    .is_some_and(|cols| cols == coord.feature_cols)
-            })
-            .ok_or_else(|| {
-                "the smooth of a latent cannot have a by= variable: the search moves the points \
-                 along the derivative of the smooth alone"
-                    .to_string()
-            })?;
-        coord.term_index = gam_problem::SmoothTermIdx::new(resolved_idx);
-    }
 
     let offset = resolve_offset_column(data, col_map, config.offset_column.as_deref())?;
     let latent_cloglog = if family.is_latent_cloglog() {
@@ -322,19 +297,10 @@ pub(crate) fn materialize_standard<'a>(
         _ => None,
     };
 
-    // Borrow the caller's projected matrix for the ordinary path. Latent
-    // coordinates create an augmented matrix locally, so move that one owned
-    // allocation behind a shared handle instead of cloning it into the
-    // request. Either representation is clone-cheap for iterative estimators.
-    let request_data = match latent_dataset {
-        Some(dataset) => StandardFitData::shared(dataset.values),
-        None => StandardFitData::borrowed(data.values.view()),
-    };
-
     Ok(MaterializedModel {
         survival_time_basis: None,
         request: FitRequest::Standard(StandardFitRequest {
-            data: request_data,
+            data: data.values.view(),
             y: Arc::new(y),
             weights: Arc::new(weights),
             offset: Arc::new(offset),
@@ -345,7 +311,6 @@ pub(crate) fn materialize_standard<'a>(
             wiggle,
             coefficient_groups: config.coefficient_groups.clone(),
             penalty_block_gamma_priors: config.penalty_block_gamma_priors.clone(),
-            latent_coord,
         }),
         inference_notes,
         unidentified_scalar_terms: Vec::new(),

@@ -17,7 +17,7 @@ model = gamfit.fit(data, "y ~ x", family="binomial")
 posterior = model.sample(data, seed=1)
 print(posterior)                                   # sampler, draws, R-hat, effective size
 
-ratio = np.exp(posterior.to_numpy()[:, 1])         # draws x coefficients; 1 is the slope
+ratio = np.exp(posterior["x"])                     # the draws of one coefficient, by name
 print("odds ratio", ratio.mean(), np.quantile(ratio, [0.025, 0.975]))
 ```
 
@@ -27,6 +27,7 @@ print("odds ratio", ratio.mean(), np.quantile(ratio, [0.025, 0.975]))
 
 ```python
 posterior.samples                                  # draws x coefficients
+posterior.coefficient_names
 posterior.interval(level=0.95)                     # one row per coefficient
 bands = posterior.predict(new, level=0.95)         # bands for the mean at new rows
 draws = posterior.predict_draws(new)
@@ -62,15 +63,16 @@ gamfit picks it; `posterior.method` names it.
 
 | `method` | Used for | Draws from |
 | --- | --- | --- |
-| `"hmc"` | Every GLM that is not Gaussian; Royston-Parmar and Weibull survival models with one event type | the exact posterior |
-| `"laplace"` | Gaussian models; location-scale, marginal-slope, latent and competing-risks models; models with a `bounded(...)` term | a normal distribution, exact for a Gaussian model and an approximation for the others |
+| `"hmc"` | Every GLM that is not Gaussian; the default and the Weibull survival models with one event type | the exact posterior |
+| `"laplace"` | Gaussian models | the exact posterior, which is normal |
+| `"laplace"` | Location-scale, marginal-slope, competing-risks and latent survival models; models with a `bounded(...)` term | a normal approximation |
 | `"truncated-laplace"` | Any of these with a shape constraint, a slope kept in a range by `min=` or `max=`, or a `flexible(...)` link; transformation-normal models | a normal distribution, cut to the constraint |
 
-A Royston-Parmar model stays with `"hmc"` though its time coefficients are
+The default survival model stays with `"hmc"` though its time coefficients are
 constrained: every draw has an increasing cumulative hazard.
 
 All of them hold the smoothing parameters at their estimates. For ordinary models
-the draws are then widened to include smoothing uncertainty where the fit has it;
+the draws then also carry the smoothing uncertainty where the fit has it;
 see `posterior.covariance_source`. Whatever else the fit estimated stays fixed too:
 the dispersion or shape of the family, and the parameters of a learned link.
 

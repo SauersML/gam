@@ -113,10 +113,8 @@ pub trait VectorLikelihood {
     /// off-diagonal output coupling must override this, as multinomial-logit
     /// does (per-row Fisher block `p_a (δ_ab − p_b)`).
     ///
-    /// The returned array is consumed by
-    /// [`gam_solve::pirls::dense_block_xtwx`] /
-    /// `gam_solve::pirls::dense_block_xtwy` to build `XᵀWX` and `XᵀWy`
-    /// for vector-response IRLS in output-major coefficient ordering.
+    /// [`gam_solve::pirls::dense_block_xtwx`] builds `XᵀWX` from the returned
+    /// array, in output-major coefficient ordering.
     fn hess_block(
         &self,
         eta: ArrayView2<f64>,
@@ -303,85 +301,44 @@ impl MultinomialLogitLikelihood {
         })
     }
 
-    /// Fused live value/gradient/Hessian evaluation. This is the one production
-    /// batch entry used by the joint REML adapter, so it performs one stable
-    /// normalization per row rather than three independent likelihood passes.
+    /// Log-likelihood, its gradient and its negative Hessian in `eta`, from one normalization per row.
     pub(crate) fn value_gradient_hessian(
         &self,
         eta: ArrayView2<f64>,
         y: ArrayView2<f64>,
     ) -> Result<(f64, Array2<f64>, Array3<f64>), EstimationError> {
-        let n = eta.nrows();
         let m = self.active_classes;
-        let k = self.total_classes();
-        if y.dim() != (n, k) {
-            crate::bail_invalid_estim!(
-                "MultinomialLogitLikelihood::value_gradient_hessian: response shape {:?} must be ({n}, {k})",
-                y.dim()
-            );
-        }
-        validate_vector_likelihood_inputs(
-            "MultinomialLogitLikelihood::value_gradient_hessian active response",
-            eta,
-            y.slice(ndarray::s![.., ..m]),
-            Some(m),
-        )?;
-        let eta = eta.as_standard_layout();
-        let eta_values = eta
-            .as_slice()
-            .expect("standard-layout multinomial logits are contiguous");
-        let y = y.as_standard_layout();
-        let response_values = y
-            .as_slice()
-            .expect("standard-layout multinomial responses are contiguous");
-        let mut gradient_log_likelihood = Array2::<f64>::zeros((n, m));
-        let mut hessian = Array3::<f64>::zeros((n, m, m));
-        let gradient_values = gradient_log_likelihood
-            .as_slice_mut()
-            .expect("fresh multinomial gradient is contiguous");
-        let hessian_values = hessian
-            .as_slice_mut()
-            .expect("fresh multinomial Hessian is contiguous");
-        let mut eta_row = vec![0.0_f64; m];
-        let mut response_row = vec![0.0_f64; k];
-        let mut probabilities = vec![0.0_f64; k];
-        let mut gradient_nll = vec![0.0_f64; m];
-        let mut hessian_row = vec![0.0_f64; m * m];
-        let mut negative_log_likelihood = 0.0_f64;
-        for row in 0..n {
-            eta_row.copy_from_slice(&eta_values[row * m..(row + 1) * m]);
-            response_row.copy_from_slice(&response_values[row * k..(row + 1) * k]);
-            let program = self.row_program(row, &eta_row, &response_row)?;
-            negative_log_likelihood += program.value_gradient_hessian_into(
-                &mut probabilities,
-                &mut gradient_nll,
-                &mut hessian_row,
-            );
-            for axis in 0..m {
-                gradient_values[row * m + axis] = -gradient_nll[axis];
-            }
-            hessian_values[row * m * m..(row + 1) * m * m].copy_from_slice(&hessian_row);
-        }
-        Ok((-negative_log_likelihood, gradient_log_likelihood, hessian))
+        let mut hessian = Array3::<f64>::zeros((eta.nrows(), m, m));
+        let (value, gradient) = self.evaluate_rows(eta, y, Some(&mut hessian))?;
+        Ok((value, gradient, hessian))
     }
 
-    /// Fused value/gradient entry for callers that do not consume curvature.
+    /// [`Self::value_gradient_hessian`] for callers that do not need the curvature.
     pub(crate) fn value_gradient(
         &self,
         eta: ArrayView2<f64>,
         y: ArrayView2<f64>,
+    ) -> Result<(f64, Array2<f64>), EstimationError> {
+        self.evaluate_rows(eta, y, None)
+    }
+
+    fn evaluate_rows(
+        &self,
+        eta: ArrayView2<f64>,
+        y: ArrayView2<f64>,
+        hessian: Option<&mut Array3<f64>>,
     ) -> Result<(f64, Array2<f64>), EstimationError> {
         let n = eta.nrows();
         let m = self.active_classes;
         let k = self.total_classes();
         if y.dim() != (n, k) {
             crate::bail_invalid_estim!(
-                "MultinomialLogitLikelihood::value_gradient: response shape {:?} must be ({n}, {k})",
+                "MultinomialLogitLikelihood: response shape {:?} must be ({n}, {k})",
                 y.dim()
             );
         }
         validate_vector_likelihood_inputs(
-            "MultinomialLogitLikelihood::value_gradient active response",
+            "MultinomialLogitLikelihood active response",
             eta,
             y.slice(ndarray::s![.., ..m]),
             Some(m),
@@ -398,17 +355,28 @@ impl MultinomialLogitLikelihood {
         let gradient_values = gradient_log_likelihood
             .as_slice_mut()
             .expect("fresh multinomial gradient is contiguous");
-        let mut eta_row = vec![0.0_f64; m];
-        let mut response_row = vec![0.0_f64; k];
+        let mut hessian_values = hessian.map(|hessian| {
+            hessian
+                .as_slice_mut()
+                .expect("fresh multinomial Hessian is contiguous")
+        });
         let mut probabilities = vec![0.0_f64; k];
         let mut gradient_nll = vec![0.0_f64; m];
         let mut negative_log_likelihood = 0.0_f64;
         for row in 0..n {
-            eta_row.copy_from_slice(&eta_values[row * m..(row + 1) * m]);
-            response_row.copy_from_slice(&response_values[row * k..(row + 1) * k]);
-            let program = self.row_program(row, &eta_row, &response_row)?;
-            negative_log_likelihood +=
-                program.value_gradient_into(&mut probabilities, &mut gradient_nll);
+            let program = self.row_program(
+                row,
+                &eta_values[row * m..(row + 1) * m],
+                &response_values[row * k..(row + 1) * k],
+            )?;
+            negative_log_likelihood += match &mut hessian_values {
+                Some(values) => program.value_gradient_hessian_into(
+                    &mut probabilities,
+                    &mut gradient_nll,
+                    &mut values[row * m * m..(row + 1) * m * m],
+                ),
+                None => program.value_gradient_into(&mut probabilities, &mut gradient_nll),
+            };
             for axis in 0..m {
                 gradient_values[row * m + axis] = -gradient_nll[axis];
             }

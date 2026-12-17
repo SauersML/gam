@@ -45,22 +45,11 @@ pub(crate) fn run_diagnose(args: DiagnoseArgs) -> CliResult<()> {
     // run.  Do not expose a boolean that cannot alter this behavior: the old
     // `--alo` flag was a silent no-op.
 
-    reject_multinomial_model(&args.model, "diagnose")?;
+    refuse_multi_output_model(&args.model, "diagnose")?;
     let model = SavedModel::load_from_path(&args.model)?;
     let parsed = parse_formula(&model.formula)?;
-    // A spline-scan model (a Standard fit routed through the exact O(n)
-    // smoother) keeps no dense design/Gram, and ALO leverage is defined off
-    // exactly that dense leave-one-out hat matrix — so it cannot be computed
-    // from the per-knot posterior. Surface a precise error rather than the
-    // cryptic missing-resolved_termspec one (#1046).
-    if model.spline_scan.is_some() {
-        return Err("diagnose cannot replay this spline-scan model because its \
-             saved state has no coefficient-space penalized Hessian"
-            .into());
-    }
-    // A residual-cascade model (#1032) is the multi-resolution analogue: the
-    // scattered low-d smooth is routed through the multilevel Wendland
-    // posterior past the dense-kernel cliff, so it likewise retains no dense
+    // In a residual-cascade model (#1032) the scattered low-d smooth is routed through the multilevel Wendland
+    // posterior past the dense-kernel cliff, so it retains no dense
     // design/Gram (only the nested ε-net geometry + factored precision). ALO
     // leverage is undefined off that — surface the precise error rather than
     // the downstream missing-resolved_termspec one.

@@ -1,7 +1,6 @@
 use gam::families::survival::lognormal_kernel::FrailtySpec;
 use gam::inference::model::{
     FittedEstimator, FittedFamily, FittedModel, FittedModelPayload,
-    ModelKind,
 };
 use gam::types::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, LinkComponent, MixtureLinkState,
@@ -68,7 +67,6 @@ fn fitted_family_all_variants_round_trip_to_identical_json_bytes() {
 fn estimator_metadata_is_required_and_expectile_tau_is_validated() {
     let mut payload = FittedModelPayload::new(
         "y ~ 1".to_string(),
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: LikelihoodSpec::gaussian_identity(),
             link: Some(StandardLink::Identity),
@@ -111,7 +109,6 @@ fn expectile_fit_reports_its_estimator_not_the_gaussian_working_family() {
     };
     let mut payload = FittedModelPayload::new(
         "y ~ 1".to_string(),
-        ModelKind::Standard,
         gaussian_standard(),
         "expectile".to_string(),
     );
@@ -123,7 +120,6 @@ fn expectile_fit_reports_its_estimator_not_the_gaussian_working_family() {
 
     let gaussian = FittedModelPayload::new(
         "y ~ 1".to_string(),
-        ModelKind::Standard,
         gaussian_standard(),
         "gaussian".to_string(),
     );
@@ -131,58 +127,4 @@ fn expectile_fit_reports_its_estimator_not_the_gaussian_working_family() {
         FittedModel::from_payload(gaussian).display_family_name(),
         LikelihoodSpec::gaussian_identity().pretty_name()
     );
-}
-
-#[test]
-fn from_payload_model_kind_maps_to_expected_fitted_model_variant() {
-    let cases = vec![
-        (ModelKind::Standard, "standard"),
-        (ModelKind::LocationScale, "location-scale"),
-        (ModelKind::MarginalSlope, "marginal-slope"),
-        (ModelKind::Survival, "survival"),
-        (ModelKind::TransformationNormal, "transformation-normal"),
-    ];
-
-    for (kind, label) in cases {
-        let family_state = match kind {
-            ModelKind::Standard => FittedFamily::Standard {
-                likelihood: LikelihoodSpec::gaussian_identity(),
-                link: Some(StandardLink::Identity),
-                latent_cloglog_state: None,
-                mixture_state: None,
-                sas_state: None,
-            },
-            ModelKind::LocationScale => FittedFamily::LocationScale {
-                likelihood: LikelihoodSpec::gaussian_identity(),
-                base_link: Some(InverseLink::Standard(StandardLink::Identity)),
-            },
-            ModelKind::MarginalSlope => FittedFamily::MarginalSlope {
-                likelihood: LikelihoodSpec::binomial_probit(),
-                base_link: InverseLink::Standard(StandardLink::Probit),
-                frailty: FrailtySpec::None,
-            },
-            ModelKind::Survival => FittedFamily::Survival {
-                likelihood: LikelihoodSpec::royston_parmar(),
-                survival_likelihood: None,
-                survival_distribution: None,
-                frailty: FrailtySpec::None,
-            },
-            ModelKind::TransformationNormal => FittedFamily::TransformationNormal {
-                likelihood: LikelihoodSpec::gaussian_identity(),
-            },
-        };
-
-        let payload = FittedModelPayload::new(
-            "y ~ 1".to_string(),
-            kind,
-            family_state,
-            "family".to_string(),
-        );
-
-        let model = FittedModel::from_payload(payload);
-        assert_eq!(
-            model.model_kind, kind,
-            "model kind '{label}' should map to the matching FittedModel variant"
-        );
-    }
 }

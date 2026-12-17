@@ -1,0 +1,175 @@
+//! Whether a point the search stopped at sits on a tail the criterion falls from.
+//!
+//! Towards `λ_k → ∞` and towards `λ_k → 0` the criterion levels off:
+//! `V = V_∞ + c·e^{−ρ_k}` at the heavy end ([`rail_face`](super::rail_face)), and the
+//! mirror image at the light one. Far enough out, one e-fold of `λ_k` changes `V` by less
+//! than the criterion resolves, whatever the sign of `c`, and every local test passes. With
+//! `c > 0` that is right: the end of the tail is the optimum. With `c < 0` the criterion
+//! falls all the way back from the tail. A first step can jump there from a good start (one
+//! smooth on 100,000 rows: from `ρ = 11` to the bound at 28), or a start can lie there, and
+//! the search then stops where it would be certified, although the criterion falls by tens or
+//! hundreds further on.
+//!
+//! The local model cannot tell the two apart, so the criterion has to: walk every
+//! coordinate that shows no minimum, all together, until each shows its slope. A refused
+//! point is asked the same question about its railed coordinates (#2392).
+
+use super::bridges::evaluate_with_certificate_evidence;
+use super::decrement_bands::outer_value_band;
+use super::run::{
+    OuterConfig, outer_dominance_band, outer_model_domain_bounds_template,
+    outer_value_agreement_bound, terminal_state_is_reset,
+};
+use super::{OuterEvalOrder, OuterObjective, OuterResult};
+use ndarray::Array1;
+
+/// What [`walk_tails`] found.
+pub(super) enum FlatTail {
+    /// The point's own model shows a minimum in every coordinate, so nothing was evaluated.
+    Settled,
+    /// The criterion does not fall along the coordinates that walked, or by no more than its
+    /// values can be trusted to.
+    Minimum,
+    /// A state whose value is lower than the point's own by more than the dominance band and the
+    /// errors both values were computed with: the first one that shows a slope, or the lowest
+    /// where none does.
+    Falls { rho: Array1<f64>, value: f64 },
+}
+
+/// Walk the smoothing parameters of `result` that show no minimum there, all of them or
+/// those in `among`: each the way its slope falls, and each the other way.
+///
+/// A coordinate walks when neither its slope that way nor its curvature raises the criterion
+/// by more than the dominance band `b` ([`outer_dominance_band`]) over one e-fold of `λ_k`,
+/// and its interval has that e-fold left. A curvature above that shows a minimum, which the
+/// search reaches by itself however steep the slope is (#2454). All of them move together
+/// and each is judged by its own slope, so the number of evaluations does not grow with
+/// their number. One leaves once the criterion rises by more than `b` per e-fold, or at the
+/// end of its interval; the next trial has it back where it was.
+///
+/// The walk ends at the first lower state where a walking coordinate has a slope above `b`: a
+/// search sees that slope, reaches the minimum with its curvature, and is walked from there
+/// again. A lower state without a slope ends nothing: a coordinate that gains a little at once
+/// must not hide another that falls by hundreds further out.
+///
+/// Every term of the criterion is a transition in `ρ_k` whose slope grows at most like `e^s`
+/// over `s` e-folds. The largest slope `g` among the walking coordinates is therefore below
+/// `√b` until `ln(√b/g)` further on: that is the stride, and it cannot step over the place
+/// where a slope first shows. A slope below the rounding of the criterion counts as that.
+///
+/// A trial the criterion refuses says nothing about the point. Where several coordinates
+/// moved, each half of them then walks by itself, and so on, so one that leads to a refusal
+/// does not hide the others; a coordinate refused alone ends that way. A half goes on from the
+/// last trial that all of them got through, where none of its slopes showed. That holds for a trial
+/// that ends in an error too: the point is certified without it. Each group starts from
+/// the baseline the point itself was evaluated from: where the inner problem has two modes, the
+/// last trial can have left it in the worse one, which would hide a fall.
+///
+/// Towards either end the penalized Hessian can lose its condition, and the criterion is then
+/// computed with an error far above the band `b`. A trial is lower only by what exceeds `b`
+/// and the evaluation errors of both values ([`outer_value_band`]).
+pub(super) fn walk_tails(
+    obj: &mut dyn OuterObjective,
+    config: &OuterConfig,
+    context: &str,
+    result: &OuterResult,
+    among: Option<&[usize]>,
+) -> FlatTail {
+    let (rho, value) = (&result.rho, result.final_value);
+    let Some(gradient) = result.final_gradient() else {
+        return FlatTail::Settled;
+    };
+    let (lower, upper) = outer_model_domain_bounds_template(config, rho.len());
+    let level = outer_dominance_band(config, value, value);
+    let rounding = outer_value_agreement_bound(value, value);
+    let mut walked = false;
+    let own_error = result.criterion_certificate.as_ref().and_then(|own| own.value_band);
+    let own_error = own_error.unwrap_or_else(|| outer_value_band(config, value, None));
+    let mut lowest: Option<(Array1<f64>, f64, f64)> = None;
+    for downhill in [-1.0, 1.0] {
+        let walking: Vec<(usize, f64)> = (0..obj.capability().theta_layout().rho_dim())
+            .filter(|k| among.is_none_or(|among| among.contains(k)))
+            .filter(|&k| lower[k].is_finite() && upper[k].is_finite())
+            .map(|k| (k, if gradient[k] > 0.0 { downhill } else { -downhill }))
+            .filter(|&(k, way)| {
+                let room = if way < 0.0 { rho[k] - lower[k] } else { upper[k] - rho[k] };
+                let curvature = result.final_hessian.as_ref().map_or(0.0, |h| h[[k, k]]);
+                room >= 1.0 && (way * gradient[k]).max(0.0) + 0.5 * curvature <= level
+            })
+            .collect();
+        let mut groups = vec![(walking, 0.0, gradient.clone())];
+        while let Some((mut walking, mut passed, mut slopes)) = groups.pop() {
+            if !walking.is_empty() && terminal_state_is_reset(obj, config) {
+                obj.reset();
+            }
+            while !walking.is_empty() {
+                walked = true;
+                let steepest =
+                    walking.iter().map(|&(k, _)| slopes[k].abs()).fold(rounding, f64::max);
+                let reach = passed + (0.5 * level.ln() - steepest.min(level).ln()).max(1.0);
+                let mut trial = rho.clone();
+                for &(k, way) in &walking {
+                    trial[k] = (rho[k] + way * reach).clamp(lower[k], upper[k]);
+                }
+                let (eval, evidence) = evaluate_with_certificate_evidence(true, || {
+                    obj.eval_with_order(&trial, OuterEvalOrder::ValueAndGradient)
+                });
+                let eval = match eval {
+                    Ok(eval) if eval.cost.is_finite() => eval,
+                    _ => {
+                        if walking.len() > 1 {
+                            let half = walking.len().div_ceil(2);
+                            groups.extend(
+                                walking
+                                    .chunks(half)
+                                    .map(|half| (half.to_vec(), passed, slopes.clone())),
+                            );
+                        }
+                        log::info!(
+                            "[CERTIFICATE] {context}: the walk along the smoothing parameters \
+                             {walking:?} stopped {reach:.1} e-folds out, where the criterion \
+                             refused"
+                        );
+                        break;
+                    }
+                };
+                log::debug!(
+                    "[CERTIFICATE] {context}: {reach:.1} e-folds along {walking:?} the criterion \
+                     changes by {:.6e}",
+                    eval.cost - value
+                );
+                (passed, slopes) = (reach, eval.gradient);
+                let slope_shows = walking.iter().any(|&(k, _)| slopes[k].abs() > level);
+                walking.retain(|&(k, way)| {
+                    trial[k] > lower[k] && trial[k] < upper[k] && way * slopes[k] <= level
+                });
+                let error = outer_value_band(config, eval.cost, Some(&evidence));
+                let (floor, floor_error) =
+                    lowest.as_ref().map_or((value, own_error), |&(_, value, error)| (value, error));
+                let (fall, errors) = (floor - eval.cost, floor_error + error);
+                let band = outer_dominance_band(config, floor, eval.cost);
+                if fall > band + errors {
+                    if slope_shows {
+                        return FlatTail::Falls { rho: trial, value: eval.cost };
+                    }
+                    lowest = Some((trial, eval.cost, error));
+                } else if fall > band {
+                    log::info!(
+                        "[CERTIFICATE] {context}: {reach:.1} e-folds along {walking:?} the \
+                         criterion is {fall:.6e} lower, but its values carry errors of up to \
+                         {errors:.6e}, so the fall is not counted"
+                    );
+                }
+            }
+        }
+    }
+    match lowest {
+        Some((rho, value, _)) => FlatTail::Falls { rho, value },
+        None if walked => FlatTail::Minimum,
+        None => FlatTail::Settled,
+    }
+}
+
+#[cfg(test)]
+#[path = "flat_tail_tests.rs"]
+mod flat_tail_tests;

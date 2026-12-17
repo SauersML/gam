@@ -443,21 +443,6 @@ pub trait OuterObjective {
         Ok(None)
     }
 
-    /// Optional opt-in to the device-resident outer REML BFGS-over-ρ driver
-    /// (`crate::gpu::reml_outer::run_reml_outer_on_device`). Returns
-    /// `Some(adm)` when the objective is a REML evaluator whose
-    /// `(spec, n, p, num_rho)` admission predicate accepts the device path,
-    /// and `None` otherwise.
-    ///
-    /// The default returns `None` so non-REML objectives (line-search-only
-    /// inner bridges, the EFS / hybrid-EFS sub-objectives)
-    /// keep the host BFGS branch unconditionally — only the concrete
-    /// REML-state objectives override this to consult
-    /// `crate::estimate::reml::outer_eval::outer_reml_device_admission`.
-    fn outer_device_admission(&self) -> Option<gam_gpu::policy::RemlOuterAdmission> {
-        None
-    }
-
     /// Typed scalar continuation contract for repairing a non-finite literal
     /// outer seed through [`crate::continuation_path::ContinuationPath`].
     ///
@@ -2357,13 +2342,6 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
     ) -> Result<(), EstimationError> {
         let native = self.to_native(rho);
         self.inner.finalize_outer_result(&native, plan)
-    }
-
-    fn outer_device_admission(&self) -> Option<gam_gpu::policy::RemlOuterAdmission> {
-        // The device path optimizes in its own coordinate layout; canonicalized
-        // problems route through the host BFGS/ARC path (where the permutation
-        // is honored) rather than the device driver.
-        None
     }
 }
 

@@ -96,7 +96,7 @@ fn certified_fit(n: usize, aniso: bool) -> Result<String, String> {
     let (x, y) = simulate_1d_gaussian(n);
     let truth = y.clone();
     let result = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(x),
+        data: x.view(),
         y: std::sync::Arc::new(y),
         weights: std::sync::Arc::new(Array1::ones(n)),
         offset: std::sync::Arc::new(Array1::zeros(n)),
@@ -114,7 +114,6 @@ fn certified_fit(n: usize, aniso: bool) -> Result<String, String> {
         wiggle: None,
         coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }))
     .map_err(|e| format!("{e:?}"))?;
     let FitResult::Standard(s) = result else {

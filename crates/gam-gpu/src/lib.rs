@@ -6,36 +6,26 @@
 // First, so that its macros are in scope for the modules below.
 #[macro_use]
 pub mod gpu_error;
-pub mod apple_gpu;
 pub mod backend_probe;
-pub mod banded;
 pub mod blas;
 #[cfg(target_os = "linux")]
 pub mod calibration;
 pub mod device;
 pub mod device_cache;
 pub mod device_runtime;
-mod dictionary_score;
 pub mod driver;
 pub mod engagement;
 pub mod linalg_dispatch;
-#[cfg(target_os = "macos")]
-pub(crate) mod metal;
 pub mod numerics_device;
-pub mod numerics_host;
 pub mod policy;
 pub mod pool;
-pub mod precision_bounds;
 pub mod row_kernel_race;
+#[cfg(target_os = "linux")]
 pub mod solver;
 
 pub use device::GpuDeviceInfo;
 pub use linalg_dispatch::CholeskyVerdict;
 pub use device_runtime::{GpuAbsence, GpuAvailability, GpuAvailabilityRef, GpuRuntime};
-pub use dictionary_score::{
-    DEFAULT_DICTIONARY_SCORE_MIN_ELEMS, DEFAULT_DICTIONARY_SCORE_TILE_ELEMS,
-    DictionaryScoreRoutePlan,
-};
 pub use gpu_error::GpuError;
 pub use policy::GpuDispatchPolicy;
 pub use pool::{balanced_partition, scatter_batched};
@@ -46,6 +36,7 @@ pub use row_kernel_race::{
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// User-facing GPU backend policy.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -95,7 +86,6 @@ pub enum GpuKernel {
     DenseSolve,
     MatrixFreePcg,
     SparseAssembly,
-    SpatialKernelOperator,
     /// The BMS FLEX row-primary Hessian kept device-resident with its dense
     /// designs, raced over one inner step: its build and every HVP against it.
     MarginalSlopeRows,
@@ -116,9 +106,6 @@ pub enum GpuKernel {
     RowHessianDiagonal,
     RemlTrace,
     FinalInference,
-    /// A matrix product whose result carries a derived error band
-    /// ([`precision_bounds::GemmBand`]); the Metal f32 / df64 GEMM.
-    BandedGemm,
 }
 
 impl GpuKernel {
@@ -131,7 +118,6 @@ impl GpuKernel {
             Self::DenseSolve => "dense-solve",
             Self::MatrixFreePcg => "matrix-free-pcg",
             Self::SparseAssembly => "sparse-assembly",
-            Self::SpatialKernelOperator => "spatial-kernel-operator",
             Self::MarginalSlopeRows => "marginal-slope-rows",
             Self::MarginalSlopeRowsHostPin => "marginal-slope-rows-host-pin",
             Self::SurvivalMarginalSlopeRows => "survival-marginal-slope-rows",
@@ -142,7 +128,6 @@ impl GpuKernel {
             Self::RowHessianDiagonal => "row-hessian-diagonal",
             Self::RemlTrace => "reml-trace",
             Self::FinalInference => "final-inference",
-            Self::BandedGemm => "banded-gemm",
         }
     }
 }
@@ -164,53 +149,37 @@ pub struct GpuDecision {
     pub race: Option<RowKernelShape>,
 }
 
-static POLICY: OnceLock<GpuPolicy> = OnceLock::new();
+/// A policy that fits set and kernels read.
+struct SharedPolicy(AtomicU8);
 
-#[inline]
-pub fn global_policy() -> GpuPolicy {
-    // Reading the policy must NOT claim the OnceLock slot: returning the
-    // default `Auto` via `get_or_init` would race against an explicit
-    // `configure_global_policy(...)` made later in the same process and
-    // silently lock the policy to `Auto`.  Keep the slot uninitialized
-    // until explicitly configured so first-writer-wins applies only to
-    // genuine writes, not to incidental reads from probe/dispatch code.
-    match POLICY.get() {
-        Some(p) => *p,
-        None => GpuPolicy::Auto,
-    }
-}
-
-/// Configure the process-wide policy before solver kernels are selected.
-/// If a previous explicit configuration already set the policy, the first
-/// value wins so concurrent fits cannot race policy changes.  Reads of
-/// `global_policy()` never claim the slot, so the very first explicit
-/// configuration always sticks even if dispatch code observed the
-/// default `Auto` beforehand.
-pub fn configure_global_policy(policy: GpuPolicy) {
-    // First-writer-wins semantics; a late call is ignored, but which policy was
-    // dropped is exactly what explains a process that ran on the wrong backend.
-    if let Err(rejected) = POLICY.set(policy) {
-        log::trace!(
-            "gam-gpu: global policy already configured as {:?}; ignoring the later {rejected:?}",
-            POLICY.get()
-        );
-    }
-}
-
-/// True when direct solver GPU entry points should be attempted.
-///
-/// `Auto` attempts CUDA only after the runtime probe finds a usable device.
-/// `Off` pins the process to CPU. `Required` attempts the GPU path so missing
-/// runtime/backend support becomes an explicit error at the callee instead of
-/// an implicit CPU route.
-#[inline]
-pub fn cuda_selected() -> Result<bool, GpuError> {
-    match global_policy() {
-        GpuPolicy::Off => Ok(false),
-        policy @ (GpuPolicy::Auto | GpuPolicy::Required) => {
-            Ok(device_runtime::GpuRuntime::resolve(policy)?.is_some())
+impl SharedPolicy {
+    fn get(&self) -> GpuPolicy {
+        const OFF: u8 = GpuPolicy::Off as u8;
+        const REQUIRED: u8 = GpuPolicy::Required as u8;
+        match self.0.load(Ordering::Relaxed) {
+            OFF => GpuPolicy::Off,
+            REQUIRED => GpuPolicy::Required,
+            _ => GpuPolicy::Auto,
         }
     }
+
+    fn set(&self, policy: GpuPolicy) {
+        self.0.store(policy as u8, Ordering::Relaxed);
+    }
+}
+
+static POLICY: SharedPolicy = SharedPolicy(AtomicU8::new(GpuPolicy::Auto as u8));
+
+/// The policy of the fit that was set up last, `Auto` before the first.
+#[inline]
+pub fn global_policy() -> GpuPolicy {
+    POLICY.get()
+}
+
+/// Set the process-wide policy. Every fit does so before it selects a kernel, so a fit gets the
+/// policy it was asked for whatever ran before it. Fits that overlap in time share one policy.
+pub fn configure_global_policy(policy: GpuPolicy) {
+    POLICY.set(policy);
 }
 
 /// Joint eligibility state for a GPU kernel at the call site.
@@ -301,7 +270,7 @@ pub fn decide(
 
 /// The decision [`decide`] makes, as a function of the policy, whether a
 /// runtime resolved, and the kernel's eligibility for the requested model.
-pub fn decide_under(
+fn decide_under(
     policy: GpuPolicy,
     runtime_available: bool,
     kernel: GpuKernel,
@@ -496,13 +465,11 @@ pub fn log_backend_inventory_once() {
     LOGGED.get_or_init(|| {
         let compiled_backends = if cfg!(target_os = "linux") {
             "cuda-dynamic"
-        } else if cfg!(target_os = "macos") {
-            "metal-f32-df64"
         } else {
             "none"
         };
         log::trace!(
-            "[GPU backend] policy={} compiled_backends={} kernels=dense-matvec,dense-transpose-matvec,dense-xtwx,candidate-screen,dense-solve,matrix-free-pcg,sparse-assembly,spatial-kernel-operator,marginal-slope-rows,marginal-slope-rows-host-pin,survival-marginal-slope-rows,sae-row-jet-channels,sae-row-jet-linear,sae-row-jet-bilinear,row-hessian-matvec,row-hessian-diagonal,reml-trace,final-inference,banded-gemm",
+            "[GPU backend] policy={} compiled_backends={} kernels=dense-matvec,dense-transpose-matvec,dense-xtwx,candidate-screen,dense-solve,matrix-free-pcg,sparse-assembly,marginal-slope-rows,marginal-slope-rows-host-pin,survival-marginal-slope-rows,sae-row-jet-channels,sae-row-jet-linear,sae-row-jet-bilinear,row-hessian-matvec,row-hessian-diagonal,reml-trace,final-inference",
             global_policy().as_str(),
             compiled_backends
         );
@@ -589,15 +556,13 @@ mod policy_tests {
     }
 
     #[test]
-    fn execution_path_defaults_to_cpu() {
-        use gam_problem::ExecutionPath;
-        // The truthful execution-path classifier must default to the CPU path,
-        // so a result struct that is never told otherwise cannot claim the
-        // device (the original `used_device: bool` defaulted the same way, but
-        // now the "no device" state is a named, non-lying variant).
-        assert_eq!(ExecutionPath::default(), ExecutionPath::Cpu);
-        assert!(!ExecutionPath::Cpu.used_device());
-        assert!(ExecutionPath::GpuResidentFull.used_device());
+    fn a_later_fit_gets_the_policy_it_asks_for() {
+        let shared = SharedPolicy(AtomicU8::new(GpuPolicy::Auto as u8));
+        assert_eq!(shared.get(), GpuPolicy::Auto);
+        for policy in [GpuPolicy::Off, GpuPolicy::Required, GpuPolicy::Auto] {
+            shared.set(policy);
+            assert_eq!(shared.get(), policy);
+        }
     }
 
     #[test]
@@ -630,37 +595,13 @@ mod policy_tests {
     }
 
     #[test]
-    fn pirls_loop_admission_requires_runtime_size_and_known_family() {
-        use crate::policy::{PirlsLoopAdmission, PirlsLoopCurvatureKind, PirlsLoopFamilyKind};
-        let pol = GpuDispatchPolicy::default();
-        let base = PirlsLoopAdmission {
-            n: 80_000,
-            p: 44,
-            family: Some(PirlsLoopFamilyKind::BernoulliLogit),
-            curvature: PirlsLoopCurvatureKind::Fisher,
-            gpu_available: true,
-        };
-        assert!(pol.should_use_gpu_pirls_loop(base));
-        // No runtime → never dispatch.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission {
-            gpu_available: false,
-            ..base
-        }));
-        // Below dense-work floor.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission { n: 1_000, ..base }));
-        // Small n with large p is admitted because 2*n*p^2 clears the work floor.
-        assert!(pol.should_use_gpu_pirls_loop(PirlsLoopAdmission {
-            n: 2_000,
-            p: 2_048,
-            ..base
-        }));
-        // Below column floor.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission { p: 8, ..base }));
-        // Custom family (not in 6 JIT-cached set) declines.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission {
-            family: None,
-            ..base
-        }));
+    fn a_device_hessian_needs_enough_dense_work_and_enough_columns() {
+        let policy = GpuDispatchPolicy::default();
+        assert!(policy.dense_hessian_work_target_is_gpu(80_000, 44));
+        assert!(!policy.dense_hessian_work_target_is_gpu(1_000, 44));
+        // The work is `2np²`, so few rows with many columns qualify.
+        assert!(policy.dense_hessian_work_target_is_gpu(2_000, 2_048));
+        assert!(!policy.dense_hessian_work_target_is_gpu(80_000, 8));
     }
 
     #[test]

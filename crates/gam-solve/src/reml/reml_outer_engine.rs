@@ -76,7 +76,7 @@
 //! per-row algebra exploits a rank-r factor projection plus linearity in the
 //! rho direction to compute one length-r vector per row that serves all rho
 //! coordinates in a single row pass.
-//! See `bernoulli_marginal_slope::row_primary_third_trace_gradient_with_moments`.
+//! See `bernoulli_marginal_slope::row_third_trace_gradient`.
 //!
 //! ## Orthogonal axis: row subsampling for large-scale fits
 //!

@@ -26,7 +26,7 @@
 //!       by the single scalar `c^(1-2m)` under `x ↦ c·x`, so its null space
 //!       `{1, x}` and its Frobenius-normalized shape are exactly invariant.
 //!   (b) #1365 (`a14a76d87`): the single 1-D bending penalty is now
-//!       Frobenius-normalized in `bspline_penalty_candidates`
+//!       Frobenius-normalized in `CurvePenalties::in_chart`
 //!       (`src/terms/basis/bspline_build.rs`), recording the norm in
 //!       `normalization_scale`, so `λ` multiplies a unit-Frobenius block exactly
 //!       the way cr / duchon / tensor already do.
@@ -73,15 +73,6 @@ fn fit_predict_ps_dp(x: &[f64], y: &[f64], grid: &[f64], double_penalty: bool) -
     let formula = format!("y ~ s(x, bs=\"ps\", k=10, double_penalty={dp})");
     let result = fit_from_formula(&formula, &data, &cfg).expect("ps fit");
     match result {
-        // Single-penalty 1-D cubic Gaussian p-splines route through the exact
-        // O(n) spline-scan fast path (#1030), which returns its posterior
-        // directly (mean, variance) rather than a dense design + beta. Predict
-        // the posterior mean via the scan. (double_penalty=true is excluded from
-        // the scan and returns Standard — handled below.)
-        FitResult::SplineScan(scan) => grid
-            .iter()
-            .map(|&g| scan.predict(g).expect("scan predict at grid").0)
-            .collect(),
         FitResult::Standard(fit) => {
             let mut grid_design = Array2::<f64>::zeros((grid.len(), data.headers.len()));
             for (row, &g) in grid.iter().enumerate() {
@@ -91,7 +82,7 @@ fn fit_predict_ps_dp(x: &[f64], y: &[f64], grid: &[f64], double_penalty: bool) -
                 .expect("rebuild design at grid");
             dm.design.apply(&fit.fit.beta).to_vec()
         }
-        _ => panic!("unexpected fit variant for {formula} (expected Standard or SplineScan)"),
+        _ => panic!("unexpected fit variant for {formula} (expected Standard)"),
     }
 }
 

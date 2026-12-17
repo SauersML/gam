@@ -119,7 +119,7 @@ impl DenseRouteWork {
     }
 
     /// [`Self::pcg_attempt`] against an explicit materialization cap.
-    pub fn pcg_attempt_under_cap(&self, p: usize, cap_bytes: usize) -> PcgAttempt {
+    fn pcg_attempt_under_cap(&self, p: usize, cap_bytes: usize) -> PcgAttempt {
         let p = p as u128;
         let dense_bytes = p
             .saturating_mul(p)

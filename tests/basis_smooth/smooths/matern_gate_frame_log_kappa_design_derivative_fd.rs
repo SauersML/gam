@@ -127,8 +127,10 @@ fn frozen_frame_design_derivative_max_error(
     // 4) Analytic derivative in the frozen frame (evaluated at the eval κ).
     let analytic = build_matern_basis_log_kappa_derivatives(xs.view(), &frozen)
         .expect("analytic derivative")
-        .first
-        .design_derivative;
+        .implicit_operator
+        .expect("design derivative operator")
+        .materialize_first(0)
+        .expect("materialized design derivative");
 
     // 5) Central-difference the value design across ψ = log κ, holding the
     //    standardized inputs and the frozen geometry fixed (only `length_scale`

@@ -38,6 +38,9 @@ beside the new one. A fit that gam refuses counts as a failure of gam. Where the
 column `kind` is filled in, gam also learns the link function (`flexible(probit)`) or fits a marginal
 slope; mgcv has no such model, so gam runs alone.
 
+`optima.py` is a check, not a timing: 33 fits whose smoothing criterion has a second
+optimum with a much larger error. It fails when gam stops there. The weekly run ends with it.
+
 ## How it is measured
 
 - Every measurement is a fresh process: load the data, fit once, predict as many new rows once.

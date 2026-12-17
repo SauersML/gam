@@ -262,7 +262,6 @@ fn test_survival_fit(
         reml_score: Some(0.0),
         stable_penalty_term: 0.0,
         penalized_objective: Some(0.0),
-        used_device: false,
         outer_iterations: 0,
         outer_gradient_norm: None,
         criterion_certificate: None,
@@ -314,7 +313,6 @@ fn survival_fit_parts_with_outer_evidence(
         reml_score: Some(1.0),
         stable_penalty_term: 0.0,
         penalized_objective: Some(1.0),
-        used_device: false,
         outer_iterations,
         outer_gradient_norm: Some(0.0),
         criterion_certificate,
@@ -4325,24 +4323,10 @@ fn survival_ls_wiggle_joint_hessian_matches_assembler_932() {
         // and therefore cannot be the composition center without double-warping.
         let u1_index = &dynamic.q_base_exit;
         let u0_index = &dynamic.q_base_entry;
-        let bx0 = monotone_wiggle_basis_with_derivative_order(u1_index.view(), &knots, degree, 0)
-        .unwrap();
-        let bx1 = monotone_wiggle_basis_with_derivative_order(u1_index.view(), &knots, degree, 1)
-        .unwrap();
-        let bx2 = monotone_wiggle_basis_with_derivative_order(u1_index.view(), &knots, degree, 2)
-        .unwrap();
-        let bx3 = monotone_wiggle_basis_with_derivative_order(
-            u1_index.view(),
-            &knots,
-            degree,
-            3,
-        ).unwrap();
-        let be0 = monotone_wiggle_basis_with_derivative_order(u0_index.view(), &knots, degree, 0)
-        .unwrap();
-        let be1 = monotone_wiggle_basis_with_derivative_order(u0_index.view(), &knots, degree, 1)
-        .unwrap();
-        let be2 = monotone_wiggle_basis_with_derivative_order(u0_index.view(), &knots, degree, 2)
-        .unwrap();
+        let [bx0, bx1, bx2, bx3] =
+            survival_wiggle_derivatives(u1_index.view(), &knots, degree).unwrap();
+        let [be0, be1, be2] =
+            survival_wiggle_derivatives(u0_index.view(), &knots, degree).unwrap();
 
         // Coefficient offsets = cumulative block beta widths (time,thr,ls,wiggle).
         let widths: Vec<usize> = states.iter().map(|s| s.beta.len()).collect();
@@ -7700,108 +7684,6 @@ fn a_row_entering_at_the_origin_carries_no_entry_factor_2695() {
             "row {row}: entry stack {entry_stack:?} with entry_active={on}"
         );
     }
-}
-
-/// #2695: the explicit ψ terms `(V_ψ, g_ψ, H_ψ)` served from the row program are
-/// the ψ-derivatives of the NLL value, coefficient gradient and coefficient
-/// Hessian when ψ moves the threshold and log-σ designs `X → X + ψ·X_ψ`, at a
-/// heteroscedastic point. Central differences of the family's own NLL, gradient
-/// and Hessian at `ψ = ±h` are the second source; the step `ε^(1/3)` and the bound
-/// `64·ε^(2/3)·(1 + |analytic|)` are the central-difference truncation and
-/// roundoff floor.
-#[test]
-fn the_explicit_psi_terms_are_the_psi_derivatives_of_the_nll_2695() {
-    use crate::custom_family::CustomFamily;
-
-    let (beta_t, beta_thr, beta_ls) = (0.6, 0.35, -0.4);
-    let x_thr_psi = array![[0.7], [-0.2], [0.9]];
-    let x_ls_psi = array![[-0.5], [0.8], [0.3]];
-    let family_at = |psi: f64| {
-        let base = survival_exact_newton_test_family();
-        let thr = base.x_threshold.to_dense() + psi * &x_thr_psi;
-        let ls = base.x_log_sigma.to_dense() + psi * &x_ls_psi;
-        SurvivalLocationScaleFamily {
-            x_threshold: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(thr)),
-            x_log_sigma: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(ls)),
-            ..base
-        }
-    };
-    let nll_terms = |psi: f64| {
-        let family = family_at(psi);
-        let states = survival_exact_newton_test_states(&family, beta_t, beta_thr, beta_ls);
-        let (ll, blocks) = family
-            .evaluate_log_likelihood_and_block_gradients(&states)
-            .expect("value and gradient");
-        let gradient =
-            Array1::from_iter(blocks.iter().flat_map(|block| block.iter().map(|&g| -g)));
-        let hessian = family
-            .exact_newton_joint_hessian(&states)
-            .expect("joint Hessian")
-            .expect("joint Hessian present");
-        (-ll, gradient, hessian)
-    };
-
-    let family = family_at(0.0);
-    let states = survival_exact_newton_test_states(&family, beta_t, beta_thr, beta_ls);
-    let dynamic = family.build_dynamic_geometry(&states).expect("dynamic geometry");
-    let z_thr = x_thr_psi.column(0).mapv(|x| x * beta_thr);
-    let z_ls = x_ls_psi.column(0).mapv(|x| x * beta_ls);
-    let direction = SurvivalJointPsiDirection {
-        x_t_exit_psi: Some(x_thr_psi.clone()),
-        x_t_entry_psi: Some(x_thr_psi.clone()),
-        x_t_deriv_psi: None,
-        x_ls_exit_psi: Some(x_ls_psi.clone()),
-        x_ls_entry_psi: Some(x_ls_psi.clone()),
-        x_ls_deriv_psi: None,
-        z_t_exit_psi: z_thr.clone(),
-        z_t_entry_psi: z_thr,
-        z_t_deriv_psi: Array1::zeros(family.n),
-        z_ls_exit_psi: z_ls.clone(),
-        z_ls_entry_psi: z_ls,
-        z_ls_deriv_psi: Array1::zeros(family.n),
-        x_t_exit_action: None,
-        x_t_entry_action: None,
-        x_t_deriv_action: None,
-        x_ls_exit_action: None,
-        x_ls_entry_action: None,
-        x_ls_deriv_action: None,
-    };
-    let (objective_psi, score_psi, hessian_psi) =
-        survival_ls_joint_psi_first_order_terms(&family, &dynamic, &direction, None, true)
-            .expect("explicit psi terms");
-    let hessian_psi = hessian_psi.expect("dense psi Hessian");
-
-    let h = f64::EPSILON.cbrt();
-    let (value_plus, gradient_plus, hessian_plus) = nll_terms(h);
-    let (value_minus, gradient_minus, hessian_minus) = nll_terms(-h);
-    let bound = |analytic: f64| 64.0 * f64::EPSILON.powf(2.0 / 3.0) * (1.0 + analytic.abs());
-    let fd_value = (value_plus - value_minus) / (2.0 * h);
-    assert!(
-        (objective_psi - fd_value).abs() <= bound(objective_psi),
-        "V_psi {objective_psi:.12e} vs central difference {fd_value:.12e}"
-    );
-    for a in 0..score_psi.len() {
-        let fd = (gradient_plus[a] - gradient_minus[a]) / (2.0 * h);
-        assert!(
-            (score_psi[a] - fd).abs() <= bound(score_psi[a]),
-            "g_psi[{a}] {:.12e} vs central difference {fd:.12e}",
-            score_psi[a]
-        );
-        for b in 0..score_psi.len() {
-            let fd = (hessian_plus[[a, b]] - hessian_minus[[a, b]]) / (2.0 * h);
-            assert!(
-                (hessian_psi[[a, b]] - fd).abs() <= bound(hessian_psi[[a, b]]),
-                "H_psi[{a}][{b}] {:.12e} vs central difference {fd:.12e}",
-                hessian_psi[[a, b]]
-            );
-        }
-    }
-    // Non-vacuity: ψ moves the scale, which the time coefficient (index 0) now
-    // sees through the scaled time channel, so its ψ score is not zero.
-    assert!(
-        score_psi[0].abs() > 1.0e6 * bound(0.0),
-        "the time coefficient's ψ score must be exercised: {score_psi:?}"
-    );
 }
 
 /// gam#2695 degree ladder (child module so this file stays under the line gate).

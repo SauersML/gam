@@ -11,9 +11,9 @@
 //!
 //! There is NO escalation to a quadratic (`Degree(2)`) null space for any `d` —
 //! the structural cubic kernel is well-defined in every dimension, so the
-//! resolver must hand back `Linear` unchanged. This is the property the old
-//! escalating `resolve_duchon_orders` path violated (it raised the null-space
-//! order whenever pure-mode CPD demanded a richer polynomial absorption space).
+//! resolver must hand back `Linear` unchanged. An older resolver raised the
+//! null-space order whenever pure-mode CPD demanded a richer polynomial
+//! absorption space.
 //!
 //! We probe the resolution through the public `materialize` entry point, which
 //! parses the formula and resolves every term's basis spec WITHOUT fitting, so

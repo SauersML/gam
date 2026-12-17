@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field, fields
 from functools import lru_cache
 from typing import Any
@@ -262,61 +262,9 @@ class Sphere(Smooth):
     radians: bool | None = None
 
 
-@dataclass(slots=True)
-class LatentCoord:
-    """A covariate that the fit estimates: a point of ``d`` coordinates for each row.
-
-    ``fit(data, "y ~ s(t)", latents={"t": LatentCoord(...)})`` estimates the points together with
-    the curve or surface over them, as in a principal curve, a latent variable model or nonlinear
-    ICA with an auxiliary variable.
-
-    The data alone cannot fix the points, because the smooth can absorb any change of coordinates.
-    ``aux_prior`` holds them near a linear function of observed columns.
-
-    A coordinate is any number. A periodic smooth repeats by itself, and past 90 degrees of
-    latitude a ``sphere`` smooth goes on down the opposite meridian.
-
-    Parameters
-    ----------
-    n : int
-        Number of rows.
-    d : int
-        Number of coordinates. With ``dim_selection=True`` it is the most that may be used.
-    init : ``"pca"`` | ``"random"`` | array-like ``(n, d)``
-        Where the points start: the first principal components of the response, uniform draws from
-        ``[0, 1)``, or given values.
-    aux_prior : dict, optional
-        A normal prior on the points, with keys
-
-        * ``u``: array-like ``(n, p)``, the observed columns.
-        * ``family``: how the prior mean comes from ``u``, both by least squares: ``"ridge"``
-          (default) drops the directions that ``u`` does not resolve, ``"linear"`` refuses such
-          a ``u``.
-        * ``strength``: the precision of the prior, a positive number or ``"auto"`` (default),
-          which estimates it by REML.
-    dim_selection : bool, default False
-        Give each coordinate a precision of its own, estimated by REML, which shrinks those that
-        are not needed. This does not fix the points, so it needs ``aux_prior`` too.
-
-    Examples
-    --------
-    >>> import gamfit
-    >>> t = gamfit.smooth.LatentCoord(n=n, d=1, aux_prior={"u": observed})
-    >>> gamfit.fit(data, "y ~ s(t)", latents={"t": t})
-    """
-
-    n: int
-    d: int
-    init: Any = "pca"
-    aux_prior: Mapping[str, Any] | None = None
-    dim_selection: bool = False
-    name: str | None = None
-
-
 __all__ = [
     "BSpline",
     "Duchon",
-    "LatentCoord",
     "Matern",
     "MeasureJet",
     "Pca",

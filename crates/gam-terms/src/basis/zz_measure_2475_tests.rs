@@ -12,9 +12,7 @@ use super::sphere_half_angle::HalfAngleSeparation;
 use super::sphere_kernels::{
     wahba_sphere_kernel_sobolev, wahba_sphere_kernel_sobolev_derivative_dhav,
 };
-use super::sphere_spectral::{
-    sobolev_s2_truncated_coefficients, sphere_truncated_spectral_derivative_eval,
-};
+use super::sphere_spectral::{legendre_series, sobolev_s2_truncated_coefficients};
 
 /// This suite sweeps `cos γ` as its abscissa, because that is the coordinate
 /// the #2475 floors were expressed in. The kernels now take the half-angle pair
@@ -351,7 +349,7 @@ fn zz_measure_2475_truncated_spectral_derivative_holds_accuracy_into_the_poles()
         "cos γ", "reference", "shipped", "rel"
     );
     for (x, want) in TRUNCATED_DERIVATIVE_REFERENCE {
-        let got = sphere_truncated_spectral_derivative_eval(x, &coeffs);
+        let got = legendre_series::<1>(x, &coeffs);
         let rel = (got - want).abs() / want.abs();
         if rel > worst {
             worst = rel;
@@ -392,7 +390,7 @@ fn zz_measure_2475_the_deleted_pole_branch_was_a_second_route_to_the_same_number
                     coeffs[ell] * 0.5 * lf * (lf + 1.0) * sign
                 })
                 .sum();
-            let recurrence = sphere_truncated_spectral_derivative_eval(pole, &coeffs);
+            let recurrence = legendre_series::<1>(pole, &coeffs);
             let rel = (recurrence - deleted_branch).abs() / deleted_branch.abs();
             println!(
                 "  m={m} cos γ={pole:>4}: recurrence {recurrence:>23.16e}  \

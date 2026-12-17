@@ -1157,9 +1157,8 @@ pub fn matern_design_nd(
 /// ```
 ///
 /// At `r_A = 0` the kernel is at a smooth maximum and the jet is exactly `0`.
-/// This is the metric-aware analogue of pairing
-/// [`matern_radial_first_derivative_nd`] with `(t − c)/r`; combining the two
-/// isotropic helpers ignores `w_a` and therefore differentiates a *different*
+/// This is the metric-aware analogue of `φ'(r) · (t − c)/r` at the isotropic
+/// distance `r`, which ignores `w_a` and therefore differentiates a *different*
 /// function whenever anisotropy is active (issue #437).
 pub fn matern_input_location_jet_nd(
     t: ArrayView2<'_, f64>,

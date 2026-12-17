@@ -273,9 +273,8 @@ def test_joint_competing_risks_survival_is_reachable_from_fit(tmp_path) -> None:
         assert np.all(eta <= eta_upper)
         assert np.any(np.asarray(interval_pred.cif_se, dtype=float) > 0.0)
 
-        # #2346: cause-specific custom-family fits now carry the smoothing-
-        # corrected joint covariance (first-order rho-uncertainty inflation
-        # with FirstOrderIdentifiedSubspace provenance), so the omitted mode
+        # #2346: cause-specific fits carry the smoothing-corrected joint
+        # covariance, so the omitted mode
         # and the explicit spelling both succeed and report the corrected
         # provenance — never a silent relabeling of Vb as Vp.
         for requested_mode in (None, "smoothing"):

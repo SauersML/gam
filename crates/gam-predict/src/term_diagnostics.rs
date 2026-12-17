@@ -4,71 +4,6 @@
 use ndarray::{ArrayView1, ArrayView2};
 use std::ops::Range;
 
-/// Partial dependence of one term block: `f_t(x) = X_t(x) β_t` and the matching
-/// delta-method standard error `sqrt(diag(X_t V_t X_tᵀ))`, where `V_t` is the
-/// term block of the coefficient covariance.
-///
-/// A projected variance `x_tᵀ V_t x_t` below minus the roundoff band of its own
-/// accumulation means `V_t` is not positive semidefinite along that row; that
-/// is a defect in the covariance, reported as an error rather than clamped to a
-/// zero standard error. Only a negative inside the band — a zero variance the
-/// arithmetic could not resolve — reads as zero.
-pub fn term_partial_dependence(
-    design: ArrayView2<'_, f64>,
-    beta: ArrayView1<'_, f64>,
-    covariance: ArrayView2<'_, f64>,
-    block: Range<usize>,
-) -> Result<(Vec<f64>, Vec<f64>), String> {
-    let p = beta.len();
-    if block.start > block.end
-        || block.end > p
-        || block.end > design.ncols()
-        || block.end > covariance.nrows()
-        || block.end > covariance.ncols()
-    {
-        return Err(format!(
-            "term partial dependence block {block:?} must lie inside the {p} coefficients, the \
-             {}-column design and the {:?} covariance",
-            design.ncols(),
-            covariance.dim()
-        ));
-    }
-    let n = design.nrows();
-    let mut predicted = vec![0.0_f64; n];
-    let mut se = vec![0.0_f64; n];
-    for i in 0..n {
-        let xi = design.row(i);
-        let mut f = 0.0_f64;
-        for c in block.clone() {
-            f += xi[c] * beta[c];
-        }
-        predicted[i] = f;
-        let mut var = 0.0_f64;
-        let mut absolute_sum = 0.0_f64;
-        for a in block.clone() {
-            let xa = xi[a];
-            for b in block.clone() {
-                let term = xa * covariance[[a, b]] * xi[b];
-                var += term;
-                absolute_sum += term.abs();
-            }
-        }
-        // Each summand rounds twice (two products) before `k² − 1` additions,
-        // so the accumulation depth is `k² + 1` for a `k`-column block.
-        let width = block.len();
-        let band = gam_linalg::roundoff::accumulation_band(width * width + 1, absolute_sum);
-        if !var.is_finite() || var < -band {
-            return Err(format!(
-                "term partial dependence: row {i} has projected variance {var:e} below the \
-                 roundoff band -{band:e}; the covariance of block {block:?} is not positive \
-                 semidefinite along this design row"
-            ));
-        }
-        se[i] = var.max(0.0).sqrt();
-    }
-    Ok((predicted, se))
-}
-
 /// Per-term variance share `cov(X_t β_t, X β) / var(X β)` for each named block.
 ///
 /// This is a genuine variance decomposition: `var(η) = Σ_t cov(f_t, η)`, so the
@@ -169,31 +104,6 @@ fn population_covariance(a: &[f64], b: &[f64]) -> f64 {
 mod tests {
     use super::*;
     use ndarray::array;
-
-    #[test]
-    fn partial_dependence_rejects_a_covariance_indefinite_along_a_row() {
-        let design = array![[1.0, 0.0], [1.0, 1.0]];
-        let beta = array![0.5, 2.0];
-        // PSD on the first row (variance 1) but x = (1, 1) sees 1 + 0 + 0 - 2 = -1.
-        let covariance = array![[1.0, 0.0], [0.0, -2.0]];
-        let err = term_partial_dependence(design.view(), beta.view(), covariance.view(), 0..2)
-            .expect_err("an indefinite projected variance must not be clamped to a zero SE");
-        assert!(err.contains("row 1"), "{err}");
-    }
-
-    #[test]
-    fn partial_dependence_standard_error_is_the_projected_quadratic_form() {
-        let design = array![[1.0, 2.0], [0.0, 1.0]];
-        let beta = array![1.0, -1.0];
-        let covariance = array![[2.0, 0.5], [0.5, 1.0]];
-        let (predicted, se) =
-            term_partial_dependence(design.view(), beta.view(), covariance.view(), 0..2)
-                .expect("a PSD covariance yields finite standard errors");
-        assert_eq!(predicted, vec![-1.0, -1.0]);
-        // Row 0: 2 + 2·(0.5·2) + 4·1 = 8; row 1: 1.
-        assert!((se[0] - 8.0_f64.sqrt()).abs() <= 4.0 * f64::EPSILON * 8.0_f64.sqrt());
-        assert_eq!(se[1], 1.0);
-    }
 
     #[test]
     fn variance_shares_reject_a_constant_predictor() {

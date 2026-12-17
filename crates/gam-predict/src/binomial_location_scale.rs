@@ -660,7 +660,7 @@ mod tests {
             inverse_link: InverseLink::Standard(StandardLink::Probit),
             link_wiggle: Some(SavedLinkWiggleRuntime {
                 knots: knots.to_vec(), degree: 3, penalty_metadata: None,
-                beta: beta.iter().skip(2).copied().collect(), frozen_index_beta: None,
+                beta: beta.iter().skip(2).copied().collect(), centred: false,
             }),
         };
         let input = PredictInput {

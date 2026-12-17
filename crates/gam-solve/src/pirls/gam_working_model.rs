@@ -39,7 +39,8 @@ fn augmented_root_represents_working_system(
 
 pub(crate) struct GamWorkingModel<'a> {
     pub(crate) x_original: DesignMatrix,
-    pub(crate) coordinate_design: WorkingCoordinateDesign,
+    /// `Qs` when the iteration runs in the penalty's coordinates, nothing when in the design's.
+    pub(crate) transform: Option<WorkingReparamTransform>,
     pub(crate) offset: Array1<f64>,
     pub(crate) y: ArrayView1<'a, f64>,
     pub(crate) priorweights: ArrayView1<'a, f64>,
@@ -64,51 +65,12 @@ pub(crate) struct GamWorkingModel<'a> {
     last_rows: CandidateRows,
     /// `S_λ` for a model that solves in sparse storage.
     sparse_penalty: Option<SparseColMat<usize, f64>>,
-    /// Whether the Gamma dispersion shape has been estimated and frozen for the
-    /// duration of this inner P-IRLS solve. The shape (= 1/φ) is a nuisance
-    /// scale that multiplies both the working weight (`w = shape·prior`) and the
-    /// reported deviance (`2·shape·Σ wᵢ dᵢ`). Re-estimating it per inner Newton/LM
-    /// iterate moves the product φ·λ that the penalized argmin β̂ depends on, so
-    /// the LM gain ratio compares two different objectives and the solve stalls.
-    /// The shape is therefore estimated once from the warm-start η on the first
-    /// curvature build and held fixed; it refreshes naturally across *outer*
-    /// iterations because a fresh `GamWorkingModel` is built per inner solve.
-    /// See issue #511 (regression of #359).
-    pub(crate) gamma_shape_locked: bool,
-    /// Whether the Beta-regression precision `phi` has been estimated and frozen
-    /// for the duration of this inner P-IRLS solve. Like the Gamma shape, `phi`
-    /// is a nuisance scale entering the working weight `w ∝ (1+phi)` and the
-    /// variance `Var(y)=mu(1-mu)/(1+phi)`; re-estimating it per Newton/LM iterate
-    /// moves the penalized argmin, so it is estimated once from the warm-start η
-    /// and held fixed within the inner solve, refreshing across outer iterations
-    /// (a fresh working model is built per inner solve). Issue #567.
-    pub(crate) beta_phi_locked: bool,
-    /// Whether the Tweedie dispersion `phi` has been estimated and frozen for the
-    /// duration of this inner P-IRLS solve. Like the Gamma shape, `phi` is a
-    /// nuisance scale entering only the working weight (`prior·μ^{2−p}/phi`) and
-    /// not the working response, so re-estimating it per Newton/LM iterate would
-    /// move the product `φ·λ` the penalized argmin β̂ depends on and stall the LM
-    /// gain ratio. It is therefore estimated once from the warm-start η and held
-    /// fixed within the inner solve, refreshing across outer iterations (a fresh
-    /// working model is built per inner solve). Issue #771.
-    pub(crate) tweedie_phi_locked: bool,
-    /// Whether the Gaussian (non-identity link) or inverse Gaussian dispersion
-    /// `phi` has been estimated and frozen for this inner P-IRLS solve. `phi`
-    /// scales the whole data term (`W ∝ prior/φ`, score `∝ 1/φ`), so, like the
-    /// Tweedie `phi`, it is estimated once from the warm-start η and held fixed
-    /// within the inner solve so the product `φ·λ` stays a stationary target.
-    pub(crate) dispersion_phi_locked: bool,
-    /// Whether the Negative-Binomial overdispersion `theta` has been estimated
-    /// and frozen for the duration of this inner P-IRLS solve. `theta` enters the
-    /// working weight `W = μθ/(θ+μ)` (the NB2 Fisher information) and the working
-    /// response, so — like the Beta precision, and unlike the scale-free Gamma
-    /// shape — re-estimating it per Newton/LM iterate would move the penalized
-    /// argmin β̂ and stall the LM gain ratio. It is therefore estimated once from
-    /// the warm-start η and held fixed within the inner solve, refreshing across
-    /// outer iterations (a fresh working model is built per inner solve). The
-    /// converged-η joint refresh in `loop_driver` re-arms this lock so the
-    /// reported `theta` is exactly the ML estimate at the reported η. Issue #802.
-    pub(crate) negbin_theta_locked: bool,
+    /// Whether an estimated scale (Gamma shape, Beta precision, dispersion, negative-binomial `θ`)
+    /// already has its value for this solve. The scale is part of the objective: estimated anew at
+    /// every step it would move the minimum itself, the gain ratio would compare two objectives and
+    /// the solve would stall (#511). So the first evaluation estimates it, and
+    /// `loop_driver::settle_scale` does so again at the converged predictor of the reported fit.
+    pub(crate) scale_held: bool,
     /// Frozen-weight first-Fisher-step data-fit Gram `XᵀWX` (#1111 / #1033
     /// mechanism (c)), in the same *original* (conditioned `x_fit`) frame
     /// `penalized_hessian` forms `compute_xtwx_blas(self.x_original, ...)` in,
@@ -157,7 +119,6 @@ pub(crate) struct GamWorkingModel<'a> {
 
 pub(crate) struct GamModelFinalState {
     pub(crate) likelihood: GlmLikelihoodSpec,
-    pub(crate) coordinate_frame: PirlsCoordinateFrame,
     pub(crate) finalmu: Array1<f64>,
     pub(crate) finalweights: Array1<f64>,
     pub(crate) scoreweights: Array1<f64>,
@@ -264,42 +225,29 @@ impl<'a> GamWorkingModel<'a> {
 
     pub(crate) fn new(
         x_original: DesignMatrix,
-        coordinate_frame: PirlsCoordinateFrame,
         offset: ArrayView1<f64>,
         y: ArrayView1<'a, f64>,
         priorweights: ArrayView1<'a, f64>,
         penalty: PirlsPenalty,
-        workspace: PirlsWorkspace,
         likelihood: GlmLikelihoodSpec,
         link_kind: InverseLink,
         firth_bias_reduction: bool,
         transform: Option<WorkingReparamTransform>,
         glm_first_step_gram: Option<Array2<f64>>,
     ) -> Self {
-        let coordinate_design = match coordinate_frame {
-            PirlsCoordinateFrame::OriginalSparseNative => {
-                WorkingCoordinateDesign::OriginalSparseNative
-            }
-            PirlsCoordinateFrame::TransformedQs => WorkingCoordinateDesign::TransformedImplicit {
-                transform: transform.expect("the TransformedQs frame comes with its transform"),
-            },
-        };
-        let PirlsPenalty::Dense { s_transformed, .. } = &penalty;
-        let sparse_penalty = matches!(
-            coordinate_design,
-            WorkingCoordinateDesign::OriginalSparseNative
-        )
-        .then(|| dense_to_sparse_symmetric_upper(s_transformed));
+        let sparse_penalty = transform
+            .is_none()
+            .then(|| dense_to_sparse_symmetric_upper(&penalty.gram));
         let n = x_original.nrows();
         let stiff_penalty = penalty.requires_root_solve();
         GamWorkingModel {
             x_original,
-            coordinate_design,
+            transform,
             offset: offset.to_owned(),
             y,
             priorweights,
             penalty,
-            workspace,
+            workspace: PirlsWorkspace::default(),
             likelihood,
             link_kind,
             firth_bias_reduction,
@@ -317,11 +265,7 @@ impl<'a> GamWorkingModel<'a> {
             last_d3mu_deta3: Array1::zeros(n),
             last_rows: CandidateRows::default(),
             sparse_penalty,
-            gamma_shape_locked: false,
-            beta_phi_locked: false,
-            tweedie_phi_locked: false,
-            dispersion_phi_locked: false,
-            negbin_theta_locked: false,
+            scale_held: false,
             glm_first_step_gram,
             firth_design_factor: None,
             last_firth_hessian: None,
@@ -355,11 +299,9 @@ impl<'a> GamWorkingModel<'a> {
             )
         };
         // The factor lives in the basis of the inner objective.
-        let factor = Arc::new(match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedImplicit { transform } => {
-                build(&fast_ab(x_original, &transform.materialize_dense()))?
-            }
-            WorkingCoordinateDesign::OriginalSparseNative => build(x_original)?,
+        let factor = Arc::new(match &self.transform {
+            Some(transform) => build(&fast_ab(x_original, &transform.0))?,
+            None => build(x_original)?,
         });
         self.firth_design_factor = Some(factor.clone());
         Ok(factor)
@@ -390,13 +332,12 @@ impl<'a> GamWorkingModel<'a> {
             out.assign(&factor.x_dense.slice(ndarray::s![rows, ..]));
             return Ok(());
         }
-        match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedImplicit {
-                transform: WorkingReparamTransform::Dense(qs),
-            } => self.x_original.row_chunk_matmul_into(rows, qs.view(), out),
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                self.x_original.row_chunk_into(rows, out)
+        match &self.transform {
+            Some(transform) => {
+                self.x_original
+                    .row_chunk_matmul_into(rows, transform.0.view(), out)
             }
+            None => self.x_original.row_chunk_into(rows, out),
         }
         .map_err(|error| {
             EstimationError::InvalidInput(format!(
@@ -496,7 +437,7 @@ impl<'a> GamWorkingModel<'a> {
             for i in start.max(n)..end.min(penalty_end) {
                 let mut row = block.row_mut(i - start);
                 row.slice_mut(ndarray::s![..p])
-                    .assign(&self.penalty.root().row(i - n));
+                    .assign(&self.penalty.root.row(i - n));
                 row[p] = penalty_residual[i - n];
             }
             for i in start.max(penalty_end)..end {
@@ -532,7 +473,6 @@ impl<'a> GamWorkingModel<'a> {
     /// See response.md Section 3 for the mathematical justification.
     pub(crate) fn into_final_state(self) -> GamModelFinalState {
         let GamWorkingModel {
-            coordinate_design,
             lastmu,
             lastweights,
             lastz,
@@ -547,17 +487,8 @@ impl<'a> GamWorkingModel<'a> {
             last_rows,
             ..
         } = self;
-        let coordinate_frame = match coordinate_design {
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                PirlsCoordinateFrame::OriginalSparseNative
-            }
-            WorkingCoordinateDesign::TransformedImplicit { .. } => {
-                PirlsCoordinateFrame::TransformedQs
-            }
-        };
         GamModelFinalState {
             likelihood: self.likelihood.clone(),
-            coordinate_frame,
             finalmu: lastmu,
             finalweights: lasthessian_weights,
             scoreweights: lastweights,
@@ -574,8 +505,8 @@ impl<'a> GamWorkingModel<'a> {
     /// Compute X_transformed * β into a pre-allocated buffer, avoiding
     /// per-iteration allocation in the dense case.
     pub(crate) fn transformed_matvec_into(&self, beta: &Coefficients, out: &mut Array1<f64>) {
-        match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedImplicit { transform } => {
+        match &self.transform {
+            Some(transform) => {
                 // Composed: X · (Qs · beta).  Qs·beta is p-dim (cheap),
                 // then write X·(Qs·beta) directly into out when X is dense.
                 let beta_orig = transform.apply(beta.as_ref());
@@ -585,28 +516,22 @@ impl<'a> GamWorkingModel<'a> {
                     out.assign(&self.x_original.apply(&beta_orig));
                 }
             }
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                out.assign(&self.x_original.matrixvectormultiply(beta));
-            }
+            None => out.assign(&self.x_original.matrixvectormultiply(beta)),
         }
     }
 
     pub(crate) fn transformed_transpose_matvec(&self, vec: &Array1<f64>) -> Array1<f64> {
-        match &self.coordinate_design {
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                self.x_original.transpose_vector_multiply(vec)
-            }
-            WorkingCoordinateDesign::TransformedImplicit { transform } => {
-                let xtv = self.x_original.transpose_vector_multiply(vec);
-                transform.apply_transpose(&xtv)
-            }
+        let xtv = self.x_original.transpose_vector_multiply(vec);
+        match &self.transform {
+            Some(transform) => transform.apply_transpose(&xtv),
+            None => xtv,
         }
     }
 
-    /// Compute X^T W X via the shared dense assembly path.
+    /// Compute X^T W X via the shared dense assembly path, which keeps the sign of
+    /// observed-information weights.
     /// Falls back to the scalar loop for sparse matrices.
     pub(crate) fn compute_xtwx_blas(
-        workspace: &mut PirlsWorkspace,
         design: &DesignMatrix,
         weights: &Array1<f64>,
     ) -> Result<Array2<f64>, EstimationError> {
@@ -614,71 +539,9 @@ impl<'a> GamWorkingModel<'a> {
             // Only the materialized arm can use the shared dense assembly path.
             // Lazy operator-backed dense designs (TPS/Matern at large scale)
             // cannot be densified; fall through to the operator XᵀWX path.
-            DesignMatrix::Dense(x) if x.is_materialized_dense() => {
-                let p = x.ncols();
-                let x_dense = x.to_dense_arc();
-                if gam_gpu::cuda_selected()
-                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
-                {
-                    // #1412: keep the n×p design `X` device-resident across the
-                    // inner P-IRLS iterates. The Gram is rebuilt once per
-                    // Newton/LM iterate with the SAME `X` (only `w` moves), so
-                    // re-uploading the full `X` on every iterate starves the
-                    // device on H2D staging. Cache the resident `X` keyed on its
-                    // host data pointer + shape: the first iterate uploads `X`,
-                    // every later iterate crosses only `w` (n doubles) H2D and
-                    // the p×p Gram D2H. The resident `gram` is bit-identical to
-                    // the per-call `weighted_crossprod_gpu` on the same device
-                    // (same column-major `X`, same `cublasDdgmm` row-scale, same
-                    // `gemm` reduction order). If residency declines (CUDA
-                    // unavailable / below the GPU Gram threshold / upload
-                    // failure) keep the per-call path.
-                    //
-                    // The key is a VALUE identity of `X` (gam#2515): the host
-                    // pointer alone would let a same-shaped design that reuses
-                    // a freed allocation read the previous design's resident
-                    // Gram. The fingerprint pass is `O(n·p)` against the
-                    // `O(n·p²)` product it gates.
-                    let key = (
-                        gam_linalg::matrix::array2_bits_fingerprint(&x_dense) as usize,
-                        x_dense.nrows(),
-                        p,
-                    );
-                    let cache_hit = matches!(
-                        &workspace.resident_design_gram,
-                        Some((k0, k1, k2, _)) if (*k0, *k1, *k2) == key
-                    );
-                    if !cache_hit {
-                        workspace.resident_design_gram =
-                            gam_gpu::linalg_dispatch::ResidentDesignGram::try_new(x_dense.view())
-                                .map(|g| (key.0, key.1, key.2, g));
-                    }
-                    if let Some((_, _, _, gram)) = workspace.resident_design_gram.as_ref() {
-                        if let Some(h) = gram.gram(weights.view()) {
-                            return Ok(h);
-                        }
-                    }
-                    return crate::gpu::pirls_gpu::weighted_crossprod_gpu(
-                        x_dense.view(),
-                        weights.view(),
-                    )
-                    .map_err(EstimationError::InvalidInput);
-                }
-                gam_gpu::log_backend_inventory_once();
-                // DenseXtWX has no compiled vendor backend on this path; the
-                // workload-size predicate is computed only for diagnostic
-                // logging via the `decide` reason channel.
-                let gpu_decision = gam_gpu::decide(
-                    gam_gpu::GpuKernel::DenseXtWX,
-                    gam_gpu::GpuEligibility::BackendNotCompiled,
-                )
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-                gpu_decision
-                    .require_supported()
-                    .map_err(EstimationError::InvalidInput)?;
-                gpu_decision.log();
-                Ok(crate::estimate::reml::assembly::xt_diag_x_dense(&x_dense, weights))
-            }
+            DesignMatrix::Dense(x) if x.is_materialized_dense() => Ok(
+                crate::estimate::reml::assembly::xt_diag_x_dense(&x.to_dense_arc(), weights),
+            ),
             // Observed-Hessian assembly: working weights may be signed
             // (binomial + cloglog, Gamma + identity, etc.). Route through the
             // signed-Gram API so the CSC / sparse-accumulator paths preserve
@@ -716,7 +579,7 @@ impl<'a> GamWorkingModel<'a> {
             gram,
             column_norms,
             score,
-            self.penalty.root(),
+            &self.penalty.root,
             &self.penalty.root_residual(beta.as_ref()),
         )
     }
@@ -742,15 +605,15 @@ impl<'a> GamWorkingModel<'a> {
             });
         let xtwx = match frozen {
             Some(xtwx) => xtwx,
-            None => Self::compute_xtwx_blas(&mut self.workspace, &self.x_original, weights)?,
+            None => Self::compute_xtwx_blas(&self.x_original, weights)?,
         };
         let norms = self.keeps_state_root().then(|| gram_column_norms(&xtwx));
-        let (mut h, norms) = match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedImplicit { transform } => (
+        let (mut h, norms) = match &self.transform {
+            Some(transform) => (
                 transform.conjugate_matrix(&xtwx),
                 norms.map(|norms| transform.column_norms(&norms)),
             ),
-            WorkingCoordinateDesign::OriginalSparseNative => (xtwx, norms),
+            None => (xtwx, norms),
         };
         let data_gram = norms.map(|norms| (h.clone(), norms));
         self.penalty.add_to_hessian(&mut h);
@@ -820,134 +683,23 @@ impl<'a> GamWorkingModel<'a> {
         self.transformed_matvec_into(beta, &mut eta);
         eta += &self.offset;
         self.workspace.eta_buf = eta;
-        let resolved_likelihood_scale = self
-            .likelihood
-            .resolved_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-
-        // Estimate the Gamma dispersion shape once from the warm-start η and
-        // freeze it for the remainder of this inner solve. Holding the shape
-        // fixed keeps the product φ·λ constant, so the penalized argmin β̂ is a
-        // stationary target and the LM gain ratio stays consistent across trial
-        // and accepted iterates. The shape refreshes across outer iterations
-        // because a fresh model is built per inner solve. See issue #511.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::Gamma {
-                estimated: true,
-                ..
-            }
-        ) && !self.gamma_shape_locked
-        {
-            let shape =
-                estimate_gamma_shape_from_eta(
-                &self.likelihood.spec.link,
-                self.y,
-                &self.workspace.eta_buf,
-                self.priorweights,
-                // Warm-start seed: no converged mean model exists yet to charge
-                // edf for; the reported fit re-estimates on n₊ − edf (#4075).
-                0.0,
-            )?;
-            self.likelihood = self.likelihood.clone().with_gamma_shape(shape);
-            self.gamma_shape_locked = true;
-        }
-
-        // Estimate the Beta precision φ once from the warm-start η and freeze it
-        // for this inner solve (issue #567). φ enters the IRLS weights and the
-        // variance `Var(y)=mu(1-mu)/(1+φ)`; holding it fixed within the inner
-        // solve keeps the penalized argmin β̂ stationary (mirroring the Gamma
-        // shape lock above), and it refreshes across outer iterations as a fresh
-        // working model is built per inner solve. With φ pinned at the seed of 1
-        // the mean smooth was over-penalized / under-fit on precise data.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::BetaPrecision {
-                estimated: true,
-                ..
-            }
-        ) && !self.beta_phi_locked
-        {
-            let phi =
-                estimate_beta_phi_from_eta(self.y, &self.workspace.eta_buf, self.priorweights)?;
-            self.likelihood = self.likelihood.clone().with_beta_phi(phi);
-            self.beta_phi_locked = true;
-        }
-
-        // Estimate the Tweedie dispersion φ once from the warm-start η and freeze
-        // it for this inner solve (issue #771). φ enters the IRLS weight
-        // `prior·μ^{2−p}/φ` (and so the covariance Vb = H⁻¹, giving SE ∝ √φ);
-        // holding it fixed within the inner solve keeps the product φ·λ — hence
-        // the penalized argmin β̂ — a stationary LM target (mirroring the Gamma
-        // shape and Beta φ locks above), and it refreshes across outer iterations
-        // as a fresh working model is built per inner solve.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::Tweedie {
-                estimated: true,
-                ..
-            }
-        ) && !self.tweedie_phi_locked
-        {
-            if let ResponseFamily::Tweedie { p } = self.likelihood.spec.response {
-                let phi = estimate_tweedie_phi_from_eta(
+        if !self.scale_held {
+            let estimated = self
+                .likelihood
+                .estimated_scale()
+                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+            if estimated.is_some() {
+                // No mean is fitted yet, so there are no degrees of freedom to charge (#4075).
+                let scale = estimate_scale_from_eta(
+                    &self.likelihood,
                     self.y,
                     &self.workspace.eta_buf,
                     self.priorweights,
-                    p,
-                    // Warm-start seed; see the Gamma shape seed above.
                     0.0,
                 )?;
-                self.likelihood = self.likelihood.clone().with_tweedie_phi(phi);
-                self.tweedie_phi_locked = true;
+                self.likelihood = self.likelihood.clone().with_estimated_scale(scale);
             }
-        }
-
-        // Estimate the Gaussian (non-identity link) / inverse Gaussian dispersion
-        // φ once from the warm-start η and freeze it for this inner solve, exactly
-        // as the Tweedie φ above: φ scales the working weight and the score
-        // uniformly, so holding it fixed keeps φ·λ — hence β̂ — stationary.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::Dispersion {
-                estimated: true,
-                ..
-            }
-        ) && !self.dispersion_phi_locked
-        {
-            let phi = estimate_dispersion_phi_from_eta(
-                &self.likelihood.spec.response,
-                &self.likelihood.spec.link,
-                self.y,
-                &self.workspace.eta_buf,
-                self.priorweights,
-                // Warm-start seed; see the Gamma shape seed above.
-                0.0,
-            )?;
-            self.likelihood = self.likelihood.clone().with_dispersion_phi(phi);
-            self.dispersion_phi_locked = true;
-        }
-
-        // Estimate the Negative-Binomial overdispersion `theta` once from the
-        // warm-start η and freeze it for this inner solve (issue #802). `theta`
-        // enters the working weight `W = μθ/(θ+μ)` (the NB2 Fisher information)
-        // and the working response, so holding it fixed within the inner solve
-        // keeps the penalized argmin β̂ a stationary LM target (mirroring the Beta
-        // φ lock above); it refreshes across outer iterations as a fresh working
-        // model is built per inner solve. With `theta` frozen at the seed every
-        // coefficient/η SE ignored the data's overdispersion.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::NegativeBinomial {
-                estimated: true,
-                ..
-            }
-        ) && !self.negbin_theta_locked
-        {
-            let theta =
-                estimate_negbin_theta_from_eta(self.y, &self.workspace.eta_buf, self.priorweights)?;
-            self.likelihood = self.likelihood.clone().with_negbin_theta(theta);
-            self.negbin_theta_locked = true;
+            self.scale_held = true;
         }
 
         let derivatives = WorkingDerivativeBuffersMut {
@@ -992,7 +744,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // `/φ`), reading the SAME `self.likelihood` the weights are built from,
         // so the gain-ratio objective `k·D + penalty` is exactly consistent with
         // the k-scaled gradient/Hessian. For a Gamma smooth this is the locked
-        // shape refreshed once per inner solve (see `gamma_shape_locked`).
+        // shape refreshed once per inner solve (see `scale_held`).
         super::curvature::penalized_objective_deviance_scale(&self.likelihood)
     }
 

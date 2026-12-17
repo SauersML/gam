@@ -474,47 +474,6 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         self.pending_glm_psi_gram_deriv = deriv.map(std::sync::Arc::new);
     }
 
-    pub fn set_analytic_penalty_registry(
-        &mut self,
-        registry: Option<&gam_terms::AnalyticPenaltyRegistry>,
-    ) {
-        let fingerprint = registry
-            .map(crate::estimate::reml::outer_eval::analytic_penalty_registry_fingerprint)
-            .unwrap_or(0);
-        crate::estimate::reml::RemlState::set_analytic_penalty_registry_fingerprint(
-            &mut self.reml_state,
-            fingerprint,
-        );
-    }
-
-    pub fn set_persistent_latent_values_fingerprint(
-        &mut self,
-        id_mode: &gam_terms::latent::LatentIdMode,
-    ) {
-        let fingerprint =
-            crate::estimate::reml::outer_eval::latent_id_mode_cache_fingerprint(id_mode);
-        crate::estimate::reml::RemlState::set_persistent_latent_values_fingerprint(
-            &mut self.reml_state,
-            fingerprint,
-        );
-    }
-
-    pub fn load_persistent_latent_values(
-        &self,
-        n_obs: usize,
-        latent_dim: usize,
-    ) -> Option<Array2<f64>> {
-        crate::estimate::reml::RemlState::load_persistent_latent_values(
-            &self.reml_state,
-            n_obs,
-            latent_dim,
-        )
-    }
-
-    pub fn store_persistent_latent_values(&self, values: &Array2<f64>) {
-        crate::estimate::reml::RemlState::store_persistent_latent_values(&self.reml_state, values);
-    }
-
     /// Build and attach a certified ψ-Gram tensor (#1033b) for the single
     /// design-moving hyperparameter ψ over `[psi_lo, psi_hi]`.
     ///

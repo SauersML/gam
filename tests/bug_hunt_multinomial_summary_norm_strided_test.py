@@ -34,7 +34,7 @@ def test_multinomial_summary_norm_strides_correctly() -> None:
     cls = np.array(["A", "B", "C"])[[rng.choice(3, p=row) for row in prob]]
     model = gamfit.fit(pd.DataFrame({"x": x, "y": cls}), "y ~ x", family="multinomial")
 
-    flat = np.array(json.loads(model.dumps())["saved"]["coefficients_flat"])
+    flat = np.array(json.loads(model.dumps())["model"]["coefficients_flat"])
     m = len(model.classes_) - 1
     p = flat.size // m
     assert m >= 2 and p * m == flat.size, (m, flat.size)

@@ -324,19 +324,6 @@ fn fit_cell(
     let col = data.column_map();
     let x_idx = col["x"];
 
-    // A Gaussian-identity, SINGLE-penalty, cubic `ps` smooth (degree 3 = 2·order−1,
-    // free boundary, one smooth, no double penalty) is EXACTLY the shape the #1030
-    // state-space spline scan solves in closed O(n) form, so `fit_from_formula`
-    // legitimately returns it as a `SplineScan` posterior rather than a dense
-    // `Standard` fit (see `spline_scan_fast_path`). That posterior IS the same
-    // Gaussian-identity fit, only in an exact representation, so the dp-off Gaussian
-    // cell reads its truth-recovery quantities — fitted mean and EDF — directly off
-    // the scan. The scan is single-penalty by construction, so it never carries a
-    // null-space ridge and contributes `penalties = None`, matching every dp-off
-    // cell. The double-penalty path is fast-path-ineligible, so a scan must NEVER
-    // appear with `dp = On`; assert that invariant so a future routing change that
-    // diverted a double-penalty fit here (silently dropping the null-space ridge)
-    // would fail loudly instead of fitting the wrong model.
     let (edf_total, mean_on_grid, penalties) = match result {
         FitResult::Standard(fit) => {
             let edf_total = fit.fit.edf_total().expect("edf_total available");
@@ -367,22 +354,8 @@ fn fit_cell(
             };
             (edf_total, mean_on_grid, penalties)
         }
-        FitResult::SplineScan(scan) => {
-            assert!(
-                matches!(dp, DoublePenalty::Off),
-                "the spline-scan fast path is single-penalty only; a {} {} fit must \
-                 never route through it (it would silently drop the null-space ridge)",
-                family.label(),
-                dp.label()
-            );
-            let mean_on_grid: Vec<f64> = grid
-                .iter()
-                .map(|&x| scan.predict(x).expect("spline-scan grid prediction").0)
-                .collect();
-            (scan.edf(), mean_on_grid, None)
-        }
         _ => panic!(
-            "expected a Standard or SplineScan GAM fit for {} {}",
+            "expected a Standard GAM fit for {} {}",
             family.label(),
             dp.label()
         ),
@@ -437,7 +410,8 @@ fn extract_constrained_penalties(
             }
             // No other source participates in the S_c / P pairing extracted
             // here; enumerated (not `_`) so a new source must be classified.
-            PenaltySource::OperatorMass
+            PenaltySource::MeasureJetScale { .. }
+            | PenaltySource::OperatorMass
             | PenaltySource::OperatorTension
             | PenaltySource::OperatorStiffness
             | PenaltySource::OperatorThirdOrder

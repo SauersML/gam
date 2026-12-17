@@ -2,13 +2,13 @@
   "workflow": "Reference Quality Suite",
   "publish_job_status": "failure",
   "publish_job_status_note": "status of the job that PUBLISHED these results, not the conclusion of run_id -- this job is part of that run, so the run has not concluded here",
-  "publish_job_failed_steps": "step 5: Gate the suite on the merged outcomes",
-  "run_id": "49553511047",
-  "run_number": "860",
+  "publish_job_failed_steps": "step 9: Report, and fail if a check started to fail or a case was not measured",
+  "run_id": "49936308889",
+  "run_number": "867",
   "run_attempt": "1",
   "event": "schedule",
   "ref": "refs/heads/main",
-  "sha": "394afe161d29fb7e2c1de09049d5881a38744328",
-  "completed_utc": "2026-12-15T14:33:10Z",
-  "run_url": "https://github.com/SauersML/gam/actions/runs/49553511047"
+  "sha": "29fc751702132f141a4b1e09328334b978ad8b90",
+  "completed_utc": "2026-12-17T00:12:16Z",
+  "run_url": "https://github.com/SauersML/gam/actions/runs/49936308889"
 }

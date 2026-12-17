@@ -205,7 +205,7 @@ fn a_saved_follow_up_varying_slope_replays_the_design_it_was_fitted_against_2765
         .map(|(index, name)| (name.clone(), index))
         .collect();
     let slopespec = gam::families::survival::resolve_termspec_for_prediction(
-        &model.resolved_slopespec.as_ref().cloned(),
+        &model.resolved_slopespec().cloned(),
         Some(&headers),
         &col_map,
         "resolved_slopespec",

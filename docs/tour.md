@@ -42,7 +42,7 @@ print(fits[-1].summary().smooth_terms_frame())
 ```
 
 `compare_models` ranks the fits by AIC corrected for smoothing-parameter
-selection and reports each one's Akaike evidence ratio against the winner;
+selection and reports each one's Akaike evidence ratio against the lowest;
 the full model wins by a ratio of about a hundred over the model without
 `year`. The term table
 shows `s(year, k=5)` with an edf near 1: `year` has only seven distinct
@@ -204,3 +204,4 @@ when both coordinates share one scale.
 - [Predictions](predictions.md) lists every column `predict` can return.
 - [Checking a fit](diagnostics.md) covers `summary()`, `basis_check()` and plots.
 - [Benchmarks](benchmarks.md) compares speed, memory and accuracy with mgcv and pyGAM, losses first.
+- [Accuracy](accuracy.md) compares the error with a well tuned mgcv on 34 kinds of simulated data.

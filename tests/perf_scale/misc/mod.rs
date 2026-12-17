@@ -6,6 +6,5 @@ mod pairwise_reduce_reproducibility;
 mod parallelism_pool_size_fit_invariance_1045;
 mod resource_policy_auto_strict;
 mod rho_outer_loop_n_scaling;
-mod row_metric_contract;
 mod sparse_dense_imbalance_diagnose;
 mod trust_region_step_is_radius_bounded;

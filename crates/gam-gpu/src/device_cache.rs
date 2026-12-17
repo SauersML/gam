@@ -1,5 +1,4 @@
-//! Shared host-side scaffolding for every cudarc-backed module under
-//! `src/gpu/*` and `src/solver/gpu/*`.
+//! Shared host-side scaffolding for every cudarc-backed module.
 //!
 //! Before this module existed, each device backend (`bms_flex`,
 //! `survival_flex`, ...) carried its own

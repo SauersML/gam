@@ -1,0 +1,399 @@
+//! The coefficients averaged over one smoothing parameter instead of read at its best value.
+//!
+//! Where the data hardly support a bend, the best strength `λ` of its penalty is infinite: the
+//! curve is a straight line, and its interval treats the line as certain. The average over `λ`
+//! keeps the bends that the data still allow, in the curve and in its interval.
+//!
+//! # Along the line
+//! `S = RᵀR` is the penalty, `d = λ^(−1/2)`, and `d = 0` is the limit. The other strengths stay at
+//! their optimum, and the likelihood is quadratic with Hessian `G` and `XᵀWz = Gβ̂ + ∂ℓ/∂β`, exactly
+//! so for a Gaussian. With `H₀ = G + Σ_{j≠k} λ_j S_j + λ₀S` for any one finite `λ₀`, let
+//! `RH₀⁻¹Rᵀ = UθUᵀ`, `W = H₀⁻¹RᵀU` and `γ = WᵀXᵀWz`, and let `aθ = θ − λ₀θ²` be the diagonal of
+//! `Wᵀ(G + Σ_{j≠k} λ_j S_j)W`. Each direction adds
+//! `e_i(d) = d²/(θ_i(a_i d² + θ_i))` to the limit:
+//!
+//! - the coefficients are `b(0) + W(e∘γ)`,
+//! - `H(d)⁻¹ = H(0)⁻¹ + W·diag(e)·Wᵀ`,
+//! - the penalized deviance is `D(∞) + Σ γ_i²/(a_i(a_i d² + θ_i))`,
+//! - `ln|H(d)| − ln|S(d)|₊ = Σ ln(a_i d² + θ_i) − Σ ln(a'_i d² + θ'_i)` up to a constant, with `θ'`
+//!   and `a'` the same numbers of the penalties alone.
+//!
+//! A direction that neither the data nor another penalty sees has `a = 0`. One that only this
+//! penalty restrains has `a' = 0`.
+//!
+//! # The prior
+//! Every number of degrees of freedom that the term can have is equally likely. The density of `d`
+//! is then the slope of those degrees of freedom, `Σ 2d·(WᵀGW)_ii/(a_i d² + θ_i)²`, and it has no
+//! scale to choose.
+//!
+//! # Several strengths
+//! Each is averaged with the others at their optimum. What an average adds to the variance of a
+//! direction is added for every strength. Where an average leaves less variance than the optimum,
+//! the direction has the variance that a larger strength gives it, and it is these strengths that
+//! add up. Their sum keeps the covariance positive definite, where a sum of the lost variances
+//! would pass zero once four penalties restrain the same two directions. One strength alone has
+//! exactly its average.
+
+use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
+use crate::estimate::smooth_floor_dp;
+use crate::line_average::{Line, LineError, LinePoint, average_over_line};
+use faer::Side;
+use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh, FaerSvd};
+use gam_linalg::roundoff::accumulation_growth;
+use gam_terms::construction::CanonicalPenalty;
+use ndarray::{Array1, Array2, Axis, s};
+
+/// The largest error of an averaged mean, in its standard deviations, and of a variance, relative.
+const RESOLUTION: f64 = 1e-4;
+
+/// The noise variance `φ` in the coefficients' law `N(β̂, φH⁻¹)`.
+#[derive(Clone, Copy, Debug)]
+pub enum NoiseVariance {
+    Known(f64),
+    /// `estimate` at the fit, whose penalized deviance is `deviance`, and in proportion to that
+    /// deviance at every other strength. `degrees` of freedom belong to it, and `floor` is the
+    /// scale of its rounding.
+    Profiled { estimate: f64, deviance: f64, degrees: f64, floor: f64 },
+}
+
+impl NoiseVariance {
+    fn at_the_fit(self) -> f64 {
+        match self {
+            Self::Known(noise) => noise,
+            Self::Profiled { estimate, .. } => estimate,
+        }
+    }
+}
+
+/// A fit at its optimum, with a likelihood that is quadratic in the coefficients. `gram` and
+/// `response` are `G` and `XᵀWz`, both without the factor `1/φ`. Penalties of fixed strength come
+/// after all others.
+pub struct QuadraticFit<'a> {
+    pub gram: &'a Array2<f64>,
+    pub response: &'a Array1<f64>,
+    pub penalties: &'a [CanonicalPenalty],
+    pub strengths: &'a Array1<f64>,
+    pub noise: NoiseVariance,
+}
+
+/// What the average over one strength makes of the law `N(β̂, φ̂H⁻¹)`: its mean is `β̂ + shift` and its
+/// covariance `noise·H⁻¹ + W·(diag(within − noise·fitted) + between)·Wᵀ`.
+struct StrengthAverage {
+    shift: Array1<f64>,
+    noise: f64,
+    /// `W`, with `WᵀHW = diag(1/fitted)`.
+    directions: Array2<f64>,
+    /// `HW` on the columns of the penalty. It is zero on all others.
+    images: Array2<f64>,
+    /// `e` at the optimum.
+    fitted: Array1<f64>,
+    /// The average of `φe`.
+    within: Array1<f64>,
+    /// The covariance of the averaged fits' own coefficients.
+    between: Array2<f64>,
+}
+
+impl StrengthAverage {
+    /// `within − noise·fitted`, of either sign.
+    fn change(&self) -> Array1<f64> {
+        &self.within - &(&self.fitted * self.noise)
+    }
+}
+
+/// `θ` and `a` of the directions of one penalty. A direction that nothing else sees has `a = 0`.
+struct Directions {
+    held: Array1<f64>,
+    free: Array1<f64>,
+}
+
+impl Directions {
+    /// `a_i d² + θ_i`.
+    fn denominators(&self, squared: f64) -> Array1<f64> {
+        &self.free * squared + &self.held
+    }
+}
+
+fn column_squares(matrix: &Array2<f64>) -> Array1<f64> {
+    (matrix * matrix).sum_axis(Axis(0))
+}
+
+impl QuadraticFit<'_> {
+    /// What the uncertainty of the strengths adds to the covariance `φ̂H⁻¹`, with `φ̂ > 0`. `inverse` is
+    /// `H⁻¹`, and `V_ρ = rho_covariance` is the covariance of `ln λ`, zero for a strength at its
+    /// limit. A strength behind its last row is fixed and has no average.
+    ///
+    /// A strength without an average keeps its part of the first-order correction `J·V_ρ·Jᵀ`. The
+    /// coefficients are reported at their mode, so the average's distance from it belongs to their
+    /// variance.
+    ///
+    /// `None` where an average misses its precision. A fit is not lost over that: it publishes the
+    /// first-order correction and names that method.
+    pub fn averaged_correction(
+        &self,
+        inverse: &Array2<f64>,
+        rho_covariance: &Array2<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        match self.smoothing_correction(inverse, rho_covariance) {
+            Ok(correction) => Ok(Some(correction)),
+            Err(missed @ LineError::Unresolved { .. }) => {
+                log::warn!(
+                    "The intervals have only the first-order correction for the smoothing \
+                     parameters. It leaves out every smoothing parameter at its limit, so they may be \
+                     too narrow. The reason: {missed}"
+                );
+                Ok(None)
+            }
+            Err(failed) => Err(failed.to_string()),
+        }
+    }
+
+    fn smoothing_correction(
+        &self,
+        inverse: &Array2<f64>,
+        rho_covariance: &Array2<f64>,
+    ) -> Result<Array2<f64>, LineError<String>> {
+        let refused = |error: ndarray::ShapeError| LineError::Point(error.to_string());
+        let p = inverse.nrows();
+        let at_fit = self.noise.at_the_fit();
+        let mode = inverse.dot(self.response);
+        let mut noise = at_fit;
+        let mut correction = Array2::<f64>::zeros((p, p));
+        let mut shift = Array1::<f64>::zeros(p);
+        let searched = rho_covariance.nrows();
+        let mut slopes = Array2::<f64>::zeros((p, searched));
+        // The narrowed directions `V`, scaled so that the Hessian grows by `HV·VᵀH`, and `HV`.
+        let mut narrowed = Array2::<f64>::zeros((p, 0));
+        let mut images = Array2::<f64>::zeros((p, 0));
+        for (index, penalty) in self.penalties.iter().enumerate().take(searched) {
+            let columns = penalty.col_range.clone();
+            let Some(mut average) = self.averaged_over(index)? else {
+                let force = penalty.local.dot(&mode.slice(s![columns.clone()]));
+                let slope = inverse.slice(s![.., columns]).dot(&force) * -self.strengths[index];
+                slopes.column_mut(index).assign(&slope);
+                continue;
+            };
+            for (direction, change) in average.change().into_iter().enumerate() {
+                if change >= 0.0 {
+                    average.between[[direction, direction]] += change;
+                    continue;
+                }
+                // The part of the variance that is lost, over the part that is left.
+                let loss = -change / average.within[direction];
+                let scale = (loss * average.fitted[direction]).sqrt();
+                let column = &average.directions.column(direction) * scale;
+                let mut image = Array1::<f64>::zeros(p);
+                image
+                    .slice_mut(s![columns.clone()])
+                    .scaled_add(scale, &average.images.column(direction));
+                narrowed.push_column(column.view()).map_err(refused)?;
+                images.push_column(image.view()).map_err(refused)?;
+            }
+            noise *= average.noise / at_fit;
+            correction += &average.directions.dot(&average.between).dot(&average.directions.t());
+            shift += &average.shift;
+        }
+        correction += &slopes.dot(rho_covariance).dot(&slopes.t());
+        correction.scaled_add(noise - at_fit, inverse);
+        if narrowed.ncols() > 0 {
+            let mut grown = narrowed.t().dot(&images);
+            gam_linalg::matrix::symmetrize_in_place(&mut grown);
+            grown.diag_mut().mapv_inplace(|entry| entry + 1.0);
+            let mut lost = narrowed.t().to_owned();
+            grown
+                .cholesky(Side::Lower)
+                .map_err(|error| {
+                    LineError::Point(format!("the narrowed directions have no factor: {error}"))
+                })?
+                .solve_mat_in_place(&mut lost);
+            correction.scaled_add(-noise, &narrowed.dot(&lost));
+        }
+        for (mut row, &entry) in correction.rows_mut().into_iter().zip(&shift) {
+            row.scaled_add(entry, &shift);
+        }
+        gam_linalg::matrix::symmetrize_in_place(&mut correction);
+        Ok(correction)
+    }
+
+    /// The average over the strength of penalty `index`. `None` where it doesn't exist: the data
+    /// say nothing about the coefficients that it restrains, or the likelihood is curved the wrong
+    /// way along one of them, and without the penalty the quadratic has no mode.
+    fn averaged_over(&self, index: usize) -> Result<Option<StrengthAverage>, LineError<String>> {
+        let penalty = &self.penalties[index];
+        let block = penalty.col_range.clone();
+        let data: f64 = block.clone().map(|column| self.gram[[column, column]]).sum();
+        let reference = data / penalty.root.iter().map(|entry| entry * entry).sum::<f64>();
+        if !(reference.is_finite() && reference > 0.0) {
+            return Ok(None);
+        }
+        let p = self.gram.nrows();
+        let mut hessian = self.gram.clone();
+        for (other, penalty) in self.penalties.iter().enumerate() {
+            let strength = if other == index { reference } else { self.strengths[other] };
+            let columns = penalty.col_range.clone();
+            hessian
+                .slice_mut(s![columns.clone(), columns])
+                .scaled_add(strength, &penalty.local);
+        }
+        let Ok(factor) = hessian.cholesky(Side::Lower) else {
+            return Ok(None);
+        };
+        let mut solved = Array2::<f64>::zeros((p, penalty.root.nrows()));
+        solved.slice_mut(s![block.clone(), ..]).assign(&penalty.root.t());
+        factor.solve_mat_in_place(&mut solved);
+        let mut held = penalty.root.dot(&solved.slice(s![block, ..]));
+        gam_linalg::matrix::symmetrize_in_place(&mut held);
+        let (held, rotation) = held
+            .eigh(Side::Lower)
+            .map_err(|error| {
+                LineError::Point(format!("the penalized directions have no spectrum: {error}"))
+            })?;
+        if held.iter().any(|&held| !(held > 0.0)) {
+            return Ok(None);
+        }
+        let directions = solved.dot(&rotation);
+        let forces = penalty.root.t().dot(&rotation);
+        let pull = directions.t().dot(self.response);
+
+        // `WᵀGW`, zero where it is only its own rounding.
+        let sizes = directions.mapv(f64::abs);
+        let terms = (self.gram.mapv(f64::abs).dot(&sizes) * &sizes).sum_axis(Axis(0));
+        let mut seen = (self.gram.dot(&directions) * &directions).sum_axis(Axis(0));
+        seen.zip_mut_with(&terms, |seen, &terms| {
+            if seen.abs() <= accumulation_growth(p) * terms {
+                *seen = 0.0;
+            }
+        });
+        if seen.iter().any(|&seen| seen < 0.0) || !(seen.sum() > 0.0) {
+            return Ok(None);
+        }
+        let mut free = seen.clone();
+        for (other, penalty) in self.penalties.iter().enumerate().filter(|&(other, _)| other != index) {
+            let part = penalty.root.dot(&directions.slice(s![penalty.col_range.clone(), ..]));
+            free.scaled_add(self.strengths[other], &column_squares(&part));
+        }
+        free /= &held;
+        let own = Directions { held, free };
+        let shared = self.shared_directions(index, reference).map_err(LineError::Point)?;
+
+        // What the penalty adds to the deviance. As a sum of positive terms it falls with `d` in
+        // every digit, also where the fit leaves no noise.
+        let penalized = |denominators: &Array1<f64>| -> f64 {
+            let terms = pull.iter().zip(&own.free).zip(denominators);
+            terms
+                .filter(|&((_, &free), _)| free > 0.0)
+                .map(|((pull, free), under)| pull * pull / (free * under))
+                .sum()
+        };
+        let fit_squared = self.strengths[index].recip();
+        let fit_denominators = own.denominators(fit_squared);
+        let fitted = fit_squared / (&own.held * &fit_denominators);
+        let at_fit = penalized(&fit_denominators);
+        let point = |d: f64| {
+            let squared = d * d;
+            let denominators = own.denominators(squared);
+            let excess = squared / (&own.held * &denominators);
+            // The distance from the fit. In a fit without noise the coefficients are so many
+            // standard deviations from zero that the difference of two of them is all rounding.
+            let moved = (squared - fit_squared) / (&denominators * &fit_denominators);
+            let penalized = penalized(&denominators);
+            let (misfit, noise) = match self.noise {
+                NoiseVariance::Known(noise) => (penalized / (2.0 * noise), noise),
+                NoiseVariance::Profiled { estimate, deviance, degrees, floor } => {
+                    let unpenalized = (deviance - at_fit).max(0.0);
+                    let [here, there] = [penalized, at_fit]
+                        .map(|penalized| smooth_floor_dp(unpenalized + penalized, floor).0);
+                    (0.5 * degrees * here.ln(), estimate * here / there)
+                }
+            };
+            let density: f64 = seen
+                .iter()
+                .zip(&denominators)
+                .map(|(seen, under)| 2.0 * d * seen / (under * under))
+                .sum();
+            let volume = denominators.mapv(f64::ln).sum()
+                - shared.denominators(squared).mapv(f64::ln).sum();
+            LinePoint {
+                cost: misfit + 0.5 * volume - density.ln(),
+                mean: moved * &pull,
+                variance: excess * noise,
+                carried: noise,
+            }
+        };
+        let line = Line::Half { scale: reference.sqrt().recip() };
+        let average = average_over_line(line, RESOLUTION, |d, _| Ok(point(d)))?;
+
+        let noise: f64 = average.nodes.iter().map(|node| node.weight * node.point.carried).sum();
+        let mut within = Array1::<f64>::zeros(fitted.len());
+        for node in &average.nodes {
+            within.scaled_add(node.weight, &node.point.variance);
+        }
+        Ok(Some(StrengthAverage {
+            shift: directions.dot(&average.mean),
+            noise,
+            directions,
+            images: forces / (&own.held * &fitted),
+            fitted,
+            within,
+            between: average.covariance_of_means(),
+        }))
+    }
+
+    /// The directions of penalty `index` that another penalty restrains too.
+    fn shared_directions(&self, index: usize, reference: f64) -> Result<Directions, String> {
+        let mut span = self.penalties[index].col_range.clone();
+        let mut together = vec![index];
+        while let Some(next) = (0..self.penalties.len()).find(|other| {
+            let columns = &self.penalties[*other].col_range;
+            !together.contains(other) && columns.start < span.end && span.start < columns.end
+        }) {
+            let columns = &self.penalties[next].col_range;
+            span = span.start.min(columns.start)..span.end.max(columns.end);
+            together.push(next);
+        }
+        if together.len() == 1 {
+            return Ok(Directions { held: Array1::zeros(0), free: Array1::zeros(0) });
+        }
+        // The roots are stacked and not the penalties added: a strength at its limit is larger than
+        // the others by more than the digits of a sum.
+        let rows = together.iter().map(|&other| self.penalties[other].root.nrows()).sum();
+        let mut stacked = Array2::<f64>::zeros((rows, span.len()));
+        let mut first = 0;
+        for &other in &together {
+            let penalty = &self.penalties[other];
+            let strength = if other == index { reference } else { self.strengths[other] };
+            let columns = penalty.col_range.start - span.start..penalty.col_range.end - span.start;
+            stacked
+                .slice_mut(s![first..first + penalty.root.nrows(), columns])
+                .assign(&(&penalty.root * strength.sqrt()));
+            first += penalty.root.nrows();
+        }
+        let (_, lengths, vectors) = stacked
+            .svd(false, true)
+            .map_err(|error| format!("the penalties together have no spectrum: {error:?}"))?;
+        let vectors = vectors.ok_or("the penalties together have no singular vectors")?;
+        let smallest = positive_eigenvalue_threshold(lengths.as_slice().ok_or("strided lengths")?);
+        let mut part = Array2::<f64>::zeros((self.penalties[index].root.nrows(), 0));
+        let own = &self.penalties[index];
+        let columns = own.col_range.start - span.start..own.col_range.end - span.start;
+        for (&length, vector) in lengths.iter().zip(vectors.rows()) {
+            if length > smallest {
+                let image = own.root.dot(&vector.slice(s![columns.clone()])) / length;
+                part.push_column(image.view()).map_err(|error| error.to_string())?;
+            }
+        }
+        let mut held = part.dot(&part.t());
+        gam_linalg::matrix::symmetrize_in_place(&mut held);
+        let (held, _) = held
+            .eigh(Side::Lower)
+            .map_err(|error| format!("the shared directions have no spectrum: {error}"))?;
+        let free = held.mapv(|held| {
+            let free = 1.0 - reference * held;
+            if free > accumulation_growth(span.len()) { free } else { 0.0 }
+        });
+        Ok(Directions { held, free })
+    }
+}
+
+#[cfg(test)]
+#[path = "strength_average_tests.rs"]
+mod strength_average_tests;

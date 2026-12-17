@@ -1311,40 +1311,10 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         true
     }
 
-    /// Declare the per-block output channel so the pre-fit identifiability
-    /// audit routes **channel-aware** (`audit_identifiability_channel_aware`)
-    /// instead of the flat n-row Euclidean stack.
-    ///
-    /// The survival location-scale row NLL `ρ_i(η_time, η_thr, η_ls)` has THREE
-    /// output channels:
-    ///   - channel 0 — `η_time` (time-transform predictor shift), and the
-    ///     link-wiggle correction anchors here (it perturbs the inverse link
-    ///     applied on the time/location side),
-    ///   - channel 1 — `η_thr` (threshold / **location** predictor),
-    ///   - channel 2 — `η_ls`  (log-σ / **scale** predictor, entering the
-    ///     inverse link multiplicatively).
-    ///
-    /// Without this assignment the flat audit stacks every block's design into
-    /// one n-row Euclidean space, so the threshold's **location intercept**
-    /// (a `ones` column on channel 1) and the log-σ block's **scale intercept**
-    /// (a `ones` column on channel 2) look like two copies of the same constant
-    /// and the joint RRQR reports a (spurious) rank deficiency. The audit then
-    /// drops one of them by gauge priority, collapsing a genuine free parameter
-    /// and pinning a time-invariant covariate's coefficient to exactly 0
-    /// (gam#1110: `gam_a_age = 0`). Both intercepts are separately identifiable
-    /// — they live on orthogonal likelihood channels — and the channel-aware
-    /// audit recognises this, returning a clean (identity-gauge) verdict with no
-    /// column surgery, so every block keeps its raw width (no #1068 z-lift /
-    /// fixed-col / monotonicity desync) and the location/scale parameters
-    /// recover to the survreg/lifelines MLE.
-    ///
-    /// `wire_output_channels` installs an `AdditiveBlockJacobian` on each block
-    /// from this assignment (the blocks carry no explicit `jacobian_callback`);
-    /// that callback feeds ONLY the audit — the inner exact-Newton solve maps
-    /// β→η through `solver_design()` (the stacked `[exit; entry; deriv]`
-    /// operator), which never reads `jacobian_callback`, so the channel wiring
-    /// is invisible to the fit itself. This mirrors the survival marginal-slope
-    /// family, which wires its own multi-output Jacobian for the same reason.
+    /// Location shift (with the link and time wiggles, which act on its side of the
+    /// inverse link), threshold and log σ are three separate predictors, so the
+    /// intercept of one is no alias of another's (#1110). Only the identifiability
+    /// audit reads this; the solve maps β to η through `solver_design()`.
     fn output_channel_assignment(&self, specs: &[ParameterBlockSpec]) -> Option<Vec<usize>> {
         Some(
             specs
@@ -1662,50 +1632,15 @@ impl CustomFamily for SurvivalLocationScaleFamily {
             }
             return self.baseline_theta_joint_psi_terms(block_states, axis - link_axes);
         }
-        self.exact_newton_joint_psi_terms_masked(
-            block_states,
-            specs,
-            hyper_layout.design_derivative_blocks(),
-            psi_index,
-            None,
-        )
+        match self.design_motion(block_states, specs, hyper_layout, None)? {
+            Some(workspace) => workspace.first_order_terms(psi_index),
+            None => Ok(None),
+        }
     }
 
-    fn exact_newton_joint_psisecond_order_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err(
-                "SurvivalLocationScaleFamily serves no second-order hyper terms while its \
-                 family-owned (inverse-link shape / baseline θ) axes are present"
-                    .to_string(),
-            );
-        }
-        let derivative_blocks = hyper_layout.design_derivative_blocks();
-        if block_states.len() != self.expected_blocks()
-            || derivative_blocks.len() != self.expected_blocks()
-        {
-            return Err(SurvivalLocationScaleError::DimensionMismatch { reason: format!(
-                "SurvivalLocationScaleFamily joint psi second-order terms expect {} states and derivative blocks, got {} / {}",
-                self.expected_blocks(),
-                block_states.len(),
-                derivative_blocks.len()
-            ) }.into());
-        }
-        self.validate_joint_specs(
-            specs,
-            "SurvivalLocationScaleFamily joint psi second-order terms",
-        )?;
-        let psi_dim = derivative_blocks.iter().map(Vec::len).sum::<usize>();
-        if psi_i >= psi_dim || psi_j >= psi_dim {
-            return Ok(None);
-        }
-        Ok(None)
+    /// Without family-owned axes: their terms come one axis at a time.
+    fn exact_newton_joint_psi_workspace_for_first_order_terms(&self) -> bool {
+        self.baseline_theta_tangents.is_none() && self.link_param_axis_count() == Ok(0)
     }
 
     fn exact_newton_joint_psi_workspace(
@@ -1714,32 +1649,10 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         specs: &[ParameterBlockSpec],
         hyper_layout: &CustomFamilyHyperLayout,
     ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err(
-                "SurvivalLocationScaleFamily has no exact-psi workspace over its family-owned \
-                 (inverse-link shape / baseline θ) axes"
-                    .to_string(),
-            );
-        }
-        let derivative_blocks = hyper_layout.design_derivative_blocks();
-        if block_states.len() != self.expected_blocks()
-            || specs.len() != self.expected_blocks()
-            || derivative_blocks.len() != self.expected_blocks()
-        {
-            return Err(SurvivalLocationScaleError::DimensionMismatch { reason: format!(
-                "SurvivalLocationScaleFamily joint psi workspace expects {} states, specs, and derivative blocks, got {} / {} / {}",
-                self.expected_blocks(),
-                block_states.len(),
-                specs.len(),
-                derivative_blocks.len()
-            ) }.into());
-        }
-        Ok(Some(Arc::new(SurvivalExactNewtonJointPsiWorkspace::new(
-            self.clone(),
-            block_states.to_vec(),
-            specs.to_vec(),
-            hyper_layout.clone(),
-        )?)))
+        let options = BlockwiseFitOptions::default();
+        self.exact_newton_joint_psi_workspace_with_options(
+            block_states, specs, hyper_layout, &options,
+        )
     }
 
     fn exact_newton_joint_psi_workspace_with_options(
@@ -1756,29 +1669,8 @@ impl CustomFamily for SurvivalLocationScaleFamily {
                     .to_string(),
             );
         }
-        let derivative_blocks = hyper_layout.design_derivative_blocks();
-        if block_states.len() != self.expected_blocks()
-            || specs.len() != self.expected_blocks()
-            || derivative_blocks.len() != self.expected_blocks()
-        {
-            return Err(SurvivalLocationScaleError::DimensionMismatch { reason: format!(
-                "SurvivalLocationScaleFamily joint psi workspace expects {} states, specs, and derivative blocks, got {} / {} / {}",
-                self.expected_blocks(),
-                block_states.len(),
-                specs.len(),
-                derivative_blocks.len()
-            ) }.into());
-        }
-        let mut workspace = SurvivalExactNewtonJointPsiWorkspace::new(
-            self.clone(),
-            block_states.to_vec(),
-            specs.to_vec(),
-            hyper_layout.clone(),
-        )?;
-        if let Some(subsample) = options.outer_score_subsample.as_ref() {
-            workspace.apply_outer_subsample(subsample.rows.as_ref());
-        }
-        Ok(Some(Arc::new(workspace)))
+        let subsample = options.outer_score_subsample.clone();
+        self.design_motion(block_states, specs, hyper_layout, subsample)
     }
 
     fn exact_newton_joint_psihessian_directional_derivative(
@@ -1789,13 +1681,38 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         psi_index: usize,
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.exact_newton_joint_psihessian_directional_derivative_masked(
+        let Some(axis) = hyper_layout.family_axis(psi_index) else {
+            let workspace = self.design_motion(block_states, specs, hyper_layout, None)?;
+            let drift = match workspace {
+                Some(workspace) => workspace.hessian_directional_derivative(psi_index, d_beta_flat)?,
+                None => None,
+            };
+            return Ok(drift.map(|drift| match drift {
+                gam_problem::DriftDerivResult::Dense(matrix) => matrix,
+                gam_problem::DriftDerivResult::Operator(operator) => operator.to_dense(),
+            }));
+        };
+        // The family-owned axes are the inverse-link shape parameters, in the
+        // link's own parameter order (#2904), then the parametric baseline's
+        // shape θ (#3413).
+        let direction = d_beta_flat
+            .as_slice()
+            .ok_or_else(|| "joint psi Hessian direction must be contiguous".to_string())?;
+        let rows = crate::row_kernel::RowSet::All;
+        let link_axes = self.link_param_axis_count()?;
+        if axis < link_axes {
+            return self.link_param_joint_psihessian_directional_derivative(
+                block_states,
+                axis,
+                direction,
+                &rows,
+            );
+        }
+        self.baseline_theta_joint_psihessian_directional_derivative(
             block_states,
-            specs,
-            hyper_layout,
-            psi_index,
-            d_beta_flat,
-            None,
+            axis - link_axes,
+            direction,
+            &rows,
         )
     }
 
@@ -1974,12 +1891,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         }
         Ok(Some(Arc::new(workspace)))
     }
-
-    // Inherent `exact_newton_joint_psi_terms_masked` is defined in the
-    // `impl SurvivalLocationScaleFamily` block below. It is invoked directly
-    // by both this trait method and the ψ workspace's `first_order_terms`
-    // override to thread the Horvitz-Thompson row mask through the staged
-    // outer-score subsample.
 }
 
 impl crate::custom_family::JeffreysThirdInformationDerivative for SurvivalLocationScaleFamily {
@@ -2062,265 +1973,6 @@ impl crate::custom_family::JeffreysAxisContractions for SurvivalLocationScaleFam
         let dynamic = self.build_dynamic_geometry(block_states)?;
         let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
         kernel.second_directional_axis_contractions_each(directions, &kernels(), consume)
-    }
-}
-
-impl SurvivalLocationScaleFamily {
-    pub(crate) fn exact_newton_joint_psihessian_directional_derivative_masked(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-        row_mask: Option<&Array1<f64>>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        if let Some(axis) = hyper_layout.family_axis(psi_index) {
-            // The family-owned axes are the inverse-link shape parameters, in the
-            // link's own parameter order (#2904), then the parametric baseline's
-            // shape θ (#3413).
-            let direction = d_beta_flat
-                .as_slice()
-                .ok_or_else(|| "joint psi Hessian direction must be contiguous".to_string())?;
-            let rows = row_set_from_survival_mask(row_mask, self.n);
-            let link_axes = self.link_param_axis_count()?;
-            if axis < link_axes {
-                return self.link_param_joint_psihessian_directional_derivative(
-                    block_states,
-                    axis,
-                    direction,
-                    &rows,
-                );
-            }
-            return self.baseline_theta_joint_psihessian_directional_derivative(
-                block_states,
-                axis - link_axes,
-                direction,
-                &rows,
-            );
-        }
-        let derivative_blocks = hyper_layout.design_derivative_blocks();
-        if block_states.len() != self.expected_blocks()
-            || derivative_blocks.len() != self.expected_blocks()
-        {
-            return Err(SurvivalLocationScaleError::DimensionMismatch { reason: format!(
-                "SurvivalLocationScaleFamily joint psi Hessian directional derivative expects {} states and derivative blocks, got {} / {}",
-                self.expected_blocks(),
-                block_states.len(),
-                derivative_blocks.len()
-            ) }.into());
-        }
-        self.validate_joint_specs(
-            specs,
-            "SurvivalLocationScaleFamily joint psi Hessian directional derivative",
-        )?;
-        let p_total = *self
-            .joint_block_offsets()
-            .last()
-            .ok_or_else(|| "missing joint block offsets".to_string())?;
-        if d_beta_flat.len() != p_total {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "joint psi Hessian directional derivative d_beta length mismatch: got {}, expected {p_total}",
-                    d_beta_flat.len()
-                ),
-            }
-            .into());
-        }
-        let Some(direction) =
-            self.exact_newton_joint_psi_direction(block_states, derivative_blocks, psi_index)?
-        else {
-            return Ok(None);
-        };
-        let dynamic = self.build_dynamic_geometry(block_states)?;
-        super::row_kernel::survival_ls_joint_psi_hessian_directional_derivative_dense(
-            self,
-            &dynamic,
-            &direction,
-            d_beta_flat.as_slice().ok_or_else(|| {
-                "joint psi mixed Hessian direction must be contiguous".to_string()
-            })?,
-            row_mask,
-        )
-        .map(Some)
-    }
-
-    /// HT-mask-aware variant of [`Self::exact_newton_joint_psi_terms`].
-    ///
-    /// Lives in an inherent impl (not the `impl CustomFamily` trait impl)
-    /// because the trait does not declare a `_masked` signature. The survival
-    /// ψ workspace overrides `first_order_terms` to invoke this directly with
-    /// the workspace's `row_mask`, so the trait dispatch stays on the
-    /// pre-refactor `exact_newton_joint_psi_terms` (full data) while staged
-    /// outer subsampling threads the HT mask through this side door.
-    pub(crate) fn exact_newton_joint_psi_terms_masked(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-        row_mask: Option<&Array1<f64>>,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        if specs.len() != self.expected_blocks()
-            || derivative_blocks.len() != self.expected_blocks()
-        {
-            return Err(SurvivalLocationScaleError::DimensionMismatch { reason: format!(
-                "SurvivalLocationScaleFamily joint psi terms expect {} specs and derivative blocks, got {} and {}",
-                self.expected_blocks(),
-                specs.len(),
-                derivative_blocks.len()
-            ) }.into());
-        }
-        let Some(dir) =
-            self.exact_newton_joint_psi_direction(block_states, derivative_blocks, psi_index)?
-        else {
-            return Ok(None);
-        };
-        // Every explicit ψ term comes from the same row program as the value,
-        // gradient and Hessian (the #736/#932 single-source contract), so the
-        // scaled time transform (#2695), the event-rate channel and the NLL sign
-        // are shared by construction. The non-wiggle design-action path keeps
-        // `H_ψ` as a streamed operator; every other path assembles it dense.
-        let dynamic = self.build_dynamic_geometry(block_states)?;
-        let has_design_actions = dir.x_t_exit_action.is_some()
-            || dir.x_t_entry_action.is_some()
-            || dir.x_t_deriv_action.is_some()
-            || dir.x_ls_exit_action.is_some()
-            || dir.x_ls_entry_action.is_some()
-            || dir.x_ls_deriv_action.is_some();
-        let streamed_hessian = has_design_actions && self.x_link_wiggle.is_none();
-        let (objective_psi, score_psi, dense_hessian) =
-            super::row_kernel::survival_ls_joint_psi_first_order_terms(
-                self,
-                &dynamic,
-                &dir,
-                row_mask,
-                !streamed_hessian,
-            )?;
-        if streamed_hessian {
-            return Ok(Some(ExactNewtonJointPsiTerms {
-                objective_psi,
-                score_psi,
-                hessian_psi: Array2::zeros((0, 0)),
-                hessian_psi_operator: Some(super::row_kernel::survival_ls_joint_psi_hessian_operator(
-                    self, &dynamic, &dir, row_mask,
-                )?),
-            }));
-        }
-        let hessian_psi = dense_hessian.ok_or_else(|| {
-            String::from(SurvivalLocationScaleError::InternalInvariant {
-                reason: "survival location-scale dense ψ Hessian was requested but not assembled"
-                    .to_string(),
-            })
-        })?;
-        Ok(Some(ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi,
-            hessian_psi,
-            hessian_psi_operator: None,
-        }))
-    }
-}
-
-pub(crate) struct SurvivalExactNewtonJointPsiWorkspace {
-    pub(crate) family: SurvivalLocationScaleFamily,
-    pub(crate) block_states: Vec<ParameterBlockState>,
-    pub(crate) specs: Vec<ParameterBlockSpec>,
-    pub(crate) hyper_layout: CustomFamilyHyperLayout,
-    pub(crate) row_mask: Option<Arc<Array1<f64>>>,
-}
-
-impl SurvivalExactNewtonJointPsiWorkspace {
-    pub(crate) fn new(
-        family: SurvivalLocationScaleFamily,
-        block_states: Vec<ParameterBlockState>,
-        specs: Vec<ParameterBlockSpec>,
-        hyper_layout: CustomFamilyHyperLayout,
-    ) -> Result<Self, String> {
-        Ok(Self {
-            family,
-            block_states,
-            specs,
-            hyper_layout,
-            row_mask: None,
-        })
-    }
-
-    pub(crate) fn apply_outer_subsample(
-        &mut self,
-        rows: &[crate::outer_subsample::WeightedOuterRow],
-    ) {
-        let n = self.family.n;
-        let mut mask = Array1::<f64>::zeros(n);
-        for r in rows {
-            if r.index < n {
-                mask[r.index] = r.weight;
-            }
-        }
-        self.row_mask = Some(Arc::new(mask));
-    }
-}
-
-impl ExactNewtonJointPsiWorkspace for SurvivalExactNewtonJointPsiWorkspace {
-    fn first_order_terms(
-        &self,
-        psi_index: usize,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        self.family.exact_newton_joint_psi_terms_masked(
-            &self.block_states,
-            &self.specs,
-            self.hyper_layout.design_derivative_blocks(),
-            psi_index,
-            self.row_mask.as_deref(),
-        )
-    }
-
-    fn second_order_terms(
-        &self,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        let psi_dim = self.hyper_layout.design_axis_count();
-        if psi_i >= psi_dim || psi_j >= psi_dim {
-            return Ok(None);
-        }
-        Ok(None)
-    }
-
-    fn hessian_directional_derivative(
-        &self,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<gam_problem::DriftDerivResult>, String> {
-        let p_total = *self
-            .family
-            .joint_block_offsets()
-            .last()
-            .ok_or_else(|| "missing joint block offsets".to_string())?;
-        if d_beta_flat.len() != p_total {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "joint psi workspace Hessian directional derivative d_beta length mismatch: got {}, expected {p_total}",
-                    d_beta_flat.len()
-                ),
-            }
-            .into());
-        }
-        let psi_dim = self.hyper_layout.design_axis_count();
-        if psi_index >= psi_dim {
-            return Ok(None);
-        }
-        Ok(self
-            .family
-            .exact_newton_joint_psihessian_directional_derivative_masked(
-                &self.block_states,
-                &self.specs,
-                &self.hyper_layout,
-                psi_index,
-                d_beta_flat,
-                self.row_mask.as_deref(),
-            )?
-            .map(gam_problem::DriftDerivResult::Dense))
     }
 }
 

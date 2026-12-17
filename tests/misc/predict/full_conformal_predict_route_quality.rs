@@ -15,7 +15,7 @@
 
 use faer::Side;
 use gam::faer_ndarray::FaerCholesky;
-use gam::inference::full_conformal::ExactFullConformalSubstrate;
+use gam::inference::full_conformal::ExactFullConformalPenalty;
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -125,17 +125,12 @@ fn gaussian_exact_full_conformal_covers_under_misspecification_and_is_efficient(
     for j in 1..p {
         s_lambda[[j, j]] = 1.0;
     }
-    let m0 = train_design.t().dot(&train_design) + &s_lambda;
-    let prior_weights = Array1::<f64>::ones(train_design.nrows());
-    let substrate = ExactFullConformalSubstrate::from_design_unit_weight_normal_matrix(
-        &train_design,
-        &y_train,
-        &prior_weights,
-        &m0,
-        // The penalty is fixed, never selected: no strength to re-select.
-        0,
-    )
-    .expect("exact full-conformal substrate from unit-weight normal matrix");
+    let gram = train_design.t().dot(&train_design);
+    let m0 = &gram + &s_lambda;
+    // The penalty is fixed, never selected: no strength to re-select.
+    let substrate = ExactFullConformalPenalty::from_gram_and_normal_matrix(&gram, &m0, 0)
+        .and_then(|penalty| penalty.with_labeled_rows(train_design.clone(), y_train.clone()))
+        .expect("the frozen penalty joined to the training rows");
 
     // Parametric mean + predictive SD for the delta-method Wald baseline: μ̂ =
     // x_*ᵀβ̂, β̂ = M₀⁻¹Xᵀy, Var(μ̂) = σ̂²·x_*ᵀM₀⁻¹XᵀX M₀⁻¹x_* (sandwich), and the
@@ -148,7 +143,6 @@ fn gaussian_exact_full_conformal_covers_under_misspecification_and_is_efficient(
     let resid = &y_train - &train_design.dot(&beta);
     let dof = (train_design.nrows() as f64 - p as f64).max(1.0);
     let sigma2 = resid.dot(&resid) / dof;
-    let xtx = train_design.t().dot(&train_design);
 
     // Fresh held-out test set from the SAME mis-specified DGP.
     let (x_test, y_test) = draw_heteroscedastic(400, 0.6, &mut rng);
@@ -180,7 +174,7 @@ fn gaussian_exact_full_conformal_covers_under_misspecification_and_is_efficient(
         // Parametric delta-method (Wald) predictive band μ̂ ± z·√(Var(μ̂)+σ̂²).
         let mu = x_star.dot(&beta);
         let minv_xstar = m0_chol.solvevec(&x_star);
-        let var_mu = sigma2 * minv_xstar.dot(&xtx.dot(&minv_xstar));
+        let var_mu = sigma2 * minv_xstar.dot(&gram.dot(&minv_xstar));
         let pred_sd = (var_mu + sigma2).max(0.0).sqrt();
         let (wlo, whi) = (mu - Z_90 * pred_sd, mu + Z_90 * pred_sd);
         if y_test[i] >= wlo && y_test[i] <= whi {

@@ -860,21 +860,10 @@ pub(super) fn rigid_pooled_probit_pilot_eta(
 pub(super) fn joint_rho_seed(
     marginal_penalties: usize,
     slope_penalties: usize,
-    absorber_rho0: Option<f64>,
     extra_rho0: &[f64],
 ) -> Array1<f64> {
     let rho_dim = marginal_penalties + slope_penalties + extra_rho0.len();
     let mut rho0vec = Array1::<f64>::zeros(rho_dim);
-    // The #461 influence-absorber ridge is the TRAILING marginal coordinate
-    // (see `marginal_penalties_with_influence_ridge`); it is REML-learned like
-    // every other penalty but seeds at the ln(n) leakage scale instead of 0.
-    if let Some(seed) = absorber_rho0 {
-        assert!(
-            marginal_penalties > 0,
-            "an absorber rho0 seed requires at least one marginal penalty to land in"
-        );
-        rho0vec[marginal_penalties - 1] = seed;
-    }
     for (idx, &value) in extra_rho0.iter().enumerate() {
         rho0vec[marginal_penalties + slope_penalties + idx] = value;
     }
@@ -1549,44 +1538,6 @@ impl SymmetricQuadraticCoefficients for MarginalSlopeCovariance {
         }
     }
 
-    fn visit_upper_triangle(
-        &self,
-        direction: &mut [f64],
-        projected: &mut [f64],
-        mut visit: impl FnMut(usize, usize, f64),
-    ) {
-        let dimension = self.dim();
-        assert_eq!(direction.len(), dimension);
-        assert_eq!(projected.len(), dimension);
-        match self.representation() {
-            MarginalSlopeCovarianceRef::Diagonal(diagonal) => {
-                for column in 0..dimension {
-                    for row in 0..=column {
-                        visit(row, column, if row == column { diagonal[row] } else { 0.0 });
-                    }
-                }
-            }
-            MarginalSlopeCovarianceRef::Full(matrix) => {
-                for column in 0..dimension {
-                    for row in 0..=column {
-                        visit(row, column, matrix[[row, column]]);
-                    }
-                }
-            }
-            MarginalSlopeCovarianceRef::LowRank(factor) => {
-                for column in 0..dimension {
-                    for row in 0..=column {
-                        let mut value = 0.0;
-                        for rank in 0..factor.ncols() {
-                            value += factor[[row, rank]] * factor[[column, rank]];
-                        }
-                        visit(row, column, value);
-                    }
-                }
-            }
-        }
-    }
-
     fn quadratic_value<T, F>(&self, input: &[T], value: F) -> f64
     where
         F: Fn(&T) -> f64,
@@ -1802,7 +1753,7 @@ row_program! {
         outcome_sign: sign,
         weight
     )
-    emit [generic, order2, third, fourth, fifth, full];
+    emit [generic, order2, fifth, full];
     leaves {
         // The marginal-link stack `[q, q1, q2, q3, q4]` is supplied: the map's
         // constructor evaluated it at the same `eta` the program composes at.
@@ -2214,43 +2165,6 @@ pub(super) fn rigid_standard_normal_third_full(
     ))
 }
 
-#[inline]
-pub(super) fn rigid_standard_normal_third_contracted_generated(
-    marginal: BernoulliMarginalLinkMap,
-    g: f64,
-    z: f64,
-    y: f64,
-    w: f64,
-    probit_scale: f64,
-    direction: &[f64; 2],
-) -> Result<[[f64; 2]; 2], String> {
-    let outcome_sign = 2.0 * y - 1.0;
-    let signed_margin =
-        outcome_sign * marginal_slope_standard_normal_scalar_eta(marginal.q, g, z, probit_scale);
-    // The domain is `signed_margin > -inf` (finite or `+inf`; `+inf` is the
-    // certain outcome, `-inf` and NaN are not a margin), one compare that is
-    // false for NaN because comparisons with NaN are.
-    if !(signed_margin > f64::NEG_INFINITY) {
-        return Err(format!(
-            "non-finite signed margin in rigid probit row NLL: {signed_margin}"
-        ));
-    }
-    Ok(rigid_standard_normal_program_third_contracted(
-        marginal.eta_value(),
-        g,
-        marginal.q,
-        marginal.q1,
-        marginal.q2,
-        marginal.q3,
-        marginal.q4,
-        probit_scale,
-        z,
-        outcome_sign,
-        w,
-        direction,
-    ))
-}
-
 /// Contract a symmetric 3-tensor on its third index with a primary-space
 /// direction `d = (d_eta, d_g)`, producing the symmetric 2×2 contracted
 /// matrix the outer-derivative pipeline consumes:
@@ -2375,41 +2289,9 @@ pub(super) fn contract_fourth_full(
     out
 }
 
-pub(super) fn ensure_finite_third_full_cache_row(
-    t: &[[[f64; 2]; 2]; 2],
-    context: &str,
-) -> Result<(), String> {
-    if t.iter().flatten().flatten().all(|value| value.is_finite()) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{context}: warmed third-derivative cache row contains a non-finite value"
-        ))
-    }
-}
-
-pub(super) fn ensure_finite_fourth_full_cache_row(
-    t: &[[[[f64; 2]; 2]; 2]; 2],
-    context: &str,
-) -> Result<(), String> {
-    if t.iter()
-        .flatten()
-        .flatten()
-        .flatten()
-        .all(|value| value.is_finite())
-    {
-        Ok(())
-    } else {
-        Err(format!(
-            "{context}: warmed fourth-derivative cache row contains a non-finite value"
-        ))
-    }
-}
-
 pub(crate) fn unary_derivatives_sqrt(x: f64) -> [f64; 5] {
     // One reciprocal: with `s = √x`, `1/x = r²` for `r = 1/s`, so every
-    // derivative is a power of `r` times a constant (the pre-#932 hand chain
-    // divided four times).
+    // derivative is a power of `r` times a constant.
     let s = x.sqrt();
     let r = 1.0 / s;
     let r2 = r * r;
@@ -3088,37 +2970,14 @@ mod jet_tower_oracle_tests {
 
 #[cfg(test)]
 mod flex_primary_hessian_oracle_tests {
-    //! #932 correctness gate for the BMS-FLEX per-row primary Hessian assembled
-    //! by hand product-rule in
-    //! [`super::super::row_primary_hessian::BernoulliMarginalSlopeFamily::lower_bms_flex_row_order2_from_parts`]
-    //! (`f_aa += w·φ·(η_aa − η·η_a·η_a)`, the `f_au`/`f_uv`/`a_uv` chain, and the
-    //! final `d2_m·η_u·η_v + d1_m·s_y·η_uv` contraction).
-    //!
-    //! A prior audit found this hand Hessian had NO INDEPENDENT oracle: the only
-    //! covering test (`families_bms_joint_hessian_hvp_correction_tests.rs`)
-    //! asserts batched-vs-nonbatched self-consistency using the SAME hand code on
-    //! both sides, so a dropped product-rule term would pass undetected. This
-    //! module closes that gap with a finite-difference witness that NEVER runs the
-    //! Hessian-assembly branch: it central-differences the flex GRADIENT — which
-    //! is produced by an entirely separate code path (the `need_hessian = false`
-    //! value/`eta_u`-scaling lines, none of which read the `f_aa`/`f_au`/`f_uv`
-    //! product-rule accumulators) — and pins the analytic Hessian against it.
-    //!
-    //! The gradient itself is FD-validated transitively: it is the analytic
-    //! gradient of the same per-row NLL, evaluated at the converged intercept,
-    //! and the FD perturbation re-solves the intercept root per perturbed point
-    //! (rebuilding the row context), so the difference quotient is the true
-    //! mixed/second partial of the row negative log-likelihood — the independent
-    //! truth the hand Hessian must reproduce.
+    //! The FLEX row's Hessian under the standard normal against central differences
+    //! of its gradient, with the intercept solved again at every perturbed point
+    //! (gam#932). The gradient is read without the Hessian, so its pass never forms
+    //! the second-order tables the Hessian is built from.
 
     use super::*;
-    // `BernoulliMarginalSlopeFamily` (and the flex block-config helpers) live in
-    // the sibling `super::family` module and are `pub(super)`; this oracle test
-    // module's `use super::*` does not re-export them, so import the family
-    // namespace explicitly. Mirrors `cell_moment_assembly.rs`'s
-    // `use super::family::*`. Without this the flex oracle fixture fails to
-    // resolve the family type (E0422/E0425/E0433) and blocks the whole lib build.
     use super::family::*;
+    use super::flex_row::{CellMomentSource, HESSIAN_DEGREE};
     use gam_linalg::matrix::DenseDesignMatrix;
     use ndarray::Array1;
     use ndarray::Array2;
@@ -3181,8 +3040,6 @@ mod flex_primary_hessian_oracle_tests {
             score_warp: Some(score_prepared.runtime.clone()),
             link_dev: Some(link_prepared.runtime.clone()),
             policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            cell_moment_lru: Arc::new(exact_kernel::CellMomentLruCache::new(1024)),
-            cell_moment_cache_stats: Arc::new(exact_kernel::CellMomentCacheStats::default()),
             intercept_warm_starts: None,
             outer_start_levels: None,
         };
@@ -3253,7 +3110,7 @@ mod flex_primary_hessian_oracle_tests {
             panic!("primary coordinate {u} out of range for flex oracle");
         }
         let row_ctx = family
-            .build_row_exact_context(row, &states, None)
+            .build_row_exact_context(row, &states)
             .expect("perturbed row context");
         let (_neglog, grad, _hess) = family
             .compute_row_primary_gradient_hessian(row, &states, primary, &row_ctx)
@@ -3278,12 +3135,12 @@ mod flex_primary_hessian_oracle_tests {
         z[row] += delta;
         perturbed.z = Arc::new(z);
         let row_ctx = perturbed
-            .build_row_exact_context(row, states, None)
+            .build_row_exact_context(row, states)
             .expect("z-perturbed row context");
         let mut scratch =
             super::super::hessian_paths::BernoulliMarginalSlopeFlexRowScratch::new(primary.total);
         perturbed
-            .lower_bms_flex_row_order2(row, states, primary, &row_ctx, None, false, &mut scratch)
+            .lower_flex_row(row, states, &row_ctx, CellMomentSource::default(), false, &mut scratch)
             .expect("z-perturbed flex gradient");
         scratch.grad
     }
@@ -3302,13 +3159,10 @@ mod flex_primary_hessian_oracle_tests {
             .expect("flex exact eval cache");
         let primary = &cache.primary;
         let row = 5usize;
-        let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, row);
-        let mut scratch =
-            super::super::hessian_paths::BernoulliMarginalSlopeFlexRowScratch::new(primary.total);
-        family
-            .lower_bms_flex_row_order2(row, &states, primary, row_ctx, None, false, &mut scratch)
+        let analytic = family
+            .with_flex_row(row, &states, &cache, HESSIAN_DEGREE, |lowered| lowered.score_sensitivity())
+            .map(Array1::from_vec)
             .expect("analytic flex z-sensitivity");
-        let analytic = scratch.score_zeta.clone();
 
         let h = 1e-5_f64;
         let nll_plus = flex_nll_gradient_at_perturbed_z(&family, &states, primary, row, h);
@@ -3343,11 +3197,7 @@ mod flex_primary_hessian_oracle_tests {
         );
 
         let coefficient = family
-            .flex_score_zeta_sensitivity(
-                &states,
-                &BlockwiseFitOptions::default(),
-                cache.slices.total,
-            )
+            .flex_score_zeta_sensitivity(&states, cache.slices.total)
             .expect("full coefficient score-zeta sensitivity");
         assert_eq!(coefficient.dim(), (n, cache.slices.total));
         for range in [
@@ -3369,7 +3219,7 @@ mod flex_primary_hessian_oracle_tests {
             .checked_sub(1)
             .expect("nonempty coefficient frame");
         let error = family
-            .flex_score_zeta_sensitivity(&states, &BlockwiseFitOptions::default(), wrong_width)
+            .flex_score_zeta_sensitivity(&states, wrong_width)
             .expect_err("partial Murphy-Topel covariance frame must be rejected");
         assert!(
             error.contains("covariance/frame mismatch"),
@@ -3377,8 +3227,7 @@ mod flex_primary_hessian_oracle_tests {
         );
     }
 
-    /// The hand-assembled BMS-FLEX per-row primary Hessian must equal the
-    /// central finite difference of the flex gradient at every fixture row.
+    /// The flex row's primary Hessian must equal the central finite difference of the flex gradient at every fixture row.
     #[test]
     fn flex_primary_hessian_matches_central_fd_of_gradient() {
         let n = 12usize;
@@ -3397,7 +3246,6 @@ mod flex_primary_hessian_oracle_tests {
         // coordinate; 1e-4 balances truncation (O(h^2)) against the cancellation
         // floor of the per-perturbation intercept re-solve (~1e-12).
         let h = 1e-4;
-        let mut max_rel = 0.0_f64;
 
         // A handful of interior rows (avoid the strongest-tail endpoints where
         // the FD floor is loosest). Every primary coordinate is differenced.
@@ -3415,93 +3263,13 @@ mod flex_primary_hessian_oracle_tests {
                     let analytic = analytic_hess[[v, u]];
                     let denom = 1.0 + analytic.abs().max(fd.abs());
                     let rel = (analytic - fd).abs() / denom;
-                    max_rel = max_rel.max(rel);
                     assert!(
                         rel <= 1e-6,
-                        "flex hand Hessian H[{v}][{u}] = {analytic:.6e} disagrees with central \
-                         FD of the gradient {fd:.6e} at row {row} (rel {rel:.3e}); a product-rule \
-                         term is dropped or mis-signed"
+                        "flex Hessian H[{v}][{u}] = {analytic:.6e} disagrees with central \
+                         FD of the gradient {fd:.6e} at row {row} (rel {rel:.3e})"
                     );
                 }
             }
         }
-        // Surface the achieved tightness for the record.
-        assert!(
-            max_rel <= 1e-6,
-            "flex Hessian FD oracle max rel {max_rel:.3e}"
-        );
-    }
-
-    /// ARBITER (diagnostic): is the H[0][0] flex-Hessian vs FD-of-gradient gap a
-    /// REAL hand-derivation bug or just FD-truncation / intercept-re-solve noise
-    /// in the witness? Sweep the central-difference step `h` on the worst entry
-    /// (row 2, [q][q]); if the gap scales ~h^2 it is FD truncation (the analytic
-    /// Hessian is right, the witness bound is just too tight); if it stays flat
-    /// as h shrinks it is a genuine dropped/mis-signed term. Richardson-cancel
-    /// the O(h^2) term and report the residual. Panics with the table so the
-    /// harness surfaces the numbers (stdout is otherwise suppressed).
-    #[test]
-    fn arbiter_flex_hessian_h00_fd_step_scaling() {
-        let n = 12usize;
-        let (family, states) = make_flex_oracle_family(n);
-        let cache = family
-            .build_exact_eval_cache(&states)
-            .expect("flex exact eval cache");
-        let primary = &cache.primary;
-        let row = 2usize;
-        let u = primary.q; // intercept / q axis => H[0][0]
-        let v = primary.q;
-
-        let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, row);
-        let (_neglog, _grad, analytic_hess) = family
-            .compute_row_primary_gradient_hessian(row, &states, primary, row_ctx)
-            .expect("analytic flex gradient + hessian");
-        let analytic = analytic_hess[[v, u]];
-
-        let fd_at = |h: f64| -> f64 {
-            let gp = flex_gradient_at_perturbed(&family, &states, primary, row, u, h);
-            let gm = flex_gradient_at_perturbed(&family, &states, primary, row, u, -h);
-            (gp[v] - gm[v]) / (2.0 * h)
-        };
-
-        // Coarse and fine central-difference steps. If the analytic Hessian is
-        // CORRECT and the witness gap is pure O(h^2) FD truncation, halving h
-        // quarters the gap; the Richardson combination cancels that O(h^2) term
-        // and lands on the analytic value to the intercept-re-solve floor
-        // (~1e-9). If instead a hand product-rule term is dropped, the gap is
-        // h-INDEPENDENT and the Richardson residual stays at the bug magnitude.
-        let h = 1e-3_f64;
-        let fd_h = fd_at(h);
-        let fd_half = fd_at(h * 0.5);
-        let fd_quarter = fd_at(h * 0.25);
-        let gap_h = (analytic - fd_h).abs();
-        let gap_half = (analytic - fd_half).abs();
-        let gap_quarter = (analytic - fd_quarter).abs();
-        let rich = (4.0 * fd_half - fd_h) / 3.0;
-        let rich_gap = (analytic - rich).abs();
-        let denom = analytic.abs().max(1.0);
-
-        // DIAGNOSTIC RECORD (shown on failure; this is the dispositive table):
-        let record = format!(
-            "FLEX H[0][0] ARBITER row 2: analytic={analytic:+.12e} \
-             fd(h)={fd_h:+.12e} fd(h/2)={fd_half:+.12e} fd(h/4)={fd_quarter:+.12e} \
-             gap(h)={gap_h:.3e} gap(h/2)={gap_half:.3e} gap(h/4)={gap_quarter:.3e} \
-             ratio_h_over_half={:.3} ratio_half_over_quarter={:.3} \
-             richardson={rich:+.12e} richardson_gap={rich_gap:.3e} (rich_rel={:.3e})",
-            gap_h / gap_half.max(f64::MIN_POSITIVE),
-            gap_half / gap_quarter.max(f64::MIN_POSITIVE),
-            rich_gap / denom,
-        );
-
-        // VERDICT: the analytic Hessian is correct iff the FD gap is O(h^2) — i.e.
-        // the Richardson-extrapolated second derivative (truncation-cancelled)
-        // matches it to the intercept-solve floor. A genuine dropped term leaves
-        // a Richardson residual at the bug scale (~1e-5), failing this with the
-        // record above so the harness surfaces the numbers.
-        assert!(
-            rich_gap / denom <= 1e-7,
-            "{record}\nVERDICT: Richardson residual exceeds the FD-truncation floor — \
-             the hand H[0][0] genuinely diverges (real dropped/mis-signed term), NOT FD noise"
-        );
     }
 }

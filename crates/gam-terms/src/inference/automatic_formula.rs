@@ -33,7 +33,9 @@ use std::collections::{BTreeSet, HashSet};
 
 use gam_data::{ColumnKindTag, EncodedDataset, canonical_level_bits};
 
-use super::formula_dsl::{AUTOMATIC_REST_TERM, FormulaDslError, formula_rhs_terms};
+use super::formula_dsl::{
+    AUTOMATIC_REST_TERM, FormulaDslError, column_reference, formula_rhs_terms, formula_text,
+};
 
 /// Distinct values at which a numeric column identifies a curvature direction
 /// beyond the intercept and slope: the dimension of the second-order
@@ -68,6 +70,7 @@ pub enum AutomaticColumnTerm {
 }
 
 impl AutomaticColumnTerm {
+    /// The term on the column that `column` references.
     fn term_text(&self, column: &str) -> Option<String> {
         match self {
             Self::Smooth => Some(format!("s({column})")),
@@ -136,24 +139,15 @@ pub fn formula_without_automatic_term(formula: &str) -> Result<String, FormulaDs
         .map(|term| term.trim())
         .filter(|term| *term != AUTOMATIC_REST_TERM)
         .collect();
-    Ok(assemble_formula(&response, &explicit))
+    Ok(assemble_formula(&response, &explicit)?)
 }
 
-pub(crate) fn assemble_formula(response: &str, terms: &[&str]) -> String {
+pub(crate) fn assemble_formula(response: &str, terms: &[&str]) -> Result<String, String> {
     if terms.is_empty() {
-        format!("{response} ~ 1")
+        formula_text(response, "1")
     } else {
-        format!("{response} ~ {}", terms.join(" + "))
+        formula_text(response, &terms.join(" + "))
     }
-}
-
-/// Whether `name` can appear as a bare column reference in a formula.
-fn is_formula_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
 }
 
 /// Replace the `.` term of `formula` with one term per column of `dataset` that
@@ -187,17 +181,10 @@ pub fn expand_automatic_formula(
         if reserved.contains(name) {
             continue;
         }
-        if !is_formula_identifier(name) {
-            return Err(format!(
-                "the `.` term cannot reference column '{name}': a formula column name must \
-                 start with a letter or '_' and contain only letters, digits, '_' and '.'; \
-                 rename the column or write the formula explicitly"
-            ));
-        }
         let rule = automatic_column_term(dataset, column_index);
-        match rule.term_text(name) {
-            Some(term) => automatic_terms.push(term),
-            None => notes.extend(rule.drop_note(name)),
+        match rule.drop_note(name) {
+            Some(note) => notes.push(note),
+            None => automatic_terms.extend(rule.term_text(&column_reference(name)?)),
         }
     }
 
@@ -210,7 +197,7 @@ pub fn expand_automatic_formula(
             expanded.push(term);
         }
     }
-    let formula = assemble_formula(&response, &expanded);
+    let formula = assemble_formula(&response, &expanded)?;
     notes.insert(0, format!("automatic formula: {formula}"));
     Ok(AutomaticFormula { formula, notes })
 }
@@ -306,14 +293,23 @@ mod tests {
     }
 
     #[test]
-    fn repeated_dot_and_unaddressable_columns_are_refused() {
+    fn a_name_that_is_no_identifier_is_quoted() {
+        let column = |name| (name, ColumnKindTag::Continuous, vec![1.0, 2.0, 3.0]);
+        let data = dataset(&[column("body mass"), column("0"), column("x")]);
+        let out = expand_automatic_formula("`body mass` ~ .", &data, &reserved(&["body mass"]));
+        assert_eq!(out.unwrap().formula, "`body mass` ~ s(`0`) + s(x)");
+        assert_eq!(
+            formula_without_automatic_term("`body mass` ~ . + x").unwrap(),
+            "`body mass` ~ x"
+        );
+        let data = dataset(&[column("y"), column("a`b")]);
+        let error = expand_automatic_formula("y ~ .", &data, &reserved(&["y"])).unwrap_err();
+        assert!(error.contains("a`b"), "{error}");
+    }
+
+    #[test]
+    fn a_repeated_dot_is_refused() {
         assert!(expand_automatic_formula("y ~ . + .", &mixed(), &reserved(&["y"])).is_err());
-        let bad = dataset(&[
-            ("y", ColumnKindTag::Continuous, vec![1.0, 2.0, 3.0]),
-            ("0", ColumnKindTag::Continuous, vec![1.0, 2.0, 3.0]),
-        ]);
-        let err = expand_automatic_formula("y ~ .", &bad, &reserved(&["y"])).unwrap_err();
-        assert!(err.contains("'0'") && err.contains("rename"), "{err}");
     }
 
     #[test]

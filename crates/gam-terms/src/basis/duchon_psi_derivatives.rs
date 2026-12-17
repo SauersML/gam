@@ -1520,7 +1520,7 @@ pub(crate) fn duchon_frozen_radial_chart(
             return Ok(z_kernel);
         }
         crate::bail_invalid_basis!(
-            "Duchon {site} ψ-derivative requires the frozen data-metric radial reparam V, but              the spec carries none while the constrained kernel block has {} columns. The              forward build adopts a fresh V(ψ) for this spec, so a derivative taken in the raw              Z chart is the exact derivative of a different penalty (#2638). Replay              BasisMetadata::Duchon::radial_reparam onto the spec first, as the κ-optimizer does.",
+            "Duchon {site} ψ-derivative requires the frozen data-metric radial reparam V, but the spec carries none while the constrained kernel block has {} columns. The forward build adopts a fresh V(ψ) for this spec, so a derivative taken in the raw Z chart is the exact derivative of a different penalty (#2638). Replay BasisMetadata::Duchon::radial_reparam onto the spec first, as the κ-optimizer does.",
             z_kernel.ncols()
         );
     };
@@ -1540,7 +1540,7 @@ pub(crate) fn build_duchon_design_psi_derivativeswithworkspace(
     spec: &DuchonBasisSpec,
     identifiability_transform: Option<&Array2<f64>>,
     workspace: &mut BasisWorkspace,
-) -> Result<ScalarDesignPsiDerivatives, BasisError> {
+) -> Result<ImplicitDesignPsiDerivative, BasisError> {
     let length_scale = spec.hybrid_length_scale()?.ok_or_else(|| {
         BasisError::InvalidInput(
             "exact Duchon log-kappa derivatives require hybrid Duchon with length_scale"
@@ -1575,9 +1575,6 @@ pub(crate) fn build_duchon_design_psi_derivativeswithworkspace(
             zf.nrows()
         );
     }
-    let p_final = identifiability_transform
-        .map(|zf| zf.ncols())
-        .unwrap_or(p_padded);
     // gam#979: the forward design ships `α·K` (see `duchon_kernel_chart`), so
     // the design ψ-derivative is formed under that same chart.
     let chart = duchon_kernel_chart(
@@ -1595,7 +1592,6 @@ pub(crate) fn build_duchon_design_psi_derivativeswithworkspace(
         data,
         centers,
         spec.aniso_log_scales.as_deref(),
-        p_final,
         Some(z_kernel),
         identifiability_transform.cloned(),
         poly_cols,
@@ -1791,7 +1787,7 @@ pub fn build_duchon_basis_log_kappa_derivativeswith_collocationwithworkspace(
     operator_collocation_points: Option<ArrayView2<'_, f64>>,
     workspace: &mut BasisWorkspace,
 ) -> Result<BasisPsiDerivativeBundle, BasisError> {
-    let design_derivatives = build_duchon_design_psi_derivativeswithworkspace(
+    let design_operator = build_duchon_design_psi_derivativeswithworkspace(
         data,
         centers,
         spec,
@@ -1838,19 +1834,11 @@ pub fn build_duchon_basis_log_kappa_derivativeswith_collocationwithworkspace(
             expected_derivative_count
         );
     }
-    Ok(BasisPsiDerivativeBundle {
-        first: BasisPsiDerivativeResult {
-            design_derivative: design_derivatives.design_first,
-            penalties_derivative,
-            implicit_operator: None,
-        },
-        second: BasisPsiSecondDerivativeResult {
-            designsecond_derivative: design_derivatives.design_second_diag,
-            penaltiessecond_derivative,
-            implicit_operator: None,
-        },
-        implicit_operator: design_derivatives.implicit_operator,
-    })
+    Ok(BasisPsiDerivativeBundle::operator_backed(
+        design_operator,
+        penalties_derivative,
+        penaltiessecond_derivative,
+    ))
 }
 
 /// The amplitude `α` the forward Duchon basis multiplies into every kernel
@@ -2181,36 +2169,12 @@ pub(crate) fn build_duchon_basis_designwithworkspace(
         .as_ref()
         .filter(|_| hybrid_eval.is_none())
         .and_then(|kind| {
-            if n.saturating_mul(k) < RADIAL_PROFILE_MIN_PAIRS {
-                return None;
-            }
-            let (r_lo, r_hi) = (0..n)
-                .into_par_iter()
-                .map(|i| {
-                    let mut lo = f64::INFINITY;
-                    let mut hi = 0.0_f64;
-                    for j in 0..k {
-                        let r = if let Some(scales) = axis_scales.as_deref() {
-                            aniso_distance_rows_with_scales(data, i, centers, j, scales)
-                        } else {
-                            euclidean_distance_rows(data, i, centers, j)
-                        };
-                        if r > 0.0 {
-                            lo = lo.min(r);
-                            hi = hi.max(r);
-                        }
-                    }
-                    (lo, hi)
+            radial_profile::RadialProfile::for_sweep(kind, n.saturating_mul(k), || {
+                radial_profile::par_radius_range(n, k, |i, j| match axis_scales.as_deref() {
+                    Some(scales) => aniso_distance_rows_with_scales(data, i, centers, j, scales),
+                    None => euclidean_distance_rows(data, i, centers, j),
                 })
-                .reduce(
-                    || (f64::INFINITY, 0.0_f64),
-                    |a, b| (a.0.min(b.0), a.1.max(b.1)),
-                );
-            if r_lo.is_finite() && r_hi > r_lo {
-                radial_profile::RadialProfile::build(kind, r_lo, r_hi)
-            } else {
-                None
-            }
+            })
         });
     let mut basis = Array2::<f64>::zeros((n, total_cols));
     // Process rows in chunks to amortize thread-local allocation across many rows.
@@ -2309,17 +2273,7 @@ pub(crate) fn build_duchon_basis_designwithworkspace(
     // `duchon_resolve_radial_chart` rotates its raw basis, so a replay reproduces the
     // cold build's design bit for bit.
     if let Some(v) = radial_reparam {
-        let rotated_kernel = fast_ab(&basis.slice(s![.., 0..kernel_cols]), v);
-        let mut rotated = Array2::<f64>::zeros((n, rotated_kernel.ncols() + poly_cols));
-        rotated
-            .slice_mut(s![.., 0..rotated_kernel.ncols()])
-            .assign(&rotated_kernel);
-        if poly_cols > 0 {
-            rotated
-                .slice_mut(s![.., rotated_kernel.ncols()..])
-                .assign(&basis.slice(s![.., kernel_cols..]));
-        }
-        basis = rotated;
+        basis = transform_leading_columns(basis, v)?;
     }
 
     Ok(DuchonBasisDesign { basis })

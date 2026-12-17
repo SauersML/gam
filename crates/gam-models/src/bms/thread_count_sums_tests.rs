@@ -3,19 +3,18 @@
 //! them.
 
 use super::factored_link_block_3290_tests::empirical_flex_fixture;
-use super::*;
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_problem::ParameterBlockState;
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
 
-/// Eight chunks of the dense sums, so that one thread and eight have different
+/// Eight base blocks of the sums, so that one thread and eight have different
 /// groups to form.
-const ROWS: usize = 8 * ROW_CHUNK_SIZE;
+const ROWS: usize = 8 * gam_linalg::pairwise_reduce::BASE_CHUNK;
 
 #[test]
 fn row_sums_of_a_flexible_fit_keep_their_bits_on_any_number_of_threads() {
-    let (mut family, fixture_states) = empirical_flex_fixture(3);
+    let (mut family, fixture_states) = empirical_flex_fixture(3, 0.32);
     let unit = |row: usize, step: f64| ((row as f64 + 0.5) * step).fract();
     let design = |step: f64| {
         Array2::from_shape_fn((ROWS, 2), |(row, column)| {
@@ -58,20 +57,16 @@ fn row_sums_of_a_flexible_fit_keep_their_bits_on_any_number_of_threads() {
             .expect("thread pool")
             .install(|| {
                 let log_likelihood = family
-                    .log_likelihood_from_exact_cache(&states, &cache)
+                    .flex_log_likelihood(&states, &cache)
                     .expect("log likelihood");
-                let dense = family
-                    .exact_newton_joint_hessian_dense_from_cache(&states, &cache)
-                    .expect("dense Hessian");
                 let fused = family
-                    .exact_newton_joint_fused_gradient_dense_from_cache(&states, &cache)
+                    .flex_joint_gradient_hessian(&states, &cache)
                     .expect("gradient and dense Hessian");
                 let bits = |values: &mut dyn Iterator<Item = &f64>| -> Vec<u64> {
                     values.map(|value| value.to_bits()).collect()
                 };
                 [
                     ("log likelihood", vec![log_likelihood.to_bits()]),
-                    ("dense Hessian", bits(&mut dense.iter())),
                     (
                         "fused log likelihood",
                         vec![fused.gradient.log_likelihood.to_bits()],

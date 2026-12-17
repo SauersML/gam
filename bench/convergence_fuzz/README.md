@@ -1,110 +1,45 @@
-# Convergence fuzzer for additive default fits
+# Convergence fuzzer
 
-A seeded fuzzer that asks one question of the engine: **does the default fit
-of an ordinary additive model certify?** It draws random additive
-data-generating processes, fits `y ~ s(x0) + ... + s(x{p-1})` with every
-default left alone, and records every way a fit can fall short.
+A seeded fuzzer that asks one question of the engine: **does a default fit certify?** It
+draws random models, fits them with every default left alone, and records every way a fit can
+fall short.
 
 ```sh
 cd bench
-python -m convergence_fuzz.run full  --out /tmp/fuzz/after  --jobs 3
+python -m convergence_fuzz.run additive --out /tmp/fuzz/after --jobs 3
 python -m convergence_fuzz.run quick --out /tmp/fuzz/quick
 python -m convergence_fuzz.triage /tmp/fuzz/after                  # report by cause
-python -m convergence_fuzz.triage /tmp/fuzz/before /tmp/fuzz/after # before/after
-python -m pytest convergence_fuzz/test_quick.py                    # the regression gate
+python -m convergence_fuzz.triage /tmp/fuzz/before /tmp/fuzz/after # before and after
+python -m convergence_fuzz.worker KIND CASE FAMILY N SEED          # rerun one fit
 ```
 
-The installed `gamfit` wheel is what gets fuzzed (`maturin develop --release`
-first); each worker runs with only `bench/` on `PYTHONPATH`, so the source
-tree's `./gamfit` is never imported by accident.
+The installed `gamfit` wheel is what gets fuzzed. Workers run with only `bench/` on
+`PYTHONPATH`, so the source tree's `./gamfit` is never imported by accident.
 
-## The DGP space (`dgp.py`)
+## What is drawn
 
-A *case* is an integer; `numpy.random.default_rng((ROOT_SEED, case))` fixes
-everything about its DGP except the family and `n`:
+| plan | generator | what varies | fits |
+|---|---|---|---:|
+| `additive` | `additive.py` | `y ~ s(x0) + ...` with 1 to 8 covariates; uniform, skewed, heavy-tailed, clustered, tied and outlying covariates at any location and scale; linear, sinusoid, step, spiky and flat truths; n from 30 to 10,000; Gaussian, binomial, Poisson | 3,384 |
+| `terms` | `terms.py` | the term structure: tensors, `ti`, `by=`, factors with rare levels, random intercepts with 5 to 2,000 levels, cyclic, 2-D, shape-constrained and concurvity terms; n in 50, 500, 5,000 | 1,080 |
+| `families` | `families.py` | every family and link, with data at the edges of its support, extreme dispersion, no signal and extreme units; n in 50, 500, 5,000 | 1,368 |
+| `quick` | all three | the fixture of every cause found and fixed, and a fixed sample that covers every term kind and family | |
 
-| axis | values |
-|---|---|
-| covariates `p` | 1 .. 8 |
-| covariate distribution | uniform, skewed (log-normal), heavy-tailed (Student t, df 1-3), clustered (2-5 tight clusters), discrete/tied (2-20 levels), x-outliers (0.5-3% of rows 20-100 sd out) |
-| covariate location / scale | `N(0, 10)` / log-uniform over `1e-2 .. 1e2` |
-| true shape per covariate | linear, sinusoid, step (1-3 jumps), spiky (narrow bump), flat |
-| family | gaussian (identity), binomial (logit), poisson (log) |
-| `n` | 30, 100, 1 000, 10 000 |
+`test_quick.py` runs `quick` and requires zero failures. A cause that is still open shows in
+the reports of the full plans and gets its fixture (`run.FIXTURES`) in the change that fixes it.
 
-Each shape is evaluated on the covariate's robust unit scale and scaled so the
-linear predictor stays bounded on the training hull (a heavy-tailed covariate
-must not overflow the Poisson mean in the truth itself). Held-out rows see the
-truth held at its boundary value outside the training range.
+## What counts as a failure
 
-The `full` plan is 180 cases x `n` in {30, 100, 1 000} x 3 families, plus
-the first 24 cases (which draw every `p` from 1 to 8) at `n = 10 000`:
-**1 692 reps, 3 384 fits**. A rep at `n = 10 000` costs one to fifteen
-single-threaded minutes, about a hundred times one at `n = 1 000`.
-`quick` is the seeded fixture of every root cause this fuzzer found and fixed
-(`run.FIXTURES`), and `test_quick.py` requires zero failures on it. A cause
-that is still open, in this lane or another, shows up in the `full` report
-and gets its fixture in `quick` in the same change that fixes it.
+`triage.py` names the first of: `hang`, `memcap` or `crash` (the harness's safety net, never a
+solver budget), `raise:<phase>:<message>`, `uncertified`, `nonfinite`, `mean_outside_interval`
+(inverse links only), `outside_unit` (a proportion below 0 or above 1), `scale_off_truth`
+(families only) and `reml_mismatch` (additive only).
 
-## What one rep checks (`worker.py`)
+An additive rep fits its model a second time, on permuted rows with every covariate under a
+random positive affine map. A B-spline basis on the data range is equivariant under both, so
+both problems have the same optimum and the same criterion value there. A gap above
+`1e-6 + 1e-6 max(|V_fit|, |V_refit|)` means one search stopped short, or the optimum is not
+unique, which is a finding of its own.
 
-Each rep is one subprocess, launched through
-`pygam_compare.run.run_isolated` (pinned single-thread pools, process-tree
-RSS polling, scratch cwd). It runs, recording every exception:
-
-1. `fit` - `gamfit.fit(train, formula, family=...)`;
-2. `summary` - certificate, REML/LAML score, EDF, lambdas;
-3. `predict` - posterior-mean prediction on the held-out rows;
-4. `interval` - 95% interval on 500 held-out rows;
-5. `refit` - the same model on a row permutation of the same data with every
-   covariate under a random positive affine map `x -> a x + b`.
-
-## Failure causes (`triage.py`)
-
-A rep fails on the first of, in order: `hang` / `memcap` / `crash` (the
-harness safety net), `raise:<phase>:<Type>: <message head>` (digits folded to
-`#` so one cause clusters), `uncertified:<fit|refit>:<kind>` (a fit object
-whose certificate does not say certified), `nonfinite:<what>`, and
-`reml_mismatch:<fit|refit>_worse`.
-
-The timeout (900 s) and memory cap are a safety net for the harness, never a
-solver budget: a rep that trips either is recorded as a failure and never
-retried or excused.
-
-### REML comparison
-
-The trusted comparison for a certified fit's REML/LAML score is the same
-model's refit. A B-spline basis on the data range with data-driven knots is
-equivariant under row permutation and a positive affine map of each
-covariate, and a derivative penalty only rescales under that map, so both
-problems have the same optimum and the same criterion value there. Two
-certified optima of one problem agree to the certificate's own stationarity
-accuracy; the gate is `|V_fit - V_refit| > 1e-6 + 1e-6 max(|V_fit|, |V_refit|)`,
-and the worse of the two is the one whose search stopped short (or whose
-problem has more than one optimum, which is a finding of its own).
-
-## Results
-
-`triage.py DIR_BEFORE DIR_AFTER` regenerates the before/after table from two
-runs. The full plan on main at 99940493 (before) and with the latched
-spectral-position block of the #784 correction (after), by primary cause,
-message heads abbreviated:
-
-| cause | before | after |
-|---|---:|---:|
-| `raise:fit` outer optimization did not certify a stationary optimum | 157 | 147 |
-| `raise:fit` smooth term remains under-resolution-uncertain | 76 | 76 |
-| `raise:fit` #784 block-local correction: order search refused | 32 | 32 |
-| `hang` | 26 | 22 |
-| `raise:refit` outer optimization did not certify a stationary optimum | 19 | 24 |
-| `raise:fit` declined a certified optimum that an evaluated state beats | 8 | 8 |
-| `raise:fit` Newton decrement above tolerance | 5 | 5 |
-| `reml_mismatch:refit_worse` | 3 | 3 |
-| `reml_mismatch:fit_worse` | 1 | 2 |
-| `raise:fit` / `raise:refit` under-resolution-uncertain (other types) | 2 | 4 |
-| `nonfinite:*_reml_score` exactly interpolating Gaussian fit | 2 | 2 |
-| **total** | **331 / 1692 (19.56%)** | **325 / 1692 (19.21%)** |
-
-The fixed cause's fixture is `run.FIXTURES` (`case0/binomial/n1000`). The
-rest of the net change is outer-search trajectories moving, both ways, once
-the criterion no longer jumps; those failures belong to the causes above.
+The last full `additive` run on record (main at 99940493) failed in 331 of 1,692 reps, half of
+them because the outer optimization did not certify a stationary optimum.

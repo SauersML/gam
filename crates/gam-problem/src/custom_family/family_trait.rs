@@ -21,9 +21,10 @@ use crate::custom_family::psi_design::{
 };
 use gam_linalg::matrix::DesignMatrix;
 use crate::{
-    BlockGeometryDirectionalDerivative, BlockWorkingSet, ExactNewtonJointPsiSecondOrderTerms,
-    ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace, ExactNewtonOuterObjective,
-    ExactOuterDerivativeOrder, ParameterBlockSpec, ParameterBlockState, PseudoLogdetMode,
+    BlockGeometryDirectionalDerivative, BlockWorkingSet, DriftDerivResult,
+    ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
+    ExactNewtonOuterObjective, ExactOuterDerivativeOrder, ParameterBlockSpec, ParameterBlockState,
+    PseudoLogdetMode,
 };
 // The coordinate declaration `block_coefficient_coordinate` returns, re-exported
 // beside the constraint types it is derived from (#2748).
@@ -721,38 +722,15 @@ pub trait CustomFamily {
         false
     }
 
-    /// Per-block output-channel assignment for the identifiability audit.
+    /// The output channel (distribution parameter or class) that each block drives, counted from
+    /// zero.
     ///
-    /// Multi-parameter families (Dirichlet, beta, Gaussian/binomial
-    /// location-scale, multinomial, …) drive several *independent* linear
-    /// predictors `η_r = X_r β_r`, one per distributional parameter / class.
-    /// Each [`ParameterBlockSpec`] feeds exactly one of those output channels.
-    /// When two blocks share the same covariate basis (e.g. every Dirichlet
-    /// component uses the same `[1 | B]`), their columns are *not* gauge
-    /// aliases — they are block-diagonal entries of the true joint Jacobian
-    /// `blkdiag(X_0, …, X_{m-1})`, full rank `Σ p_b`.
-    ///
-    /// The pre-fit identifiability audit can only see this block-diagonal
-    /// structure through the **channel-aware** route, which requires each
-    /// block to carry a multi-output `jacobian_callback` (n_outputs > 1).
-    /// Families built via the canonical helpers (`build_location_scale_block`,
-    /// `MultinomialFamily::build_block_specs`) wire that callback themselves;
-    /// families fit through the low-level `fit_custom_family` API with
-    /// hand-built specs do not, and the flat audit then mistakes the repeated
-    /// shared basis for cross-block aliases and refuses a well-posed fit
-    /// (issues #319 / #363 / #558).
-    ///
-    /// Returning `Some(channels)` — a vector of length `specs.len()` giving the
-    /// zero-based output channel each block drives — lets `fit_custom_family`
-    /// install the appropriate `AdditiveBlockJacobian` on any block that
-    /// lacks an explicit callback, so the audit routes channel-aware
-    /// automatically. The total channel count is `channels.iter().max() + 1`.
-    ///
-    /// Default: every block drives output channel 0. `wire_output_channels`
-    /// recognizes this as the single-output flat route and leaves specs unchanged.
-    ///
-    /// When `Some`, the returned vector MUST have length equal to the number
-    /// of blocks; `fit_custom_family` surfaces a structured error otherwise.
+    /// Two blocks on the same covariate basis are aliases of each other if they feed one predictor,
+    /// and separate blocks of the joint Jacobian if they feed different ones (gam#319, gam#363,
+    /// gam#558). `fit_custom_family` gives every block without a Jacobian callback of its own an
+    /// `AdditiveBlockJacobian` for its channel, so that the identifiability audit sees the
+    /// difference. The default, channel 0 for every block, and `None` leave the specs unchanged. A
+    /// vector of another length than `specs` is an error.
     fn output_channel_assignment(&self, specs: &[ParameterBlockSpec]) -> Option<Vec<usize>> {
         Some(vec![0; specs.len()])
     }
@@ -2777,6 +2755,9 @@ pub trait CustomFamily {
     /// The current block-local exact-Newton psi hooks are not sufficient for a
     /// full joint hyper Hessian on coupled families; joint exact-joint hyper
     /// evaluation must use this flattened-coefficient hook instead.
+    ///
+    /// This hook and the two below default to what the family's ψ workspace
+    /// answers, so a family with a workspace need not write them.
     fn exact_newton_joint_psi_terms(
         &self,
         block_states: &[ParameterBlockState],
@@ -2788,7 +2769,10 @@ pub trait CustomFamily {
         assert_states_match_specs(block_states, specs, "exact Newton joint psi terms");
         assert_hyper_layout_matches_specs(hyper_layout, specs, "exact Newton joint psi terms");
         assert_psi_index_in_layout(hyper_layout, psi_index, "exact Newton joint psi terms");
-        Ok(None)
+        match self.exact_newton_joint_psi_workspace(block_states, specs, hyper_layout)? {
+            Some(workspace) => workspace.first_order_terms(psi_index),
+            None => Ok(None),
+        }
     }
 
     /// Optional exact second-order joint psi terms over the flattened
@@ -2831,7 +2815,10 @@ pub trait CustomFamily {
             psi_index_j,
             "exact Newton joint psi second-order terms (j)",
         );
-        Ok(None)
+        match self.exact_newton_joint_psi_workspace(block_states, specs, hyper_layout)? {
+            Some(workspace) => workspace.second_order_terms(psi_index_i, psi_index_j),
+            None => Ok(None),
+        }
     }
 
     /// Optional per-evaluation workspace for exact joint ψ derivatives.
@@ -2927,7 +2914,16 @@ pub trait CustomFamily {
             d_beta_flat.iter().all(|v| !v.is_nan()),
             "{context}: NaN entry in the joint coefficient direction"
         );
-        Ok(None)
+        let Some(workspace) =
+            self.exact_newton_joint_psi_workspace(block_states, specs, hyper_layout)?
+        else {
+            return Ok(None);
+        };
+        let drift = workspace.hessian_directional_derivative(psi_index, d_beta_flat)?;
+        Ok(drift.map(|drift| match drift {
+            DriftDerivResult::Dense(matrix) => matrix,
+            DriftDerivResult::Operator(operator) => operator.to_dense(),
+        }))
     }
 
     /// [`Self::exact_newton_joint_psihessian_directional_derivative`] along

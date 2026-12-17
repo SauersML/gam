@@ -88,6 +88,27 @@ def test_a_precision_of_the_residuals_is_a_matrix() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("formula", "fitted"),
+    [
+        ("soil ~ .", "soil ~ s(x) + factor(g)"),
+        ("~ .", "y0 ~ s(x) + factor(g)"),
+    ],
+)
+def test_a_dot_takes_every_column_but_the_response(formula: str, fitted: str) -> None:
+    frame = _simplex_frame(20, noise=0.05) | {"batch": [1.0] * 20}
+    with pytest.warns(gamfit.errors.GamInferenceWarning) as caught:
+        model = gamfit.fit(
+            frame,
+            formula,
+            response_geometry="simplex",
+            response_columns=["y0", "y1", "y2"],
+        )
+    assert model.summary()["formula"] == fitted
+    assert any("dropped column 'batch'" in str(warning.message) for warning in caught)
+    assert any("dropped column 'batch'" in note for note in model.summary()["notes"])
+
+
 def _simplex_frame(n: int, noise: float = 0.0) -> dict[str, list[float]]:
     x = np.linspace(0.0, 1.0, n)
     y = np.column_stack([0.3 + 0.2 * x, np.full(n, 0.3), 0.4 - 0.2 * x])
@@ -103,17 +124,10 @@ def _simplex_frame(n: int, noise: float = 0.0) -> dict[str, list[float]]:
 
 
 _DROPPED_BY_THE_JOINT_TANGENT_FIT = {
-    "latents": lambda n: {
-        "t": gamfit.smooth.LatentCoord(n=n, d=1, init=np.zeros((n, 1)), aux_prior={"u": np.zeros((n, 1))})
-    },
     "smooths": lambda n: {"x": gamfit.smooth.BSpline()},
-    "penalties": lambda n: [
-        gamfit.penalties.AuxConditionalPriorPenalty(
-            lambda_per_row=np.ones((n, 1, 1)), weight=1.0, target="t"
-        )
-    ],
     "precision_hyperpriors": lambda n: {"g": (3.0, 0.5)},
     "scale_dimensions": lambda n: True,
+    "negative_binomial_theta": lambda n: 2.0,
 }
 
 

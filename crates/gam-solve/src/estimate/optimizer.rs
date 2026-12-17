@@ -631,255 +631,6 @@ fn reserve_dense_covariance_bundle(p: usize) -> Option<gam_runtime::resource::Me
     }
 }
 
-/// One node precision of a factorized fit's smoothing mixture (gam#3229): the
-/// dense `M̂ + Σ_k expm1(δ_k) R_kᵀR_k` in the original basis, factored once and
-/// served through certified solves, with no inverse formed.
-struct FactoredNodePrecision {
-    matrix: gam_linalg::matrix::SymmetricMatrix,
-    factor: Box<dyn FactorizedSystem>,
-}
-
-impl FactoredNodePrecision {
-    fn factor(
-        precision: &Array2<f64>,
-        drift_roots: &[Array2<f64>],
-        weights: &[f64],
-    ) -> Result<Self, String> {
-        let mut node = precision.clone();
-        for (root, &weight) in drift_roots.iter().zip(weights) {
-            node.scaled_add(weight, &root.t().dot(root));
-        }
-        gam_linalg::matrix::symmetrize_in_place(&mut node);
-        Self::from_matrix(node)
-    }
-
-    /// Factor a node precision already formed, and mirrored, by
-    /// [`crate::constrained_posterior::SmoothingMixture::node_precision`].
-    fn from_matrix(node: Array2<f64>) -> Result<Self, String> {
-        let matrix = gam_linalg::matrix::SymmetricMatrix::Dense(node);
-        let factor = matrix.factorize(SymmetricAssembly::Mirrored)?;
-        Ok(Self { matrix, factor })
-    }
-}
-
-/// A dense route's mixture beside the covariance it publishes; a dense build
-/// that formed none is a wiring defect, reported as the reason.
-fn dense_mixture_with_covariance(
-    mixture: crate::constrained_posterior::SmoothingMixture,
-) -> Result<(crate::constrained_posterior::SmoothingMixture, Array2<f64>), String> {
-    match mixture.covariance().cloned() {
-        Some(published) => Ok((mixture, published)),
-        None => Err("a dense smoothing mixture formed no covariance".to_string()),
-    }
-}
-
-/// The published standard errors of a factorized fit's smoothing mixture
-/// (gam#3229): per node, the published diagonal of its truncated law through
-/// the same chunked solve and the same `factorized_standard_errors` judgement
-/// the conditional standard errors take, with `H_t⁻¹ = Qsᵀ·M_i⁻¹·Qs` served by
-/// the node's own factor; then `diag Σ_i w_i [V_i + (m_i − m̄)(m_i − m̄)ᵀ]` in the
-/// published coordinates, whose spread term reads `M·(m_i − m̄)`. The cost is
-/// one factorization and one chunked diagonal pass per node.
-fn factorized_mixture_standard_errors(
-    mixture: &crate::constrained_posterior::SmoothingMixture,
-    geometry: &crate::constrained_posterior::ConstrainedPosteriorGeometry,
-    penalized_hessian: &Array2<f64>,
-    conditioning: &crate::estimate::penalty::ParametricColumnConditioning,
-    qs: &Array2<f64>,
-    chunk_cols: usize,
-) -> Result<Result<Array1<f64>, String>, EstimationError> {
-    use crate::constrained_posterior::NodeSolve;
-
-    let factor_node = |index: usize| {
-        mixture
-            .node_precision(penalized_hessian.view(), index)
-            .and_then(FactoredNodePrecision::from_matrix)
-    };
-    let nodes = match mixture.node_truncations(
-        penalized_hessian.view(),
-        &geometry.constraints,
-        factor_node,
-    ) {
-        Ok(nodes) => nodes,
-        Err(reason) => return Ok(Err(reason)),
-    };
-    let weight = 1.0 / nodes.len() as f64;
-    let p = penalized_hessian.nrows();
-    let mut mean = Array1::<f64>::zeros(p);
-    for (_, truncation) in &nodes {
-        mean.scaled_add(weight, &truncation.mean);
-    }
-    let mut variance = Array1::<f64>::zeros(qs.nrows());
-    for (index, (node, truncation)) in nodes.iter().enumerate() {
-        let inverse_diagonal = crate::estimate::penalty::factorized_published_inverse_diagonal(
-            conditioning,
-            qs,
-            chunk_cols,
-            |rhs, rows| {
-                node.solve(&qs.dot(rhs))
-                    .map(|solved| qs.t().dot(&solved))
-                    .map_err(|reason| {
-                        EstimationError::RemlOptimizationFailed(format!(
-                            "smoothing mixture node {index} standard errors at rows {}..{}: \
-                             {reason}",
-                            rows.start, rows.end
-                        ))
-                    })
-            },
-        )?;
-        let node_standard_errors = crate::estimate::penalty::factorized_standard_errors(
-            conditioning,
-            &inverse_diagonal,
-            mixture.covariance_scale(),
-            None,
-            truncation.correction.as_ref(),
-            false,
-        )?;
-        let spread = conditioning
-            .left_multiply_by_m(&(&truncation.mean - &mean).insert_axis(ndarray::Axis(1)));
-        for row in 0..variance.len() {
-            variance[row] += weight
-                * (node_standard_errors[row] * node_standard_errors[row]
-                    + spread[[row, 0]] * spread[[row, 0]]);
-        }
-    }
-    Ok(Ok(variance.mapv(f64::sqrt)))
-}
-
-impl crate::constrained_posterior::NodeSolve for FactoredNodePrecision {
-    fn solve(&self, rhs: &Array2<f64>) -> Result<Array2<f64>, String> {
-        let solution = self.factor.solvemulti(rhs)?;
-        certify_factorized_inference_solve(
-            &self.matrix,
-            rhs,
-            &solution,
-            "smoothing mixture node solve",
-        )
-        .map_err(|error| error.to_string())?;
-        Ok(solution)
-    }
-}
-
-impl crate::constrained_posterior::NodePrecision for FactoredNodePrecision {
-    fn dense_inverse(&self) -> Option<Result<Array2<f64>, String>> {
-        None
-    }
-}
-
-/// The penalty drifts of a standard fit as roots in the original basis the
-/// constrained posterior lives in (gam#3229): `R_k = √λ_k·[root_k]·Qsᵀ`, with
-/// `[root_k]` the canonical penalty's root embedded at its columns of the
-/// transformed frame, so `R_kᵀR_k = λ_k·Qs·S̃_k·Qsᵀ` over the penalties `H_t`
-/// carries, in the order `lambdas` and `V_ρ` name them.
-fn standard_route_drift_roots(
-    pirls_res: &crate::pirls::PirlsResult,
-    lambdas: &Array1<f64>,
-) -> Result<Vec<Array2<f64>>, EstimationError> {
-    let applied_penalties = pirls_res
-        .reparam_result
-        .applied_penalties()
-        .map_err(|error| {
-            EstimationError::LayoutError(format!(
-                "projecting the smoothing mixture's penalty drifts onto the reparameterization's \
-                 penalized subspace failed: {error}"
-            ))
-        })?;
-    if applied_penalties.len() != lambdas.len() {
-        return Err(EstimationError::RemlOptimizationFailed(format!(
-            "smoothing mixture: {} penalties for {} strengths",
-            applied_penalties.len(),
-            lambdas.len()
-        )));
-    }
-    let qs = &pirls_res.reparam_result.qs;
-    let p_t = qs.ncols();
-    applied_penalties
-        .iter()
-        .zip(lambdas.iter())
-        .map(|(penalty, &lambda)| {
-            let range = &penalty.col_range;
-            let root = &penalty.root;
-            if root.ncols() != range.len() {
-                return Err(EstimationError::LayoutError(format!(
-                    "smoothing mixture: a penalty root has {} columns on a {}-column block",
-                    root.ncols(),
-                    range.len()
-                )));
-            }
-            let mut embedded = Array2::<f64>::zeros((root.nrows(), p_t));
-            embedded
-                .slice_mut(ndarray::s![.., range.clone()])
-                .assign(root);
-            Ok(embedded.dot(&qs.t()) * lambda.sqrt())
-        })
-        .collect()
-}
-
-/// The smoothing-corrected θ-mixture of a standard constrained fit (gam#3229),
-/// in the frame its constrained posterior geometry lives in: the original
-/// internal basis, where `penalized_hessian` is `Qs·H_t·Qsᵀ`. A dense fit
-/// factors and inverts each node ([`crate::constrained_posterior::DenseNodePrecision`])
-/// and carries the mixture's covariance; a factorized one factors each node and
-/// reads it through solves ([`FactoredNodePrecision`]), carrying none.
-///
-/// A MOMENT or node failure is `Ok(Err(reason))`, which the caller publishes as
-/// the typed absence: the corrected covariance refines an already-published
-/// conditional one, and #2601 is on record for letting a failure to refine the
-/// uncertainty destroy a converged point estimate. A STRUCTURAL mismatch
-/// between the penalties, the strengths and `V_ρ` is fatal, because that is a
-/// wiring defect and no absence describes it.
-fn standard_route_smoothing_mixture(
-    geometry: &crate::constrained_posterior::ConstrainedPosteriorGeometry,
-    penalized_hessian: &Array2<f64>,
-    covariance_scale: f64,
-    pirls_res: &crate::pirls::PirlsResult,
-    lambdas: &Array1<f64>,
-    rho_covariance: Option<&Array2<f64>>,
-    dense: bool,
-) -> Result<Result<crate::constrained_posterior::SmoothingMixture, String>, EstimationError> {
-    let Some(rho_covariance) = rho_covariance else {
-        return Ok(Err(
-            "the smoothing correction published no rho covariance to place the mixture's \
-             nodes with"
-                .to_string(),
-        ));
-    };
-    if rho_covariance.dim() != (lambdas.len(), lambdas.len()) {
-        return Err(EstimationError::RemlOptimizationFailed(format!(
-            "smoothing mixture: {} strengths against a {:?} rho covariance",
-            lambdas.len(),
-            rho_covariance.dim()
-        )));
-    }
-    let center = match geometry.unconstrained_center() {
-        Ok(center) => center,
-        Err(reason) => return Ok(Err(reason)),
-    };
-    let roots = standard_route_drift_roots(pirls_res, lambdas)?;
-    let precision_center = penalized_hessian.dot(center);
-    let inputs = crate::constrained_posterior::SmoothingMixtureInputs {
-        center: center.view(),
-        precision_center: precision_center.view(),
-        covariance_scale,
-        drift_roots: &roots,
-        rho_covariance: rho_covariance.view(),
-        constraints: &geometry.constraints,
-    };
-    Ok(if dense {
-        crate::constrained_posterior::SmoothingMixture::build(inputs, |weights| {
-            crate::constrained_posterior::DenseNodePrecision::factor(
-                penalized_hessian.view(),
-                &roots,
-                weights,
-            )
-        })
-    } else {
-        crate::constrained_posterior::SmoothingMixture::build(inputs, |weights| {
-            FactoredNodePrecision::factor(penalized_hessian, &roots, weights)
-        })
-    })
-}
-
 /// Reserve the first-order smoothing correction's workspace on a fit whose
 /// inference stayed factorized (#3283).
 ///
@@ -954,6 +705,7 @@ where
         specs,
         heuristic_log_lambdas,
         None,
+        false,
         opts,
     )
 }
@@ -1471,6 +1223,7 @@ pub(crate) fn optimize_external_designwith_heuristic_log_lambdas_andwarm_start<X
     s_list: Vec<PenaltySpec>,
     heuristic_log_lambdas: Option<&[f64]>,
     warm_start_beta: Option<ArrayView1<'_, f64>>,
+    preliminary: bool,
     opts: &ExternalOptimOptions,
 ) -> Result<ExternalOptimResult, EstimationError>
 where
@@ -1677,13 +1430,19 @@ where
     } else {
         reml_state.start_curvature_weights()?
     };
-    let rho_resolvability =
+    let mut rho_resolvability =
         crate::estimate::rho_domain::resolvability_domain_and_limit_faces_from_design(
             domain_weights.view(),
             &reml_state.x,
             canonical_shared.as_slice(),
         )
         .map_err(EstimationError::LayoutError)?;
+    // Where every term has lost its penalty. The criterion only rises below it, except along a
+    // penalty whose energy still counts, so a second minimum is looked for here, not at the edge.
+    let least_penalized = rho_resolvability.lower.clone();
+    if let Some((variance, energies)) = reml_state.least_squares_energies() {
+        rho_resolvability.lower_past_energies(variance, &energies);
+    }
     let crate::estimate::rho_domain::ResolvabilityDomain {
         lower: rho_domain_lower,
         upper: rho_domain_upper,
@@ -1793,6 +1552,7 @@ where
             // (48-61 outer iterations on a one-smooth n=1000 logistic fit).
             let n_obs = y_o.len();
             let problem = OuterProblem::new(k)
+                .with_preliminary(preliminary)
                 .with_gradient(Derivative::Analytic)
                 .with_hessian(if analytic_outer_hessian_available {
                     DeclaredHessianForm::Either
@@ -2044,10 +1804,13 @@ where
             // (`rho_optimizer::probe_face_for_a_lower_basin`, the rule every
             // face probe shares).
             let strategy_result = if first_round && k > 0 {
+                // The energy of a ridge that ended below that would hide every gain of the others.
+                let mut face = least_penalized.clone();
+                face.zip_mut_with(&first.rho, |edge, &rho| *edge = edge.min(rho));
                 let (published, probe) = crate::rho_optimizer::probe_face_for_a_lower_basin(
                     &mut reml_state,
                     first,
-                    rho_model_domain.0.clone(),
+                    face,
                     |state, rho| state.compute_cost(rho),
                     |state, start| run_search(state, &problem.clone().with_initial_rho(start)),
                 )?;
@@ -2165,6 +1928,7 @@ where
                 Array1::from_iter(rho_model_domain.1.iter().copied().chain(link_upper));
             let n_obs = y_o.len();
             let problem = OuterProblem::new(theta_dim)
+                .with_preliminary(preliminary)
                 .with_gradient(Derivative::Analytic)
                 .with_hessian(DeclaredHessianForm::Either)
                 // The joint link evaluator already assembles exact curvature
@@ -2465,7 +2229,7 @@ where
             let rho_gradient = joint_eval.gradient;
             let joint_bundle = reml_state.obtain_eval_bundle(&final_rho)?;
             pirls_res = joint_bundle.pirls_result.as_ref().clone();
-            pirls_res.likelihood = cfg.likelihood.clone().with_negbin_theta(theta);
+            pirls_res.likelihood = cfg.likelihood.clone().with_estimated_scale(theta);
 
             let final_eta = pirls_res.final_eta.to_owned();
             let theta_profile =
@@ -3344,7 +3108,7 @@ where
     // This work is independent of `compute_inference`: requesting standard
     // errors cannot change the fitted coefficient vector. It needs q+1 solves,
     // not a dense p×p inverse.
-    let mut constrained_posterior = match pirls_res.linear_constraints_transformed.as_ref() {
+    let constrained_posterior = match pirls_res.linear_constraints_transformed.as_ref() {
         Some(constraints) => {
             let factor = edf_factor.as_ref().ok_or_else(|| {
                 EstimationError::RemlOptimizationFailed(
@@ -3408,6 +3172,19 @@ where
             ));
         }
         None => None,
+    };
+    // The slope of the log posterior density at the mode, `−∇(objective)/φ`, which the active
+    // constraints balance. The smoothing-corrected law keeps it.
+    let slope_at_mode = || -> Array1<f64> {
+        let gradient = pirls_res
+            .reparam_result
+            .qs
+            .dot(&pirls_res.penalized_gradient_transformed);
+        if zero_covariance_boundary {
+            Array1::zeros(gradient.len())
+        } else {
+            gradient / -cov_scale
+        }
     };
     let reported_beta_orig_internal = match constrained_posterior.as_ref() {
         Some(posterior) => posterior.posterior_mean().map_err(|reason| {
@@ -4125,12 +3902,35 @@ where
                     rho_covariance = outcome.rho_covariance().cloned();
                     let (factor, method) = outcome.into_correction_with_method();
                     smoothing_correction_method = method;
-                    if beta_covariance_unscaled.is_some() {
-                        smoothing_correction = factor
+                    if let Some(inverse) = beta_covariance_unscaled.as_ref() {
+                        smoothing_correction_first_order = factor
                             .as_ref()
                             .map(crate::estimate::smoothing_correction::smoothing_correction_gram);
-                        smoothing_correction_first_order = smoothing_correction.clone();
                         smoothing_correction_method_first_order = smoothing_correction_method;
+                        smoothing_correction = smoothing_correction_first_order.clone();
+                        if let Some(rho_covariance) =
+                            rho_covariance.as_ref().filter(|_| !zero_covariance_boundary)
+                        {
+                            let averaged =
+                                crate::estimate::smoothing_correction::averaged_smoothing_correction(
+                                    &reml_state,
+                                    &pirls_res,
+                                    &lambdas,
+                                    cov_scale,
+                                    profiled_gaussian_standard_deviation.map(|_| n - mp),
+                                    &penalized_hessian,
+                                    inverse,
+                                    rho_covariance,
+                                )?;
+                            if averaged.is_some() {
+                                smoothing_correction = averaged;
+                                smoothing_correction_method = Some(
+                                    crate::model_types::SmoothingCorrectionMethod::AveragedOverStrengths {
+                                        rho_dimension: final_rho.len(),
+                                    },
+                                );
+                            }
+                        }
                     } else {
                         smoothing_correction_factor = factor;
                     }
@@ -4242,66 +4042,43 @@ where
                     zero_covariance_boundary,
                 )?);
             // #3283: the corrected standard errors of `Vp = Vb + B·Bᵀ` from the
-            // same solved diagonal. A constrained fit truncates `Vp` at its own
-            // lift, as the dense branch does, from `Vp·Aᵀ = Vb·Aᵀ + B·(Bᵀ·Aᵀ)`:
-            // `m` solves against the factor instead of a `p × p` product.
+            // same solved diagonal. A constrained fit truncates `Vp` about its own
+            // centre and at its own lift, as the dense branch does, from
+            // `Vp·Aᵀ = Vb·Aᵀ + B·(Bᵀ·Aᵀ)`: `m` solves against the factor instead
+            // of a `p × p` product.
             if let Some(factor) = smoothing_correction_factor.take() {
-                // gam#3229: a constrained fit's corrected law is the θ-mixture of its
-                // truncated node laws; a factorized fit factors each node precision
-                // and publishes the mixture's standard errors from solves, with no
-                // `p × p` covariance formed. `B` stays the first-order factor the
-                // corrected-EDF reads; it is not read as an ambient inflation.
-                let standard_errors = match constrained_posterior
-                    .as_mut()
+                let law = match constrained_posterior
+                    .as_ref()
                     .filter(|geometry| geometry.decline().is_none())
                 {
                     Some(geometry) => {
-                        let mixture = standard_route_smoothing_mixture(
-                            geometry,
-                            &penalized_hessian,
+                        let normals = geometry.constraints.a.t().to_owned();
+                        let solved = factor_t.certified_solve(
+                            &pirls_res.stabilizedhessian_transformed,
+                            &qs.t().dot(&normals),
+                            "smoothing-corrected constrained posterior normal geometry",
+                        )?;
+                        let ambient_times_normals =
+                            qs.dot(&solved) * cov_scale + factor.dot(&factor.t().dot(&normals));
+                        let shift = factor.dot(&factor.t().dot(&slope_at_mode()));
+                        geometry.under(ambient_times_normals.view(), &shift).map(Some)
+                    }
+                    None => Ok(None),
+                };
+                let truncation = law
+                    .as_ref()
+                    .map_err(String::clone)
+                    .and_then(|law| law.as_ref().map_or(Ok(None), |law| law.correction()));
+                match truncation {
+                    Ok(truncation) => {
+                        let standard_errors = crate::estimate::penalty::factorized_standard_errors(
+                            &conditioning,
+                            &inverse_diagonal,
                             cov_scale,
-                            &pirls_res,
-                            &lambdas,
-                            rho_covariance.as_ref(),
+                            Some(&factor),
+                            truncation,
                             false,
                         )?;
-                        let published = match mixture {
-                            Ok(mixture) => factorized_mixture_standard_errors(
-                                &mixture,
-                                geometry,
-                                &penalized_hessian,
-                                &conditioning,
-                                qs,
-                                se_chunk_cols,
-                            )?
-                            .map(|standard_errors| (mixture, standard_errors)),
-                            Err(reason) => Err(reason),
-                        };
-                        match published {
-                            Ok((mixture, standard_errors)) => {
-                                geometry.set_smoothing_mixture(mixture).map_err(|reason| {
-                                    EstimationError::RemlOptimizationFailed(format!(
-                                        "the constrained smoothing mixture does not fit its own \
-                                         geometry: {reason}"
-                                    ))
-                                })?;
-                                Ok(standard_errors)
-                            }
-                            Err(reason) => Err(reason),
-                        }
-                    }
-                    None => crate::estimate::penalty::factorized_standard_errors(
-                        &conditioning,
-                        &inverse_diagonal,
-                        cov_scale,
-                        Some(&factor),
-                        None,
-                        false,
-                    )
-                    .map(Ok)?,
-                };
-                match standard_errors {
-                    Ok(standard_errors) => {
                         smoothing_correction_factorized =
                             Some(crate::model_types::FactorizedSmoothingCorrection {
                                 factor,
@@ -4310,8 +4087,8 @@ where
                     }
                     Err(reason) => {
                         log::debug!(
-                            "[CONSTRAINED-Vp] the factorized smoothing-corrected mixture could \
-                             not be formed ({reason}); publishing the typed absence"
+                            "[CONSTRAINED-Vp] the factorized smoothing-corrected law could not be \
+                             truncated to the feasible set ({reason}); publishing the typed absence"
                         );
                         smoothing_correction_absence = Some(
                             crate::model_types::SmoothingCorrectionAbsence::ConstrainedTruncationRefused {
@@ -4334,7 +4111,8 @@ where
             ));
         }
 
-        // Vp = Vb + J·V_ρ·Jᵀ, both terms on the SAME dispersion (variance) scale.
+        // Vp = Vb + C, both terms on the SAME dispersion (variance) scale. `C` averages over each
+        // smoothing parameter (`crate::strength_average`), or is `J·V_ρ·Jᵀ`, which has the same units.
         //
         // The smoothing correction is built from the coefficient sensitivities
         // J = dβ̂/dρ = −H⁻¹(λ_k S_k β̂), which are linear in β̂, and from
@@ -4349,88 +4127,52 @@ where
         // predict() interval for large-magnitude responses (#582). cov_scale is
         // applied once, where it belongs: in Vb = scaled_covariance(H⁻¹, cov_scale).
         //
-        // #2705 group A and gam#3229 — what the corrected covariance of a fit
-        // carrying inequality constraints IS.
+        // #2705 group A: which `Vb` the sum starts from when the fit carries inequality
+        // constraints. `beta_covariance` is then already truncated to the feasible set,
+        // `Σ_π = Σ − GΔGᵀ`, and `Σ_π + J·V_ρ·Jᵀ` is the covariance of no law: on
+        // `y ~ s(x, shape=convex)` it published a negative variance. The corrected law is
+        // the Gaussian of covariance `Σ + C` and the same slope at the mode, truncated once.
         //
-        // `beta_covariance` is the ρ̂-CONDITIONAL posterior covariance and, for a
-        // constrained fit, it has already been truncated to the feasible set:
-        // `Σ_π = Σ − GΔGᵀ`. Adding `J·V_ρ·Jᵀ` to THAT produced a matrix that is
-        // the truncation of neither covariance (`Vp − GΔGᵀ`, `G` and `Δ` from
-        // `Σ`), which published a materially negative variance on
-        // `y ~ s(x, shape=convex)`.
-        //
-        // Nor is it the truncation of the ρ-marginal ambient `Σ + J·V_ρ·Jᵀ`,
-        // which is what this site published next. `V_ρ` is the inverse curvature
-        // of the criterion THIS constrained fit selected ρ on, so it describes
-        // ρ's posterior under the constrained model, and β given ρ is the
-        // cone-truncated law at ρ. The β-marginal is therefore the θ-mixture of
-        // truncated laws, `E_θ[V(θ)] + Var_θ(m(θ))`, whose first-order term
-        // carries `½ tr(V″ V_ρ)` beside `J_m V_ρ J_mᵀ`; truncating `Σ + J V_ρ Jᵀ`
-        // carries neither, and on gam#3229's one-row witness it is three times
-        // further from the mixture than the mixture's own first-order term.
-        //
-        // So a constrained fit publishes the mixture itself, built by the one
-        // function every constrained route shares
-        // (`crate::constrained_posterior::SmoothingMixture`), and attaches it to
-        // its geometry, where a predictor reads the same object as its law. Each
-        // node covariance is truncated in the sum-of-Grams form, so the pinned
-        // coordinate's cancellation of #2705 cannot reappear in it. A declined
-        // geometry truncated nothing and publishes `Vb + J·V_ρ·Jᵀ` untruncated,
-        // exactly as its conditional covariance is.
-        //
-        // The ρ̂-CONDITIONAL `beta_covariance` keeps its own truncation at `Σ` —
-        // that one is right, because that estimand really is conditional on ρ̂.
+        // It is not the average of the truncated laws over a normal law for `log λ`. The
+        // average over `δ = ρ − ρ̂` is `V(ρ̂) + V′·E[δ] + ½·V″·V_ρ + J·V_ρ·Jᵀ` to first order
+        // in `V_ρ`, and `E[δ]` is of that same order, because the criterion is not symmetric
+        // about its minimum. A normal law sets it to zero and keeps `½·V″·V_ρ` alone. For `N`
+        // equal groups shrunk by the factor `1 − B`, `V` is linear in `B`, and the estimate of
+        // `B` is unbiased to that order, so the two terms cancel and `V + J·V_ρ·Jᵀ` is the
+        // risk `1 − B + 2B/N` of the shrunk mean. Keeping one of them made the standard
+        // errors of thirty groups beside a slack bound 22 % too wide.
         beta_covariance_corrected = match (&beta_covariance, &smoothing_correction) {
             (Some(base_cov), Some(corr)) if base_cov.as_array().dim() == corr.dim() => {
-                match constrained_posterior
-                    .as_mut()
+                let conditional = untruncated_conditional_covariance
+                    .as_ref()
+                    .unwrap_or_else(|| base_cov.as_array());
+                let corrected = match constrained_posterior
+                    .as_ref()
                     .filter(|geometry| geometry.decline().is_none())
                 {
-                    Some(geometry) => {
-                        let mixture = standard_route_smoothing_mixture(
-                            geometry,
-                            &penalized_hessian,
-                            cov_scale,
-                            &pirls_res,
-                            &lambdas,
-                            rho_covariance.as_ref(),
-                            true,
-                        )?;
-                        let mixture = mixture.and_then(dense_mixture_with_covariance);
-                        match mixture {
-                            Ok((mixture, published)) => {
-                                geometry.set_smoothing_mixture(mixture).map_err(|reason| {
-                                    EstimationError::RemlOptimizationFailed(format!(
-                                        "the constrained smoothing mixture does not fit its own \
-                                         geometry: {reason}"
-                                    ))
-                                })?;
-                                Some(published)
-                            }
-                            Err(reason) => {
-                                log::debug!(
-                                    "[CONSTRAINED-Vp] the smoothing-corrected mixture could not \
-                                     be formed ({reason}); publishing the typed absence rather \
-                                     than a law under another convention. The rho-hat-conditional \
-                                     covariance is unaffected."
-                                );
-                                smoothing_correction_absence = Some(
-                                    crate::model_types::SmoothingCorrectionAbsence::ConstrainedTruncationRefused {
-                                        detail: reason,
-                                    },
-                                );
-                                None
-                            }
-                        }
-                    }
+                    Some(geometry) => geometry
+                        .smoothing_corrected(conditional, corr, &slope_at_mode())
+                        .and_then(|(ambient, law)| law.covariance(&ambient)),
                     None => {
-                        let mut corrected = untruncated_conditional_covariance
-                            .as_ref()
-                            .unwrap_or_else(|| base_cov.as_array())
-                            .clone();
-                        corrected += corr;
-                        gam_linalg::matrix::symmetrize_in_place(&mut corrected);
-                        Some(corrected)
+                        let mut ambient = conditional + corr;
+                        gam_linalg::matrix::symmetrize_in_place(&mut ambient);
+                        Ok(ambient)
+                    }
+                };
+                match corrected {
+                    Ok(corrected) => Some(corrected),
+                    Err(detail) => {
+                        log::debug!(
+                            "[CONSTRAINED-Vp] the smoothing-corrected covariance could not be \
+                             truncated to the feasible set ({detail}); publishing the typed \
+                             absence. The rho-hat-conditional covariance is unaffected."
+                        );
+                        smoothing_correction_absence = Some(
+                            crate::model_types::SmoothingCorrectionAbsence::ConstrainedTruncationRefused {
+                                detail,
+                            },
+                        );
+                        None
                     }
                 }
             }
@@ -4541,12 +4283,12 @@ where
     // parameter directly (`NegativeBinomial { theta }`, `Beta { phi }`), the
     // PIRLS deviance/log-likelihood arms read it off that variant, and the inner
     // solve updated the family variant in lock-step with the scale metadata via
-    // `with_negbin_theta` / `with_beta_phi`. But `opts.family` is the *seed* spec
+    // `with_estimated_scale`. But `opts.family` is the *seed* spec
     // (θ/φ at their construction defaults), so cloning it and stopping there would
     // ship the seed dispersion in the saved model while `likelihood_scale` carries
     // the fitted value — the two views diverge and the kernel reads the seed.
     // Threading the fitted dispersion back onto the reported family restores the
-    // `with_negbin_theta` / `with_beta_phi` invariant (family variant ⇔ scale
+    // `with_estimated_scale` invariant (family variant ⇔ scale
     // metadata are two synchronized views of one estimated parameter) in the
     // terminal output, so every consumer — the diagnose AIC/PSIS-LOO kernel
     // included — sees the data's dispersion instead of the seed.
@@ -4729,7 +4471,6 @@ where
             pirls_res.deviance
         },
         stable_penalty_term: pirls_res.stable_penalty_term,
-        used_device: pirls_res.used_device,
         max_abs_eta: pirls_res.max_abs_eta,
         constraint_kkt: pirls_res.constraint_kkt.clone(),
         geometry: (opts.compute_inference || needs_constrained_posterior).then(|| FitGeometry {

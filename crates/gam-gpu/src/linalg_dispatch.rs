@@ -850,109 +850,6 @@ pub fn try_fast_xt_diag_x_on_ordinal_with_policy(
     }
 }
 
-/// #1017 Phase 3: a device-resident design matrix for repeated `Xᵀ·diag(w)·X`
-/// Gram evaluations that uploads `X` to the device ONCE.
-///
-/// The per-call [`try_fast_xt_diag_x`] re-uploads the full `n×p` `X` on every
-/// call. The SAE / IRLS inner loop holds `X` fixed and rebuilds the Gram once
-/// per Newton/PIRLS weight update, so the repeated H2D of `X` is pure waste —
-/// measured on an A100 (#1412) it makes the `XtWX` GEMM ~98% of the pipeline at
-/// <20% device utilisation (the device is starved by staging, not arithmetic).
-/// This handle uploads `X` once at construction; each [`Self::gram`] crosses
-/// only the `n`-vector `w` H2D and the `p×p` Gram D2H, so the per-Gram transfer
-/// shrinks by a factor of `p`.
-///
-/// Admission keys on the same work-based [`DispatchOp::XtDiagX`] gate as the
-/// per-call path (so it engages exactly when the Gram is GPU-profitable) and the
-/// numerics are bit-identical to [`try_fast_xt_diag_x`] on the same device
-/// (same `cublasDdgmm` row-scale + `gemm` reduction order). On a non-CUDA host
-/// or a below-threshold shape, Auto makes [`Self::try_new`] return `None` and
-/// the caller keeps its CPU/per-call path; Required fails instead. Once
-/// admitted, upload or execution failures are fatal under every policy —
-/// residency never changes the result, only where (and how often) `X` is staged.
-pub struct ResidentDesignGram {
-    #[cfg(target_os = "linux")]
-    inner: super::blas::ResidentWeightedGram,
-    #[cfg(not(target_os = "linux"))]
-    _never: std::convert::Infallible,
-}
-
-impl ResidentDesignGram {
-    /// Upload `x` (`n×p`) to the device once. Auto returns `None` when CUDA is
-    /// unavailable or the shape is below the GPU Gram threshold; Required
-    /// fails loudly. An admitted upload failure is fatal under every policy.
-    #[must_use]
-    pub fn try_new(x: ArrayView2<'_, f64>) -> Option<Self> {
-        let (n, p) = x.dim();
-        if n == 0 || p == 0 {
-            return decline_gpu("resident weighted Gram upload", "the design matrix is empty");
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            decline_gpu(
-                "resident weighted Gram upload",
-                "the CUDA backend is not compiled on this platform",
-            )
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let runtime = route_whole_to_device(
-                "resident weighted Gram upload",
-                DispatchOp::XtDiagX { n, p },
-                None,
-                super::global_policy(),
-            )?;
-            let inner = complete_gpu_attempt(
-                "resident weighted Gram upload",
-                super::blas::ResidentWeightedGram::new(runtime.device.ordinal, x),
-            );
-            Some(Self { inner })
-        }
-    }
-
-    /// Compute `Xᵀ·diag(w)·X` reusing the resident `X`. `w` must have one entry
-    /// per design row. Shape mismatches and device failures after construction
-    /// are fatal rather than being converted into a CPU continuation.
-    #[must_use]
-    pub fn gram(&self, w: ArrayView1<'_, f64>) -> Option<Array2<f64>> {
-        #[cfg(not(target_os = "linux"))]
-        {
-            // SAFETY: off CUDA, `try_new` never constructs `Self`, so this
-            // method is statically unreachable. Returning a benign `None` would
-            // silently launder that impossibility into a "GPU declined"
-            // sentinel, so fail loudly. The `w.len()` use also consumes the
-            // parameter on this target.
-            panic!(
-                "ResidentDesignGram cannot be constructed off CUDA (w.len()={})",
-                w.len()
-            )
-        }
-        #[cfg(target_os = "linux")]
-        {
-            Some(complete_gpu_attempt(
-                "resident Xᵀ·diag(w)·X",
-                self.inner.gram(w),
-            ))
-        }
-    }
-
-    /// `(n, p)` of the resident design.
-    #[must_use]
-    pub fn dims(&self) -> (usize, usize) {
-        #[cfg(not(target_os = "linux"))]
-        {
-            // SAFETY: statically unreachable off CUDA (see `gram`) — no `Self`
-            // is ever constructed on this target; fail loudly rather than
-            // return a benign sentinel.
-            panic!("ResidentDesignGram cannot be constructed off CUDA")
-        }
-        #[cfg(target_os = "linux")]
-        {
-            self.inner.dims()
-        }
-    }
-}
-
 /// Number of row-chunks to carve per device for the spectral leverage stream
 /// so [`super::pool::balanced_partition`] can keep every GPU busy. With fewer
 /// chunks than devices the pool would idle the surplus devices; oversubscribing
@@ -2002,21 +1899,15 @@ mod cuda_backend {
         Some(CholeskyVerdict::Factored)
     }
 
-    /// Single-matrix lower Cholesky POTRF. Thin adapter over the shared
-    /// precision-generic core in `solver.rs`
-    /// ([`crate::solver::potrf_info_in_place_generic`]) so the cuSOLVER
-    /// bufferSize/POTRF/info scaffold lives in exactly one place: `info == 0`
-    /// is [`CholeskyVerdict::Factored`], `info > 0` is
-    /// [`CholeskyVerdict::NotPositiveDefinite`], and an execution fault is
-    /// `None`. The batched variant (`cusolverDnDpotrfBatched`) above is kept
-    /// separate by design.
+    /// [`crate::solver::potrf_info_in_place`] with its `info` as a verdict; an
+    /// execution fault is `None`.
     fn potrf_lower_in_place(
         solver: &DnHandle,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
         p: usize,
         a: &mut cudarc::driver::CudaSlice<f64>,
     ) -> Option<CholeskyVerdict> {
-        match crate::solver::potrf_info_in_place_generic::<f64>(solver, stream, p, a).ok()? {
+        match crate::solver::potrf_info_in_place(solver, stream, p, a).ok()? {
             0 => Some(CholeskyVerdict::Factored),
             _ => Some(CholeskyVerdict::NotPositiveDefinite),
         }

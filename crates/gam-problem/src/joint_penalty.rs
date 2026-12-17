@@ -19,7 +19,7 @@
 //! consume ordinary block-local penalties as a `&[Array2<f64>]` paired with
 //! per-block `(start, end)` ranges:
 //!
-//! * `apply_joint_block_penalty_into(ranges, s_lambdas, …)` (≈ line 19960)
+//! * `apply_joint_penalty_curvature_into(ranges, s_lambdas, …)`
 //! * `joint_penalty_preconditioner_diag(…)` (≈ line 20067)
 //! * `add_joint_penalty_to_matrix(matrix, ranges, s_lambdas, …)` (≈ line 20132)
 //!
@@ -38,7 +38,7 @@
 //! solve consumes its objective, mat-vec, preconditioner, and dense-Hessian
 //! contributions.
 
-use ndarray::{Array2, ArrayView1};
+use ndarray::{Array1, Array2, ArrayView1};
 
 /// A penalty whose support spans the entire compiled parameter vector.
 ///
@@ -442,6 +442,19 @@ impl JointPenaltySpec {
     }
 }
 
+/// The quadratic `½τ(vᵀβ − c)²` that holds a fit near the place `c` of the line with direction
+/// `v`. It belongs to one fit of an average over that line, not to the prior: it has no smoothing
+/// parameter and no share in `log|S|₊`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldDirection {
+    /// `v`, over the concatenated coefficients.
+    pub direction: Array1<f64>,
+    /// `τ`.
+    pub strength: f64,
+    /// `c`.
+    pub place: f64,
+}
+
 /// Per-evaluation bundle of cross-block penalties paired with their current
 /// log-smoothing parameters.
 ///
@@ -456,6 +469,7 @@ pub struct JointPenaltyBundle {
     roots: std::sync::Arc<Vec<Array2<f64>>>,
     log_lambdas: Vec<f64>,
     lambdas: Vec<f64>,
+    held: Option<HeldDirection>,
 }
 
 impl JointPenaltyBundle {
@@ -549,17 +563,42 @@ impl JointPenaltyBundle {
             roots,
             log_lambdas,
             lambdas,
+            held: None,
         })
     }
 
+    /// The same penalties with one direction held beside them.
+    pub fn holding(mut self, held: HeldDirection) -> Result<Self, String> {
+        let width = held.direction.len();
+        if let Some(spec) = self.specs.iter().find(|spec| spec.dim() != width) {
+            return Err(format!("a held direction of length {width} beside a joint penalty of dim {}", spec.dim()));
+        }
+        let usable = held.strength.is_finite()
+            && held.strength > 0.0
+            && held.place.is_finite()
+            && held.direction.iter().all(|value| value.is_finite());
+        if !usable {
+            return Err(format!("a direction cannot be held at {} with strength {}", held.place, held.strength));
+        }
+        self.held = Some(held);
+        Ok(self)
+    }
+
+    #[inline]
+    pub fn held(&self) -> Option<&HeldDirection> {
+        self.held.as_ref()
+    }
+
+    /// The number of penalties, each with its own `log λ`. A held direction is not one of them.
     #[inline]
     pub fn len(&self) -> usize {
         self.specs.len()
     }
 
+    /// Whether the bundle adds nothing to the objective.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.specs.is_empty()
+        self.specs.is_empty() && self.held.is_none()
     }
 
     #[inline]
@@ -583,7 +622,8 @@ impl JointPenaltyBundle {
     }
 
     /// Total joint-penalty contribution to the objective,
-    /// `½ Σ_j exp(ρ_j)·‖R_j β‖²` on each component's structural root
+    /// `½ Σ_j exp(ρ_j)·‖R_j β‖²`, plus a held direction's `½τ(vᵀβ − c)²`, on each
+    /// component's structural root
     /// ([`JointPenaltySpec::validated_root`], `S_j = R_jᵀR_j`). The root form
     /// carries no `λ`-amplified null-space rounding (#2954,
     /// [`structural_penalty_root`]).
@@ -593,34 +633,58 @@ impl JointPenaltyBundle {
             let root_beta = root.dot(&beta);
             total += 0.5 * lam * root_beta.dot(&root_beta);
         }
+        if let Some(held) = &self.held {
+            total += 0.5 * held.strength * (held.direction.dot(&beta) - held.place).powi(2);
+        }
         total
     }
 
-    /// Accumulate `Σ_j exp(ρ_j)·R_jᵀ(R_j v)` into `out` (additive): the
-    /// gradient and Hessian action of [`Self::quadratic`].
-    pub fn add_apply_into(&self, vector: ArrayView1<'_, f64>, out: &mut ndarray::Array1<f64>) {
+    /// Accumulate the Hessian of [`Self::quadratic`] times `vector` into `out`
+    /// (additive). At the coefficients themselves this and [`Self::add_pull_into`]
+    /// are the gradient.
+    pub fn add_curvature_into(&self, vector: ArrayView1<'_, f64>, out: &mut Array1<f64>) {
         assert_eq!(out.len(), vector.len());
         for (root, &lam) in self.roots.iter().zip(self.lambdas.iter()) {
             let root_vector = root.dot(&vector);
             out.scaled_add(lam, &root.t().dot(&root_vector));
         }
+        if let Some(held) = &self.held {
+            out.scaled_add(held.strength * held.direction.dot(&vector), &held.direction);
+        }
     }
 
-    /// Accumulate `Σ_j exp(ρ_j)·diag(R_jᵀR_j)` into `diag` (additive).
-    pub fn add_diag(&self, diag: &mut ndarray::Array1<f64>) {
+    /// Accumulate the gradient of [`Self::quadratic`] at zero coefficients into
+    /// `out` (additive): `−τcv` for a held direction, nothing otherwise.
+    pub fn add_pull_into(&self, out: &mut Array1<f64>) {
+        if let Some(held) = &self.held {
+            out.scaled_add(-held.strength * held.place, &held.direction);
+        }
+    }
+
+    /// Accumulate the diagonal of the Hessian of [`Self::quadratic`] into `diag`
+    /// (additive).
+    pub fn add_diag(&self, diag: &mut Array1<f64>) {
         for (root, &lam) in self.roots.iter().zip(self.lambdas.iter()) {
             for (i, column) in root.columns().into_iter().enumerate() {
                 diag[i] += lam * column.dot(&column);
             }
         }
+        if let Some(held) = &self.held {
+            diag.zip_mut_with(&held.direction, |entry, &v| *entry += held.strength * v * v);
+        }
     }
 
-    /// Accumulate `Σ_j exp(ρ_j)·R_jᵀR_j` into the full `matrix` (additive): the
-    /// Hessian of [`Self::quadratic`].
+    /// Accumulate the Hessian of [`Self::quadratic`] into the full `matrix`
+    /// (additive).
     pub fn add_to_matrix(&self, matrix: &mut Array2<f64>) {
         assert_eq!(matrix.nrows(), matrix.ncols());
         for (root, &lam) in self.roots.iter().zip(self.lambdas.iter()) {
             matrix.scaled_add(lam, &root.t().dot(root));
+        }
+        if let Some(held) = &self.held {
+            for (mut row, &v) in matrix.rows_mut().into_iter().zip(&held.direction) {
+                row.scaled_add(held.strength * v, &held.direction);
+            }
         }
     }
 }
@@ -628,7 +692,7 @@ impl JointPenaltyBundle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::{Array1, Array2, array};
+    use ndarray::array;
 
     /// 4-dim cross-block dense penalty: a rank-2 operator that couples
     /// indices {0,1} to {2,3} (i.e. nonzero off the 2×2 block diagonal),
@@ -715,6 +779,45 @@ mod tests {
                 "λ={lambda:e}: a null direction carries {null_value:e}, above {root_band:.3e}"
             );
         }
+    }
+
+    /// Value, gradient and curvature of a bundle with a held direction are one quadratic:
+    /// `f(β + δ) − f(β) = gᵀδ + ½δᵀHδ`, and `f` is least along the direction at the place held.
+    #[test]
+    fn a_held_direction_enters_value_gradient_and_curvature_alike() {
+        let direction = array![0.6, 0.0, 0.0, 0.8];
+        let held = HeldDirection { direction: direction.clone(), strength: 7.0, place: -1.5 };
+        let specs = std::sync::Arc::new(vec![cross_block_spec()]);
+        let penalties = JointPenaltyBundle::new(specs, vec![0.4], 4).expect("a valid bundle");
+        let alone = JointPenaltyBundle::new(std::sync::Arc::new(Vec::new()), Vec::new(), 4)
+            .and_then(|bundle| bundle.holding(held.clone()))
+            .expect("a direction without penalties");
+        assert!(!alone.is_empty() && alone.len() == 0);
+        assert!(alone.quadratic((-1.5 * &direction).view()) < 1e-28);
+        let both = penalties.clone().holding(held).expect("a direction beside a penalty");
+        assert_eq!(both.len(), penalties.len());
+        let beta = array![0.5, -0.25, 1.0, 0.75];
+        let delta = array![-0.3, 0.2, 0.7, 0.1];
+        for bundle in [&alone, &both] {
+            let mut gradient = Array1::zeros(4);
+            bundle.add_curvature_into(beta.view(), &mut gradient);
+            bundle.add_pull_into(&mut gradient);
+            let mut hessian = Array2::zeros((4, 4));
+            bundle.add_to_matrix(&mut hessian);
+            let mut along = Array1::zeros(4);
+            bundle.add_curvature_into(delta.view(), &mut along);
+            let mut diagonal = Array1::zeros(4);
+            bundle.add_diag(&mut diagonal);
+            let change = bundle.quadratic((&beta + &delta).view()) - bundle.quadratic(beta.view());
+            let model = gradient.dot(&delta) + 0.5 * delta.dot(&along);
+            assert!((change - model).abs() < 1e-13 * change.abs().max(1.0), "{change} against {model}");
+            assert!((&hessian.dot(&delta) - &along).iter().all(|gap| gap.abs() < 1e-13));
+            assert!((&hessian.diag() - &diagonal).iter().all(|gap| gap.abs() < 1e-13));
+        }
+        let narrow = HeldDirection { direction: array![1.0], strength: 1.0, place: 0.0 };
+        assert!(penalties.clone().holding(narrow).is_err());
+        let slack = HeldDirection { direction, strength: 0.0, place: 0.0 };
+        assert!(penalties.holding(slack).is_err());
     }
 
     /// #2954: the declared nullity and the spectrum each remove directions from a

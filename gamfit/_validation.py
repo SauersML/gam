@@ -18,6 +18,7 @@ class FormulaValidation:
     'standard'
     """
 
+    #: The formula, with the columns that a ``.`` term stands for.
     formula: str
     #: The likelihood and link the fit would use.
     family_name: str
@@ -26,5 +27,5 @@ class FormulaValidation:
     #: ``None`` when the response is not a single named column, as in ``Surv(...)``.
     response_column: str | None
     columns: list[str]
+    #: The number of rows with a weight above zero.
     n_rows: int
-    n_columns: int

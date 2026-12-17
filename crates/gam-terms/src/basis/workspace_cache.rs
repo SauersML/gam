@@ -408,7 +408,8 @@ pub(crate) fn build_matern_operator_penalty_candidates(
         &ops.d0,
         &ops.d1,
         &ops.d2,
-        ops.third_order_gram.as_ref(),
+        ops.d3.as_ref(),
+        ops.decay,
         &matern_spec,
     )
 }
@@ -740,10 +741,9 @@ fn validate_spherical_wahba_gram_request(
 
 /// Build a Wahba S² kernel matrix with an explicit kernel family.
 ///
-/// Untruncated [`SphereWahbaKernel::Sobolev`] at `m = 1` is refused before
-/// either GPU dispatch or CPU scalar/SIMD evaluation. Its Gram diagonal does
-/// not exist; [`SphereWahbaKernel::SobolevTruncated`] is the explicit-
-/// resolution alternative.
+/// Untruncated [`SphereWahbaKernel::Sobolev`] at `m = 1` is refused before any
+/// evaluation. Its Gram diagonal does not exist;
+/// [`SphereWahbaKernel::SobolevTruncated`] is the explicit-resolution alternative.
 pub(crate) fn spherical_wahba_kernel_matrix_with_kind(
     data: ArrayView2<'_, f64>,
     centers: ArrayView2<'_, f64>,
@@ -754,37 +754,6 @@ pub(crate) fn spherical_wahba_kernel_matrix_with_kind(
     validate_spherical_wahba_gram_request(penalty_order, kernel)?;
     validate_lat_lon_matrix(data, "spherical spline data", radians)?;
     validate_lat_lon_matrix(centers, "spherical spline centers", radians)?;
-    // GPU fast path for the truncated-spectral kernels. The CPU SIMD loop is
-    // the bit-defining oracle; the
-    // device only engages when `sphere_kernel_decision` admits the work (large
-    // `n·m`, `lmax ≤ 200`, memory budget). `None` ⇒ quiet CPU route (closed-form
-    // variant, no device, or below threshold); `Some(Err)` ⇒ admitted device
-    // failed ⇒ surface it (never a silent CPU degrade — the engagement-failure
-    // class this path kills).
-    if let Some(gpu_result) = crate::basis::sphere_gpu::try_build_truncated_kernel_matrix_gpu(
-        data,
-        centers,
-        penalty_order,
-        radians,
-        kernel,
-    ) {
-        let gpu_matrix = gpu_result.map_err(|err| {
-            BasisError::InvalidInput(format!(
-                "spherical spline GPU truncated kernel was admitted but failed on device: {err}"
-            ))
-        })?;
-        return Ok(gpu_matrix);
-    }
-    spherical_wahba_kernel_matrix_cpu_validated(data, centers, penalty_order, radians, kernel)
-}
-
-fn spherical_wahba_kernel_matrix_cpu_validated(
-    data: ArrayView2<'_, f64>,
-    centers: ArrayView2<'_, f64>,
-    penalty_order: usize,
-    radians: bool,
-    kernel: SphereWahbaKernel,
-) -> Result<Array2<f64>, BasisError> {
     let n = data.nrows();
     let k = centers.nrows();
     let deg = if radians {
@@ -1481,8 +1450,7 @@ mod spherical_farthest_point_symmetry_tests {
         );
     }
 
-    /// The canonical gridded-geospatial layout, matching the `sphere_gpu`
-    /// fixtures: latitude in (-85, 85), longitude spanning [-180, 180].
+    /// The canonical gridded-geospatial layout: latitude in (-85, 85), longitude spanning [-180, 180].
     fn latlon_grid(n_lat: usize, n_lon: usize) -> Array2<f64> {
         Array2::from_shape_fn((n_lat * n_lon, 2), |(row, col)| {
             let (i, j) = (row / n_lon, row % n_lon);

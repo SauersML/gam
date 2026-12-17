@@ -2,40 +2,37 @@
 //!
 //! The historical single-file module was split textually with `include!`; this
 //! is the genuine module decomposition. The fitting math is one tightly-coupled
-//! namespace (families share layouts, the location-scale joint-ψ machinery, and
-//! the numeric foundation), so the concern submodules each open with
+//! namespace (families share layouts, the likelihood-row machinery, and the
+//! numeric foundation), so the concern submodules each open with
 //! `use super::*;` and this parent re-exports their cross-concern items flat via
 //! `pub(crate) use <module>::*`. That keeps every intra-stack reference resolving
 //! without a web of explicit per-symbol imports, while each file now holds a
 //! single concern:
 //!
-//! - `errors`    — `GamlssError`, module-wide numeric constants, the low-level
-//!                   row-map / design-resolution / joint-ψ-direction helpers, and
-//!                   the `ParameterLink` link-identifier enum (the shared
-//!                   foundation every family builds on).
+//! - `errors`    — `GamlssError`, module-wide numeric constants and the low-level
+//!                   row-map / design-resolution helpers every family builds on.
 //! - `builders`  — block/penalty construction, term specs, fit-result types,
 //!                   the `LocationScaleFamilyBuilder` strategy + its four builders,
 //!                   and the public `fit_*` entry points (construction &
 //!                   orchestration).
-//! - `channel_rows`, `likelihood_rows`, `design_motion` — how a family's joint
-//!                   criterion changes with the hyperparameters that move its
-//!                   designs, from its likelihood row.
+//! - `channel_rows`, `likelihood_rows`, `design_motion` — every derivative of a
+//!                   family's joint criterion from its likelihood row: the chain
+//!                   rule, the rows with the wiggle Hessians, and the ψ terms.
 //! - `gaussian`  — the Gaussian location-scale family (+ its wiggle variant),
-//!                   the shared location-scale joint-ψ trait/workspace, the
-//!                   Gaussian joint-Hessian assembly, the matrix-free
-//!                   `RowCoeffOperator`, and the Poisson/Gamma log-link families.
+//!                   the binomial mean wiggle, the Gaussian joint-Hessian
+//!                   assembly and the matrix-free `RowCoeffOperator`.
 //! - `binomial`  — the binomial location-scale numeric kernel (q-algebra,
 //!                   towers, directional coefficients) and the binomial
-//!                   location-scale / wiggle / mean-wiggle families plus their
-//!                   exact-Newton Hessian workspaces.
+//!                   location-scale / wiggle families plus the non-wiggle
+//!                   Hessian workspace.
 //!
 //! Pre-existing leaf concerns keep their own modules: `dispersion_family`,
-//! `binomial_q_derivs`, `binomial_q_coeffs`, `validation`,
-//! `weighted_design_products`, `row_linalg`, and `joint_packing`.
+//! `binomial_q_derivs`, `validation`,
+//! `weighted_design_products`, and `joint_packing`.
 
 use gam_terms::basis::BasisOptions;
 
-use crate::custom_family::{AdditiveBlockJacobian, BlockWorkingSet, BlockwiseFitOptions, ConstraintSet, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyJointDesignChannel, CustomFamilyJointDesignPairContribution, CustomFamilyJointPsiOperator, CustomFamilyPsiDesignAction, CustomFamilyPsiLinearMapRef, CustomFamilyPsiSecondDesignAction, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, ExactNewtonJointPsiDirectCache, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, PsiDesignMap, evaluate_custom_family_joint_hyper, evaluate_custom_family_joint_hyper_owned, fit_custom_family, fit_custom_family_fixed_log_lambdas_from_owned_mode, resolve_custom_family_x_psi_map, resolve_custom_family_x_psi_psi_map, second_psi_linear_map, shared_dense_arc, weighted_crossprod_psi_maps};
+use crate::custom_family::{AdditiveBlockJacobian, BlockWorkingSet, BlockwiseFitOptions, ConstraintSet, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyJointDesignChannel, CustomFamilyJointDesignPairContribution, CustomFamilyJointPsiOperator, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, PsiDesignMap, evaluate_custom_family_joint_hyper, evaluate_custom_family_joint_hyper_owned, fit_custom_family, fit_custom_family_fixed_log_lambdas_from_owned_mode, resolve_custom_family_x_psi_map, resolve_custom_family_x_psi_psi_map, shared_dense_arc};
 use gam_problem::{ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiWorkspace};
 
 use crate::model_types::UnifiedFitResult;
@@ -49,9 +46,9 @@ use crate::location_scale_engine::build_location_scale_exact_joint_setup;
 use crate::parameter_block::ParameterBlockInput;
 
 use crate::sigma_link::{
-    SigmaJet1, exp_sigma_derivs_up_to_fourth_scalar, exp_sigma_derivs_up_to_third,
-    exp_sigma_from_eta_scalar, exp_sigma_jet1_scalar, gaussian_resolution_sigma_floor,
-    logb_sigma_from_eta_scalar, logb_sigma_jet1_scalar, safe_exp,
+    SigmaJet1, exp_sigma_from_eta_scalar, exp_sigma_jet1_scalar,
+    gaussian_resolution_sigma_floor, logb_sigma_from_eta_scalar, logb_sigma_jet1_scalar,
+    safe_exp,
 };
 
 use crate::spatial_psi_bridge::build_block_spatial_psi_derivatives;
@@ -63,7 +60,7 @@ use crate::spatial_psi_bridge::build_block_spatial_psi_derivatives;
 // `split_wiggle_penalty_orders`) are imported inside that block instead, so they
 // are not flagged unused in a non-test `--lib` build; downstream consumers import
 // from `families::wiggle` directly.
-use crate::wiggle::{SelectedWiggleBasis, WiggleBlockConfig, monotone_wiggle_basis_with_derivative_order, monotone_wiggle_nonnegative_constraints, project_monotone_wiggle_beta_nonnegative, select_wiggle_basis_from_seed, validate_monotone_wiggle_beta_nonnegative};
+use crate::wiggle::{CentredWarp, SelectedWiggleBasis, WiggleBlockConfig, monotone_wiggle_basis_with_derivative_order, monotone_wiggle_nonnegative_constraints, project_monotone_wiggle_beta_nonnegative, select_centred_warp_from_seed, select_wiggle_basis_from_seed, validate_monotone_wiggle_beta_nonnegative};
 
 use crate::inference::generative::{CustomFamilyGenerative, GenerativeSpec, NoiseModel};
 
@@ -124,47 +121,35 @@ pub use dispersion_family::{
 
 mod binomial_q_derivs;
 use binomial_q_derivs::{
-    binomial_neglog_q_derivatives_dispatch, binomial_neglog_q_fourth_derivative_dispatch,
+    binomial_neglog_q_derivative_stack, binomial_neglog_q_derivatives_dispatch,
 };
 
-mod binomial_q_coeffs;
-use binomial_q_coeffs::{
-    hessian_coeff_fromobjective_q_terms, mean_wiggle_directional_coefficients,
-    mean_wiggle_second_directional_coefficients,
-};
 mod validation;
 use validation::{
-    minimum_monotone_wiggle_knot_count, validate_binomial_location_scale_termspec,
-    validate_binomial_location_scalewiggle_termspec, validate_binomial_response,
-    validate_blockrows, validate_gaussian_location_scale_termspec,
-    validate_gaussian_location_scalewiggle_termspec, validate_len_match, validate_term_weights,
-    validateweights,
+    validate_binomial_location_scale_termspec, validate_binomial_location_scalewiggle_termspec,
+    validate_binomial_response, validate_gaussian_location_scale_termspec,
+    validate_gaussian_location_scalewiggle_termspec, validate_term_weights,
 };
 
-mod channel_rows;
+pub(crate) mod channel_rows;
 use channel_rows::ChannelRow;
 
-mod likelihood_rows;
-use likelihood_rows::{ChannelRowFamily, LikelihoodRows};
+pub(crate) mod likelihood_rows;
+use likelihood_rows::{
+    ChannelDesign, ChannelRowFamily, LikelihoodRows, WiggleHessianWorkspace,
+};
 
-mod design_motion;
+pub(crate) mod design_motion;
 use design_motion::design_motion_hooks;
 
 mod weighted_design_products;
 use weighted_design_products::{
-    mirror_upper_to_lower, scaled_outer_add, xt_diag_x_dense, xt_diag_x_design, xt_diag_y_dense,
+    mirror_upper_to_lower, xt_diag_x_dense, xt_diag_x_design, xt_diag_y_dense,
     xt_diag_y_design,
 };
 
-mod row_linalg;
-use row_linalg::scale_matrix_rows;
-
 mod joint_packing;
-use joint_packing::{
-    binomial_pack_mean_wiggle_joint_symmetrichessian, gaussian_pack_joint_score,
-    gaussian_pack_joint_symmetrichessian,
-    gaussian_pack_wiggle_joint_score, gaussian_pack_wiggle_joint_symmetrichessian,
-};
+use joint_packing::gaussian_pack_joint_score;
 
 // ---------------------------------------------------------------------------
 // Concern modules of the family stack itself. Each opens with `use super::*;`

@@ -3,11 +3,11 @@ drawn from *its own model class*, leaving ~2x the irreducible noise variance
 unexplained, while the sibling ``bs="fs"`` factor smooth recovers the same data
 to the noise floor.
 
-``docs/difference-smooths.md`` recommends the idiom
+The idiom
 
     y ~ s(x) + s(group, x, bs=sz)
 
-as "the recommended symmetric default" for estimating coefficient-wise group
+is meant for estimating coefficient-wise group
 deviations that sum to zero across levels. That is exactly the model class
 
     E[y | x, g] = f0(x) + d_g(x),    with   sum_g d_g(x) = 0  for all x,

@@ -106,22 +106,6 @@ impl GaussianLocationScaleFamily {
         Ok(rows)
     }
 
-    pub(crate) fn parameternames() -> &'static [&'static str] {
-        &["mu", "log_sigma"]
-    }
-
-    pub(crate) fn parameter_links() -> &'static [ParameterLink] {
-        &[ParameterLink::Identity, ParameterLink::Log]
-    }
-
-    pub fn metadata() -> FamilyMetadata {
-        FamilyMetadata {
-            name: "gaussian_location_scale",
-            parameternames: Self::parameternames(),
-            parameter_links: Self::parameter_links(),
-        }
-    }
-
     pub(crate) fn exact_joint_supported(&self) -> bool {
         self.mu_design.is_some() && self.log_sigma_design.is_some()
     }
@@ -269,16 +253,7 @@ impl GaussianLocationScaleFamily {
             .map(Some)
     }
 
-    /// Assemble the joint log-likelihood gradient `g = ∇_β log L` from the SAME
-    /// per-row score the inner-solve / ψ path consumes
-    /// (`gaussian_joint_psi_firstweights.{scoremu, score_ls}`), so the analytic
-    /// joint gradient can never disagree with the derivation feeding the joint
-    /// Hessian. Those fields are the negative-log-likelihood (objective) score
-    /// w.r.t. η (`scoremu = -m`, `score_ls = κ(a−n)`); the log-likelihood
-    /// gradient is their negation contracted with the block designs,
-    /// `g = [Xμᵀ·(−scoreμ); X_lsᵀ·(−score_ls)]`. The ψ-direction inputs only
-    /// feed the drift / objective fields, not `scoremu`/`score_ls`, so passing
-    /// zero directions yields exactly the plain per-row score.
+    /// The joint log-likelihood gradient, from the rows the joint Hessian reads.
     pub(crate) fn exact_newton_joint_gradient_from_designs(
         &self,
         block_states: &[ParameterBlockState],
@@ -301,18 +276,10 @@ impl GaussianLocationScaleFamily {
             }
             .into());
         }
-        let rows = self.get_or_compute_row_scalars(etamu, eta_ls)?;
-        let zero = Array1::<f64>::zeros(n);
-        let weights = gaussian_joint_psi_firstweights(&rows, &zero, &zero);
-        let grad_eta_mu = -&weights.scoremu;
-        let grad_eta_ls = -&weights.score_ls;
-        let grad_mu = fast_atv(xmu, &grad_eta_mu);
-        let grad_ls = fast_atv(x_ls, &grad_eta_ls);
-        let gradient = gaussian_pack_joint_score(&grad_mu, &grad_ls);
-        let log_likelihood = self.log_likelihood_only(block_states)?;
+        let loss_gradient = self.likelihood_rows(block_states, 0)?.gradient(&[xmu, x_ls])?;
         Ok(ExactNewtonJointGradientEvaluation {
-            log_likelihood,
-            gradient,
+            log_likelihood: self.log_likelihood_only(block_states)?,
+            gradient: -loss_gradient,
         })
     }
 
@@ -349,55 +316,6 @@ impl GaussianLocationScaleFamily {
             &x_ls,
             d_beta_u_flat,
             d_betav_flat,
-        )
-    }
-
-    pub(crate) fn exact_newton_joint_psi_terms_for_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err("GaussianLocationScaleFamily does not declare family-owned hyper axes"
-                .to_string());
-        }
-        let Some((xmu, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        self.exact_newton_joint_psi_terms_from_designs(
-            block_states,
-            specs,
-            hyper_layout.design_derivative_blocks(),
-            psi_index,
-            &xmu,
-            &x_ls,
-        )
-    }
-
-    pub(crate) fn exact_newton_joint_psisecond_order_terms_for_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err("GaussianLocationScaleFamily does not declare family-owned hyper axes"
-                .to_string());
-        }
-        let Some((xmu, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        self.exact_newton_joint_psisecond_order_terms_from_designs(
-            block_states,
-            hyper_layout.design_derivative_blocks(),
-            psi_i,
-            psi_j,
-            &xmu,
-            &x_ls,
         )
     }
 
@@ -530,402 +448,29 @@ impl GaussianLocationScaleFamily {
             xmu, x_ls, &d2hmumu, &d2hmu_ls, &d2h_ls_ls,
         )?))
     }
+}
 
-    pub(crate) fn exact_newton_joint_psi_terms_from_designs(
+impl ChannelRowFamily<2> for GaussianLocationScaleFamily {
+    type Row = GaussianLsRow;
+    const PREDICTORS: usize = 2;
+
+    fn likelihood_rows(
         &self,
         block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_index: usize,
-        xmu: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
+        directions: usize,
+    ) -> Result<LikelihoodRows<GaussianLsRow>, String> {
+        if directions > 2 {
+            return Err("the Gaussian location-scale row ends at its fourth derivative".to_string());
+        }
         validate_block_count::<GamlssError>("GaussianLocationScaleFamily", 2, block_states.len())?;
-        if specs.len() != 2 || derivative_blocks.len() != 2 {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "GaussianLocationScaleFamily joint psi terms expect 2 specs and 2 derivative blocks, got {} and {}",
-                specs.len(),
-                derivative_blocks.len()
-            ) }.into());
-        }
-        let Some(dir_a) = self.exact_newton_joint_psi_direction(
-            block_states,
-            derivative_blocks,
-            psi_index,
-            xmu,
-            x_ls,
-            &self.policy,
-        )?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(self.exact_newton_joint_psi_terms_from_parts(
-            block_states,
-            &dir_a,
-            xmu,
-            x_ls,
-            None,
-        )?))
-    }
-
-    /// First-order fixed-β ψ terms `V_ψ`, `g_ψ`, `H_ψ` from an already
-    /// resolved ψ direction.
-    ///
-    /// When `subsample` is `Some`, the per-row first-order weights are
-    /// Horvitz–Thompson masked by [`apply_ht_mask_first`] before any
-    /// reduction, exactly as the second-order and mixed-drift paths mask
-    /// theirs. The outer value then sums the masked log-likelihood
-    /// (`log_likelihood_only_with_options`) and factorizes the masked Hessian
-    /// (`exact_newton_joint_hessian_workspace_with_options`), so its
-    /// first-order ψ objects describe the same row measure.
-    pub(crate) fn exact_newton_joint_psi_terms_from_parts(
-        &self,
-        block_states: &[ParameterBlockState],
-        dir_a: &LocationScaleJointPsiDirection,
-        xmu: &Array2<f64>,
-        x_ls: &Array2<f64>,
-        subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
-    ) -> Result<gam_problem::ExactNewtonJointPsiTerms, String> {
-        // Gaussian 2-block location-scale family in the unified flattened
-        // coefficient space beta = [betamu; beta_sigma]:
-        //
-        //   mu_i = z_i^T betamu,
-        //   ell_i = x_i^T beta_sigma,
-        //   s_i = exp(ell_i),
-        //   r_i = y_i - mu_i,
-        //   q_i = r_i / s_i,
-        //   w_i = s_i^{-2},
-        //   alpha_i = r_i s_i^{-2},
-        //   b_i = q_i^2.
-        //
-        // The first fixed-beta psi object returned here is likelihood-only:
-        //
-        //   D_a         = -alpha^T m_a + (1 - b)^T ell_a
-        //   D_{beta a}  = [ -Xmu^T alpha_a - X_{mu,a}^T alpha ;
-        //                   -X_sigma^T b_a + X_{sigma,a}^T (1-b) ]
-        //   D_{bb a}    = [ Xmu^T W_a Xmu + X_{mu,a}^T W Xmu + Xmu^T W X_{mu,a},
-        //                   2( Xmu^T A_a X_sigma + X_{mu,a}^T A X_sigma + Xmu^T A X_{sigma,a} );
-        //                   sym,
-        //                   2( X_sigma^T B_a X_sigma + X_{sigma,a}^T B X_sigma + X_sigma^T B X_{sigma,a} ) ]
-        //
-        // with m_a = X_{mu,a} betamu, ell_a = X_{sigma,a} beta_sigma and
-        // rowwise scalar drifts
-        //
-        //   w_a     = -2 w * ell_a
-        //   alpha_a = -w * m_a - 2 alpha * ell_a
-        //   b_a     = -2 alpha * m_a - 2 b * ell_a.
-        //
-        // Generic code in custom_family.rs promotes these likelihood-only
-        // objects to the full fixed-beta V_a / g_a / H_a by adding S_a.
-        validate_block_count::<GamlssError>("GaussianLocationScaleFamily", 2, block_states.len())?;
-        let etamu = &block_states[Self::BLOCK_MU].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        let rows = self.get_or_compute_row_scalars(etamu, eta_ls)?;
-        let mut weights_a =
-            gaussian_joint_psi_firstweights(&rows, &dir_a.z_primary_psi, &dir_a.z_ls_psi);
-        if let Some(sub_rows) = subsample {
-            // HT mask: V_ψ is a row sum, g_ψ reduces the score weights through
-            // `transpose_mul`/`fast_atv`, and H_ψ (operator or dense) reduces the
-            // Hessian weights through `Xᵀ diag(W) Y`; all are row-linear.
-            apply_ht_mask_first(&mut weights_a, sub_rows);
-        }
-        let objective_psi = weights_a.objective_psirow.sum();
-        let xmu_map = dir_a.x_primary_psi.as_linear_map_ref();
-        let x_ls_map = dir_a.x_ls_psi.as_linear_map_ref();
-        let score_mu =
-            xmu_map.transpose_mul(weights_a.scoremu.view()) + fast_atv(xmu, &weights_a.dscoremu);
-        let score_ls = x_ls_map.transpose_mul(weights_a.score_ls.view())
-            + fast_atv(x_ls, &weights_a.dscore_ls);
-        let score_psi = gaussian_pack_joint_score(&score_mu, &score_ls);
-        let hessian_psi_operator = build_two_block_custom_family_joint_psi_operator_from_actions(
-            dir_a.x_primary_psi.cloned_first_action(),
-            dir_a.x_ls_psi.cloned_first_action(),
-            0..xmu.ncols(),
-            xmu.ncols()..xmu.ncols() + x_ls.ncols(),
-            xmu,
-            x_ls,
-            &weights_a.hmumu,
-            &weights_a.hmu_ls,
-            &weights_a.h_ls_ls,
-            &weights_a.dhmumu,
-            &weights_a.dhmu_ls,
-            &weights_a.dh_ls_ls,
+        let scalars = self.get_or_compute_row_scalars(
+            &block_states[Self::BLOCK_MU].eta,
+            &block_states[Self::BLOCK_LOG_SIGMA].eta,
         )?;
-        let hessian_psi = if hessian_psi_operator.is_some() {
-            Array2::zeros((0, 0))
-        } else {
-            gaussian_joint_psihessian_fromweights(xmu, x_ls, xmu_map, x_ls_map, &weights_a)?
-        };
-
-        Ok(gam_problem::ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi,
-            hessian_psi,
-            hessian_psi_operator,
+        Ok(LikelihoodRows {
+            rows: (0..self.y.len()).map(|i| scalars.row(i)).collect(),
+            basis: Vec::new(),
         })
-    }
-
-    pub(crate) fn exact_newton_joint_psisecond_order_terms_from_designs(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        psi_i: usize,
-        psi_j: usize,
-        xmu: &Array2<f64>,
-        x_ls: &Array2<f64>,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
-        let Some(dir_i) = self.exact_newton_joint_psi_direction(
-            block_states,
-            derivative_blocks,
-            psi_i,
-            xmu,
-            x_ls,
-            &self.policy,
-        )?
-        else {
-            return Ok(None);
-        };
-        let Some(dir_j) = self.exact_newton_joint_psi_direction(
-            block_states,
-            derivative_blocks,
-            psi_j,
-            xmu,
-            x_ls,
-            &self.policy,
-        )?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(
-            self.exact_newton_joint_psisecond_order_terms_from_parts(
-                block_states,
-                derivative_blocks,
-                &dir_i,
-                &dir_j,
-                xmu,
-                x_ls,
-                None,
-            )?,
-        ))
-    }
-
-    pub(crate) fn exact_newton_joint_psisecond_order_terms_from_parts(
-        &self,
-        block_states: &[ParameterBlockState],
-        derivative_blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
-        dir_i: &LocationScaleJointPsiDirection,
-        dir_j: &LocationScaleJointPsiDirection,
-        xmu: &Array2<f64>,
-        x_ls: &Array2<f64>,
-        subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
-    ) -> Result<gam_problem::ExactNewtonJointPsiSecondOrderTerms, String> {
-        let second_drifts = self.exact_newton_joint_psisecond_design_drifts(
-            block_states,
-            derivative_blocks,
-            dir_i,
-            dir_j,
-            xmu,
-            x_ls,
-        )?;
-        let n = self.y.len();
-        let xmu_i_map = dir_i.x_primary_psi.as_linear_map_ref();
-        let x_ls_i_map = dir_i.x_ls_psi.as_linear_map_ref();
-        let xmu_j_map = dir_j.x_primary_psi.as_linear_map_ref();
-        let x_ls_j_map = dir_j.x_ls_psi.as_linear_map_ref();
-        let xmu_ab_map = second_psi_linear_map(
-            second_drifts.x_primary_ab_action.as_ref(),
-            second_drifts.x_primary_ab.as_ref(),
-            n,
-            xmu.ncols(),
-        );
-        let x_ls_ab_map = second_psi_linear_map(
-            second_drifts.x_ls_ab_action.as_ref(),
-            second_drifts.x_ls_ab.as_ref(),
-            n,
-            x_ls.ncols(),
-        );
-        // Second fixed-beta psi objects for the same Gaussian location-scale
-        // kernel. Using the notation from the first-order comment, the rowwise
-        // second psi drifts are
-        //
-        //   w_ab     = 4 w * ell_a * ell_b - 2 w * ell_ab
-        //   alpha_ab = 2 w * (m_a * ell_b + m_b * ell_a)
-        //              + 4 alpha * ell_a * ell_b
-        //              - w * m_ab
-        //              - 2 alpha * ell_ab
-        //   b_ab     = 2 w * m_a * m_b
-        //              + 4 alpha * (m_a * ell_b + m_b * ell_a)
-        //              + 4 b * ell_a * ell_b
-        //              - 2 alpha * m_ab
-        //              - 2 b * ell_ab.
-        //
-        // The exact likelihood-only second-order objects are then:
-        //
-        //   D_ab,
-        //   D_{beta ab},
-        //   D_{beta beta ab},
-        //
-        // assembled from the usual product-rule expansion over realized
-        // design motion X_{.,a}, X_{.,b}, X_{.,ab}. Generic code adds S_ab.
-        let etamu = &block_states[Self::BLOCK_MU].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        let rows = self.get_or_compute_row_scalars(etamu, eta_ls)?;
-        let mut weights_i =
-            gaussian_joint_psi_firstweights(&rows, &dir_i.z_primary_psi, &dir_i.z_ls_psi);
-        let mut weights_j =
-            gaussian_joint_psi_firstweights(&rows, &dir_j.z_primary_psi, &dir_j.z_ls_psi);
-        let mut secondweights = gaussian_joint_psisecondweights(
-            &rows,
-            &dir_i.z_primary_psi,
-            &dir_i.z_ls_psi,
-            &dir_j.z_primary_psi,
-            &dir_j.z_ls_psi,
-            &second_drifts.z_primary_ab,
-            &second_drifts.z_ls_ab,
-        );
-        if let Some(sub_rows) = subsample {
-            // HT mask: every downstream consumer (gaussian_joint_psisecondhessian_fromweights,
-            // weighted_crossprod_psi_maps with weights_*.{hmumu,hmu_ls,h_ls_ls},
-            // fast_atv on d2score_* and dscore_*) is row-linear in these arrays, so
-            // scaling sampled rows by 1/π_i and zeroing the rest yields an unbiased
-            // estimator of the full-data second-order ψ Hessian and ψ score.
-            apply_ht_mask_first(&mut weights_i, sub_rows);
-            apply_ht_mask_first(&mut weights_j, sub_rows);
-            apply_ht_mask_second(&mut secondweights, sub_rows);
-        }
-        let objective_psi_psi = secondweights.objective_psi_psirow.sum();
-
-        let score_psi_psi = gaussian_pack_joint_score(
-            &(xmu_ab_map.transpose_mul(weights_i.scoremu.view())
-                + xmu_i_map.transpose_mul(weights_j.dscoremu.view())
-                + xmu_j_map.transpose_mul(weights_i.dscoremu.view())
-                + fast_atv(xmu, &secondweights.d2scoremu)),
-            &(x_ls_ab_map.transpose_mul(weights_i.score_ls.view())
-                + x_ls_i_map.transpose_mul(weights_j.dscore_ls.view())
-                + x_ls_j_map.transpose_mul(weights_i.dscore_ls.view())
-                + fast_atv(x_ls, &secondweights.d2score_ls)),
-        );
-        let hessian_psi_psi = gaussian_joint_psisecondhessian_fromweights(
-            xmu,
-            x_ls,
-            xmu_i_map,
-            x_ls_i_map,
-            xmu_j_map,
-            x_ls_j_map,
-            xmu_ab_map,
-            x_ls_ab_map,
-            &weights_i,
-            &weights_j,
-            &secondweights,
-        )?;
-
-        Ok(gam_problem::ExactNewtonJointPsiSecondOrderTerms {
-            objective_psi_psi,
-            score_psi_psi,
-            hessian_psi_psi,
-            hessian_psi_psi_operator: None,
-        })
-    }
-
-    pub(crate) fn exact_newton_joint_psihessian_directional_derivative_from_parts(
-        &self,
-        block_states: &[ParameterBlockState],
-        dir_a: &LocationScaleJointPsiDirection,
-        d_beta_flat: &Array1<f64>,
-        xmu: &Array2<f64>,
-        x_ls: &Array2<f64>,
-        subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
-    ) -> Result<Array2<f64>, String> {
-        let etamu = &block_states[Self::BLOCK_MU].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        let pmu = xmu.ncols();
-        let p_ls = x_ls.ncols();
-        let xmu_map = dir_a.x_primary_psi.as_linear_map_ref();
-        let x_ls_map = dir_a.x_ls_psi.as_linear_map_ref();
-        let total = pmu + p_ls;
-        if d_beta_flat.len() != total {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "GaussianLocationScaleFamily joint psi hessian directional derivative length mismatch: got {}, expected {}",
-                d_beta_flat.len(),
-                total
-            ) }.into());
-        }
-        // Both channels enter the OBSERVED mixed drift (#1561): the cross block
-        // H_{μ,ls}=2κm and the observed h_ls_ls depend on the μ-channel drift
-        // (xi_mu = Xmu·u_mu), the ψ μ-direction (dir_a.z_primary_psi), and the
-        // mixed μ direction-curvature (uza_mu = (dXmu/dψ)·u_mu).
-        let u_mu = d_beta_flat.slice(s![0..pmu]);
-        let u_ls = d_beta_flat.slice(s![pmu..pmu + p_ls]);
-        let xi_mu = fast_av(xmu, &u_mu);
-        let xi_ls = fast_av(x_ls, &u_ls);
-        let uza_mu = xmu_map.forward_mul(u_mu);
-        let uza_ls = x_ls_map.forward_mul(u_ls);
-        // Mixed drift T_a[u] = D_beta H_a^{(D)}[u] for the Gaussian family.
-        //
-        // Along u = [umu; u_sigma], define xi = Xmu umu and zeta = X_sigma u_sigma.
-        // The first beta-directional drifts of the Gaussian row scalars are
-        //
-        //   d_u w     = -2 w * zeta
-        //   d_u alpha = -w * xi - 2 alpha * zeta
-        //   d_u b     = -2 alpha * xi - 2 b * zeta.
-        //
-        // Differentiating the psi-a scalar drifts once more gives
-        //
-        //   d_u w_a     = 4 w * ell_a * zeta - 2 w * zeta_a
-        //   d_u alpha_a = 2 w * (m_a * zeta + ell_a * xi)
-        //                 - w * xi_a
-        //                 + 4 alpha * ell_a * zeta
-        //                 - 2 alpha * zeta_a
-        //   d_u b_a     = 2 w * m_a * xi
-        //                 + 4 alpha * (m_a * zeta + ell_a * xi)
-        //                 + 4 b * ell_a * zeta
-        //                 - 2 alpha * xi_a
-        //                 - 2 b * zeta_a.
-        //
-        // The matrix drift returned here is the exact likelihood-only
-        //
-        //   T_a[u] = D_beta H_{psi_a}^{(D)}[u],
-        //
-        // assembled blockwise as
-        //
-        //   Kmumu,a[u]   = Xmu^T W_a[u] Xmu
-        //                   + X_{mu,a}^T W[u] Xmu
-        //                   + Xmu^T W[u] X_{mu,a}
-        //   Kmusigma,a[u]= 2( Xmu^T A_a[u] X_sigma
-        //                   + X_{mu,a}^T A[u] X_sigma
-        //                   + Xmu^T A[u] X_{sigma,a} )
-        //   K_sigmasigma,a[u]
-        //                   = 2( X_sigma^T B_a[u] X_sigma
-        //                   + X_{sigma,a}^T B[u] X_sigma
-        //                   + X_sigma^T B[u] X_{sigma,a} ).
-        //
-        // Generic code then combines this with S(theta)-motion and the profile
-        // mode responses to form ddot H_{ij}.
-        let rows = self.get_or_compute_row_scalars(etamu, eta_ls)?;
-        let mut mixedweights = gaussian_joint_psi_mixed_driftweights(
-            &rows,
-            &xi_mu,
-            &xi_ls,
-            &dir_a.z_primary_psi,
-            &dir_a.z_ls_psi,
-            &uza_mu,
-            &uza_ls,
-        );
-        if let Some(sub_rows) = subsample {
-            // HT mask: `gaussian_joint_psi_mixedhessian_drift_fromweights` is
-            // row-linear in every `mixedweights.*` array via `xt_diag_*_dense`
-            // and `weighted_crossprod_psi_maps`, so the masked Hessian-drift
-            // remains an unbiased estimator of the full-data drift.
-            apply_ht_mask_mixed(&mut mixedweights, sub_rows);
-        }
-
-        gaussian_joint_psi_mixedhessian_drift_fromweights(
-            xmu,
-            x_ls,
-            xmu_map,
-            x_ls_map,
-            &mixedweights,
-        )
     }
 }
 
@@ -970,11 +515,8 @@ impl CustomFamily for GaussianLocationScaleFamily {
     }
 
     /// Two independent linear predictors: block 0 → μ channel, block 1 → log σ
-    /// channel. Declaring the channel topology lets `fit_custom_family` route
-    /// the identifiability audit channel-aware even when a caller builds the
-    /// blocks by hand (without `build_location_scale_block`'s callbacks), so a
-    /// shared μ/log-σ covariate basis is recognised as block-diagonal rather
-    /// than mistaken for cross-block intercept aliases (#558).
+    /// channel. Declaring the channels keeps a covariate basis shared by μ and
+    /// log σ from reading as an alias when a caller builds the blocks by hand (#558).
     fn output_channel_assignment(&self, specs: &[ParameterBlockSpec]) -> Option<Vec<usize>> {
         // Two-channel families: `[mu, log_sigma]`. The optional trailing
         // zero-channel wiggle block (when present) also drives channel 0.
@@ -1175,7 +717,6 @@ impl CustomFamily for GaussianLocationScaleFamily {
         true
     }
 
-
     fn exact_newton_joint_hessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
@@ -1308,152 +849,7 @@ impl CustomFamily for GaussianLocationScaleFamily {
         )
     }
 
-    fn exact_newton_joint_psi_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err("GaussianLocationScaleFamily does not declare family-owned hyper axes"
-                .to_string());
-        }
-        self.exact_newton_joint_psi_terms_for_specs(
-            block_states,
-            specs,
-            hyper_layout,
-            psi_index,
-        )
-    }
-
-    fn exact_newton_joint_psisecond_order_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err("GaussianLocationScaleFamily does not declare family-owned hyper axes"
-                .to_string());
-        }
-        self.exact_newton_joint_psisecond_order_terms_for_specs(
-            block_states,
-            specs,
-            hyper_layout,
-            psi_i,
-            psi_j,
-        )
-    }
-
-    fn exact_newton_joint_psihessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err("GaussianLocationScaleFamily does not declare family-owned hyper axes"
-                .to_string());
-        }
-        self.exact_newton_joint_psihessian_directional_derivative_for_specs(
-            block_states,
-            specs,
-            hyper_layout.design_derivative_blocks(),
-            psi_index,
-            d_beta_flat,
-        )
-    }
-
-    fn exact_newton_joint_psi_workspace(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err("GaussianLocationScaleFamily does not declare family-owned hyper axes"
-                .to_string());
-        }
-        let derivative_blocks = hyper_layout.design_derivative_blocks();
-        validate_block_count::<GamlssError>("GaussianLocationScaleFamily", 2, block_states.len())?;
-        if specs.len() != 2 || derivative_blocks.len() != 2 {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "GaussianLocationScaleFamily joint psi workspace expects 2 specs and 2 derivative block lists, got {} / {}",
-                specs.len(),
-                derivative_blocks.len()
-            ) }.into());
-        }
-        Ok(Some(Arc::new(
-            GaussianLocationScaleExactNewtonJointPsiWorkspace::new(
-                self.clone(),
-                block_states.to_vec(),
-                specs,
-                derivative_blocks.to_vec(),
-            )?,
-        )))
-    }
-
-    /// Outer-aware joint ψ workspace with optional row subsample.
-    ///
-    /// When `options.outer_score_subsample` is `None`, this is byte-identical
-    /// to `exact_newton_joint_psi_workspace`. When `Some`, the subsample is
-    /// stored in the workspace and forwarded into every per-row weight array
-    /// produced by `gaussian_joint_psi_firstweights`,
-    /// `gaussian_joint_psisecondweights`, and
-    /// `gaussian_joint_psi_mixed_driftweights`: each sampled row's
-    /// contribution is multiplied by `WeightedOuterRow.weight = 1/π_i` and
-    /// non-sampled rows are zeroed. Every downstream assembly
-    /// (`gaussian_joint_psi*_fromweights`, `weighted_crossprod_psi_maps`,
-    /// `xt_diag_*_dense`,
-    /// `build_two_block_custom_family_joint_psi_operator_from_actions`) is
-    /// row-linear in these arrays via `Xᵀ diag(W) Y`, so the resulting
-    /// second-order ψ Hessian and ψ-Hessian directional derivative are
-    /// unbiased Horvitz–Thompson estimators of the full-data quantities.
-    /// Inner-PIRLS and final-covariance paths never install the option.
-    fn exact_newton_joint_psi_workspace_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err("GaussianLocationScaleFamily does not declare family-owned hyper axes"
-                .to_string());
-        }
-        let derivative_blocks = hyper_layout.design_derivative_blocks();
-        validate_block_count::<GamlssError>("GaussianLocationScaleFamily", 2, block_states.len())?;
-        if specs.len() != 2 || derivative_blocks.len() != 2 {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "GaussianLocationScaleFamily joint psi workspace expects 2 specs and 2 derivative block lists, got {} / {}",
-                specs.len(),
-                derivative_blocks.len()
-            ) }.into());
-        }
-        Ok(Some(Arc::new(
-            GaussianLocationScaleExactNewtonJointPsiWorkspace::new_with_subsample(
-                self.clone(),
-                block_states.to_vec(),
-                specs,
-                derivative_blocks.to_vec(),
-                options.outer_score_subsample.clone(),
-            )?,
-        )))
-    }
-
-    /// The ψ workspace serves the first-order `V_ψ`, `g_ψ`, `H_ψ` too, so a
-    /// gradient-only outer evaluation reads them on the same outer row measure
-    /// as its value instead of falling back to the full-data
-    /// `exact_newton_joint_psi_terms`. The workspace resolves each ψ
-    /// direction once and shares it with the second-order and drift terms.
-    fn exact_newton_joint_psi_workspace_for_first_order_terms(&self) -> bool {
-        true
-    }
+    design_motion_hooks!();
 
     fn exact_newton_joint_hessian_workspace(
         &self,

@@ -78,9 +78,15 @@ pub(super) fn penalty_rounding_bands(
                         .sum::<f64>();
             }
         }
-        let growth = gam_linalg::roundoff::accumulation_growth(
-            beta.len() + bundle.specs().len() + 2,
-        );
+        let mut depth = beta.len() + bundle.specs().len() + 2;
+        if let Some(held) = bundle.held() {
+            let along: f64 = held.direction.iter().zip(&beta).map(|(v, b)| (v * b).abs()).sum();
+            for (magnitude, v) in joint_bands.iter_mut().zip(&held.direction) {
+                *magnitude += held.strength * v.abs() * (along + held.place.abs());
+            }
+            depth += 2;
+        }
+        let growth = gam_linalg::roundoff::accumulation_growth(depth);
         joint_bands.iter_mut().for_each(|magnitude| *magnitude *= growth);
     }
     (local_bands, joint_bands)
@@ -700,6 +706,11 @@ fn descending_ray_reading(
             let slope = lambda * slope_of(&spec.matrix, 0, start.len());
             penalties.push((block.unwrap_or(0), rho_first, 1, slope));
             rho_first += 1;
+        }
+        // A held direction rises along the step too, but has no strength to raise.
+        if let Some(held) = bundle.held() {
+            let stretch = held.direction.dot(&start) - held.place;
+            penalties.push((0, rho_first, 0, held.strength * stretch * held.direction.dot(&delta)));
         }
     }
     let likelihood_slope = -grad_joint.dot(&delta);
@@ -2351,13 +2362,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             // gives the correct Newton update. Passing raw grad_joint (=∇ℓ)
             // would collapse to β = H_pen⁻¹ ∇ℓ, which at the true optimum
             // (∇ℓ = Sβ̂) gives H_pen⁻¹ Sβ̂ ≠ β̂ — wrong fixed point.
-            let penalty_beta_joint = apply_joint_block_penalty(
-                &ranges,
-                &s_lambdas,
-                &beta_joint,
-                0.0,
-                joint_bundle,
-            );
+            let penalty_beta_joint =
+                joint_penalty_gradient(&ranges, &s_lambdas, &beta_joint, joint_bundle);
             let mut rhs_step = &grad_joint - &penalty_beta_joint;
             // Reuse the head-β Jeffreys triple (consistently attenuated in
             // `head_jeffreys_term` — both ∇Φ and H_Φ scaled by one scalar,
@@ -2604,13 +2610,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             }
         } else {
             // Stationarity residual: r = S*beta - gradient (for penalized NLL)
-            let penalty_beta = apply_joint_block_penalty(
-                &ranges,
-                &s_lambdas,
-                &beta_joint,
-                0.0,
-                joint_bundle,
-            );
+            let penalty_beta =
+                joint_penalty_gradient(&ranges, &s_lambdas, &beta_joint, joint_bundle);
             let mut rhs = &grad_joint - &penalty_beta;
             // Universal robustness: fold the family-general
             // Jeffreys/Firth curvature `H_Φ` and score `∇Φ` into the dense
@@ -2742,7 +2743,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                                     out.view_mut(),
                                 );
                                 let mut pen = penalty_workspace.borrow_mut();
-                                apply_joint_block_penalty_into(
+                                apply_joint_penalty_curvature_into(
                                     &ranges,
                                     &s_lambdas,
                                     v,
@@ -2774,7 +2775,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                                     out.fill(0.0);
                                 }
                                 let mut pen = penalty_workspace.borrow_mut();
-                                apply_joint_block_penalty_into(
+                                apply_joint_penalty_curvature_into(
                                     &ranges,
                                     &s_lambdas,
                                     v,
@@ -3267,13 +3268,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             }
         }
 
-        let penalty_beta = apply_joint_block_penalty(
-            &ranges,
-            &s_lambdas,
-            &beta_joint,
-            0.0,
-            joint_bundle,
-        );
+        let penalty_beta =
+            joint_penalty_gradient(&ranges, &s_lambdas, &beta_joint, joint_bundle);
         // Stationarity RHS for the trust-region quadratic model. When the
         // Jeffreys/Firth term is armed the inner objective is `−ℓ+½βᵀSβ+Φ`, so
         // the model RHS is `∇L − Sβ + ∇Φ` — the SAME augmented RHS the Newton
@@ -4644,8 +4640,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             //
             // EARLY-EXIT THRESHOLD MUST BOUND THE NLL, NOT THE FULL OBJECTIVE
             // (was a stall — gam#787/#785, duchon centers≥20). The family's
-            // `bernoulli_margslope_line_search_ll_with_early_exit` short-
-            // circuits the row sweep when the accumulated `-Σ wᵢ log CDF` (the
+            // `log_likelihood_only_with_options` short-circuits the row sweep when the accumulated `-Σ wᵢ log CDF` (the
             // NLL ALONE — no penalty, no Jeffreys Φ) exceeds the threshold; its
             // monotone-lower-bound proof is valid only for the NLL term. But the
             // accept test is on the FULL augmented objective
@@ -4919,7 +4914,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     trialobjective,
                     actual_reduction,
                     predicted_reduction,
-                    objective_tol,
                     measured_objective_resolution,
                 );
             // The acceptance gate must read the SAME rounding the controller's
@@ -6637,7 +6631,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 // coefficient state.
                 if has_resolvable_negative_curvature {
                     log::debug!(
-                        "[PIRLS/joint-Newton convergence] cycle {cycle:>3} |                              constrained-stationary plateau decision deferred: the exact                              pre-step spectrum has resolvable negative curvature, so the                              accepted hard-case escape must receive a fresh returned-mode                              curvature certificate next cycle"
+                        "[PIRLS/joint-Newton convergence] cycle {cycle:>3} | constrained-stationary plateau decision deferred: the exact pre-step spectrum has resolvable negative curvature, so the accepted hard-case escape must receive a fresh returned-mode curvature certificate next cycle"
                     );
                     continue;
                 }
@@ -6816,7 +6810,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     )
                     .ok()
                     .map(|mut h_pen| {
-                        add_joint_penalty_to_matrix(&mut h_pen, &ranges, &s_lambdas, 0.0, None);
+                        add_joint_penalty_to_matrix(&mut h_pen, &ranges, &s_lambdas, 0.0, joint_bundle);
                         symmetrize_dense_in_place(&mut h_pen);
                         symmetric_penalized_hessian_nullity(&h_pen)
                     })

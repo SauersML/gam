@@ -6121,9 +6121,8 @@ pub(crate) fn joint_objective_roundoff_slack_accepts_large_scale_wobble() {
 }
 
 #[test]
-pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
+pub(crate) fn joint_objective_floor_only_accepts_unresolvable_model_steps() {
     let old_objective = 1.218942e5_f64;
-    let objective_tol = 1e-6 * (1.0 + old_objective.abs());
     let actual_reduction = -3.783e-10;
     let predicted_reduction = 9.481e-15;
     let trial_objective = old_objective - actual_reduction;
@@ -6133,7 +6132,6 @@ pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
             trial_objective,
             actual_reduction,
             predicted_reduction,
-            objective_tol,
             0.0,
         ),
         "the repeated large-scale roundoff wobble should terminate immediately"
@@ -6145,7 +6143,6 @@ pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
             old_objective + 2.0,
             -2.0,
             predicted_reduction,
-            objective_tol,
             0.0,
         ),
         "real objective increases must still be rejected"
@@ -6155,11 +6152,16 @@ pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
             old_objective,
             trial_objective,
             actual_reduction,
-            10.0 * objective_tol,
-            objective_tol,
+            1e-8,
             0.0,
         ),
-        "non-negligible predicted progress must not be hidden by the floor exit"
+        "predicted progress the objective resolves must not be hidden by the floor exit"
+    );
+    // A latent-binary fit repeated this cycle more than 800 times: the promise is
+    // below the inner tolerance but above what the settlement accepts.
+    assert!(
+        !joint_objective_floor_reached(13.0, 13.0 + 3.304e-13, -3.304e-13, 4.838e-13, 0.0),
+        "a promise above the objective's resolution is a step to take"
     );
     // A positive-but-noise-level `actual_reduction` must NOT trigger the
     // floor (asymmetric guard). At rank-deficient optima the outer-gradient
@@ -6176,7 +6178,6 @@ pub(crate) fn joint_objective_floor_only_accepts_sub_tolerance_model_steps() {
             positive_noise_trial,
             positive_noise_actual,
             predicted_reduction,
-            objective_tol,
             0.0,
         ),
         "positive-noise reductions must NOT trigger the floor; symmetric exit breaks rank-deficient FD identity"
@@ -7430,7 +7431,7 @@ fn unit_weight_structural_edf_rejects_noncanonical_log_strengths() {
 /// the optimizer's lower wall is the independent default `-10`; a term whose
 /// edf=1 crossing ρ* fell in `(-12, -10)` got an upper bound at ρ* < -10,
 /// inverting the box and panicking in `project_to_bounds`' `f64::clamp(min, max)`
-/// with `min > max` across the FFI (the binomial `flexible_link=True` fit).
+/// with `min > max` across the FFI (the binomial fit with a flexible link).
 ///
 /// This constructs exactly that term: two range directions with generalized
 /// eigenvalues γ = 2e-5, so edf(ρ) = 2·γ/(γ+e^ρ) crosses 1 at

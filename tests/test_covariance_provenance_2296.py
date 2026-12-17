@@ -68,17 +68,15 @@ def test_default_uncertainty_uses_and_reports_smoothing_corrected_covariance(tmp
         "covariance despite reporting smoothing-corrected provenance"
     )
 
-    # The published corrected covariance is the first-order estimand
-    # V_beta + J V_rho J^T (`UnifiedFitResult::beta_covariance_corrected`); the
-    # added term is positive semidefinite, so every corrected SE is at least the
-    # conditional one. Pin the method the fit publishes, so a change of method
-    # reopens that question instead of passing silently (#2627).
-    assert np.all(default_se >= conditional_se - 1e-10 * np.maximum(1.0, conditional_se))
+    # Pin the method the fit publishes, so a change of method does not pass
+    # silently (#2627). An average over the smoothing parameters promises no
+    # order: where the best one smooths less than most of the others, the
+    # corrected standard error lies below the conditional one.
     path = tmp_path / "model.gam"
     model.save(path)
     saved = json.loads(path.read_text())
     method = saved["model"]["fit_result"]["inference"]["smoothing_correction_method"]
-    assert set(method) == {"FirstOrderIdentifiedSubspace"}, method
+    assert set(method) == {"AveragedOverStrengths"}, method
 
 
 def test_default_uncertainty_publishes_conditional_when_no_correction_exists() -> None:
@@ -198,49 +196,6 @@ def test_single_cause_survival_interval_labels_exact_fixed_outer_covariance() ->
     # must not claim one.
     plain = model.predict(new_data)
     assert plain.covariance_source is None
-
-
-def test_spline_scan_interval_refuses_corrected_and_labels_conditional() -> None:
-    """#2296 close gate (specialized Python route): the exact O(n) spline-scan
-    posterior variance is conditional on the profiled smoothing parameter. A
-    corrected interval request (including the default) must refuse instead of
-    silently returning the conditional band under an invented scan-specific
-    label; the conditional request must be labeled ``"conditional"``."""
-    rng = np.random.default_rng(22960)
-    n = 200
-    x = np.sort(rng.uniform(0.0, 1.0, n))
-    y = np.sin(2.5 * np.pi * x) + 0.4 * x + rng.normal(0.0, 0.1, n)
-    # The ps-basis single-smooth Gaussian form routes onto the exact O(n)
-    # scan path (same recipe as the #2302 persistence acceptance).
-    model = gamfit.fit(
-        {"x": x, "y": y},
-        'y ~ s(x, bs="ps", degree=3, penalty_order=2, double_penalty=False)',
-    )
-    grid = {"x": np.linspace(0.05, 0.95, 7)}
-
-    # An EXPLICIT smoothing-corrected request refuses: no corrected object
-    # exists for the profiled-lambda scan, and substituting the conditional
-    # band under a corrected requirement would under-report uncertainty.
-    with pytest.raises(gamfit.errors.GamfitError) as refusal:
-        model.predict(
-            grid, interval=0.9, covariance_mode="smoothing", return_type="dict"
-        )
-    assert "conditional" in str(refusal.value)
-
-    # The DEFAULT (no mode named) is a policy, not a Vp requirement: it
-    # resolves to the class's best-available definition and says so in the
-    # result-owned label — conditional IS the scan's complete uncertainty.
-    default = model.predict(grid, interval=0.9, return_type="dict")
-    assert default["covariance_source"] == "conditional"
-
-    conditional = model.predict(
-        grid,
-        interval=0.9,
-        covariance_mode="conditional",
-        return_type="dict",
-    )
-    assert conditional["covariance_source"] == "conditional"
-    assert "spline-scan-posterior" not in str(conditional.get("covariance_source"))
 
 
 def test_curved_link_interval_reports_point_and_band_sources_separately() -> None:

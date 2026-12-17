@@ -2066,26 +2066,6 @@ impl NutsResult {
     }
 }
 
-// ============================================================================
-// Joint (β, ρ) HMC for Skewed Posteriors
-// ============================================================================
-//
-// When the Laplace approximation to the marginal likelihood is unreliable
-// (high posterior skewness), we bypass LAML entirely and sample from the
-// joint posterior p(β, ρ | y) ∝ p(y|β) p(β|ρ) p(ρ).
-//
-// The joint log-posterior is:
-//   log p(β, ρ | y) = ℓ(y|β) + Φ(β) [if Firth]
-//                    - 0.5 β'S(ρ)β + 0.5 log|S(ρ)|_+ + log p(ρ) + const
-//
-// Gradients:
-//   ∇_β: ∇_β ℓ + ∇_β Φ(β) [if Firth] - S(ρ) β
-//   ∂/∂ρ_k: -0.5 λ_k β'S_k β + 0.5 tr(S_+⁻¹ A_k) + ∂log p(ρ)/∂ρ_k
-//
-// This completely avoids the Laplace approximation. When Firth bias reduction
-// is active, the sampled target also includes the Jeffreys term Φ(β) in
-// addition to the smoothing-parameter prior.
-
 /// Directional cubic non-Gaussianity diagnostic for the Laplace approximation.
 ///
 /// For each positive-curvature Hessian eigenpair `(lambda_r, v_r)`, this computes
@@ -2269,8 +2249,8 @@ fn directional_cubic_contractions(
 // evaluator + the pure threshold math were contract-downed to the neutral
 // `gam-problem` crate (#1521) so gam-solve (whose `Gam784BlockTarget`
 // IMPLEMENTS `BlockExcessTarget`) and this gam-inference-tier sampler share one
-// set of types without an SCC edge. The COMPUTATION (NUTS, importance sampling,
-// the directional-cubic eigen diagnostic) stays UP in this module and
+// set of types without an SCC edge. The COMPUTATION (block quadrature and the
+// directional-cubic eigen diagnostic) stays UP in this module and
 // constructs these types under their original names via this re-export.
 pub use gam_problem::laplace_sampler_contract::{
     AxisBreakpoint, BlockExcessTarget, BlockQuadratureMarginal, BlockQuadratureMoments,

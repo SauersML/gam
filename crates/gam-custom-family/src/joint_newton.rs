@@ -2553,8 +2553,12 @@ impl ObjectiveResolutionWitness {
 
 // True iff the line search detected a noise-level realized reduction (i.e.
 // the trial step neither helped nor hurt the objective beyond round-off)
-// AND the local quadratic model agrees that no further descent is available
-// within tolerance. `actual_reduction <= 0` is kept (not made sign-symmetric)
+// AND the local quadratic model promises no decrease one evaluation can resolve.
+// That is the limit the settlement of the marked point asks of its Newton
+// decrement: a floor that also took larger promises marked points the settlement
+// then revoked, with nothing moved in between, so the same cycle repeated without
+// end. A larger promise is a step to take.
+// `actual_reduction <= 0` is kept (not made sign-symmetric)
 // because at rank-deficient optima (σ_min(H) ≲ ε_machine) the outer-gradient
 // FD identity requires β trajectories to be CONSISTENT across λ probes —
 // accepting positive-noise-level reductions exits the loop one attempt
@@ -2569,7 +2573,6 @@ pub(crate) fn joint_objective_floor_reached(
     trial_objective: f64,
     actual_reduction: f64,
     predicted_reduction: f64,
-    objective_tol: f64,
     measured_resolution: f64,
 ) -> bool {
     let slack =
@@ -2578,7 +2581,7 @@ pub(crate) fn joint_objective_floor_reached(
         && actual_reduction <= 0.0
         && actual_reduction.abs() <= slack
         && predicted_reduction.is_finite()
-        && predicted_reduction <= objective_tol.max(slack)
+        && predicted_reduction <= slack
 }
 
 /// True iff the joint-Newton proposal is already at the step-tolerance floor —
@@ -5821,7 +5824,7 @@ pub(crate) fn apply_joint_penalized_hessian_into_with_workspace(
         }
     }
     penalty_scratch.fill(0.0);
-    apply_joint_block_penalty_into(
+    apply_joint_penalty_curvature_into(
         ranges,
         s_lambdas,
         vector,

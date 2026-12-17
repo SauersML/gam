@@ -63,7 +63,7 @@ def _fit_stats(frame: pd.DataFrame) -> dict[str, float]:
     design = model.design_matrix(frame)
     assert design.covariance_conditional is not None
     covariance = np.asarray(design.covariance_conditional, dtype=float)
-    gradient = np.asarray(design.eta_gradient, dtype=float)
+    gradient = np.asarray(design.matrix, dtype=float)
     eta_variance = np.einsum("ij,jk,ik->i", gradient, covariance, gradient)
     spectrum = np.linalg.eigvalsh(covariance)
     return {

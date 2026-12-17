@@ -24,9 +24,14 @@ fn read_fit_request_json_file(path: &Path, label: &str) -> Result<String, String
         .map_err(|error| format!("failed to read {label} '{}': {error}", path.display()))
 }
 
-fn fit_request_document_from_fit_args(
+/// The request of the invocation, from `--request` or from the flags.
+pub(crate) fn fit_request_document(
     args: &FitArgs,
 ) -> Result<crate::config_resolve::FitRequestDocument, String> {
+    if let Some(path) = args.request.as_ref() {
+        let raw = read_fit_request_json_file(path, "--request document")?;
+        return crate::config_resolve::FitRequestDocument::from_json(&raw);
+    }
     let formula = args
         .formula_positional
         .as_deref()
@@ -45,9 +50,9 @@ fn fit_request_document_from_fit_args(
         baseline_rate: args.baseline_rate,
         baseline_scale: args.baseline_scale,
         baseline_shape: args.baseline_shape,
-        baseline_target: Some(args.baseline_target.clone()),
+        baseline_target: args.baseline_target.clone(),
         expectile_tau: args.expectile_tau.clone(),
-        family: Some(args.family.clone()),
+        family: args.family.clone(),
         firth: args.firth.then_some(true),
         frailty_kind,
         frailty_sd: args.frailty_sd,
@@ -64,8 +69,7 @@ fn fit_request_document_from_fit_args(
         // canonical default; `Some(mode)` is the explicit request (#2301).
         survival_likelihood: args.survival_likelihood.clone(),
         threshold_time_k: args.threshold_time_k,
-        time_basis: Some(args.time_basis.clone()),
-        transformation_normal: args.transformation_normal.then_some(true),
+        time_basis: args.time_basis.clone(),
         weights: args.weights_column.clone(),
         z_column: args.z_column.clone(),
         residual_columns: (!args.residual_columns.is_empty())
@@ -78,14 +82,7 @@ fn fit_request_document_from_fit_args(
 pub(crate) fn resolve_fit_invocation(
     args: &FitArgs,
 ) -> Result<crate::config_resolve::ResolvedFitRequest, String> {
-    if let Some(path) = args.request.as_ref() {
-        let raw = read_fit_request_json_file(path, "--request document")?;
-        crate::config_resolve::parse_fit_request_json(&raw)
-    } else {
-        crate::config_resolve::resolve_fit_request_document(fit_request_document_from_fit_args(
-            args,
-        )?)
-    }
+    crate::config_resolve::resolve_fit_request_document(fit_request_document(args)?)
 }
 
 /// Expand an automatic `.` term against every column of the data file with the
@@ -116,8 +113,29 @@ fn expand_cli_automatic_formula(
     Ok(automatic.formula)
 }
 
+/// Mistakes that would otherwise show as a syntax error, or only after the fit.
+pub(crate) fn refuse_swapped_arguments_and_missing_folder(
+    args: &FitArgs,
+    formula: &str,
+) -> Result<(), String> {
+    if !formula.contains('~') && args.data.to_string_lossy().contains('~') {
+        return Err("the data file comes first: gam fit DATA FORMULA --out MODEL".to_string());
+    }
+    match args.out.as_deref().and_then(Path::parent) {
+        Some(folder) if !folder.as_os_str().is_empty() && !folder.is_dir() => Err(format!(
+            "the folder '{}' given in --out does not exist",
+            folder.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
+    if let Some(geometry) = args.response_geometry.as_deref() {
+        return run_fit_response_geometry(&args, geometry);
+    }
     let resolved_invocation = resolve_fit_invocation(&args)?;
+    refuse_swapped_arguments_and_missing_folder(&args, &resolved_invocation.formula)?;
     let fit_config = resolved_invocation.fit_config;
     let formula_text =
         expand_cli_automatic_formula(&args, resolved_invocation.formula, &fit_config)?;
@@ -131,7 +149,7 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
         return Ok(write_model_json(out, &model)?);
     }
     validate_fit_args_preflight(&args, &parsed, &fit_config)?;
-    if parse_surv_response(&parsed.response)?.is_some() {
+    if response_gives_event_times(&parsed.response)? {
         validate_cli_firth_configuration(CliFirthValidation {
             enabled: fit_config.firth,
             family: LikelihoodSpec::royston_parmar(),
@@ -154,21 +172,11 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
         return Ok(run_fit_multinomial(&args, &parsed, &formula_text, &fit_config)?);
     }
     // Transformation-normal fits go through the library materializer, which refuses
-    // link(...), linkwiggle(...), frailty, a noise formula and marginal-slope
-    // settings. It reads neither Firth nor another family, so those are refused here.
-    let family_names_transformation_normal = fit_config
-        .family
-        .as_deref()
-        .is_some_and(|name| name.eq_ignore_ascii_case("transformation-normal"));
-    if fit_config.transformation_normal || family_names_transformation_normal {
-        if fit_config.firth {
-            return Err("--firth is not supported for the transformation-normal family".into());
-        }
-        if !family_names_transformation_normal {
-            if let Some(family) = fit_config.family.as_deref() {
-                return Err(format!("--transformation-normal conflicts with --family {family}").into());
-            }
-        }
+    // link(...), linkwiggle(...), frailty, Firth, a noise formula and marginal-slope
+    // settings.
+    if gam::families::fit_orchestration::family_requests_transformation_normal(
+        fit_config.family.as_deref(),
+    ) {
         return run_library_formula_fit(&args, &parsed, formula_text, &fit_config);
     }
     // Bernoulli marginal-slope fits go through the library materializer, which
@@ -346,36 +354,6 @@ fn run_canonical_standard_fit(
             }
             Ok(())
         }
-        FitResult::SplineScan(scan) => {
-            let feature_column = standard_fast_path_feature_columns(parsed)
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    "canonical spline-scan result has no smooth feature in its formula".to_string()
-                })?;
-            cli_out!(
-                "spline-scan fit | knots={} | edf={:.3} | sigma2={:.6e} | log_lambda={:.4} | reml={:.6e}",
-                scan.knots.len(),
-                scan.edf(),
-                scan.sigma2,
-                scan.log_lambda(),
-                scan.restricted_loglik,
-            );
-            if let Some(out) = args.out.as_ref() {
-                let mut payload = assemble_spline_scan_payload(
-                    formula.to_string(),
-                    feature_column,
-                    &scan,
-                    dataset.schema.clone(),
-                    dataset.headers.clone(),
-                    dataset.feature_ranges(),
-                );
-                payload.weight_column = fit_config.weight_column.clone();
-                apply_request_metadata(&mut payload, fit_config, outcome.inference_notes);
-                write_payload_json(out, payload)?;
-            }
-            Ok(())
-        }
         FitResult::ResidualCascade(cascade) => {
             let feature_columns = standard_fast_path_feature_columns(parsed);
             if feature_columns.is_empty() {
@@ -386,13 +364,12 @@ fn run_canonical_standard_fit(
             }
             cli_out!(
                 "residual-cascade fit | levels={} | centers={} | sigma2={:.6e} | \
-                 log_lambda={:.4} | reml={:.6e} | rel_resid={:.2e}",
+                 log_lambda={:.4} | reml={:.6e}",
                 cascade.num_levels(),
                 cascade.num_centers(),
                 cascade.sigma2,
                 cascade.log_lambda(),
                 cascade.restricted_loglik,
-                cascade.certificate.solve_rel_residual,
             );
             if let Some(out) = args.out.as_ref() {
                 let mut payload = assemble_residual_cascade_payload(
@@ -402,7 +379,7 @@ fn run_canonical_standard_fit(
                     dataset.schema.clone(),
                     dataset.headers.clone(),
                     dataset.feature_ranges(),
-                )?;
+                );
                 apply_request_metadata(&mut payload, fit_config, outcome.inference_notes);
                 write_payload_json(out, payload)?;
             }
@@ -466,7 +443,7 @@ fn run_library_formula_fit(
     Ok(write_payload_json(out, payload)?)
 }
 
-/// Refuse survival-only settings on a response that is not `Surv(...)`. Only the
+/// Refuse survival-only settings on a response without event times. Only the
 /// survival fit path reads them, so on any other response they would be dropped
 /// without a word. Both entry points check the resolved configuration, so a
 /// `--request` document meets the same refusal as the flags.
@@ -478,14 +455,13 @@ fn refuse_survival_only_settings_without_surv(fit_config: &FitConfig) -> Result<
         || fit_config.threshold_time_k.is_some()
         || fit_config.sigma_time_k.is_some()
         || fit_config.slope_time_k.is_some()
-        || fit_config.survival_time_anchor.is_some()
         || !fit_config
             .resolved_survival_likelihood()
             .eq_ignore_ascii_case("transformation")
         || !fit_config.baseline_target.trim().eq_ignore_ascii_case("linear")
         || !fit_config.time_basis.trim().eq_ignore_ascii_case("ispline");
     if survival_only {
-        return Err("survival-only options require a Surv(entry, exit, event) response".to_string());
+        return Err("survival-only options require a Surv(...) or SurvInterval(...) response".to_string());
     }
     // `--noise-offset-column` is not judged here: the location-scale and
     // marginal-slope materializers read it, and the standard and
@@ -534,7 +510,7 @@ pub(crate) fn validate_fit_args_preflight(
     // refusals reads the resolved configuration for both entry points. The family
     // routes (survival, transformation-normal, marginal-slope, location-scale) refuse
     // their own conflicting settings in the library materializers.
-    let is_survival = parse_surv_response(&parsed.response)?.is_some();
+    let is_survival = response_gives_event_times(&parsed.response)?;
     refuse_family_mismatched_with_the_response(fit_config, is_survival)?;
     if !is_survival {
         return refuse_survival_only_settings_without_surv(fit_config);

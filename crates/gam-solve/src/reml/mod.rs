@@ -5,7 +5,7 @@ use gam_linalg::sparse_exact::SparseExactFactor;
 use gam_problem::OuterEval;
 use gam_problem::SasLinkState;
 use ndarray::{Array1, Array2, s};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, RwLock};
@@ -34,63 +34,6 @@ mod rho_key;
 mod sparse_exact_penalty;
 
 pub(crate) use sparse_exact_penalty::sparse_penalty_block_count_from_canonical;
-
-pub(crate) const PERSISTENT_LATENT_VALUES_CACHE_CAPACITY: usize = 8;
-
-#[derive(Debug)]
-pub(crate) struct PersistentLatentValuesCache {
-    pub(crate) entries: HashMap<String, Array2<f64>>,
-    pub(crate) lru: VecDeque<String>,
-    pub(crate) capacity: usize,
-}
-
-impl Default for PersistentLatentValuesCache {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            lru: VecDeque::new(),
-            capacity: PERSISTENT_LATENT_VALUES_CACHE_CAPACITY,
-        }
-    }
-}
-
-impl PersistentLatentValuesCache {
-    pub(crate) fn lookup(
-        &mut self,
-        key: &str,
-        n_obs: usize,
-        latent_dim: usize,
-    ) -> Option<Array2<f64>> {
-        let values = self.entries.get(key)?;
-        if values.dim() != (n_obs, latent_dim) {
-            return None;
-        }
-        let values = values.clone();
-        self.touch(key.to_string());
-        Some(values)
-    }
-
-    pub(crate) fn insert(&mut self, key: String, values: Array2<f64>) {
-        if values.iter().any(|value| !value.is_finite()) {
-            return;
-        }
-        self.entries.insert(key.clone(), values);
-        self.touch(key);
-        while self.entries.len() > self.capacity {
-            let Some(evicted) = self.lru.pop_front() else {
-                break;
-            };
-            self.entries.remove(&evicted);
-        }
-    }
-
-    pub(crate) fn touch(&mut self, key: String) {
-        if let Some(index) = self.lru.iter().position(|queued| queued == &key) {
-            self.lru.remove(index);
-        }
-        self.lru.push_back(key);
-    }
-}
 
 /// Cached state from the most recent successful PIRLS solve, populated by
 /// `updatewarm_start_from` and consumed by the IFT-based warm-start
@@ -3703,7 +3646,6 @@ pub(crate) enum DerivativeMatrixStorage {
     Zero(ZeroDerivativeMatrix),
     Embedded(EmbeddedDerivativeMatrix),
     Implicit(ImplicitDerivativeOp),
-    LatentCoord(LatentCoordDerivativeOp),
 }
 
 /// Mechanical surface every `DerivativeMatrixStorage` variant must expose so
@@ -3742,7 +3684,7 @@ trait DerivativeStorageBackend {
         free_basis_opt: Option<&Array2<f64>>,
     ) -> Result<Array2<f64>, EstimationError>;
     /// Default materialises through `design_transformed` then `.dot(u)`;
-    /// implicit/latent-coordinate backends override with a direct-operator
+    /// implicit backends override with a direct-operator
     /// path that skips the dense materialisation.
     fn design_transformed_forward_mul(
         &self,
@@ -3753,7 +3695,7 @@ trait DerivativeStorageBackend {
         Ok(self.design_transformed(qs, free_basis_opt)?.dot(u))
     }
     /// Default materialises through `design_transformed` then `.t().dot(v)`;
-    /// implicit/latent-coordinate backends override with a direct path.
+    /// implicit backends override with a direct path.
     fn design_transformed_transpose_mul(
         &self,
         qs: &Array2<f64>,
@@ -3802,7 +3744,6 @@ macro_rules! storage_dispatch {
             DerivativeMatrixStorage::Zero($backend) => $body,
             DerivativeMatrixStorage::Embedded($backend) => $body,
             DerivativeMatrixStorage::Implicit($backend) => $body,
-            DerivativeMatrixStorage::LatentCoord($backend) => $body,
         }
     };
 }
@@ -3848,43 +3789,6 @@ pub(crate) struct ImplicitDerivativeOp {
     /// would park on the OnceLock's OS condvar, leaving the leader's nested
     /// par_iter without workers. `RayonSafeOnce` runs init lock-free.
     pub(crate) cached_dense: std::sync::Arc<gam_runtime::resource::RayonSafeOnce<Array2<f64>>>,
-}
-
-/// `∂X/∂t` for one coordinate `t` of one point: a single row of the design moves with it.
-#[derive(Clone)]
-pub(crate) struct LatentCoordDerivativeOp {
-    pub(crate) derivative: std::sync::Arc<gam_terms::smooth::DesignPointDerivative>,
-    pub(crate) coordinate: usize,
-    pub(crate) global_range: Range<usize>,
-    pub(crate) total_dim: usize,
-}
-
-impl LatentCoordDerivativeOp {
-    /// `∂X/∂t[rows, ·] · factor`, where the rows of `factor` are the columns of the smooth.
-    fn rows_times(&self, rows: Range<usize>, factor: ndarray::ArrayView2<'_, f64>) -> Array2<f64> {
-        let (row, partials) = self.derivative.row(self.coordinate);
-        let mut out = Array2::<f64>::zeros((rows.len(), factor.ncols()));
-        if rows.contains(&row) {
-            out.row_mut(row - rows.start)
-                .assign(&partials.dot(&factor));
-        }
-        out
-    }
-
-    fn forward_mul(&self, u: &Array1<f64>) -> Array1<f64> {
-        let (row, partials) = self.derivative.row(self.coordinate);
-        let mut out = Array1::<f64>::zeros(self.derivative.rows());
-        out[row] = partials.dot(&u.slice(s![self.global_range.clone()]));
-        out
-    }
-
-    fn transpose_mul(&self, v: &Array1<f64>) -> Array1<f64> {
-        let (row, partials) = self.derivative.row(self.coordinate);
-        let mut out = Array1::<f64>::zeros(self.total_dim);
-        out.slice_mut(s![self.global_range.clone()])
-            .scaled_add(v[row], &partials);
-        out
-    }
 }
 
 impl ImplicitDerivativeOp {
@@ -4501,106 +4405,6 @@ impl DerivativeStorageBackend for ImplicitDerivativeOp {
     }
 }
 
-impl DerivativeStorageBackend for LatentCoordDerivativeOp {
-    fn design_nrows(&self) -> usize {
-        self.derivative.rows()
-    }
-    fn design_ncols(&self) -> usize {
-        self.total_dim
-    }
-    fn penalty_dim(&self) -> usize {
-        self.derivative.rows()
-    }
-    fn uses_implicit_storage(&self) -> bool {
-        true
-    }
-    fn any_nonzero(&self) -> bool {
-        true
-    }
-    fn materialize(&self) -> Array2<f64> {
-        let (row, partials) = self.derivative.row(self.coordinate);
-        let mut out = Array2::<f64>::zeros((self.derivative.rows(), self.total_dim));
-        out.slice_mut(s![row, self.global_range.clone()])
-            .assign(&partials);
-        out
-    }
-    fn implicit_first_axis_info(
-        &self,
-    ) -> Option<(
-        std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-        usize,
-    )> {
-        None
-    }
-    fn implicit_axis_count_hint(&self) -> Option<usize> {
-        Some(self.derivative.coordinates())
-    }
-
-    fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        if self.total_dim != u.len() {
-            crate::bail_invalid_estim!(
-                "latent-coordinate design derivative has {} columns, got a vector of {}",
-                self.total_dim,
-                u.len()
-            );
-        }
-        Ok(self.forward_mul(u))
-    }
-
-    fn design_transpose_mul_original(
-        &self,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        if self.derivative.rows() != v.len() {
-            crate::bail_invalid_estim!(
-                "latent-coordinate design derivative has {} rows, got a vector of {}",
-                self.derivative.rows(),
-                v.len()
-            );
-        }
-        Ok(self.transpose_mul(v))
-    }
-
-    fn design_transformed(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        let factor = qs.slice(s![self.global_range.clone(), ..]);
-        let rows = 0..self.derivative.rows();
-        Ok(match free_basis_opt {
-            Some(free) => self.rows_times(rows, factor.dot(free).view()),
-            None => self.rows_times(rows, factor),
-        })
-    }
-
-    fn design_transformed_forward_mul(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-        u: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        let beta = match free_basis_opt {
-            Some(free) => qs.dot(&free.dot(u)),
-            None => qs.dot(u),
-        };
-        Ok(self.forward_mul(&beta))
-    }
-
-    fn design_transformed_transpose_mul(
-        &self,
-        qs: &Array2<f64>,
-        free_basis_opt: Option<&Array2<f64>>,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        let pulled = qs.t().dot(&self.transpose_mul(v));
-        Ok(match free_basis_opt {
-            Some(free) => free.t().dot(&pulled),
-            None => pulled,
-        })
-    }
-}
-
 #[derive(Clone)]
 pub struct HyperDesignDerivative {
     pub(crate) storage: DerivativeMatrixStorage,
@@ -4644,23 +4448,6 @@ impl HyperDesignDerivative {
         }
     }
 
-    /// The derivative in one coordinate of one point, numbered as in `derivative`.
-    pub fn from_latent_coord(
-        derivative: std::sync::Arc<gam_terms::smooth::DesignPointDerivative>,
-        coordinate: usize,
-        global_range: Range<usize>,
-        total_cols: usize,
-    ) -> Self {
-        Self {
-            storage: DerivativeMatrixStorage::LatentCoord(LatentCoordDerivativeOp {
-                derivative,
-                coordinate,
-                global_range,
-                total_dim: total_cols,
-            }),
-        }
-    }
-
     pub(crate) fn nrows(&self) -> usize {
         storage_dispatch!(&self.storage, b => b.design_nrows())
     }
@@ -4681,21 +4468,6 @@ impl HyperDesignDerivative {
             DerivativeMatrixStorage::Zero(_) => Some(0..0),
             DerivativeMatrixStorage::Embedded(backend) => Some(backend.global_range.clone()),
             DerivativeMatrixStorage::Implicit(backend) => Some(backend.global_range.clone()),
-            DerivativeMatrixStorage::LatentCoord(backend) => Some(backend.global_range.clone()),
-        }
-    }
-
-    /// The rows this derivative can be nonzero in.
-    pub(crate) fn row_support(&self) -> Range<usize> {
-        match &self.storage {
-            DerivativeMatrixStorage::Zero(_) => 0..0,
-            DerivativeMatrixStorage::LatentCoord(backend) => {
-                let (row, _) = backend.derivative.row(backend.coordinate);
-                row..row + 1
-            }
-            DerivativeMatrixStorage::Dense(_)
-            | DerivativeMatrixStorage::Embedded(_)
-            | DerivativeMatrixStorage::Implicit(_) => 0..self.nrows(),
         }
     }
 
@@ -4730,9 +4502,6 @@ impl HyperDesignDerivative {
                     &local,
                     &factor.slice(s![backend.global_range.clone(), ..]),
                 )
-            }
-            DerivativeMatrixStorage::LatentCoord(backend) => {
-                backend.rows_times(rows, factor.slice(s![backend.global_range.clone(), ..]))
             }
         }
     }
@@ -6788,9 +6557,6 @@ pub(crate) struct RemlState<'a> {
     /// Stable disk-cache key for the current realized REML surface. Computed
     /// lazily because it hashes the row-chunked design and data vectors.
     pub(crate) persistent_warm_start_key: RwLock<Option<String>>,
-    pub(crate) persistent_latent_values_fingerprint: Option<u64>,
-    pub(crate) persistent_latent_values_cache: RwLock<PersistentLatentValuesCache>,
-    pub(crate) analytic_penalty_registry_fingerprint: u64,
     /// Ensures the process attempts at most one disk restore per surface.
     pub(crate) persistent_warm_start_loaded: AtomicBool,
     /// Scoped counter disabling all disk persistence from canonical anchors and

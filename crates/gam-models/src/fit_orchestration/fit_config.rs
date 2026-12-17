@@ -218,8 +218,7 @@ impl FitConfig {
         // The materializer's own predicate, so every spelling it fits as
         // transformation-normal also carries its config.
         if self.transformation_normal_config.is_some()
-            && !(self.transformation_normal
-                || family_requests_transformation_normal(self.family.as_deref()))
+            && !family_requests_transformation_normal(self.family.as_deref())
         {
             return Err("transformation_normal_config requires a transformation-normal fit".to_string());
         }
@@ -289,14 +288,6 @@ impl FitConfig {
             return Err("persistent_warm_start_root must not be empty".to_string());
         }
 
-        // Normalize the survival time-anchor override through its one validator,
-        // so the CLI flag, a `--request` document, a `gamfit.fit` kwarg and a
-        // direct Rust caller are all held to the same contract and report the
-        // same message (#2631).
-        self.survival_time_anchor = self
-            .survival_time_anchor
-            .map(crate::survival::validate_survival_time_anchor_override)
-            .transpose()?;
         self.frailty.validate().map_err(|error| error.to_string())?;
         self.spatial_optimization.validate()?;
         let likelihood_mode = parse_survival_likelihood_mode(self.resolved_survival_likelihood())?;
@@ -469,9 +460,8 @@ mod tests {
     /// case-insensitive.
     #[test]
     fn transformation_normal_config_follows_the_materializer_family_predicate() {
-        let request = |family: Option<&str>, flag: bool| FitConfig {
+        let request = |family: Option<&str>| FitConfig {
             family: family.map(str::to_string),
-            transformation_normal: flag,
             transformation_normal_config: Some(TransformationNormalConfig::default()),
             ..FitConfig::default()
         };
@@ -484,13 +474,12 @@ mod tests {
                 family_requests_transformation_normal(Some(family)),
                 "{family}: the materializer fits this spelling as transformation-normal"
             );
-            request(Some(family), false)
+            request(Some(family))
                 .resolve()
                 .unwrap_or_else(|error| panic!("{family}: {error}"));
         }
-        request(None, true).resolve().expect("the flag spelling");
         for family in [None, Some("gaussian"), Some("transformation")] {
-            let error = request(family, false).resolve().unwrap_err();
+            let error = request(family).resolve().unwrap_err();
             assert_eq!(
                 error, "transformation_normal_config requires a transformation-normal fit",
                 "{family:?}"

@@ -130,7 +130,7 @@ struct CertifiedOptimum {
 }
 
 /// One fit's predicted curve, and its certified optimum when the fit selected λ
-/// by an outer search. The exact state-space scan and the residual cascade do not.
+/// by an outer search. The residual cascade does not.
 struct FitOutcome {
     predictions: Vec<f64>,
     optimum: Option<CertifiedOptimum>,
@@ -195,18 +195,6 @@ fn fit_predict(bs: &str, x: &[f64], y: &[f64], grid: &[f64]) -> FitOutcome {
                 optimum: Some(optimum),
             }
         }
-        // A 1-D cubic Gaussian smooth (e.g. bs="cr") routes through the exact
-        // O(n) state-space smoothing-spline scan, which carries its own exact
-        // per-abscissa posterior rather than a dense design + beta. Predict the
-        // posterior mean directly so the control base is exercised on the
-        // representation the fit actually produced.
-        FitResult::SplineScan(scan) => FitOutcome {
-            predictions: grid
-                .iter()
-                .map(|&g| scan.predict(g).expect("spline scan predict").0)
-                .collect(),
-            optimum: None,
-        },
         FitResult::ResidualCascade(cascade) => FitOutcome {
             predictions: grid
                 .iter()

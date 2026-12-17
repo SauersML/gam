@@ -214,18 +214,11 @@ pub(crate) fn prune_unidentified_linear_terms_for_marginal_slope(
     }
 
     if !dropped.is_empty() {
+        let names = dropped.iter().map(|removed| removed.term.as_str()).collect::<Vec<_>>();
         inference_notes.advise(format!(
-            "{label}: removed {} scalar term(s) that add no identifiable \
-             direction beyond the implicit intercept and earlier scalar terms: {}",
-            dropped.len(),
-            dropped
-                .iter()
-                .map(|removed| format!(
-                    "{} (residual_norm={:.3e}, tol={:.3e})",
-                    removed.term, removed.residual_norm, removed.tolerance
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
+            "{label}: dropped {}, because the intercept or an earlier term already covers the same \
+             direction in these data",
+            names.join(", ")
         ));
         spec.linear_terms = kept;
     }

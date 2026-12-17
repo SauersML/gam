@@ -36,7 +36,6 @@ on:
       - "crates/gam-row-macros/**"
       - "crates/gam-math/src/paired_timing.rs"
       - "crates/gam-math/src/jet_*.rs"
-      - "crates/gam-math/src/fast_channel.rs"
       - "crates/gam-math/src/nested_dual.rs"
       # The family lowerings the gates measure, and the gates themselves: a
       # change to a row program, an atom, a jet channel consumer or a hand

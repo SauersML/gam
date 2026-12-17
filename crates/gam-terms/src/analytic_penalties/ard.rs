@@ -28,16 +28,16 @@ use super::*;
 /// Gotchas:
 ///
 /// * ARD is not a standalone identifiability fix. The intrinsic dimensionality
-///   is meaningful only after a separate gauge-fixing prior (`AuxPrior`,
+///   is meaningful only after a separate gauge-fixing prior (`IvaeRidgeMeanGauge`,
 ///   `IsometryPenalty`, or an equivalent basis constraint) has fixed rotations
 ///   and reparameterizations.
 /// * `n_eff` controls the Gaussian normalizer / Occam term. Override it only
 ///   when rows have been aggregated or otherwise represent a different
 ///   effective observation count than `target.len() / latent_dim`.
-/// * The row-major `LatentCoordValues` layout means each per-axis ridge is
+/// * The row-major layout of the coordinates means each per-axis ridge is
 ///   strided in memory rather than contiguous.
 ///
-/// When to use: any [`crate::latent::LatentCoordValues`] block
+/// When to use: any block of latent coordinates
 /// where the intrinsic dimension is unknown. Compose with `IsometryPenalty`
 /// for full gauge fixing.
 #[derive(Debug, Clone)]

@@ -1,9 +1,6 @@
-use crate::cgroup_memory::detect_cgroup_memory;
 use crate::host_memory_pool::{HostLease, HostMemoryPool, warn_host_pool_unusable};
-pub use crate::cgroup_memory::{
-    CgroupMemoryAvailability, CgroupMemoryObservation, CgroupMemoryProbeFailure,
-    CgroupMemoryProbeFailureKind,
-};
+pub use crate::cgroup_memory::CgroupMemory;
+use crate::cgroup_memory::detect_cgroup_memory;
 
 /// The library-default streamed row-chunk target (8 MiB), shared as a `const`
 /// so compile-time consumers (e.g. device tile geometry) stay in lockstep with
@@ -67,182 +64,72 @@ pub const OWNED_DATA_CACHE_MAX_ENTRIES: usize = 2;
 /// slack, thread stacks, code, and small per-iteration temporaries — lives in
 /// the remaining quarter.
 ///
-/// The base quantity is *capacity* (`min(host total, binding cgroup hard
-/// limit)`), not free space, and that is the same separation #2684 established
-/// for the materialization ceiling — see
-/// `governor_budget_from_availability` for why the ledger cannot be an
-/// exception to it (#2702).
+/// Why of capacity and not of free space: see `budget_of`.
 const GOVERNOR_BUDGET_NUMERATOR: u128 = 3;
 const GOVERNOR_BUDGET_DENOMINATOR: u128 = 4;
 
-/// Which observation is the binding ceiling on memory available to this
-/// process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MemoryAvailabilitySource {
-    Host,
-    Cgroup,
-    HostAndCgroup,
-    CgroupProbeFailure,
-}
-
-impl std::fmt::Display for MemoryAvailabilitySource {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Host => formatter.write_str("host"),
-            Self::Cgroup => formatter.write_str("cgroup"),
-            Self::HostAndCgroup => formatter.write_str("host and cgroup equally"),
-            Self::CgroupProbeFailure => formatter.write_str("cgroup probe failure"),
-        }
-    }
-}
-
-/// Provenance-preserving memory availability for the current process.
+/// What the host and the control groups around this process say about memory.
 ///
-/// Two quantities live here and they answer different questions.
-///
-/// * **Available** (`available_bytes`) is *free space right now*: a finite
-///   cgroup-v1 or cgroup-v2 ceiling admits exactly `min(host available,
-///   reclaim-aware cgroup available)`. A v2 literal `memory.max = max` remains
-///   typed as unbounded and therefore defers to the host; v1's numeric
-///   unlimited sentinel participates exactly and likewise loses to a tighter
-///   host value. This quantity *moves*, and under pressure it goes to zero.
-/// * **Capacity** (`capacity_bytes`) is *how much memory this process could
-///   ever address*: `min(host total, the binding cgroup's hard limit)`. It is
-///   a property of the box and the cgroup configuration, not of the schedule,
-///   so it does not move when a sibling allocates.
-///
-/// The distinction is load-bearing (#2684). "Does this dense footprint fit
-/// here at all?" is a *capacity* question and its answer must be stationary —
-/// see [`process_memory_availability`] on why a route derived from a moving
-/// quantity is a defect. "Does this allocation fit *right now*?" is an
-/// availability question, and the joint ledger
-/// ([`MemoryGovernor::try_reserve`]) is the instrument for it. Reading the
-/// second where the first was meant is what let a cgroup a few pages from its
-/// limit refuse a 28,800-byte design on a host with 448 GB free.
-///
-/// If an active controller cannot be parsed exactly, admission fails closed
-/// with zero bytes — both available *and* capacity — while retaining the typed
-/// probe failure; it never silently inherits host capacity.
+/// Two questions have two answers. **Available** is the free space right now: it moves
+/// with everything else on the machine. **Capacity** is what this process could ever
+/// address: the host's total or a control group's limit, whichever is less. It does not
+/// move, so a choice of route reads capacity, and only a guard immediately before an
+/// allocation reads available (#2684).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryAvailability {
     host_available_bytes: u64,
     host_total_bytes: u64,
-    cgroup: CgroupMemoryObservation,
-    available_bytes: u64,
-    capacity_bytes: u64,
-    limiting_source: MemoryAvailabilitySource,
+    cgroup: Option<CgroupMemory>,
 }
 
 impl MemoryAvailability {
     pub(crate) fn from_observation(
         host_available_bytes: u64,
         host_total_bytes: u64,
-        cgroup: CgroupMemoryObservation,
+        cgroup: Option<CgroupMemory>,
     ) -> Self {
-        use std::cmp::Ordering;
-
-        // Capacity never depends on what is currently resident: a finite
-        // cgroup ceiling clamps the host's total, an unbounded or absent
-        // controller defers to it, and a probe that failed closed admits
-        // nothing at all. A host whose reported available exceeds its reported
-        // total (a torn /proc/meminfo read) must not shrink capacity below
-        // what is demonstrably reachable, hence the max.
-        let capacity_bytes = match &cgroup {
-            CgroupMemoryObservation::NotPresent | CgroupMemoryObservation::V2Unbounded { .. } => {
-                host_total_bytes.max(host_available_bytes)
-            }
-            CgroupMemoryObservation::V2Limited(observation)
-            | CgroupMemoryObservation::V1Limited(observation) => host_total_bytes
-                .max(host_available_bytes)
-                .min(observation.limit_bytes()),
-            CgroupMemoryObservation::ProbeFailed(_) => 0,
-        };
-
-        let (available_bytes, limiting_source) = match &cgroup {
-            CgroupMemoryObservation::NotPresent | CgroupMemoryObservation::V2Unbounded { .. } => {
-                (host_available_bytes, MemoryAvailabilitySource::Host)
-            }
-            CgroupMemoryObservation::V2Limited(observation)
-            | CgroupMemoryObservation::V1Limited(observation) => {
-                match observation.available_bytes().cmp(&host_available_bytes) {
-                    Ordering::Less => (
-                        observation.available_bytes(),
-                        MemoryAvailabilitySource::Cgroup,
-                    ),
-                    Ordering::Equal => (
-                        host_available_bytes,
-                        MemoryAvailabilitySource::HostAndCgroup,
-                    ),
-                    Ordering::Greater => (host_available_bytes, MemoryAvailabilitySource::Host),
-                }
-            }
-            CgroupMemoryObservation::ProbeFailed(_) => {
-                (0, MemoryAvailabilitySource::CgroupProbeFailure)
-            }
-        };
         Self {
             host_available_bytes,
             host_total_bytes,
             cgroup,
-            available_bytes,
-            capacity_bytes,
-            limiting_source,
         }
     }
 
-    /// The stationary ceiling on memory this process could ever address:
-    /// `min(host total, binding cgroup hard limit)`, or zero when the cgroup
-    /// probe failed closed. Unlike [`Self::available_bytes`] this does not move
-    /// when other work allocates, which is what makes it usable as a *routing*
-    /// threshold (#2684).
-    pub const fn capacity_bytes(&self) -> u64 {
-        self.capacity_bytes
+    pub fn capacity_bytes(&self) -> u64 {
+        // A torn read can report more available than there is in total.
+        let host = self.host_total_bytes.max(self.host_available_bytes);
+        self.cgroup.map_or(host, |group| group.limit_bytes.min(host))
     }
 
-
-    pub const fn available_bytes(&self) -> u64 {
-        self.available_bytes
+    pub fn available_bytes(&self) -> u64 {
+        self.cgroup.map_or(self.host_available_bytes, |group| {
+            group.available_bytes.min(self.host_available_bytes)
+        })
     }
 
-    /// Whether this process's capacity is the host's own total, i.e. no cgroup
-    /// hard limit clamps it. Then nothing outside gam bounds the *sum* of gam
-    /// processes on the host, and the governor's budget is shared host-wide
-    /// (see [`crate::host_memory_pool`]). Decided from capacity, not from
-    /// `limiting_source`: which ceiling binds *available* memory moves with
-    /// load, and the pool a process joins must not.
+    /// Whether no control group limits this process below the host's total. Then nothing
+    /// outside gam bounds the sum of the gam processes, and they share one budget (see
+    /// [`crate::host_memory_pool`]).
     pub fn capacity_is_host_bounded(&self) -> bool {
-        match &self.cgroup {
-            CgroupMemoryObservation::NotPresent | CgroupMemoryObservation::V2Unbounded { .. } => {
-                true
-            }
-            CgroupMemoryObservation::V2Limited(observation)
-            | CgroupMemoryObservation::V1Limited(observation) => {
-                observation.limit_bytes() >= self.host_total_bytes.max(self.host_available_bytes)
-            }
-            CgroupMemoryObservation::ProbeFailed(_) => false,
-        }
+        let host = self.host_total_bytes.max(self.host_available_bytes);
+        self.cgroup.is_none_or(|group| group.limit_bytes >= host)
     }
 }
 
 impl std::fmt::Display for MemoryAvailability {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.cgroup {
-            CgroupMemoryObservation::ProbeFailed(failure) => write!(
+        write!(
+            formatter,
+            "{} of {} bytes free on the host",
+            self.host_available_bytes, self.host_total_bytes
+        )?;
+        self.cgroup.map_or(Ok(()), |group| {
+            write!(
                 formatter,
-                "0 bytes admitted because the active cgroup probe failed closed (host_available={}, failure={})",
-                self.host_available_bytes, failure,
-            ),
-            observation => write!(
-                formatter,
-                "{} bytes limited by {} (capacity={}, host_available={}, host_total={}, {})",
-                self.available_bytes,
-                self.limiting_source,
-                self.capacity_bytes,
-                self.host_available_bytes,
-                self.host_total_bytes,
-                observation,
-            ),
-        }
+                ", {} of {} in its control group",
+                group.available_bytes, group.limit_bytes
+            )
+        })
     }
 }
 
@@ -293,62 +180,16 @@ pub fn process_memory_availability() -> &'static MemoryAvailability {
     &MemoryGovernor::global().ledger.availability
 }
 
-/// Convert one provenance-preserving availability observation to the process
-/// ledger budget: 3/4 of the observation's stationary **capacity**. A probe
-/// that failed closed reports zero capacity and therefore admits nothing, which
-/// is the authoritative exhausted-memory signal.
+/// The process's budget: 3/4 of its capacity. It bounds both what this process may hold
+/// at once and what a single allocation may ask for, so a route chosen from the budget can
+/// be refused later only because of another live reservation.
 ///
-/// gam#2702. This used to read `available_bytes` — free space — and that made
-/// every reservation verdict in the process a function of what the rest of the
-/// box happened to be doing, in exactly the way #2684 removed one layer up:
-///
-/// * the observation behind it is taken **once**, in the [`MemoryGovernor`]'s
-///   `OnceLock`, so it never tracked exhaustion in the first place. It froze
-///   whatever free memory existed at the instant of first governed allocation
-///   and used that number for the rest of the process's life. A frozen sample
-///   of a moving quantity is neither a live guard nor a reproducible
-///   threshold;
-/// * two processes launched from one job cgroup therefore derived different
-///   budgets from the same configuration, because page cache and sibling
-///   processes charge that cgroup continuously. Measured consequence: three
-///   `gam` inference tests passed in a 71-test run and failed in a 6-test
-///   subset of the same binary at the same commit, with
-///   `resource policy refused exact coefficient-SE columns 0..1` — a refusal of
-///   a few kilobytes.
-///
-/// The ledger's job is to bound **this process's own** jointly-live governed
-/// allocations against the ceiling this process could ever address. Memory
-/// already committed elsewhere on the box is not memory this ledger can account
-/// for, release, or route around; reading it only makes a fit's verdict a
-/// function of its neighbours, which SPEC-20 forbids (see
-/// [`process_memory_availability`]). Under a job scheduler the cgroup hard
-/// limit *is* the per-job ceiling, so capacity is the bound that actually binds.
-fn governor_budget_from_availability(availability: &MemoryAvailability) -> usize {
-    stationary_headroom_of_capacity(availability)
-}
-
-/// Convert the same observation to the process's **stationary** materialization
-/// ceiling: the answer to "could a dense footprint this large ever live here?",
-/// which must not move when a sibling allocates (#2684). A probe that failed
-/// closed reports zero capacity and therefore admits nothing.
-fn governor_materialization_cap_from_availability(availability: &MemoryAvailability) -> usize {
-    stationary_headroom_of_capacity(availability)
-}
-
-/// The one arithmetic both process-wide ceilings are derived from: the headroom
-/// fraction applied to stationary capacity.
-///
-/// The ledger budget and the materialization cap are therefore equal by
-/// construction rather than by coincidence, and that equality is the point:
-/// they are two questions about the same ceiling ("does this fit alongside what
-/// this process already has live" and "could this ever fit here at all"), so a
-/// routing decision taken from the cap can never be contradicted by the ledger
-/// for a reason that is not another live reservation. Keeping the arithmetic in
-/// one place is what stops the two from drifting back apart (#2684, #2702).
-fn stationary_headroom_of_capacity(availability: &MemoryAvailability) -> usize {
-    let scaled = u128::from(availability.capacity_bytes()) * GOVERNOR_BUDGET_NUMERATOR
+/// Not of *available* memory: that would make a fit's verdict depend on what else runs on
+/// the machine (#2684, #2702).
+fn budget_of(availability: &MemoryAvailability) -> usize {
+    let budget = u128::from(availability.capacity_bytes()) * GOVERNOR_BUDGET_NUMERATOR
         / GOVERNOR_BUDGET_DENOMINATOR;
-    usize::try_from(scaled).unwrap_or(usize::MAX)
+    usize::try_from(budget).unwrap_or(usize::MAX)
 }
 
 /// Who held the ledger's reserved bytes when a [`MemoryReservationError::BudgetExceeded`]
@@ -427,7 +268,6 @@ pub enum MemoryReservationError {
 #[derive(Debug)]
 struct GovernorLedger {
     budget_bytes: usize,
-    materialization_cap_bytes: usize,
     availability: MemoryAvailability,
     reserved_bytes: std::sync::atomic::AtomicUsize,
     /// Every live reservation's context and bytes, keyed by the id its
@@ -489,13 +329,11 @@ impl GovernorLedger {
 
     fn new(
         budget_bytes: usize,
-        materialization_cap_bytes: usize,
         availability: MemoryAvailability,
         host: Option<HostLease>,
     ) -> Self {
         Self {
             budget_bytes,
-            materialization_cap_bytes,
             availability,
             reserved_bytes: std::sync::atomic::AtomicUsize::new(0),
             holders: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -507,7 +345,7 @@ impl GovernorLedger {
 
 /// The pool a process with `availability` joins: `open(budget)` when its
 /// capacity is the host's own total, nothing under a binding cgroup ceiling
-/// (which already bounds the sum of the job's processes) or a failed probe.
+/// (which already bounds the sum of the job's processes).
 fn host_pool_for(
     availability: &MemoryAvailability,
     open: impl FnOnce(u64) -> std::io::Result<HostMemoryPool>,
@@ -515,7 +353,7 @@ fn host_pool_for(
     if !availability.capacity_is_host_bounded() {
         return None;
     }
-    let budget = u64::try_from(governor_budget_from_availability(availability)).unwrap_or(u64::MAX);
+    let budget = u64::try_from(budget_of(availability)).unwrap_or(u64::MAX);
     open(budget)
         .map_err(|error| warn_host_pool_unusable(&error))
         .ok()
@@ -537,9 +375,7 @@ fn host_pool_for(
 ///
 /// The global budget is sized once from this process's stationary capacity
 /// (host total memory, clamped by the binding cgroup's hard limit inside
-/// containers or under a job scheduler) — see `GOVERNOR_BUDGET_NUMERATOR` for
-/// the headroom rationale and `governor_budget_from_availability` for why it
-/// is not denominated in free memory (#2702).
+/// containers or under a job scheduler), see `budget_of`.
 #[derive(Debug, Clone)]
 pub struct MemoryGovernor {
     ledger: Arc<GovernorLedger>,
@@ -572,12 +408,9 @@ impl MemoryGovernor {
         availability: MemoryAvailability,
         pool: Option<HostMemoryPool>,
     ) -> Self {
-        let budget_bytes = governor_budget_from_availability(&availability);
-        let materialization_cap_bytes = governor_materialization_cap_from_availability(&availability);
         Self {
             ledger: Arc::new(GovernorLedger::new(
-                budget_bytes,
-                materialization_cap_bytes,
+                budget_of(&availability),
                 availability,
                 pool.map(HostLease::new),
             )),
@@ -592,7 +425,6 @@ impl MemoryGovernor {
     pub fn with_budget_bytes(budget_bytes: usize) -> Self {
         Self {
             ledger: Arc::new(GovernorLedger::new(
-                budget_bytes,
                 budget_bytes,
                 resample_memory_availability(),
                 None,
@@ -616,29 +448,11 @@ impl MemoryGovernor {
             .saturating_sub(self.reserved_bytes())
     }
 
-    /// Absolute ceiling for one governed operation: 3/4 of this process's
-    /// memory **capacity** (`min(host total, binding cgroup limit)`).
-    ///
-    /// This is a *routing* threshold — the question it answers is "could a
-    /// dense footprint this large ever live in this process?" — so it is
-    /// deliberately stationary. It is **not** the live budget: whether an
-    /// allocation fits *right now* is decided by [`Self::try_reserve`] against
-    /// the joint ledger, which returns a typed, routable refusal instead of an
-    /// abort. Since #2702 both are denominated in the same capacity, so the two
-    /// can only disagree because of a live reservation.
-    ///
-    /// Returning the live budget here was gam#2684: the budget was 3/4 of
-    /// *available* memory, so a cgroup sitting at its limit drove this ceiling
-    /// continuously to zero (measured at 53,248 bytes available with 448 GB
-    /// free on the host), and every caller comparing a request against it —
-    /// including `DenseDesignMatrix::to_dense`, which panics on refusal —
-    /// refused allocations as small as a 300x12 design. Threshold-shaped
-    /// routing decisions taken from a moving quantity also make the chosen
-    /// route depend on what else the box was doing, which SPEC-20 forbids
-    /// (see [`process_memory_availability`]); one consumer even hashes this
-    /// cap into a basis cache key.
+    /// The most one allocation may ever ask for: the whole budget. A route is chosen from
+    /// this figure, which does not move; whether the allocation fits right now is
+    /// [`Self::try_reserve`]'s answer.
     pub fn single_materialization_cap_bytes(&self) -> usize {
-        self.ledger.materialization_cap_bytes
+        self.ledger.budget_bytes
     }
 
     /// Reserve `bytes` against the joint ledger.
@@ -841,108 +655,6 @@ impl Drop for MemoryReservation {
     }
 }
 
-/// Reusable scratch values whose retained memory is always on the governor's
-/// ledger (gam#2989).
-///
-/// A caller checks a value out for one evaluation and the pool takes it back
-/// afterwards, so the pool holds at most as many values as ran at once. A value
-/// is kept for reuse only while the governor admits the bytes it retains, and
-/// that reservation lives exactly as long as the idle value does. A value the
-/// ledger does not admit is freed on check-in, so the next checkout builds a
-/// fresh one. Dropping the pool frees every idle value and its reservation, so
-/// scratch owned by one fit ends with that fit instead of living on in
-/// thread-locals for the life of the process.
-pub struct GovernedScratchPool<T> {
-    governor: MemoryGovernor,
-    context: &'static str,
-    make: fn() -> T,
-    retained_bytes_of: fn(&T) -> usize,
-    idle: Mutex<Vec<(T, MemoryReservation)>>,
-}
-
-impl<T> GovernedScratchPool<T> {
-    /// `make` builds a fresh value, and `retained_bytes_of` reports the bytes a
-    /// value holds from the allocator while it sits idle.
-    pub fn new(
-        governor: MemoryGovernor,
-        context: &'static str,
-        make: fn() -> T,
-        retained_bytes_of: fn(&T) -> usize,
-    ) -> Self {
-        Self {
-            governor,
-            context,
-            make,
-            retained_bytes_of,
-            idle: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Run `evaluate` on a checked-out value, then return it to the pool.
-    pub fn with<R>(&self, evaluate: impl FnOnce(&mut T) -> R) -> R {
-        let checked_out = self
-            .idle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop();
-        let (mut value, held) = match checked_out {
-            Some((value, reservation)) => (value, Some(reservation)),
-            None => ((self.make)(), None),
-        };
-        let result = evaluate(&mut value);
-        self.check_in(value, held);
-        result
-    }
-
-    fn check_in(&self, value: T, held: Option<MemoryReservation>) {
-        let bytes = (self.retained_bytes_of)(&value);
-        let reservation = match held {
-            Some(reservation) if reservation.bytes() == bytes => reservation,
-            held => {
-                drop(held);
-                // Without room for this value idle, free it.
-                let Some(reservation) = self.governor.try_reserve_optional(bytes, self.context)
-                else {
-                    return;
-                };
-                reservation
-            }
-        };
-        self.idle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((value, reservation));
-    }
-
-    /// Bytes the idle values retain, all of them reserved on the ledger.
-    pub fn retained_bytes(&self) -> usize {
-        self.idle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|(_, reservation)| reservation.bytes())
-            .sum()
-    }
-
-    /// Number of idle values.
-    pub fn idle_len(&self) -> usize {
-        self.idle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-    }
-}
-
-impl<T> std::fmt::Debug for GovernedScratchPool<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GovernedScratchPool")
-            .field("context", &self.context)
-            .field("idle", &self.idle_len())
-            .field("retained_bytes", &self.retained_bytes())
-            .finish()
-    }
-}
-
 /// The memory one outer search of a parallel multistart runs on (SPEC 10).
 ///
 /// A multistart starts a search only once the governor has granted the search's
@@ -1102,7 +814,7 @@ impl ResourcePolicy {
     /// vary free memory without racing the real machine; the live path uses the
     /// same code, so the property under test is the shipped one.
     pub fn for_observed_memory(availability: &MemoryAvailability) -> Self {
-        let single_cap = governor_materialization_cap_from_availability(availability);
+        let single_cap = budget_of(availability);
         Self {
             max_single_materialization_bytes: single_cap,
             max_operator_cache_bytes: single_cap,
@@ -1217,7 +929,7 @@ pub struct ByteLruCache<K: Eq + Hash + Clone, V> {
     /// on distinct keys contends `1/shard_count` as often and each shard's
     /// recency `VecDeque` is `1/shard_count` as long (the hit-path rescan is a
     /// linear `position` lookup, so shrinking the per-shard order also cuts
-    /// per-access cost). Sharding is opt-in (`new_sharded`) precisely because
+    /// per-access cost). Sharding is opt-in (`with_max_entries_sharded`) precisely because
     /// the byte budget is split across shards — that is correct for caches of
     /// many small entries (e.g. cell-moment memos) but wrong for caches of a
     /// few multi-GiB entries (distance matrices), which keep `shard_count == 1`.
@@ -1247,16 +959,10 @@ impl<K: Eq + Hash + Clone, V: Clone + ResidentBytes> ByteLruCache<K, V> {
         Self::build(max_bytes, Some(max_entries), 1)
     }
 
-    /// Like [`new`](Self::new) but partitions the cache across `shard_count`
-    /// independently-locked LRU shards to cut lock contention under heavy
+    /// Like [`with_max_entries`](Self::with_max_entries) but partitions the cache across
+    /// `shard_count` independently-locked LRU shards to cut lock contention under heavy
     /// concurrent access. The byte budget is divided evenly across shards, so
     /// this is only appropriate for caches holding many small entries.
-    pub fn new_sharded(max_bytes: usize, shard_count: usize) -> Self {
-        Self::build(max_bytes, None, shard_count)
-    }
-
-    /// Like [`with_max_entries`](Self::with_max_entries) but sharded; see
-    /// [`new_sharded`](Self::new_sharded).
     pub fn with_max_entries_sharded(
         max_bytes: usize,
         max_entries: usize,
@@ -1568,7 +1274,7 @@ mod byte_lru_tests {
             MemoryAvailability::from_observation(
                 available_bytes,
                 available_bytes,
-                CgroupMemoryObservation::NotPresent,
+                None,
             ),
             None,
         )
@@ -1762,37 +1468,26 @@ mod resource_policy_tests {
         let availability = MemoryAvailability::from_observation(
             xnu_available,
             8 * 1024 * 1024 * 1024,
-            CgroupMemoryObservation::NotPresent,
+            None,
         );
         assert_eq!(availability.available_bytes(), xnu_available);
         // Capacity is the host's 8 GiB, so the budget is 6 GiB (#2702); the
         // 2.43 GB free figure decides nothing but the availability provenance.
         assert_eq!(availability.capacity_bytes(), 8 * 1024 * 1024 * 1024);
         assert_eq!(
-            governor_budget_from_availability(&availability),
+            budget_of(&availability),
             6 * 1024 * 1024 * 1024
         );
     }
 
     #[test]
-    fn literal_unlimited_cgroup_defers_to_host_available_memory_2317() {
-        let availability = MemoryAvailability::from_observation(
-            2_430_926_848,
-            4_000_000_000,
-            CgroupMemoryObservation::V2Unbounded {
-                cgroup_path: "/fixture/leaf".into(),
-                inspected_levels: 3,
-            },
-        );
+    fn without_a_cgroup_limit_the_host_bounds_the_ledger_2317() {
+        let availability = MemoryAvailability::from_observation(2_430_926_848, 4_000_000_000, None);
         assert_eq!(availability.available_bytes(), 2_430_926_848);
         assert_eq!(availability.capacity_bytes(), 4_000_000_000);
-        assert_eq!(availability.limiting_source, MemoryAvailabilitySource::Host);
-        assert!(format!("{availability}").contains("unbounded cgroup-v2"));
         let governor = MemoryGovernor::for_process(availability, None);
         assert_eq!(governor.remaining_bytes(), 3_000_000_000);
         assert_eq!(governor.single_materialization_cap_bytes(), 3_000_000_000);
-        // Exercise the actual ledger. A literal unlimited controller delegates
-        // to the finite host; it does not authorize unbounded reservations.
         let reservation = governor
             .try_reserve(3_000_000_000, "host budget")
             .unwrap();
@@ -1961,67 +1656,6 @@ mod governor_budget_is_capacity_determined_2702_tests {
     }
 }
 
-#[cfg(test)]
-mod governed_scratch_pool_2989_tests {
-    use super::*;
-
-    fn retained(value: &Vec<u8>) -> usize {
-        value.capacity()
-    }
-
-    #[test]
-    fn idle_scratch_is_charged_and_released_with_the_pool_2989() {
-        let governor = MemoryGovernor::with_budget_bytes(1 << 20);
-        let pool = GovernedScratchPool::new(governor.clone(), "test scratch", Vec::new, retained);
-        pool.with(|scratch| scratch.reserve_exact(4096));
-        assert_eq!(pool.idle_len(), 1);
-        let charged = pool.retained_bytes();
-        assert!(charged >= 4096);
-        assert_eq!(governor.reserved_bytes(), charged);
-
-        // A warm checkout reuses the idle value and keeps its charge.
-        pool.with(|scratch| assert!(scratch.capacity() >= 4096));
-        assert_eq!(pool.idle_len(), 1);
-        assert_eq!(governor.reserved_bytes(), charged);
-
-        // Growth re-charges the value at its new size.
-        pool.with(|scratch| scratch.reserve_exact(4 * 4096));
-        assert!(pool.retained_bytes() >= 4 * 4096);
-        assert_eq!(governor.reserved_bytes(), pool.retained_bytes());
-
-        drop(pool);
-        assert_eq!(governor.reserved_bytes(), 0);
-    }
-
-    #[test]
-    fn scratch_the_ledger_cannot_carry_is_freed_on_check_in_2989() {
-        let governor = MemoryGovernor::with_budget_bytes(1024);
-        let pool = GovernedScratchPool::new(governor.clone(), "test scratch", Vec::new, retained);
-        pool.with(|scratch| scratch.reserve_exact(4096));
-        assert_eq!(pool.idle_len(), 0);
-        assert_eq!(governor.reserved_bytes(), 0);
-    }
-
-    #[test]
-    fn concurrent_checkouts_retain_one_value_each_2989() {
-        let governor = MemoryGovernor::with_budget_bytes(1 << 20);
-        let pool = GovernedScratchPool::new(governor.clone(), "test scratch", Vec::new, retained);
-        let barrier = std::sync::Barrier::new(3);
-        std::thread::scope(|scope| {
-            for _ in 0..3 {
-                scope.spawn(|| {
-                    pool.with(|scratch| {
-                        scratch.reserve_exact(1024);
-                        barrier.wait();
-                    })
-                });
-            }
-        });
-        assert_eq!(pool.idle_len(), 3);
-        assert_eq!(governor.reserved_bytes(), pool.retained_bytes());
-    }
-}
-
 /// gam#4565: the ledger is process-wide, so a refusal must say whose bytes refused it.
 #[cfg(test)]
 mod dominant_holder_tests {
@@ -2141,7 +1775,7 @@ mod host_pool_process_tests {
     /// An observation whose governor budget is exactly [`POOL_BUDGET`].
     fn host_availability() -> MemoryAvailability {
         let capacity = (POOL_BUDGET as u64) / 3 * 4;
-        MemoryAvailability::from_observation(capacity, capacity, CgroupMemoryObservation::NotPresent)
+        MemoryAvailability::from_observation(capacity, capacity, None)
     }
 
     fn governor_on(directory: &Path) -> MemoryGovernor {

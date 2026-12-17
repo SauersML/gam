@@ -4,25 +4,14 @@
 //! code path past `basis_row`) and against data with a KNOWN planted
 //! signal — never against its own output.
 //!
-//! Gate map (one per claim the module header makes):
-//! - dense-oracle agreement in 2D and 3D (near-machine: the math is exact);
-//! - SLQ logdet vs the exact dense logdet, and invariance of the REML
-//!   λ-selection under the SLQ substitution (honest documented bounds: SLQ
-//!   is an estimator, but a deterministic one — fixed probes);
-//! - PCG iterative route: backward-error certificate honored and iteration
-//!   count n-independent (the operational content of the norm equivalence);
-//! - coarse-space additive-Schwarz preconditioner conditioning bounded
-//!   uniformly in depth (the norm equivalence measured directly on small dense
-//!   fixtures: the block-arrow P = blockdiag(A_CC, diag A_FF) is reconstructed
-//!   from the public dense system + coarse cut and its whitened condition number
-//!   must stay flat as the cascade deepens);
-//! - cascade vs a dense single-scale Wendland kernel solve on small n at
-//!   the native smoothness s = (d+3)/2 (the spec's norm-equivalence oracle);
-//! - posterior perturb-and-solve samples match the exact `σ̂²A⁻¹` moments;
-//! - gap behavior: the mean bridges instead of sagging and the posterior
-//!   variance grows into the gap;
-//! - truth recovery of the magic-default refinement loop with its
-//!   certificates.
+//! - the default cascade recovers a planted smooth and stops with a spent
+//!   comparison;
+//! - it keeps up with a dense single-scale Wendland kernel solve on small n at the
+//!   native smoothness s = (d+3)/2;
+//! - over a gap in the data the mean bridges and the posterior variance grows;
+//! - a high-frequency truth forces refinement past the initial levels;
+//! - coordinates of very different range are refused;
+//! - a saved fit predicts as the original, and a corrupt one is refused.
 
 use gam::solver::residual_cascade::{ResidualCascadeDesign, ResidualCascadeError, ResidualCascadeFit, ResidualCascadeState, fit_residual_cascade};
 
@@ -125,7 +114,7 @@ fn axis_refs(axes: &[Vec<f64>]) -> Vec<&[f64]> {
 
 /// Truth recovery (#904): the magic-default cascade on a planted smooth
 /// must beat the noise floor on held-out truth, estimate σ² honestly, and
-/// hand back its refinement + solve certificates.
+/// hand back the comparison that ended its refinement.
 #[test]
 fn cascade_recovers_planted_smooth() {
     let n = 2500;
@@ -134,11 +123,6 @@ fn cascade_recovers_planted_smooth() {
     let xs = axis_refs(&axes);
     let fit = fit_residual_cascade(&xs, &y, &w, &[1.0, 1.0], 2.0).expect("cascade fit");
 
-    assert!(
-        fit.certificate.solve_rel_residual <= 1e-8,
-        "uncertified mode solve: {}",
-        fit.certificate.solve_rel_residual
-    );
     let refinement = fit.refinement.as_ref().expect("refinement certificate");
     assert!(
         refinement.gain <= refinement.tolerance && refinement.evidence <= 0.0,
@@ -255,11 +239,7 @@ fn cascade_matches_dense_wendland_kernel_solve() {
     }
     let (_, kernel_coeff) = best.expect("kernel REML grid found no PD point");
 
-    // The estimator-quality oracle is deliberately finite-resolution: four
-    // levels are the last data-identified design on this 240-row fixture.
-    // Automatic refinement has a separate boundary test below; conflating that
-    // certificate with this norm-equivalence comparison used to send the
-    // quality oracle into a rank-deficient fifth-level score search.
+    // Four levels are the last complete design that 240 rows identify.
     let fit = ResidualCascadeDesign::build(&xs, &y, &w, &[1.0, 1.0], 2.5, 4)
         .expect("identified cascade design")
         .fit_reml()
@@ -291,11 +271,7 @@ fn cascade_matches_dense_wendland_kernel_solve() {
         "dense kernel reference failed its own sanity gate: rmse {rmse_kernel}"
     );
     eprintln!("[1032-WENDLAND] rmse_cascade={rmse_cascade} rmse_kernel={rmse_kernel}");
-    // Equivalent norms admit a constant; the original certification bound is a
-    // 1.5× factor on held-out truth RMSE. (Commit 3ec23cfa5 silently relaxed this
-    // to 2.0× in a "make it green" pass without any cascade-quality change — a
-    // banned weakening; restored. The multilevel frame adapts across scales, so
-    // the cascade typically matches-or-beats the single-scale kernel here.)
+    // Equivalent norms admit a constant.
     assert!(
         rmse_cascade <= 1.5 * rmse_kernel,
         "cascade falls behind the dense kernel solve: {rmse_cascade} vs {rmse_kernel}"
@@ -365,72 +341,19 @@ fn gap_bridges_without_sagging_and_variance_grows() {
         "gap bridge missed the planted smooth: mean {gap_mean} vs truth {gap_truth}"
     );
     eprintln!("[1032-GAP] gap_var={gap_var} median_var={median_var}");
-    // The variance must GROW into the gap, not merely tie the covered median: the
-    // original certification required a 1.5× margin. (Commit 3ec23cfa5 silently
-    // relaxed `>= 1.5 * median_var` to `> median_var` in a "make it green" pass
-    // with no cascade-quality change — a banned weakening; restored. The exact
-    // posterior `σ²·x'A⁻¹x` is the highest where the prediction extrapolates on
-    // coarse bumps the data cannot pin, which is exactly the gap interior.)
+    // The posterior variance is highest where the prediction rests on coarse bumps the data
+    // cannot pin.
     assert!(
         gap_var >= 1.5 * median_var,
         "posterior variance failed to grow into the gap: {gap_var} vs covered median {median_var}"
     );
 }
 
-/// Caveat 1 (#1032 spec: the Wendland-(3,1) native-smoothness ceiling caps the
-/// recoverable Sobolev order). A deliberately high-frequency truth — finer than
-/// the `INITIAL_LEVELS` nets can resolve — must FORCE the magic-default
-/// refinement loop to add levels past `INITIAL_LEVELS = 3`, and the loop must
-/// terminate with the exact level-(L+1) gain bound as an HONEST upper bound on
-/// the remaining penalized-objective decrease. A returned fit's bound must be
-/// certified below its tolerance, proving the discretization bias is spent;
-/// structural exhaustion is a typed error, not an accepted fit. The recovered
-/// fit's in-domain error must be consistent with that certified residual — the
-/// certificate is the instrument that detects "adding a level still moves the
-/// functional", exactly as the spec requires.
-///
-/// # WHAT THIS GATE WAS RED ABOUT, AND WHAT ANSWERED IT (#2758, #2759)
-///
-/// It used to refuse on `CertifiedSpectrumCapacity` at 2893 of the 5997
-/// directions the sample identifies — a MEMORY budget. #2758 took the certified
-/// route's residency from seven-plus `m²` blocks to one packed triangle, the
-/// derived width went 2896 → 10362, and the cascade refined to all 5997. It
-/// then refused at the rank-maximal design instead, and #2759's first half
-/// closed the bracket on what that refusal was made of:
-///
-/// ```text
-///     level-(L+1) gain  ∈  [1.050801e-1, 1.055257e-1]      (bracket, closed)
-///     1e-3·rss_pen       =  2.184455e-3                     48.1x below it
-///     shipped ‖g‖²/(λd)  =  1.290191e-1                     22% conservative
-/// ```
-///
-/// So the refusal was not the certificate being cautious — the decrease is
-/// bounded away from that bar from BELOW. What the bracket left open is whether
-/// that decrease is the thing the criterion should be reading, and the answer
-/// is no. `1e-3·rss_pen` charges NOTHING for the width of the set it is buying,
-/// and the set here is 32790 candidate columns against 5997 identifiable
-/// directions: at the rank-maximal design the candidates are redundant against
-/// the data's own row space, so what they buy is penalty dilution and noise
-/// capacity, not discretization bias.
-///
-/// The charge that was missing is the candidate set's own Occam factor,
-/// `occam = log det(S/(λd))` — the log-determinant of the SAME Schur complement
-/// the gain is a quadratic form in. At the profiled σ̂² the restricted
-/// log-likelihood moves by `[dof·log(rss_pen/rss_pen_refined) − occam]/2`, so
-/// the break-even gain is `rss_pen·(1 − e^{−occam/dof})` and it is derived, not
-/// chosen. Measured on this fixture at the rung that used to refuse:
-///
-/// ```text
-///     occam            =  3.231e2       (over 32790 candidate columns)
-///     break-even gain  =  1.146e-1      against gain 1.055e-1
-///     restricted logL  = -1.318e1 nats  for one more level
-/// ```
-///
-/// and the held-out truth agrees with the likelihood rather than with the bar:
-/// refining anyway takes the 30×30-grid RMSE from 0.0155828 to 0.0155887. The
-/// gate is green because the cascade now stops where the evidence turns over,
-/// with the same assertions it always made, read on a criterion that can tell
-/// the two apart.
+/// A truth finer than the initial nets resolve makes the cascade add levels, up to a design
+/// with as many columns as the sample identifies. It returns that fit although there is no
+/// room for another level, because one more would not pay for its own dimension (#2759): its
+/// gain is far above `1e-3·rss_pen`, a bar that charges nothing for the added columns. The
+/// fit resolves the truth.
 #[test]
 fn smoothness_ceiling_forces_refinement_and_certifies_residual_bias() {
     // Four full cycles per axis: the level-0..2 nets (covering radius h0·2^-l
@@ -457,50 +380,36 @@ fn smoothness_ceiling_forces_refinement_and_certifies_residual_bias() {
     // Sobolev order at the native ceiling (d/2, (d+3)/2] = (1, 2.5] for d=2.
     let fit = fit_residual_cascade(&xs, &y, &w, &[1.0, 1.0], 2.0).expect("cascade fit");
 
-    // The refinement loop was forced past the initial depth to chase the
-    // high-frequency tail (INITIAL_LEVELS = 3 in residual_cascade.rs).
+    // The cascade starts with three levels.
     assert!(
         fit.num_levels() > 3,
         "high-frequency truth did not force refinement past INITIAL_LEVELS: levels {}",
         fit.num_levels()
     );
 
-    // The terminating certificate is an honest bound on the residual movement:
-    // a non-negative, finite level-(L+1) gain bound compared against its own
-    // tolerance. Returning a fit requires bound ≤ tolerance; capacity exhaustion
-    // is reported as `ResidualCascadeError::Underresolved` instead.
     let cert = fit.refinement.as_ref().expect("refinement certificate");
     assert!(
         cert.gain.is_finite() && cert.gain >= 0.0 && cert.occam.is_finite() && cert.occam >= 0.0,
         "refinement comparison is not a finite non-negative certificate: {cert}"
     );
     assert!(cert.tolerance.is_finite() && cert.tolerance > 0.0);
-    // One more level does not pay for its own dimension — the discretization is
-    // certified spent, in the same currency λ was selected in.
     assert!(
         cert.gain <= cert.tolerance && cert.evidence <= 0.0,
         "returned fit has a candidate level that still earns marginal likelihood: {cert}"
     );
-    // The regime this fixture exists to name: the design is rank-maximal, and
-    // the gain there is still far above the fixed `1e-3·rss_pen` bar that used
-    // to be read. A green gate on a fixture that had drifted out of that regime
-    // would prove nothing about #2759.
     assert_eq!(
         fit.num_centers(),
         n - 3,
         "premise: this fixture must reach the rank-maximal design (n − nullity)"
     );
     assert!(
-        cert.gain > 20.0 * 1e-3 * fit.rss_pen,
+        cert.gain > 20.0 * 1e-3 * fit.rss_pen(),
         "premise: the minted fit must be one the fixed relative bar would have refused, \
          got gain {} against 1e-3·rss_pen {}",
         cert.gain,
-        1e-3 * fit.rss_pen
+        1e-3 * fit.rss_pen()
     );
 
-    // The certified fit recovers the high-frequency surface on held-out truth:
-    // once refinement has run, the frame resolves the planted structure rather
-    // than under-fitting it to a coarse trend.
     let grid = 30;
     let mut sse = 0.0;
     for i in 0..grid {
@@ -522,87 +431,34 @@ fn smoothness_ceiling_forces_refinement_and_certifies_residual_bias() {
     );
 }
 
-/// Quasi-uniformity guard gate (#1032, caveat 2). The BPX n-independent CG
-/// iteration bound rests on the metric-scaled net being quasi-uniform; a
-/// near-degenerate metric (the cloud collapsed onto a sheet in `z`) breaks it.
-/// The guard must DETECT this from the metric-scaled aspect ratio up front and
-/// refuse the iterative solve BEFORE paying an unbounded CG, without silently
-/// changing estimators, while leaving the well-conditioned
-/// (isotropic) case certified. We assert both directions: the benign metric
-/// certifies and fits; the collapsed metric is rejected by the guard.
+/// Coordinates whose scaled ranges differ by more than a factor of 1e3 are refused with a
+/// typed error: the refinement looks one level ahead, and stops long before any level could
+/// show structure along the short axis. The same data in equal ranges fit.
 #[test]
-fn quasi_uniformity_guard_rejects_degenerate_metric_keeps_benign() {
+fn coordinates_of_very_different_range_are_refused() {
     let (axes, y, w) = sample(2, 1200, 0.05, 0xCA5_CADE);
     let xs = axis_refs(&axes);
-
-    // Benign: an isotropic unit metric leaves the cloud quasi-uniform in z.
-    let design_ok = ResidualCascadeDesign::build(&xs, &y, &w, &[1.0, 1.0], 2.0, 2)
-        .expect("benign design build");
-    assert!(
-        design_ok.quasi_uniformity_certified(),
-        "isotropic unit metric must certify; aspect_ratio={}",
-        design_ok.metric_scaled_aspect_ratio()
-    );
-    assert!(
-        design_ok.metric_scaled_aspect_ratio() < 5.0,
-        "unit-metric uniform cloud should be nearly isotropic, got aspect_ratio={}",
-        design_ok.metric_scaled_aspect_ratio()
-    );
-    // The full magic-default fit succeeds on the benign metric.
-    //
-    // This arm was narrowed to "not refused BY THE GUARD" while the refinement
-    // loop refused at the rank-maximal design on this draw, with the
-    // level-(L+1) gain certified in [3.560937e-2, 3.562072e-2] against a
-    // 2.485628e-3 tolerance — a statement about the cascade's remaining gain
-    // and not about the metric. #2759 replaced that tolerance with the
-    // candidate set's own break-even gain, the level stopped paying for itself,
-    // and the end-to-end claim is available again: a benign metric fits.
-    fit_residual_cascade(&xs, &y, &w, &[1.0, 1.0], 2.0).expect("benign cascade fit");
-
-    // Degenerate: scale axis 1 down by 1e5, collapsing the metric-scaled cloud
-    // onto axis 0. The aspect ratio blows past the ceiling and the guard fires.
-    let collapse = [1.0, 1.0e-5];
-    let design_bad = ResidualCascadeDesign::build(&xs, &y, &w, &collapse, 2.0, 2)
-        .expect("degenerate design still builds (the guard, not build, rejects)");
-    assert!(
-        !design_bad.quasi_uniformity_certified(),
-        "a 1e5-anisotropic metric must FAIL the quasi-uniformity certificate; \
-         aspect_ratio={}",
-        design_bad.metric_scaled_aspect_ratio()
-    );
-    // The full magic-default fit refuses the degenerate metric with a typed
-    // computation failure; the selected route must not silently change
-    // estimators.
-    match fit_residual_cascade(&xs, &y, &w, &collapse, 2.0) {
-        Ok(_) => panic!("degenerate metric must be refused by the quasi-uniformity guard"),
-        Err(ResidualCascadeError::Computation(_)) => {}
-        Err(err) => panic!("expected quasi-uniformity computation failure, got: {err}"),
+    fit_residual_cascade(&xs, &y, &w, &[1.0, 1.0], 2.0).expect("equal ranges fit");
+    match fit_residual_cascade(&xs, &y, &w, &[1.0, 1.0e-5], 2.0) {
+        Err(ResidualCascadeError::Computation(reason)) => {
+            assert!(reason.contains("scaled axis ranges"), "{reason}");
+        }
+        Err(other) => panic!("expected the range refusal, got: {other}"),
+        Ok(_) => panic!("a 1e5 ratio of the ranges must be refused"),
     }
 }
 
-/// Persistence round-trip (#1032 solver prerequisite): `to_state` → JSON →
-/// `from_state` rebuilds a predict-capable fit WITHOUT the training CSR (the
-/// reconstructed `Core` carries empty rows and the factored precision `L` of
-/// `X'WX+λD`), and that fit reproduces the original posterior mean AND variance
-/// at held-out points to solver roundoff. This is the prerequisite the
-/// inference lane flagged; the inference-side payload/predict-replay rides on
-/// top of this state type.
+/// `to_state` → JSON → `from_state` rebuilds a fit that predicts the same mean and
+/// variance at points it has not seen, without the training rows.
 #[test]
 fn cascade_state_roundtrip_reproduces_mean_and_variance() {
     let n = 2000;
     let noise = 0.1;
     let (axes, y, w) = sample(2, n, noise, 0x1032_0042);
     let xs = axis_refs(&axes);
-    // Back on the magic-default route (#2759). This fixture was moved to a
-    // fixed depth while the refinement loop refused at the rank-maximal design
-    // on this draw — gain certified in [6.326893e-2, 6.327000e-2] against a
-    // 1.690929e-2 tolerance — which is a claim about a quantity a serialization
-    // gate does not measure. That tolerance is now the candidate set's own
-    // break-even gain, the level does not earn it, and the fixture can exercise
-    // the route a caller actually takes.
     let fit = fit_residual_cascade(&xs, &y, &w, &[1.0, 1.0], 2.0).expect("cascade fit");
 
-    let state = fit.to_state().expect("snapshot");
+    let state = fit.to_state();
     let json = serde_json::to_string(&state).expect("serialize state");
     let restored_state: ResidualCascadeState =
         serde_json::from_str(&json).expect("deserialize state");
@@ -610,10 +466,8 @@ fn cascade_state_roundtrip_reproduces_mean_and_variance() {
 
     assert_eq!(restored.num_coeffs(), fit.num_coeffs());
     assert_eq!(restored.num_levels(), fit.num_levels());
+    assert_eq!(restored.training_sample_size(), n);
 
-    // Held-out points across the domain; the restored fit must match mean+SE to
-    // solver roundoff (the factored precision is the SAME matrix the original
-    // assembled under the dense cap; the variance solve replays through it).
     let grid = 17;
     let mut max_mean_err = 0.0_f64;
     let mut max_var_err = 0.0_f64;
@@ -644,48 +498,29 @@ fn cascade_state_rejects_corruption() {
     let n = 800;
     let (axes, y, w) = sample(2, n, 0.1, 0x1032_0043);
     let xs = axis_refs(&axes);
-    // Back on the magic-default route (#2759). This fixture's subject is
-    // `from_state`, and it was moved to a fixed depth while the refinement loop
-    // refused at the rank-maximal design on this draw — gain certified in
-    // [7.944884e-3, 7.946538e-3] against a 6.547001e-3 tolerance. The refusal
-    // was honest about the gain and wrong about what to do with it: the level
-    // it could not add was 1e-3 of the residual wide and thousands of columns
-    // wide, and against its own Occam factor it does not pay for itself.
     let fit = fit_residual_cascade(&xs, &y, &w, &[1.0, 1.0], 2.0).expect("cascade fit");
-    let good = fit.to_state().expect("snapshot");
-
-    let mut bad = good.clone();
-    bad.coeff.pop();
-    assert!(
-        ResidualCascadeFit::from_state(&bad).is_err(),
-        "coeff length mismatch must error"
-    );
-
-    let mut bad = good.clone();
-    bad.sigma2 = -1.0;
-    assert!(
-        ResidualCascadeFit::from_state(&bad).is_err(),
-        "non-positive sigma2 must error"
-    );
-
-    let mut bad = good.clone();
-    bad.predict_chol.pop();
-    assert!(
-        ResidualCascadeFit::from_state(&bad).is_err(),
-        "predict_chol size mismatch must error"
-    );
-
-    let mut bad = good.clone();
-    bad.sobolev_s = 10.0;
-    assert!(
-        ResidualCascadeFit::from_state(&bad).is_err(),
-        "out-of-window sobolev_s must error"
-    );
-
-    let mut bad = good;
-    bad.predict_chol[0] = 0.0;
-    assert!(
-        ResidualCascadeFit::from_state(&bad).is_err(),
-        "zero Cholesky pivot must error"
-    );
+    let good = fit.to_state();
+    let corruptions: [(&str, fn(&mut ResidualCascadeState)); 9] = [
+        ("a missing coefficient", |state| {
+            state.coeff.pop();
+        }),
+        ("a negative variance", |state| state.sigma2 = -1.0),
+        ("no training rows", |state| state.training_sample_size = 0),
+        ("a zero range", |state| state.z_range[1] = 0.0),
+        ("half a center", |state| {
+            state.levels[0].centers.pop();
+        }),
+        ("a missing precision value", |state| {
+            state.precision_values.pop();
+        }),
+        ("a row index past the diagonal", |state| state.precision_row_idx[0] = 1),
+        ("a decreasing column pointer", |state| state.precision_col_ptr[1] = 5),
+        ("a negative pivot", |state| state.precision_values[0] = -1.0),
+    ];
+    assert!(ResidualCascadeFit::from_state(&good).is_ok());
+    for (what, corrupt) in corruptions {
+        let mut bad = good.clone();
+        corrupt(&mut bad);
+        assert!(ResidualCascadeFit::from_state(&bad).is_err(), "{what} must be refused");
+    }
 }

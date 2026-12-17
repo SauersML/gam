@@ -90,7 +90,7 @@ them and name the term.
 | Term | Meaning |
 | --- | --- |
 | `site`, `factor(site)` | One effect per level. |
-| `group(site)`, `s(site, bs="re")` | The same, and an unseen level is predicted at the average. |
+| `group(site)`, `s(site, bs="re")` | The same, and an unseen level is predicted as a new group. |
 | `s(x, site, bs="re")` | A random slope in `x` per level. Add `group(site)` for the intercepts; when `site` is a number, it is required. |
 | `s(x, by=site)` | A separate curve per level, with its own smoothness. |
 | `fs(x, site)` | A curve per level, all sharing one smoothness. Good for many small groups. |
@@ -104,6 +104,14 @@ estimates. With plenty of rows per level the shrinkage is negligible. Use
 In `y ~ x + s(x, site, bs="re")` and `y ~ s(x) + fs(x, site)`, the standard error of the
 common part is for the population the groups come from, so it includes how much they
 differ. For the groups in the data alone, use `sz(site, x)`.
+
+The prediction for an unseen level is the average over the groups that could be there, and its
+intervals include how much groups differ. Rows of the same new group share its effect, so
+their errors are not independent. `mean_plugin` puts the effect at zero. In these cases the
+whole prediction still does, and the intervals of an unseen level are **too narrow**:
+location-scale, survival, marginal-slope, transformation-normal and multinomial models;
+fits with a shape constraint or a flexible link; `s(x, site, bs="re")` with `by=`; and
+`sample` and `sample_replicates`.
 
 `s(x, by=site)` adds the level offsets for you. With a numeric `by=`, do not add
 `dose` as a separate term, because the curve already contains its constant part.
@@ -168,6 +176,18 @@ model = gamfit.fit(trial, "y ~ s(dose, shape=[monotone_increasing, concave])")
 `te(x, z, shape=[monotone_increasing, none])` constrains one direction of a
 surface. Shapes need a B-spline basis, so `cyclic`, `bs=cr`, `ti` and the radial
 smooths refuse them. A constrained term has no p-value.
+
+**Its intervals are too narrow where the curve is flat or has a corner.** In
+simulations of 39 kinds of data, the 95 % intervals covered the true curve less
+than 90 % of the time in 24, and 52 % at worst: a step with a yes/no response.
+Straight lines and gently bending curves were fine, with 91 to 96 %. If your curve
+may be flat somewhere, take the interval from the same model without `shape=`. It
+fell below 90 % in 10 of the 39 kinds, and to 81 % at worst. A better method is
+being tested ([#4633](https://github.com/SauersML/gam/issues/4633)).
+
+Shapes, bounds on a slope and `bounded` hold in standard fits only. A fit with
+`noise_formula`, a survival response, a marginal slope, a transformation or a link
+wiggle refuses a constrained term.
 
 ### Fixed ends {#boundary-conditioned-1d-smooths}
 

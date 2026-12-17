@@ -60,7 +60,6 @@
 use super::*;
 use gam_solve::constrained_posterior::{
     ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, ConstrainedPosteriorJointRule,
-    constrained_posterior_correction_from_covariance,
 };
 
 /// Slack allowed when checking the stored removed variance against the
@@ -315,10 +314,9 @@ impl TruncatedLawPieces {
 /// * The smoothing-corrected `V_c`, the truncation of the ρ-MARGINAL ambient
 ///   `Σ + C`. The feasible set constrains β and says nothing about ρ, so the
 ///   β-marginal of the truncated joint posterior is exactly the truncation of
-///   `N(β_unc, Σ + C)` (#2705). The stored moments are not its moments. The
-///   lift `G_c = (Σ+C)AᵀW_c⁻¹` and the orthant moments at `W_c = A(Σ+C)Aᵀ` are
-///   functions of the covariance, so they are rebuilt here from `Σ + C` by the
-///   same construction the fit publishes `V_c` with (#3524).
+///   the marginal Gaussian (#2705). The stored moments are not its moments:
+///   its centre, its lift and its orthant moments are rebuilt here by the call
+///   the fit publishes `V_c` with (#3524).
 ///
 /// Any other matrix is the second moment of no law this fit defines, and is
 /// refused. It is never answered with the Gaussian rule, because that would put
@@ -409,19 +407,25 @@ fn truncated_law_pieces(
     // covariance, so the raw `C` adds to the raw ambient directly and reduces
     // to the active frame through the same exact pseudo-inverse.
     let ambient = &conditional_ambient + smoothing;
-    let unconstrained_center = constrained.unconstrained_center()?;
-    let marginal = constrained_posterior_correction_from_covariance(
-        &frame.reduce(&ambient),
-        unconstrained_center,
-        &constrained.constraints,
+    let slope = constrained.slope_at_mode(
+        geometry.penalized_hessian.as_array(),
+        fit.coefficient_covariance_scale().map_err(|error| error.to_string())?,
     )?;
-    let Some(correction) = marginal else {
+    let (_, law) = constrained.smoothing_corrected(
+        &frame.reduce(&conditional_ambient),
+        &frame.reduce(smoothing),
+        &slope,
+    )?;
+    let Some(correction) = law.correction()? else {
         if stored.is_some() {
-            // `C = J·V_ρ·Jᵀ` is PSD, so `W_c ⪰ W`, and a row retained at the
-            // conditional law's standardized slack is retained at the corrected
-            // one. Reaching this means the correction is not what `V_c` was built
-            // from, and the Gaussian rule the caller holds is centred on the
-            // conditional truncated mean, which is not this law's mean.
+            // The corrected law retains a row whenever the conditional one does.
+            // `C = J·V_ρ·Jᵀ` is PSD, so `W_c ⪰ W`, and a slope `g = −Aᵀμ` with
+            // multipliers `μ ≥ 0` leaves the `μ`-weighted slack of the centre
+            // negative at both laws: with `g = 0` the centre stays, and otherwise
+            // it lies past at least one active row. Reaching this means the
+            // correction is not what `V_c` was built from, and the Gaussian rule
+            // the caller holds is centred on the conditional truncated mean,
+            // which is not this law's mean.
             return Err(
                 "survival location-scale truncated response moments: the conditional law \
                  retains constraint rows but the smoothing-corrected law, whose ambient \
@@ -432,8 +436,9 @@ fn truncated_law_pieces(
         }
         return Ok(None);
     };
-    let lift = frame.lift(&correction)?;
-    frame.pieces(constrained, &correction, lift, ambient).map(Some)
+    let frame = ConeFrame::new(geometry, &law, raw_dimension)?;
+    let lift = frame.lift(correction)?;
+    frame.pieces(&law, correction, lift, ambient).map(Some)
 }
 
 /// `Σ = Σ_π + GΔGᵀ` in RAW coordinates, with `lift = TG`. This is the identity
@@ -1688,6 +1693,7 @@ pub(crate) fn replicate_standard_error(estimates: &[f64]) -> f64 {
 mod tests {
     use super::*;
     use gam_problem::gauge::Gauge;
+    use gam_solve::constrained_posterior::constrained_posterior_correction_from_covariance;
     use ndarray::array;
 
     /// gam#3560: the truncated band's index quantile is the quantile of the
@@ -1927,7 +1933,6 @@ mod tests {
                 reml_score: Some(0.0),
                 stable_penalty_term: 0.0,
                 penalized_objective: Some(0.0),
-                used_device: false,
                 outer_iterations: 0,
                 outer_gradient_norm: None,
                 criterion_certificate: None,
@@ -2139,13 +2144,14 @@ mod tests {
     }
 
     /// #3524: under the smoothing-corrected covariance a cone-truncated fit's
-    /// coefficient posterior is the truncation of the ρ-marginal
-    /// `N(β_unc, Σ + C)`. The truncated rule must be built for that law. It
+    /// coefficient posterior is the truncation of the ρ-marginal Gaussian of
+    /// covariance `Σ + C`. The truncated rule must be built for that law. It
     /// used to be declined, which sent `--covariance-mode corrected` to the
     /// Gaussian rule on a law the fit truncated.
     ///
-    /// The pieces must be that law's own. Its lift `G_c = (Σ+C)AᵀW_c⁻¹` and its
-    /// constraint-normal spread `W_c = A(Σ+C)Aᵀ` are rebuilt at `Σ + C`, not
+    /// The pieces must be that law's own. Its centre, which keeps the slope at the
+    /// mode, its lift `G_c = (Σ+C)AᵀW_c⁻¹` and its constraint-normal spread
+    /// `W_c = A(Σ+C)Aᵀ` are rebuilt at `Σ + C`, not
     /// read from the stored conditional moments. The certificate is the law's
     /// second moment: `Σ_res + G_c(W_c − Δ_c)G_cᵀ` must reproduce the published
     /// `V_c` for the corrected law, exactly as it reproduces `Σ_π` for the
@@ -2202,9 +2208,14 @@ mod tests {
         ];
         let smoothing = k.dot(&k.t());
         let marginal_ambient = &ambient + &smoothing;
+        // The second wall holds the mode, `0.09` above the centre. With the unit precision
+        // below, that is the slope at the mode.
+        let mut mode = center.clone();
+        mode[7] = 0.0;
+        let marginal_center = &center + &smoothing.dot(&(&center - &mode));
         let marginal = constrained_posterior_correction_from_covariance(
             &marginal_ambient,
-            &center,
+            &marginal_center,
             &constraints,
         )
         .expect("the corrected correction is computable on this face")
@@ -2228,27 +2239,28 @@ mod tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_gradient_norm: None,
             criterion_certificate: None,
             outer_converged: true,
             covariance_conditional: Some(sigma_pi.clone()),
             covariance_corrected: Some(corrected.clone()),
-            smoothing_correction: Some((
-                smoothing.clone(),
-                gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                    active_rank: 2,
-                    rho_dimension: 2,
-                },
-            )),
+            smoothing_correction: Some([(); 2].map(|()| {
+                (
+                    smoothing.clone(),
+                    gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
+                        active_rank: 2,
+                        rho_dimension: 2,
+                    },
+                )
+            })),
             smoothing_correction_absence: None,
             geometry: Some(FitGeometry {
                 coefficient_gauge: Gauge::identity(&[2, 2, 2, 2]),
                 penalized_hessian: Array2::<f64>::eye(8).into(),
                 constrained_posterior: Some(ConstrainedPosteriorGeometry::with_moments(
                     constraints.clone(),
-                    beta_pi.clone(),
+                    mode,
                     center.clone(),
                     Some(conditional.clone()),
                 )),
@@ -2299,8 +2311,15 @@ mod tests {
              {conditional_gap:.3e}, corrected gap {corrected_gap:.3e}"
         );
 
-        // The corrected law carries its own lift and constraint-normal spread,
+        // The corrected law carries its own centre, lift and constraint-normal spread,
         // and they are not the stored conditional ones.
+        for (pieces, expected) in [
+            (&conditional_pieces, &center),
+            (&corrected_pieces, &marginal_center),
+        ] {
+            let miss = &pieces.center - expected;
+            assert!(miss.iter().all(|gap| gap.abs() <= 1e-14), "the centre is off by {miss}");
+        }
         let lift_gap = max_gap(&corrected_pieces.lift, &marginal.lift);
         assert!(
             lift_gap <= 1e-12,

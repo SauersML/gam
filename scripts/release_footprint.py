@@ -17,7 +17,7 @@ some wheels and not others. This script guards both ends:
     pyproject.toml wrongly dropped fails the compile. ``--locked`` also proves
     the shipped Cargo.lock still describes the shipped workspace.
 
-    A module declared under a target ``cfg`` (gam-gpu's macOS-only ``metal``)
+    A module declared under a target ``cfg`` (gam-gpu's Linux-only ``calibration``)
     is compiled on that target only, so its files count as read here.
 
 ``storage DIST_DIR``
@@ -52,13 +52,12 @@ MIB = 2**20
 PYPI_DEFAULT_PROJECT_LIMIT = 10 * GIB
 PYPI_FILE_LIMIT = 100 * MIB
 
-# A release is refused once it would leave less than a tenth of the limit
-# free. At the current release size (seven wheels and the sdist, ~250 MB; the
-# free-threaded wheels add two more per platform) that is room for at least one
-# more release, so the refusal arrives while pruning old pre-releases or asking
-# PyPI for more space is still a routine chore rather than a half-published
-# release.
-HEADROOM = 0.9
+# A release is refused once it would leave less than a twentieth of the limit
+# free, 537 MB of the default 10 GiB. At the current release size (seven wheels and
+# the sdist, ~260 MB) that is room for at least one more release, so the refusal
+# arrives while pruning old pre-releases or asking PyPI for more space is still a
+# routine chore rather than a half-published release.
+HEADROOM = 0.95
 
 SIMPLE_JSON = "application/vnd.pypi.simple.v1+json"
 PYPI_SIMPLE = "https://pypi.org/simple/"

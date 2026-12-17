@@ -192,9 +192,6 @@ fn frozen_time_scope(family: &SurvivalMarginalSlopeFamily) -> Result<(), &'stati
     if family.link_dev.is_some() {
         return Err("a link-deviation block");
     }
-    if family.influence_absorber.is_some() {
-        return Err("an influence absorber block");
-    }
     if family.flex_timewiggle_active() {
         return Err("a time wiggle");
     }
@@ -875,13 +872,12 @@ mod tests {
             slope_layout: (DesignMatrix::from(Array2::ones((ROWS, 1)))).into(),
             score_warp: None,
             link_dev: None,
-            influence_absorber: None,
             time_linear_constraints: None,
             time_wiggle_knots: None,
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: None,
-            flex_jet_arenas: new_flex_jet_arena_pool(),
+            taylor_layout: SharedTaylorLayout::default(),
         }
     }
 

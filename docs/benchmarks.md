@@ -222,3 +222,23 @@ gam fits slower than the fastest other tool that chooses the smoothing in 29 of 
 - `mgcv_gam`, 20 smooths, 100,000 rows, seed 0: over 180 s
 - `gam`, Poisson, 4 smooths, 100,000 rows, seed 0: over 180 s
 - `mgcv_gam`, random intercept, 100,000 rows, seed 0: over 180 s
+
+## A million rows
+
+One data set per model, 8 threads, at most 240 seconds per fit, with the engine of commit `59e69668c`. The random
+intercept and the smooth per group were not measured. gam did not finish five of the other nine models. Where it
+did, it needs 5 to 18 times the memory of `bam`, and for 20 smooths it had reached 46 GB when the time was up. For
+the two surfaces its error is less than half of `bam`'s. The higher error with 4 smooths is probably the known fault
+above. mgcv's `gam` finished only the tensor product, in 110 seconds; with one smooth R crashed.
+
+| model | `gam`, s | `mgcv_bam`, s | `gam`, GB | `mgcv_bam`, GB | `gam`, error | `mgcv_bam`, error |
+|---|--:|--:|--:|--:|--:|--:|
+| one smooth | 8.15 | 1.8 | 2.4 | 0.37 | 0.005 | 0.004 |
+| 4 smooths | 65.8 | 2 | 9.4 | 0.53 | 0.047 | 0.031 |
+| 20 smooths | over 240 s | 13.4 | 46 | 1.7 |  | 0.033 |
+| logistic, 4 smooths | over 240 s | 8.21 | 6.1 | 0.58 |  | 0.032 |
+| Poisson, 4 smooths | over 240 s | 7.62 | 6 | 0.59 |  | 0.029 |
+| gamma, 4 smooths | over 240 s | 11.8 | 6.3 | 0.59 |  | 0.034 |
+| negative binomial, 4 smooths | over 240 s | 64.4 | 6.4 | 0.88 |  | 0.033 |
+| tensor product | 23.3 | 1.6 | 3.8 | 0.46 | 0.012 | 0.042 |
+| 2-D surface | 18.1 | 22.5 | 3.9 | 0.73 | 0.011 | 0.026 |

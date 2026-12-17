@@ -50,28 +50,6 @@ impl GpuDispatchPolicy {
     /// `p` below this is inadmissible under every reachable policy.
     pub(crate) const MIN_CALIBRATABLE_POTRF_P: usize = 64;
 
-    /// Minimum problem dimension for the fp32+refinement path.
-    ///
-    /// Below this threshold the fp64 GEMV needed for the residual check costs
-    /// more than the savings from fp32 factorization. The threshold is set so
-    /// that a single `p × p` DGEMV (2p² flops) is at least 10× cheaper than
-    /// the `p³/3` POTRF (i.e. p ≥ 64) while still leaving margin for the
-    /// POTRF/POTRS launches. In practice `p ≥ 64` matches the existing
-    /// `potrf_min_p = 512` floor for GPU dispatch, so the refinement path only
-    /// activates when the GPU factorization path is already chosen.
-    pub const REFINEMENT_MIN_P: usize = 64;
-
-    /// Return `true` when the problem is large enough that attempting fp32
-    /// factorization + iterative refinement can be profitable (`p ≥
-    /// REFINEMENT_MIN_P`: below it the fp64 residual GEMV is not amortised by
-    /// the fp32 POTRF savings). The caller still factors in fp64 when the fp32
-    /// POTRF fails or the refined residual does not certify within
-    /// `crate::solver::refinement_step_budget`.
-    #[inline]
-    pub const fn iterative_refinement_should_attempt(p: usize) -> bool {
-        p >= Self::REFINEMENT_MIN_P
-    }
-
     pub const fn xtwx_target_is_gpu(&self, n: usize, p: usize, materialized: bool) -> bool {
         materialized && n > 0 && p > 0 && self.xtwx_flops(n, p) >= self.dense_reduction_flops_min()
     }
@@ -215,132 +193,10 @@ impl GpuDispatchPolicy {
     }
 }
 
-/// Which `(response, link)` family the Stage 3.3 device-resident PIRLS loop
-/// can evaluate without going through the Level-B raw-body NVRTC path.
-///
-/// Mirrors `PirlsRowFamily::ALL` at the policy layer so the predicate stays
-/// linkable from the CPU PIRLS entry without dragging a Linux-only enum into
-/// every host compilation unit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PirlsLoopFamilyKind {
-    BernoulliLogit,
-    BernoulliProbit,
-    BernoulliCLogLog,
-    PoissonLog,
-    GaussianIdentity,
-    GammaLog,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PirlsLoopCurvatureKind {
-    Fisher,
-    Observed,
-}
-
-/// Admission descriptor for routing the *outer* REML BFGS-over-ρ loop onto a
-/// fully device-resident driver (rather than the host orchestrator that hops
-/// out per step).
-///
-/// Fields are intentionally lifted from data the CPU REML entry has on hand
-/// before it touches the seed generator or the inner P-IRLS loop, so the
-/// admission check is allocation-free and can short-circuit before any
-/// device call.
-#[derive(Clone, Copy, Debug)]
-pub struct RemlOuterAdmission {
-    /// Active design rows (post-transform).
-    pub n: usize,
-    /// Active design columns / penalised-Hessian dimension.
-    pub p: usize,
-    /// Number of smoothing parameters ρ the outer BFGS optimises over.
-    pub num_rho: usize,
-    /// Inner family / link pair the device-resident PIRLS loop can evaluate.
-    /// `None` means the family does not map onto the six JIT-cached row
-    /// kernels — the outer loop must stay on the host orchestrator because
-    /// the inner step would already hop out anyway.
-    pub family: Option<PirlsLoopFamilyKind>,
-    /// Curvature surface the inner loop will use; tied to `family` via
-    /// `pirls_loop_curvature_for`.
-    pub curvature: PirlsLoopCurvatureKind,
-    /// True when the CUDA runtime is initialised on this host.
-    pub gpu_available: bool,
-}
-
-/// Inputs to `should_use_gpu_pirls_loop`. Each field comes from data the
-/// CPU PIRLS entry has on hand before it touches the eigendecomposition
-/// engine, so the admission check itself is allocation-free and can short-
-/// circuit before any heavy work happens.
-#[derive(Clone, Copy, Debug)]
-pub struct PirlsLoopAdmission {
-    /// Number of rows in the active (post-transform) design matrix.
-    pub n: usize,
-    /// Number of columns in the active design (i.e. `p` of `Xᵀ X`).
-    pub p: usize,
-    /// `Some(_)` when the inner family maps onto one of the six JIT-cached
-    /// `PirlsRowFamily` variants; `None` for custom families that still
-    /// require Stage 6 Level B and have not yet been admitted here.
-    pub family: Option<PirlsLoopFamilyKind>,
-    /// Curvature surface the inner loop will use; the GPU loop has Fisher +
-    /// Observed kernels, anything else (e.g. expected-projection surrogates)
-    /// is not admitted.
-    pub curvature: PirlsLoopCurvatureKind,
-    /// True when the CUDA runtime is initialised on this host (i.e.
-    /// lossless Auto resolution returned an available runtime).
-    pub gpu_available: bool,
-}
-
 impl GpuDispatchPolicy {
-    /// Minimum design column count for the device-resident inner/outer loops.
-    ///
-    /// Below this width the per-iteration `XᵀWX + Cholesky` is dominated by
-    /// launch latency and PCIe staging rather than arithmetic, so the host LM
-    /// loop (which populates the full `PirlsResult` surface as a free
-    /// side-effect) is strictly cheaper. Shared by the inner PIRLS admission
-    /// predicate and the reduced-Schur matvec gate so they cannot drift apart.
+    /// Fewest columns of a device Hessian or border. Below it the work is dominated
+    /// by launch latency and transfers rather than arithmetic.
     pub const DEVICE_LOOP_MIN_P: usize = 32;
-
-    /// Conservative admission predicate for routing
-    /// `fit_model_for_fixed_rho_configured` through the Stage 3.3
-    /// device-resident PIRLS loop instead of the CPU LM loop.
-    ///
-    /// The threshold is the dense `XᵀWX` work estimate, not row count alone:
-    /// LLM/SAE fits can have only a few thousand rows but thousands of columns,
-    /// so `2*n*p^2` already dwarfs launch/staging overhead. Smaller fits stay on
-    /// the CPU LM loop where the full `PirlsResult` surface (firth, EDF,
-    /// per-row weights, …) is already populated as a free side-effect of the
-    /// iteration.
-    pub const fn should_use_gpu_pirls_loop(&self, adm: PirlsLoopAdmission) -> bool {
-        if !adm.gpu_available {
-            return false;
-        }
-        if !self.dense_hessian_work_target_is_gpu(adm.n, adm.p) {
-            return false;
-        }
-        match adm.family {
-            Some(_) => true,
-            None => false,
-        }
-    }
-}
-
-#[cfg(test)]
-mod refinement_policy_tests {
-    use super::*;
-
-    #[test]
-    fn refinement_policy_admits_large_p() {
-        assert!(GpuDispatchPolicy::iterative_refinement_should_attempt(512));
-        assert!(GpuDispatchPolicy::iterative_refinement_should_attempt(
-            GpuDispatchPolicy::REFINEMENT_MIN_P
-        ));
-    }
-
-    #[test]
-    fn refinement_policy_rejects_small_p() {
-        assert!(!GpuDispatchPolicy::iterative_refinement_should_attempt(
-            GpuDispatchPolicy::REFINEMENT_MIN_P - 1
-        ));
-        assert!(!GpuDispatchPolicy::iterative_refinement_should_attempt(0));
-    }
 }
 
 #[cfg(test)]

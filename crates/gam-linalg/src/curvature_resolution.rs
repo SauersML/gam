@@ -1,110 +1,19 @@
-//! Curvature resolution: the smallest curvature a gate may honestly call
-//! nonzero — and the fact that it depends on **how the curvature was
-//! produced** (#2690).
+//! Curvature resolution: the smallest curvature a gate may call nonzero (#2690).
 //!
-//! Every gate in the criterion-resolution cluster compares a **curvature**
-//! against a bound. The bound is not a taste parameter and it is not one
-//! formula: which bound applies depends entirely on how the curvature was
-//! formed, and the candidates differ by orders of magnitude on the same
-//! problem. Picking the wrong one is not a small miscalibration — it is a
-//! category error, and the reason this module exists rather than a constant.
+//! For symmetric `H` and any symmetric perturbation `δH`, Weyl's inequality bounds the
+//! movement of every eigenvalue: `|σ_i(H + δH) − σ_i(H)| ≤ ‖δH‖₂`. So the resolution of an
+//! eigenvalue of an analytically formed Hessian is `‖δH‖₂`, the Hessian's own error, with
+//! no constant in front. It is measured, never assumed: an eigensolver's residual
+//! `max_i ‖H v_i − σ_i v_i‖₂` measures the solver's error ("given this matrix, how wrong
+//! is σ?"), and what remains of a Hessian identity that is exact in exact arithmetic
+//! measures the assembly's ("how wrong is this matrix?").
 //!
-//! # Law 1 — a curvature formed from criterion VALUES
+//! The error `ε_f` of a criterion's *value* is no bound here. A second difference of
+//! values resolves curvature only down to `(2/√3)·√(ε_f·M₄)`, and no gate forms one.
 //!
-//! A central second difference along a unit direction `v` with step `h`,
-//!
-//! ```text
-//!     D²f(h) = [f(x + hv) − 2f(x) + f(x − hv)] / h²
-//! ```
-//!
-//! carries two error sources moving in opposite directions in `h`: evaluation
-//! noise `4ε_f/h²` (three evaluations, each accurate only to the criterion's
-//! own absolute error `ε_f`) and truncation `(h²/12)·M₄`. Balancing them gives
-//! a best achievable resolution of `(2/√3)·√(ε_f·M₄)`, so a value-based
-//! curvature resolves only down to `√ε_f`, never to `ε_f`.
-//!
-//! No production gate forms such a curvature. A second difference of
-//! criterion values is a finite difference, and finite differences are
-//! confined to tests. Law 1 is recorded here only as the standard a
-//! value-based probe could never beat, and as the reason a gate judging an
-//! ANALYTIC curvature must never borrow `ε_f`: `ε_f` is a property of a
-//! criterion on one dataset at one `ρ`, measured values on this project's own
-//! fixtures span three orders (`1.5e-8` and `3.79e-5`), and the error that
-//! motivated #2690 was exactly a borrowed `ε_f`.
-//!
-//! # Law 2 — a curvature formed ANALYTICALLY
-//!
-//! The `1/h²` amplification of Law 1 does not exist for a Hessian that was
-//! coded and evaluated directly, and `ε_f` — a statement about the accuracy of
-//! the *value* — bounds the error of a separately-coded second derivative not
-//! at all. Assuming otherwise is the same category error as comparing a
-//! gradient against an eigenvalue.
-//!
-//! What bounds an analytically-formed eigenvalue is Weyl's inequality: for
-//! symmetric `H` and any symmetric perturbation `δH`,
-//!
-//! ```text
-//!     |σ_i(H + δH) − σ_i(H)|  ≤  ‖δH‖₂
-//! ```
-//!
-//! so the resolution of `σ_i` **is** `‖δH‖₂`, the Hessian's own error. There is
-//! **no propagation constant at all** — [`CurvatureResolution::analytic_weyl`]
-//! returns its argument unchanged, and that is the whole content of the law.
-//! The work moves entirely into obtaining `‖δH‖₂`, which is measured, never
-//! assumed: an eigensolver's computed residual `max_i ‖H v_i − σ_i v_i‖₂` is a
-//! certified `‖δH‖₂` for the solver's own backward error, and a Hessian's
-//! reproducibility across perturbations that must leave it invariant is a
-//! measured `‖δH‖₂` for the assembly's error. Those two answer different
-//! questions — *"given this matrix, how wrong is σ?"* versus *"how wrong is
-//! this matrix?"* — and a site that needs the second must not be handed the
-//! first.
-//!
-//! # Why this is a type and not a function returning `f64`
-//!
-//! A bare `f64` resolution loses the one fact a caller most needs: which law
-//! produced it. [`CurvatureResolution`] carries its [`CurvatureLaw`], so the
-//! choice is made at the construction site, is visible at the comparison site,
-//! and cannot be inherited by accident from a neighbouring call.
-//!
-//! # Every input, classified
-//!
-//! | input | class |
-//! |---|---|
-//! | `ε` (`f64::EPSILON`) | **machine** |
-//! | `‖δH‖₂` | **measured, per site** — the analytic law supplies no value for it |
-//!
-//! # What this module deliberately does NOT do
-//!
-//! It does not widen anybody's floor. In particular a gradient term
-//! `Σ_k |g_k| v_k²` appearing in a ρ-space curvature gate is **not** a
-//! mis-derived resolution in need of this module: for `ρ = log λ` the identity
-//! `H_ρ = diag(λ)·H_λ·diag(λ) + diag(g_ρ)` makes it one exact term of a chain
-//! rule, and the resolution question belongs to the *other* term. Adding a
-//! resolution to it would widen a bar that was never a resolution bar.
-
-/// Which law produced a [`CurvatureResolution`].
-///
-/// Carried on the value so that a comparison site can see — and a reviewer can
-/// grep — which law a floor came from. Production forms curvatures only
-/// analytically, so the analytic Weyl law is the only one a resolution can be
-/// constructed under; there is no constructor for a value-based floor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CurvatureLaw {
-    /// The curvature was formed **analytically**. There is no step and no
-    /// `1/h²` amplification; by Weyl the resolution is `‖δH‖₂`, the Hessian's
-    /// own error, and nothing else.
-    AnalyticWeyl,
-}
-
-impl CurvatureLaw {
-    /// Human-readable name, for refusal messages that must say which law they
-    /// judged by.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::AnalyticWeyl => "analytic (Weyl, ||dH||_2)",
-        }
-    }
-}
+//! A gradient term `Σ_k |g_k| v_k²` in a curvature gate over `ρ = log λ` is not a
+//! resolution either: `H_ρ = diag(λ)·H_λ·diag(λ) + diag(g_ρ)` makes it an exact term of the
+//! chain rule.
 
 /// A rejected attempt to state a curvature resolution.
 ///
@@ -136,7 +45,7 @@ impl std::error::Error for CurvatureResolutionError {}
 /// One **measured** component of `‖δH‖₂`, carrying the name of the identity
 /// that measured it.
 ///
-/// Law 2 supplies no value for `‖δH‖₂`; a site obtains it by evaluating a
+/// A site obtains `‖δH‖₂` by evaluating a
 /// quantity that is exactly zero in exact arithmetic and reading what came
 /// back. Different identities probe different parts of the error — an
 /// eigensolver residual probes the *decomposition*, an invariance residual
@@ -167,15 +76,9 @@ impl std::fmt::Display for MeasuredHessianError {
     }
 }
 
-/// The smallest curvature a comparison may treat as nonzero, together with the
-/// law that produced it.
-///
-/// Construct with [`CurvatureResolution::analytic_weyl`] or
-/// [`CurvatureResolution::analytic_weyl_from_components`]; there is
-/// deliberately no constructor that takes a bare number without naming a law.
+/// The smallest curvature a comparison may treat as nonzero.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CurvatureResolution {
-    law: CurvatureLaw,
     resolution: f64,
     /// Which measured component set the resolution, when it came from a set of
     /// them. `None` for the single-component path.
@@ -183,26 +86,18 @@ pub struct CurvatureResolution {
 }
 
 impl CurvatureResolution {
-    /// Law 2: the resolution of an analytically-formed eigenvalue is Weyl's
-    /// `‖δH‖₂` and nothing else.
-    ///
-    /// The returned resolution is `hessian_error_2norm` unchanged. That is not
-    /// a stub: the content of the analytic law is precisely that there is no
-    /// propagation constant, so all of the work is in the caller's measurement
-    /// of `‖δH‖₂` — and routing it through here is what records, at the
-    /// comparison site, that the caller judged by the analytic law.
+    /// The resolution at a measured `‖δH‖₂`.
     pub fn analytic_weyl(hessian_error_2norm: f64) -> Result<Self, CurvatureResolutionError> {
         if hessian_error_2norm.is_nan() || hessian_error_2norm < 0.0 {
             return Err(CurvatureResolutionError::HessianError(hessian_error_2norm));
         }
         Ok(Self {
-            law: CurvatureLaw::AnalyticWeyl,
             resolution: hessian_error_2norm,
             dominant_source: None,
         })
     }
 
-    /// Law 2 from SEVERAL measured components of `‖δH‖₂`: the resolution is
+    /// The resolution from SEVERAL measured components of `‖δH‖₂`:
     /// their **maximum**, and the component that set it is remembered.
     ///
     /// # Why the maximum, and not the sum
@@ -241,15 +136,9 @@ impl CurvatureResolution {
         }
         let dominant = dominant.ok_or(CurvatureResolutionError::HessianError(f64::NAN))?;
         Ok(Self {
-            law: CurvatureLaw::AnalyticWeyl,
             resolution: dominant.value,
             dominant_source: Some(dominant.source),
         })
-    }
-
-    /// Which law produced this resolution.
-    pub fn law(&self) -> CurvatureLaw {
-        self.law
     }
 
     /// The resolution itself: curvatures of smaller magnitude are not
@@ -264,11 +153,10 @@ impl std::fmt::Display for CurvatureResolution {
         match self.dominant_source {
             Some(source) => write!(
                 formatter,
-                "{:.6e} [{}; set by {source}]",
-                self.resolution,
-                self.law.label()
+                "{:.6e} [Weyl, ||dH||_2; set by {source}]",
+                self.resolution
             ),
-            None => write!(formatter, "{:.6e} [{}]", self.resolution, self.law.label()),
+            None => write!(formatter, "{:.6e} [Weyl, ||dH||_2]", self.resolution),
         }
     }
 }
@@ -318,7 +206,6 @@ mod tests {
             from_one.resolution().to_bits(),
             direct.resolution().to_bits()
         );
-        assert_eq!(from_one.law(), direct.law());
     }
 
     /// A caller with no measurement has no resolution — the module's standing

@@ -32,10 +32,8 @@ use crate::gamlss::{
 };
 use crate::inference::model::{
     FittedEstimator, FittedFamily, FittedModelPayload, JOINT_EXPECTILE_FAMILY_TAG,
-    ModelKind, SavedAnchorComponent, SavedAnchorKind, SavedCompiledFlexBlock, SavedLatentZNormalization,
-    SavedResidualCascade, SavedSplineScan, SavedSurvivalLocationScaleStructure,
-    SavedTransformationNormalGeometry, TransformationNormalParameterization,
-    TransformationScoreCalibration,
+    SavedAnchorComponent, SavedAnchorKind, SavedCompiledFlexBlock, SavedLatentZNormalization,
+    SavedResidualCascade, SavedSurvivalLocationScaleStructure,
 };
 use crate::survival::construction::{
     SavedSurvivalTimeBasis, SurvivalBaselineConfig, survival_baseline_targetname,
@@ -47,7 +45,7 @@ use crate::survival::location_scale::{
     residual_distribution_from_inverse_link,
 };
 use crate::transformation_normal::{TransformationNormalFamily, TransformationNormalFitResult};
-use crate::wiggle::{WigglePenaltyMetadata, canonical_wiggle_function_penalties};
+use crate::wiggle::{CentredWarp, WigglePenaltyMetadata};
 use gam_data::{DataSchema, EncodedDataset};
 use gam_linalg::matrix::LinearOperator;
 use gam_problem::types::{
@@ -232,15 +230,11 @@ impl RealizedRawPenaltyTopology {
         // fitting and saved-model replay. This is not a guessed coefficient
         // ridge: these are the exact final-function penalties named by the
         // fitted topology, in the fitted LinkWiggle raw coefficient frame.
-        let canonical = canonical_wiggle_function_penalties(
-            knots,
-            degree,
-            &metadata.derivative_orders,
-            metadata.double_penalty,
-        )
-        .map_err(|reason| {
-            format!("failed to realize standard link-wiggle penalty topology: {reason}")
-        })?;
+        let canonical = CentredWarp::new(knots, degree)
+            .and_then(|warp| warp.penalties(&metadata.derivative_orders, metadata.double_penalty))
+            .map_err(|reason| {
+                format!("failed to realize standard link-wiggle penalty topology: {reason}")
+            })?;
         if canonical.metadata != *metadata {
             return Err(format!(
                 "standard link-wiggle penalty topology {:?} disagrees with the canonical topology {:?} rebuilt from the fitted knots and derivative orders",
@@ -299,11 +293,7 @@ fn standard_conformal_penalty(
             .coefficient_lower_bounds
             .as_ref()
             .is_some_and(|bounds| bounds.iter().any(|bound| bound.is_finite()));
-    if expectile
-        || fit_config.weight_column.is_some()
-        || fit_config.flexible_link
-        || constrained
-    {
+    if expectile || fit_config.weight_column.is_some() || constrained {
         return None;
     }
     let normal_matrix = fit.penalized_hessian()?;
@@ -383,17 +373,8 @@ fn glm_conformal_penalty(
         &penalized,
         scale,
     )?;
-    // v40 (#4103): carry the COMPONENTS beside the sum. `s_lambda` above is
-    // `Σ_k λ_k S_k` recovered by cancellation from the normal matrix, and the
-    // honest map cannot re-select against a sum -- its criterion carries
-    // `log|Σ_k e^{ρ_k}S_k|₊`, which a sum has already lost (#2644).
-    //
-    // The blocks carried are the DESIGN's own penalties, unscaled, paired with
-    // the `λ_k` the criterion selected. The Gamma dispersion `scale` above
-    // belongs to the P-IRLS weights the Gram was formed with, not to the
-    // criterion's penalties, so applying it here would pair a scaled block with
-    // an unscaled strength. The pair carried is the one the fit actually
-    // optimised.
+    // The blocks are the design's own penalties. The Gamma dispersion `scale`
+    // belongs to the P-IRLS weights the Gram was formed with, not to them.
     let p = design.design.ncols();
     let mut components = Vec::with_capacity(design.penalties.len());
     for (index, penalty) in design.penalties.iter().enumerate() {
@@ -420,21 +401,9 @@ fn glm_conformal_penalty(
             components.len()
         ));
     }
-    let mut log_strengths = Vec::with_capacity(components.len());
-    for (index, &lambda) in fit.lambdas.iter().enumerate() {
-        if !(lambda.is_finite() && lambda > 0.0) {
-            return Err(format!(
-                "full conformal penalty: fitted smoothing parameter {index} is {lambda}, which \
-                 has no log-strength"
-            ));
-        }
-        log_strengths.push(lambda.ln());
-    }
-    crate::inference::full_conformal::ExactFullConformalPenalty::from_s_lambda(
-        s_lambda,
-        fit.lambdas.len(),
-    )?
-    .with_components(components, log_strengths)
+    crate::inference::full_conformal::ExactFullConformalPenalty::from_components(
+        s_lambda, components,
+    )
 }
 
 /// The comparable REML/LAML criterion of a standard fit: its raw criterion
@@ -459,9 +428,9 @@ pub(crate) fn standard_fit_comparable_reml_score(
         &topology.penalties,
         &result.fit,
     )?;
-    gam_solve::topology_selector::comparable_reml_score(
+    gam_solve::estimate::comparable_reml_score(
         raw_reml_score,
-        Some(null_space_dim as f64),
+        Some(null_space_dim),
         Some(null_space_logdet),
     )
 }
@@ -485,7 +454,6 @@ pub fn assemble_standard_payload(
         wiggle_knots,
         wiggle_degree,
         wiggle_penalty_metadata,
-        wiggle_saved_index_shift,
         ..
     } = result;
     fit.fitted_link = saved_link_state;
@@ -529,7 +497,12 @@ pub fn assemble_standard_payload(
         FittedEstimator::Expectile { tau } => format!("expectile({tau})"),
         _ => family.name().to_string(),
     };
-    let full_conformal = standard_conformal_penalty(fit_config, &family, &fit, &design);
+    // The conformal refits hold the link fixed, so a fit that estimated its link has no set.
+    let full_conformal = if wiggle_knots.is_none() {
+        standard_conformal_penalty(fit_config, &family, &fit, &design)
+    } else {
+        None
+    };
     let latent_cloglog_state = if family.is_latent_cloglog() {
         Some(saved_latent_cloglog_state_from_fit(&fit).ok_or_else(|| {
             "latent-cloglog-binomial fit did not produce a fitted latent-cloglog state".to_string()
@@ -539,7 +512,6 @@ pub fn assemble_standard_payload(
     };
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: family.clone(),
             link: StandardLink::try_from(family.link_function()).ok(),
@@ -556,13 +528,11 @@ pub fn assemble_standard_payload(
     payload.linkwiggle_knots = wiggle_knots.map(|knots| knots.to_vec());
     payload.linkwiggle_degree = wiggle_degree;
     payload.linkwiggle_penalty_metadata = wiggle_penalty_metadata;
-    payload.link_wiggle_index_shift = wiggle_saved_index_shift;
     payload.set_training_feature_metadata(dataset.headers.clone(), dataset.feature_ranges());
     payload.resolved_termspec = Some(resolved_termspec);
     payload.basis_adequacy = basis_adequacy;
     payload.offset_column = fit_config.offset_column.clone();
     payload.noise_offset_column = fit_config.noise_offset_column.clone();
-    payload.weight_column = fit_config.weight_column.clone();
     payload.full_conformal = full_conformal;
     Ok(payload)
 }
@@ -581,19 +551,6 @@ pub struct BernoulliMarginalSlopeInputs<'a> {
     pub resolved_marginalspec: TermCollectionSpec,
     pub resolved_slopespec: TermCollectionSpec,
     pub fit_result: UnifiedFitResult,
-    /// Number of *raw* marginal design columns `p_m` (= the term-collection
-    /// marginal design's `ncols()` BEFORE any #461 influence-absorber widening).
-    ///
-    /// When the Stage-1 influence absorber is active (A2), the fitted marginal
-    /// block carries the widened coefficient `[β_m; γ]` (length `p_m + p₁`) and
-    /// the joint covariance is dimensioned over the widened block. The absorbed
-    /// influence columns `Z̃_infl` are a TRAINING-only leakage absorber that does
-    /// not exist at predict rows, so the persisted model must drop `γ` and the
-    /// marginalized-out covariance sub-block to stay self-consistent against the
-    /// raw `p_m` marginal design at predict. The assembler uses this to truncate
-    /// the fit result once (shared CLI + FFI). With no absorber it equals the
-    /// fitted block width and the truncation is a no-op.
-    pub p_marginal: usize,
     pub baseline_marginal: f64,
     pub baseline_slope: f64,
     pub latent_z_normalization: SavedLatentZNormalization,
@@ -609,206 +566,11 @@ pub struct BernoulliMarginalSlopeInputs<'a> {
     pub residual_repair: Option<crate::bms::ResidualRepairGeometry>,
 }
 
-/// Drop the #461 training-only influence-absorber coefficients `γ` from a fitted
-/// Bernoulli marginal-slope result so the persisted model is self-consistent
-/// against the raw `p_m`-column marginal design at predict.
-///
-/// When the A2 influence absorber is active the marginal block (block 0) is the
-/// widened `[β_m; γ]` (length `p_m + p₁`, with `γ` the contiguous trailing `p₁`
-/// columns — see bms `widen_marginal_dense_with_influence`) and the joint
-/// conditional covariance is dimensioned over the widened joint coefficient
-/// vector. The absorbed columns `Z̃_infl` exist only at training rows; predict
-/// reconstructs the marginal index from the raw `p_m` design and the
-/// orthogonalized `β̂_m` is a property of the training fit. So this:
-///
-///  * slices `blocks[0].beta` and `block_states[0].beta` to their first `p_m`
-///    entries (the flat `beta` is recomputed from the blocks by
-///    `try_from_parts`),
-///  * **marginalizes** `γ` out of the joint Gaussian by dropping the `γ`
-///    rows/cols from the conditional covariance — taking the corresponding
-///    SUB-BLOCK of `Σ` is the exact marginal of a joint Gaussian (no
-///    re-inversion), so the kept `[β_m | β_slope | …]` covariance is the
-///    correct predictive uncertainty accounting for the fitted absorber,
-///  * drops the persisted joint penalized-Hessian geometry: it is a precision
-///    over the *widened* joint coefficient vector, so a sub-block would be the
-///    wrong marginalization, and the only predict path that consumes it is the
-///    covariance-fallback that re-inverts `H` — which post-truncation would have
-///    the wrong dimension anyway. With the dense (already-marginalized) `Σ`
-///    matching the predict dimension, that fallback is never taken, so dropping
-///    the geometry removes a stale, wrong-dimension path rather than a used one.
-///
-/// Block-level `edf` / `lambdas` are left untouched: they are fitted scalars
-/// that legitimately reflect the full model (the absorber consumed real dof at
-/// fit time) and are persisted as-is. With no absorber (`block0.len() == p_m`)
-/// this is a no-op clone.
-fn truncate_marginal_slope_influence_absorber(
-    fit_result: UnifiedFitResult,
-    p_marginal: usize,
-) -> Result<UnifiedFitResult, String> {
-    let Some(block0) = fit_result.blocks.first() else {
-        return Err("marginal-slope fit result has no coefficient blocks".to_string());
-    };
-    let widened_len = block0.beta.len();
-    if widened_len <= p_marginal {
-        // No influence absorber installed (or already raw width): nothing to drop.
-        return Ok(fit_result);
-    }
-    let p_influence = widened_len - p_marginal;
-
-    // The input fit's existence is its convergence proof (sealed
-    // `FitConvergenceEvidence`); carry the certified inner status into the
-    // narrowed reassembly, which revalidates the preserved artifacts.
-    let pirls_status = fit_result.convergence_evidence().inner_status();
-    let training_sample_size = fit_result.training_sample_size();
-    let training_response_fingerprint = fit_result.training_response_fingerprint();
-    // Read through the accessors before destructuring: the criterion pair is
-    // private so that no consumer can substitute a number for an absent one,
-    // and a narrowing reassembly must carry the absence forward unchanged.
-    let reml_score = fit_result.reml_score();
-    let penalized_objective = fit_result.penalized_objective();
-    let UnifiedFitResult {
-        mut blocks,
-        log_lambdas,
-        lambdas,
-        likelihood_family,
-        likelihood_scale,
-        log_likelihood_normalization,
-        log_likelihood,
-        deviance,
-        stable_penalty_term,
-        used_device,
-        outer_iterations,
-        outer_gradient_norm,
-        standard_deviation,
-        covariance_conditional,
-        covariance_corrected,
-        inference,
-        fitted_link,
-        geometry: _,
-        mut block_states,
-        beta: _,
-        max_abs_eta,
-        constraint_kkt,
-        artifacts,
-        inner_cycles,
-        outer_cost_evals,
-        inner_pirls_solves,
-        ..
-    } = fit_result;
-
-    // Slice block 0's coefficients (and matching block-state) to the raw p_m,
-    // dropping the trailing γ absorber columns.
-    blocks[0].beta = blocks[0].beta.slice(ndarray::s![..p_marginal]).to_owned();
-    if let Some(state0) = block_states.first_mut() {
-        state0.beta = state0.beta.slice(ndarray::s![..p_marginal]).to_owned();
-    }
-
-    // Marginalize γ out of the joint conditional covariance: keep every index
-    // except the contiguous γ block [p_marginal, p_marginal + p_influence).
-    let drop_gamma_block = |cov: Option<Array2<f64>>| -> Option<Array2<f64>> {
-        cov.map(|cov| {
-            let total = cov.nrows();
-            let kept: Vec<usize> = (0..p_marginal)
-                .chain((p_marginal + p_influence)..total)
-                .collect();
-            let mut out = Array2::<f64>::zeros((kept.len(), kept.len()));
-            for (ri, &r) in kept.iter().enumerate() {
-                for (ci, &c) in kept.iter().enumerate() {
-                    out[[ri, ci]] = cov[[r, c]];
-                }
-            }
-            out
-        })
-    };
-    let covariance_conditional = drop_gamma_block(covariance_conditional);
-    let covariance_corrected = drop_gamma_block(covariance_corrected);
-
-    UnifiedFitResult::try_from_parts(gam_solve::estimate::UnifiedFitResultParts {
-        blocks,
-        training_sample_size,
-        training_response_fingerprint,
-        log_lambdas,
-        lambdas,
-        likelihood_family,
-        likelihood_scale,
-        log_likelihood_normalization,
-        log_likelihood,
-        deviance,
-        reml_score,
-        stable_penalty_term,
-        penalized_objective,
-        // Preserve the GPU-execution flag across the absorber-column
-        // truncation: dropping the trailing γ columns does not change which
-        // device ran the solve.
-        used_device,
-        outer_iterations,
-        outer_converged: true,
-        outer_gradient_norm,
-        standard_deviation,
-        covariance_conditional,
-        covariance_corrected,
-        inference,
-        fitted_link,
-        // Drop the widened-joint penalized Hessian: see the doc comment.
-        geometry: None,
-        block_states,
-        pirls_status,
-        max_abs_eta,
-        constraint_kkt,
-        artifacts,
-        inner_cycles,
-    })
-    // The truncation does not change how much outer work the fit did, so
-    // carry the whole-fit counters over from the widened solve.
-    .map(|mut narrowed| {
-        narrowed.outer_cost_evals = outer_cost_evals;
-        narrowed.inner_pirls_solves = inner_pirls_solves;
-        narrowed
-    })
-    .map_err(|e| {
-        format!("marginal-slope influence-absorber truncation produced an invalid fit result: {e}")
-    })
-}
-
-/// Assemble the canonical spline-scan payload (#1030/#1034): a standard
-/// Gaussian-identity model whose fit representation is the exact O(n)
-/// smoothing-spline smoother state instead of a dense `fit_result`. The CLI
-/// and FFI save paths both route through here so the scan on-disk contract
-/// cannot diverge between sources.
-pub fn assemble_spline_scan_payload(
-    formula: String,
-    feature_column: String,
-    fit: &gam_solve::spline_scan::SplineScanFit,
-    data_schema: DataSchema,
-    training_headers: Vec<String>,
-    training_feature_ranges: Vec<(f64, f64)>,
-) -> FittedModelPayload {
-    let mut payload = FittedModelPayload::new(
-        formula,
-        ModelKind::Standard,
-        FittedFamily::Standard {
-            likelihood: LikelihoodSpec::gaussian_identity(),
-            link: None,
-            latent_cloglog_state: None,
-            mixture_state: None,
-            sas_state: None,
-        },
-        "gaussian".to_string(),
-    );
-    payload.spline_scan = Some(SavedSplineScan {
-        feature_column,
-        state: fit.to_state(),
-    });
-    payload.data_schema = Some(data_schema);
-    payload.set_training_feature_metadata(training_headers, training_feature_ranges);
-    payload
-}
-
 /// Assemble the canonical residual-cascade payload (#1032).
 ///
 /// The CLI and FFI save paths both route through here so the cascade on-disk
-/// contract cannot diverge between sources.  Mirrors `assemble_spline_scan_payload`
-/// but for d ∈ {2,3} scattered coordinates (the Wendland multilevel-frame state).
+/// contract cannot diverge between sources. The state is the Wendland multilevel
+/// frame over d ∈ {2,3} scattered coordinates.
 pub fn assemble_residual_cascade_payload(
     formula: String,
     feature_columns: Vec<String>,
@@ -816,10 +578,9 @@ pub fn assemble_residual_cascade_payload(
     data_schema: DataSchema,
     training_headers: Vec<String>,
     training_feature_ranges: Vec<(f64, f64)>,
-) -> Result<FittedModelPayload, String> {
+) -> FittedModelPayload {
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: gam_problem::types::LikelihoodSpec::gaussian_identity(),
             link: None,
@@ -831,21 +592,17 @@ pub fn assemble_residual_cascade_payload(
     );
     payload.residual_cascade = Some(SavedResidualCascade {
         feature_columns,
-        state: fit.to_state().map_err(|e| {
-            format!("residual-cascade to_state failed during payload assembly: {e}")
-        })?,
+        state: fit.to_state(),
     });
     payload.data_schema = Some(data_schema);
     payload.set_training_feature_metadata(training_headers, training_feature_ranges);
-    Ok(payload)
+    payload
 }
 
 /// Assemble the canonical Bernoulli marginal-slope payload.
 ///
-/// This is the single place that decides which payload fields a marginal-slope
-/// model carries and how the singular/vector mirror fields
-/// (`z_column(s)`, `resolved_slopespec(s)`) are kept consistent — so the CLI and FFI
-/// saved models are byte-equivalent for identical semantic content.
+/// The CLI and FFI both save through here, so their models are byte-equivalent for
+/// identical semantic content.
 pub fn assemble_bernoulli_marginal_slope_payload(
     inputs: BernoulliMarginalSlopeInputs<'_>,
     source: SavedModelSourceMetadata,
@@ -858,7 +615,6 @@ pub fn assemble_bernoulli_marginal_slope_payload(
         resolved_marginalspec,
         resolved_slopespec,
         fit_result,
-        p_marginal,
         baseline_marginal,
         baseline_slope,
         latent_z_normalization,
@@ -872,17 +628,11 @@ pub fn assemble_bernoulli_marginal_slope_payload(
         residual_repair,
     } = inputs;
 
-    // #461 predict seam: drop the training-only influence-absorber γ (and
-    // marginalize it out of the covariance) so the persisted model matches the
-    // raw p_m marginal design at predict. No-op when the absorber is inactive.
-    let fit_result = truncate_marginal_slope_influence_absorber(fit_result, p_marginal)?;
-
     let marginal_likelihood_spec =
         inverse_link_to_binomial_spec(&base_link).map_err(|e| e.to_string())?;
 
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::MarginalSlope,
         FittedFamily::MarginalSlope {
             likelihood: marginal_likelihood_spec,
             base_link: base_link.clone(),
@@ -893,8 +643,7 @@ pub fn assemble_bernoulli_marginal_slope_payload(
     payload.fit_result = Some(fit_result);
     payload.data_schema = Some(data_schema);
     payload.slope_formula = Some(slope_formula);
-    payload.z_column = Some(z_column.clone());
-    payload.z_columns = Some(vec![z_column]);
+    payload.z_columns = vec![z_column];
     payload.latent_z_normalization = Some(latent_z_normalization);
     payload.latent_measure = Some(latent_measure);
     latent_law_consumed.require_recorded("bernoulli marginal-slope payload")?;
@@ -904,8 +653,7 @@ pub fn assemble_bernoulli_marginal_slope_payload(
     payload.baseline_slope = Some(baseline_slope);
     payload.link = Some(base_link);
     payload.resolved_termspec = Some(resolved_marginalspec);
-    payload.resolved_slopespecs = Some(vec![resolved_slopespec.clone()]);
-    payload.resolved_slopespec = Some(resolved_slopespec);
+    payload.resolved_slopespecs = vec![resolved_slopespec];
     payload.score_warp_runtime = score_warp_runtime.map(serialize_anchored_deviation_runtime);
     payload.link_deviation_runtime = link_dev_runtime.map(serialize_anchored_deviation_runtime);
     payload.residual_repair = residual_repair;
@@ -925,14 +673,12 @@ pub struct TransformationNormalInputs<'a> {
     pub resolved_covariate_spec: TermCollectionSpec,
     pub fit_result: UnifiedFitResult,
     pub family: &'a TransformationNormalFamily,
-    pub score_calibration: TransformationScoreCalibration,
 }
 
 /// Assemble the canonical transformation-normal payload.
 ///
-/// Centralizing the response-transform snapshot (`knots`, `transform`,
-/// `degree`, `median`) and the fixed Gaussian-identity likelihood means the CLI
-/// and FFI cannot encode a transformation-normal model two different ways.
+/// The CLI and FFI both save a transformation-normal model through here, so they
+/// cannot encode it two different ways.
 pub fn assemble_transformation_normal_payload(
     inputs: TransformationNormalInputs<'_>,
     source: SavedModelSourceMetadata,
@@ -943,7 +689,6 @@ pub fn assemble_transformation_normal_payload(
         resolved_covariate_spec,
         fit_result,
         family,
-        score_calibration,
     } = inputs;
 
     fit_result.require_posterior_mean("transformation-normal saved-model assembly")
@@ -951,7 +696,6 @@ pub fn assemble_transformation_normal_payload(
 
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::TransformationNormal,
         FittedFamily::TransformationNormal {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Gaussian,
@@ -963,55 +707,16 @@ pub fn assemble_transformation_normal_payload(
     payload.fit_result = Some(fit_result);
     payload.data_schema = Some(data_schema);
     payload.resolved_termspec = Some(resolved_covariate_spec);
-    payload.transformation_response_knots = Some(family.response_knots().to_vec());
-    payload.transformation_response_transform = Some(
-        family
-            .response_transform()
-            .rows()
-            .into_iter()
-            .map(|row| row.to_vec())
-            .collect(),
-    );
-    payload.transformation_response_degree = Some(family.response_degree());
-    payload.transformation_response_median = Some(family.response_median());
-    payload.transformation_geometry = Some(transformation_normal_geometry(family));
-    payload.transformation_score_calibration = Some(score_calibration);
+    payload.transformation_chart = Some(family.response_chart().clone());
     source.apply_to(&mut payload);
     Ok(payload)
-}
-
-/// Snapshot the direct-α CTN geometry (gam#2306) a saved model needs to replay
-/// the transform and the certified-domain prediction refusal.
-///
-/// The response value basis is `[1, I_1, …, I_K]` (`p_resp` columns), so the
-/// shape-coordinate count is `p_resp − 1` (column 0 is the unconstrained
-/// location field). The Khatri-Rao positivity-cone carrier is the `n × p_cov`
-/// covariate design, and the certified response support is the clamped-knot
-/// span `[knots.first, knots.last]` the endpoint bases were evaluated at.
-fn transformation_normal_geometry(
-    family: &TransformationNormalFamily,
-) -> SavedTransformationNormalGeometry {
-    let knots = family.response_knots();
-    let lo = knots.iter().copied().fold(f64::INFINITY, f64::min);
-    let hi = knots.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    SavedTransformationNormalGeometry {
-        parameterization: TransformationNormalParameterization::DirectAlpha,
-        response_degree: family.response_degree(),
-        response_knot_count: knots.len(),
-        shape_coordinate_count: family.p_resp().saturating_sub(1),
-        cone_carrier_covariate_width: family.p_cov(),
-        cone_carrier_row_count: family.n_obs(),
-        certified_response_support: (lo, hi),
-        response_median: family.response_median(),
-    }
 }
 
 /// Which likelihood a (non-survival) location-scale model carries: Gaussian
 /// (residual response scale) or binomial (likelihood resolved from the inverse
 /// link). The assembler resolves the `FittedFamily` from this once, rather than
 /// each save path stamping a (potentially wrong) likelihood and patching it
-/// afterwards. No location-scale fit residualizes its noise design, so none
-/// persists a scale-deviation transform (#3015).
+/// afterwards.
 pub enum LocationScaleResponse {
     /// Gaussian identity; `base_link` is the optional resolved base link the CLI
     /// may pass through from `link(...)` (the FFI leaves it `None`).
@@ -1115,7 +820,6 @@ pub fn assemble_location_scale_payload(
 
     let mut payload = FittedModelPayload::new(
         inputs.formula,
-        ModelKind::LocationScale,
         FittedFamily::LocationScale {
             likelihood,
             base_link,
@@ -1188,12 +892,6 @@ pub struct SurvivalMarginalSlopeInputs<'a> {
     pub timewiggle: Option<SurvivalTimewiggle>,
     pub score_warp_runtime: Option<&'a DeviationRuntime>,
     pub link_dev_runtime: Option<&'a DeviationRuntime>,
-    /// Width `p₁` of the absorbed Stage-1 influence block (#461) when the fit
-    /// hosted a dedicated additive absorber. Predict drops the absorber's `γ`;
-    /// this is persisted only so the predictor accounts for the extra trailing
-    /// block in the saved block count.
-    pub influence_absorber_width: Option<usize>,
-    pub influence_absorber_design: Option<&'a Array2<f64>>,
     pub score_covariance: &'a Array2<f64>,
 }
 
@@ -1228,7 +926,6 @@ fn new_royston_parmar_survival_payload(
     }
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::Survival,
         FittedFamily::Survival {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::RoystonParmar,
@@ -1270,16 +967,12 @@ pub fn assemble_survival_marginal_slope_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.survival_likelihood = Some(inputs.survival_likelihood_label);
-    payload.survival_distribution = Some(ResidualDistribution::Gaussian);
     payload.link = Some(InverseLink::Standard(StandardLink::Probit));
     payload.resolved_termspec = Some(inputs.resolved_marginalspec);
-    payload.resolved_slopespecs = Some(vec![inputs.resolved_slopespec.clone()]);
-    payload.resolved_slopespec = Some(inputs.resolved_slopespec);
+    payload.resolved_slopespecs = vec![inputs.resolved_slopespec];
     payload.slope_time_basis = inputs.slope_time_basis;
     payload.slope_formula = Some(inputs.slope_formula);
-    payload.z_column = Some(inputs.z_column.clone());
-    payload.z_columns = Some(vec![inputs.z_column]);
+    payload.z_columns = vec![inputs.z_column];
     payload.latent_z_normalization = Some(inputs.latent_z_normalization);
     // The measure the fit integrated against (gam#2923): the closed form's
     // standard-normal law, or the declared finite law the anchored frame solved
@@ -1303,10 +996,6 @@ pub fn assemble_survival_marginal_slope_payload(
     payload.link_deviation_runtime = inputs
         .link_dev_runtime
         .map(serialize_anchored_deviation_runtime);
-    payload.influence_absorber_width = inputs.influence_absorber_width;
-    payload.influence_absorber_design = inputs
-        .influence_absorber_design
-        .map(|design| design.rows().into_iter().map(|row| row.to_vec()).collect());
     payload.survival_marginal_slope_score_covariance = Some(
         inputs
             .score_covariance
@@ -1390,7 +1079,6 @@ pub fn assemble_survival_transformation_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.survival_likelihood = Some(inputs.survival_likelihood_label);
     payload.resolved_termspec = Some(inputs.resolved_termspec);
     source.apply_to(&mut payload);
     Ok(payload)
@@ -1460,14 +1148,12 @@ pub fn assemble_survival_location_scale_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.survival_likelihood = Some(inputs.survival_likelihood_label);
     payload.survival_location_scale_structure = Some(SavedSurvivalLocationScaleStructure {
         time_parameterization: inputs.time_parameterization,
         threshold_time_basis: inputs.threshold_time_basis,
         log_sigma_time_basis: inputs.log_sigma_time_basis,
     });
     payload.formula_noise = inputs.formula_noise;
-    payload.survival_distribution = survival_distribution;
     payload.resolved_termspec = Some(inputs.resolved_thresholdspec);
     payload.resolved_termspec_noise = Some(inputs.resolved_log_sigmaspec);
     source.apply_to(&mut payload);
@@ -1476,14 +1162,13 @@ pub fn assemble_survival_location_scale_payload(
 
 /// Source-agnostic semantic content of a latent survival / latent binary saved
 /// model. The caller resolves the family (splicing the learned latent SD into
-/// the persisted frailty for survival) and the model-class / likelihood labels.
+/// the persisted frailty for survival) and the model-class label.
 pub struct LatentWindowInputs {
     pub formula: String,
     pub data_schema: DataSchema,
     pub fit_result: UnifiedFitResult,
     pub family: FittedFamily,
     pub model_class_label: String,
-    pub likelihood_label: String,
     pub survival_entry: Option<String>,
     pub survival_exit: String,
     pub survival_event: String,
@@ -1499,7 +1184,6 @@ pub fn assemble_latent_window_payload(
 ) -> FittedModelPayload {
     let mut payload = FittedModelPayload::new(
         inputs.formula,
-        ModelKind::Survival,
         inputs.family,
         inputs.model_class_label,
     );
@@ -1516,7 +1200,6 @@ pub fn assemble_latent_window_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.survival_likelihood = Some(inputs.likelihood_label);
     payload.resolved_termspec = Some(inputs.resolved_termspec);
     source.apply_to(&mut payload);
     payload
@@ -1524,18 +1207,8 @@ pub fn assemble_latent_window_payload(
 
 /// Copy the frontend-neutral request metadata onto a freshly assembled payload.
 ///
-/// These three fields are *request* metadata, not fit output: nothing in the
-/// fitted result can reconstruct them, so every save route has to copy them
-/// across by hand, and a route that copies two of the three silently persists a
-/// different model than its sibling front end does for the same canonical
-/// `gam.fit-request` document. `training_table_kind` was exactly that hole: the
-/// shared `fit_formula_to_payload` service (Python FFI) copied it, while every
-/// `gam fit --out` save route in the CLI copied only `group_metadata` and
-/// `inference_notes`, so a request document carrying `"polars"` persisted as
-/// `"polars"` from Python and as the `"unknown"` default from the CLI. This
-/// function is the single owner of that copy so the two cannot drift again;
-/// `frontend_request_metadata_parity_2470` is the executable statement of it.
-/// (#2470)
+/// Nothing in the fitted result can reconstruct these fields, so every save
+/// route of every family copies them here and nowhere else (#2470).
 ///
 /// A covariance the fit declined to publish joins the advisories, so the user
 /// hears of it with the fit and not at the first interval they ask for.
@@ -1545,6 +1218,7 @@ pub fn apply_request_metadata(
     notes: FitNotes,
 ) {
     payload.group_metadata = fit_config.group_metadata.clone();
+    payload.weight_column = fit_config.weight_column.clone();
     payload.training_table_kind = fit_config.training_table_kind.clone();
     payload.inference_notes = notes.advisories;
     payload.informational_notes = notes.informational;
@@ -1751,40 +1425,6 @@ fn fit_expanded_formula_to_payload(
                         result: standard_result,
                     })?
                 }
-                FitResult::SplineScan(scan) => {
-                    // The scan detection is structural on the materialized
-                    // shape, so the dispatch request's single smooth is the
-                    // same 1-D B-spline the entry point scan-routed.
-                    let feature_col = match &standard_spec.smooth_terms[0].basis {
-                        gam_terms::smooth::SmoothBasisSpec::BSpline1D { feature_col, .. } => {
-                            *feature_col
-                        }
-                        _ => {
-                            return Err(WorkflowError::SchemaMismatch {
-                                reason: "spline-scan detection accepted a non-1D basis".to_string(),
-                            });
-                        }
-                    };
-                    let feature_column =
-                        dataset.headers.get(feature_col).cloned().ok_or_else(|| {
-                            WorkflowError::SchemaMismatch {
-                                reason: format!(
-                                    "spline-scan feature column {feature_col} has no header"
-                                ),
-                            }
-                        })?;
-                    let mut scan_payload = assemble_spline_scan_payload(
-                        formula,
-                        feature_column,
-                        &scan,
-                        dataset.schema.clone(),
-                        dataset.headers.clone(),
-                        dataset.feature_ranges(),
-                    );
-                    scan_payload.weight_column = fit_config.weight_column.clone();
-                    apply_request_metadata(&mut scan_payload, fit_config, inference_notes);
-                    return Ok(scan_payload);
-                }
                 FitResult::ResidualCascade(cascade) => {
                     // The cascade fires only for a single scattered radial
                     // smooth; recover its feature columns from the dispatch
@@ -1829,13 +1469,7 @@ fn fit_expanded_formula_to_payload(
                         dataset.schema.clone(),
                         dataset.headers.clone(),
                         dataset.feature_ranges(),
-                    )
-                    .map_err(|reason| {
-                        WorkflowError::Fit(crate::fit_orchestration::FitFailure::raised(
-                            gam_problem::FailureCategory::Invariant,
-                            reason,
-                        ))
-                    })?;
+                    );
                     apply_request_metadata(&mut cascade_payload, fit_config, inference_notes);
                     return Ok(cascade_payload);
                 }
@@ -1864,6 +1498,7 @@ fn fit_expanded_formula_to_payload(
             let base_link = ms_request.spec.base_link.clone();
             let frailty = ms_request.spec.frailty.clone();
             let fit_result = fit_model(FitRequest::BernoulliMarginalSlope(ms_request))?;
+            inference_notes.advisories.extend(fit_result.advisories());
             let ms_result = match fit_result {
                 FitResult::BernoulliMarginalSlope(result) => result,
                 _ => {
@@ -1885,6 +1520,7 @@ fn fit_expanded_formula_to_payload(
         FitRequest::SurvivalMarginalSlope(ms_request) => {
             let frailty = ms_request.spec.frailty.clone();
             let fit_result = fit_model(FitRequest::SurvivalMarginalSlope(ms_request))?;
+            inference_notes.advisories.extend(fit_result.advisories());
             let ms_result = match fit_result {
                 FitResult::SurvivalMarginalSlope(result) => result,
                 _ => {
@@ -2088,7 +1724,6 @@ fn payload_for_transformation_normal(
             resolved_covariate_spec: frozen_covariate,
             fit_result: tn_result.fit.clone(),
             family: &tn_result.family,
-            score_calibration: tn_result.score_calibration.clone(),
         },
         SavedModelSourceMetadata {
             training_headers: dataset.headers.clone(),
@@ -2142,7 +1777,6 @@ fn payload_for_bernoulli_marginal_slope(
             resolved_marginalspec: frozen_marginal,
             resolved_slopespec: frozen_slope,
             fit_result: ms_result.fit.clone(),
-            p_marginal: ms_result.marginal_design.design.ncols(),
             baseline_marginal: ms_result.baseline_marginal,
             baseline_slope: ms_result.baseline_slope,
             latent_z_normalization: SavedLatentZNormalization {
@@ -2255,14 +1889,11 @@ fn payload_for_survival_marginal_slope(
             fit_config.time_num_internal_knots,
         )?
     };
-    // Re-derivation, so it must ask the same question the fit asked — including
-    // the caller's explicit anchor, which this site used to ignore, persisting
-    // the median exit onto a model whose fit centered somewhere else (#2631).
+    // Re-derivation, so it must ask the same question the fit asked (#2631).
     let time_anchor = resolve_survival_time_anchor_for_mode(
         likelihood_mode,
         &age_entry,
         &age_exit,
-        fit_config.survival_time_anchor,
     )?;
     let time_build = build_survival_time_basis(
         &age_entry,
@@ -2413,8 +2044,6 @@ fn payload_for_survival_marginal_slope(
             timewiggle,
             score_warp_runtime: ms_result.score_warp_runtime.as_ref(),
             link_dev_runtime: ms_result.link_dev_runtime.as_ref(),
-            influence_absorber_width: ms_result.influence_absorber_width,
-            influence_absorber_design: ms_result.influence_absorber_design.as_ref(),
             score_covariance: ms_result.persistable_score_covariance()?,
         },
         SavedModelSourceMetadata {
@@ -2425,8 +2054,8 @@ fn payload_for_survival_marginal_slope(
         },
     )?;
     if let Some((law, z_columns, surface_specs)) = joint_state {
-        payload.z_columns = Some(z_columns);
-        payload.resolved_slopespecs = Some(surface_specs);
+        payload.z_columns = z_columns;
+        payload.resolved_slopespecs = surface_specs;
         payload.survival_marginal_slope_joint_latent_law = Some(law);
     }
     Ok(payload)
@@ -2957,11 +2586,6 @@ fn payload_for_latent_window(
     } else {
         "latent-binary".to_string()
     };
-    let likelihood_label = if is_survival {
-        "latent".to_string()
-    } else {
-        "latent-binary".to_string()
-    };
 
     let resolved_termspec = freeze_term_collection_from_design(&resolvedspec, &cov_design)
         .map_err(|err| err.to_string())?;
@@ -2973,7 +2597,6 @@ fn payload_for_latent_window(
             fit_result: fit,
             family: saved_family,
             model_class_label,
-            likelihood_label,
             survival_entry: entryname,
             survival_exit: exitname,
             survival_event: eventname,
@@ -3262,7 +2885,7 @@ mod latent_saved_baseline_tests {
     use super::*;
     use crate::inference::model::FittedModel;
     use crate::survival::lognormal_kernel::{
-        FrailtyScale, FrailtySpec, HazardLoading, LatentSurvivalRow, LatentSurvivalRowJet,
+        FrailtyScale, FrailtySpec, HazardLoading,
     };
     use crate::survival::predict::{
         SurvivalPredictEstimand, SurvivalPredictRequest, predict_latent_window_survival,
@@ -3416,15 +3039,14 @@ mod latent_saved_baseline_tests {
         let q_exit = time_design_exit.dot(&time_beta) + &fitted_offsets.offset_exit;
         let quadrature = gam_solve::quadrature::QuadratureContext::new();
         let in_memory_log_survival = Array1::from_shape_fn(n, |row| {
-            let latent_row = LatentSurvivalRow::right_censored(
-                q_entry[row].exp(),
-                q_exit[row].exp(),
-                unloaded_entry[row],
-                unloaded_exit[row],
-            );
-            LatentSurvivalRowJet::evaluate(&quadrature, &latent_row, eta[row], sigma)
-                .expect("in-memory latent survival row evaluation")
-                .log_lik
+            crate::survival::latent::latent_window_log_survival(
+                &quadrature,
+                (q_entry[row], q_exit[row]),
+                (unloaded_entry[row], unloaded_exit[row]),
+                eta[row],
+                sigma,
+            )
+            .expect("in-memory latent survival row evaluation")
         });
 
         let payload = payload_for_latent_survival(
@@ -3581,7 +3203,6 @@ mod survival_payload_decline_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,

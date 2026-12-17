@@ -4,12 +4,6 @@
 //! types (`PenaltyStructureHint`, `PenaltyOp`, `BlockwisePenalty`). It therefore lives in
 //! `gam-terms` (the layer that owns those penalty primitives); the solver
 //! consumes it from above via `gam_terms::PenaltySpec`.
-//!
-//! Moved byte-identically from the monolith `src/model_types.rs` during the
-//! `#1521` carve, with the only changes being the crate-local module paths
-//! (`crate::terms::smooth::*` -> `crate::smooth::*`,
-//! `crate::terms::analytic_penalties::*` -> `crate::analytic_penalties::*`)
-//! and `EstimationError` sourced from `gam_problem`.
 
 use std::ops::Range;
 

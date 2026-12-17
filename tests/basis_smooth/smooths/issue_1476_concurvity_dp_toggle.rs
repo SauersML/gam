@@ -4,8 +4,8 @@
 //! basis with `double_penalty = True` (mgcv `select = TRUE`), not over-shrink one
 //! smooth's genuinely-supported component.
 //!
-//! This is the R-free companion to `issue_1476_concurvity_double_penalty_collapse`.
-//! Rather than compare to mgcv, it uses gam-vs-itself: the SAME formula, SAME
+//! tests/quality/quality_mgcv_smooths.py compares the same model with mgcv.
+//! This test compares gam with itself: the SAME formula, SAME
 //! data, SAME default basis, toggling ONLY `double_penalty`. mgcv's
 //! `select=TRUE` vs `select=FALSE` ratio on this data is ≈1.00× (a correct
 //! selection penalty leaves a supported smooth alone), so a healthy

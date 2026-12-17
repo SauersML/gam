@@ -27,7 +27,6 @@ pub mod dispersion;
 pub mod dispersion_cov;
 mod error_category;
 pub mod estimation_error;
-pub mod execution_path;
 pub mod failure_category;
 pub mod family_options;
 pub mod finite_validation;
@@ -50,7 +49,6 @@ pub mod psi_design_contract;
 pub mod psi_terms;
 pub mod roundoff;
 pub mod row_measure;
-pub mod row_metric;
 pub mod saved_model;
 pub mod schedule;
 // JSON-representation contracts for numeric payloads: `serde_extended_real`
@@ -67,7 +65,6 @@ pub mod solver_contract;
 // downstream crates' test builds reach them through a leaf dependency instead of
 // the model-layer `gam-test-support` crate.
 pub mod test_support;
-pub mod topology_certificates;
 pub mod types;
 
 pub use row_measure::RowSubsampleMask;
@@ -81,7 +78,6 @@ pub use block_spec::{
     BlockGeometryDirectionalDerivative,
     BlockWorkingSet,
     CoefficientCoordinate,
-    FamilyChannelHessian,
     FamilyLinearizationState,
     GaugeComposedJacobian,
     ParameterBlockSpec,
@@ -130,7 +126,6 @@ pub use estimation_error::{
     StationarityStandard,
 };
 pub use estimation_error::FitStationarityEvidence;
-pub use execution_path::ExecutionPath;
 pub use failure_category::FailureCategory;
 pub use error_category::ErrorCategory;
 pub use family_options::{ExactNewtonOuterObjective, ExactOuterDerivativeOrder};
@@ -149,16 +144,13 @@ use gam_linalg::dense;
 pub use gam_linalg::faer_ndarray::{in_nested_parallel_region, with_nested_parallel};
 pub use gauge::Gauge;
 pub use identifiability_audit::{
-    AliasedPair,
     BlockIdentity,
     DroppedColumn,
     IdentifiabilityAudit,
-    JointRankCertificate,
-    MapUniquenessError,
 };
 pub use indexed_response::{IndexedResponseError, SeparableCellMeasure};
 pub use joint_penalty::{
-    JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
+    HeldDirection, JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
     structural_penalty_root,
 };
 pub use linear_constraints::LinearInequalityConstraints;
@@ -201,12 +193,6 @@ pub use psi_terms::{
     ExactNewtonJointPsiSecondOrderTerms,
     ExactNewtonJointPsiTerms,
     ExactNewtonJointPsiWorkspace,
-};
-pub use row_metric::{
-    FisherFactorKind,
-    MetricProvenance,
-    RowMetric,
-    WeightField,
 };
 pub use schedule::{GumbelTemperatureSchedule, ScheduleKind};
 pub use seeding::OrderedRhoBounds;

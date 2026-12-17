@@ -5,26 +5,6 @@
 //! full Hilbert scale of function penalties (`Primary` + `OperatorTension` +
 //! `OperatorMass` + `DoublePenaltyNullspace`).
 //!
-//! CORRECTED 2026-07-30: `null_recovery` now PASSES. Measured on a cluster node,
-//! max|f_hat - mean(f_hat)| = 0.0004 against sigma = 1, i.e. flat to 3.4 orders
-//! below sigma. REML DOES collapse the all-on Hilbert scale when x is
-//! irrelevant. The text below is kept because it was load-bearing for #2348 and
-//! the record should show it was retired by measurement rather than deleted --
-//! but read it as HISTORY, not as the current state. A header that reports a
-//! passing test as failing is worse than no header: it invites the next reader
-//! to fix a working path, or to distrust the whole file.
-//!
-//! The one arm not green here is `deselection_recovers_truth`, and it is NOT a
-//! gam red: it aborts with REFERENCE_ENV_MISSING:Rscript, which the harness
-//! itself reports as NOT MEASURED and explicitly not a statement about gam
-//! either way. On a box without R this file is 3 passed / 1 unmeasured.
-//!
-//! HISTORICAL: the REML-DESELECTION half of the contract was honest-red.
-//! `null_recovery` then FAILED — REML does not yet collapse the all-on Hilbert scale to
-//! ~zero amplitude when `x` is irrelevant, so the smooth still chases noise.
-//! That is a real, unfixed defect, not a passing guard: do NOT read this file as
-//! green until REML shrinks the unhelpful blocks. The contract under test:
-//!
 //! A default `duchon(x, k=...)` smooth (no `magnitude=`) emits a Hilbert scale
 //! of FUNCTION penalties, ALL ON BY DEFAULT, with REML deselecting the unused
 //! ones:
@@ -44,8 +24,8 @@
 //!
 //! Because every block is on by default, the headline contract is that REML can
 //! and does deselect the unhelpful blocks so they never hurt truth recovery:
-//! the all-on default must MATCH-OR-BEAT mgcv `bs="ds"`, must recover a smooth
-//! truth, and must collapse toward the null when `x` is irrelevant. The
+//! the all-on default must collapse toward the null when `x` is irrelevant.
+//! tests/quality/quality_mgcv_smooths.py compares it with mgcv `bs="ds"`. The
 //! Hilbert-scale penalties live in centers space, so their matrices are
 //! `k×k`-ish and do NOT grow with `n`.
 
@@ -55,7 +35,6 @@ use gam::basis::{
 };
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::test_support::reference::{Column, rmse, run_r};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
@@ -142,124 +121,7 @@ fn all_on_by_default() {
     }
 }
 
-// ── (2) all-on default ≥ mgcv (REML deselects the unhelpful blocks) ──────────
-
-/// DESELECTION RECOVERS TRUTH. Fit a Gaussian default `duchon(x, k=20)` (all
-/// four penalties on) on a smooth sine. REML must deselect the blocks that do
-/// not help, so the all-on default both recovers the truth (RMSE clearly below
-/// the trivial predictor) AND matches-or-beats mgcv `s(x, bs="ds", k=20,
-/// m=c(2,0))` within a 10% accuracy margin. If the always-on tension/mass/ridge
-/// blocks ever degraded the fit, this would fail — that is exactly the
-/// regression the all-on design must avoid.
-#[test]
-fn deselection_recovers_truth() {
-    init_parallelism();
-
-    // Smooth low-frequency truth: f(x) = sin(2π·x), one period over [0,1], which
-    // a k=20 cubic Duchon basis resolves comfortably so REML can drive the error
-    // to the noise floor if (and only if) it deselects the unhelpful penalties.
-    let n = 200usize;
-    let mut rng = StdRng::seed_from_u64(123);
-    let noise = Normal::new(0.0, 0.05).expect("normal");
-    let mut x: Vec<f64> = (0..n).map(|i| i as f64 / (n as f64 - 1.0)).collect();
-    x.sort_by(|a, b| a.partial_cmp(b).expect("finite x"));
-    let two_pi = 2.0 * std::f64::consts::PI;
-    let y: Vec<f64> = x
-        .iter()
-        .map(|&t| (two_pi * t).sin() + noise.sample(&mut rng))
-        .collect();
-
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| csv::StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode synthetic dataset");
-    let x_idx = ds.column_map()["x"];
-
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ duchon(x, k=20)", &ds, &cfg).expect("gam duchon fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard GAM fit for a gaussian Duchon smooth");
-    };
-
-    // Dense interior grid (avoid extrapolation edges).
-    let m = 201usize;
-    let x_test: Vec<f64> = (0..m)
-        .map(|i| 0.005 + 0.99 * i as f64 / (m as f64 - 1.0))
-        .collect();
-    let y_truth: Vec<f64> = x_test.iter().map(|&t| (two_pi * t).sin()).collect();
-    let mut grid = Array2::<f64>::zeros((m, ds.headers.len()));
-    for (i, &t) in x_test.iter().enumerate() {
-        grid[[i, x_idx]] = t;
-    }
-    let design = build_term_collection_design(grid.view(), &fit.resolvedspec)
-        .expect("rebuild Duchon design at test grid");
-    let gam_fitted: Vec<f64> = design.design.apply(&fit.fit.beta).to_vec();
-    assert!(
-        gam_fitted.iter().all(|v| v.is_finite()),
-        "all-on default Duchon produced non-finite fitted values"
-    );
-
-    // (a) Genuine recovery: a constant predictor scores RMS(sin)≈0.707; a real
-    // reconstruction of a single-period sine sits far below. 0.20 is a
-    // non-degeneracy floor a deselecting all-on default must clear. This is a
-    // statement about gam alone, so it is taken BEFORE the reference
-    // subprocess: a host without R then withholds only the mgcv comparison,
-    // not gam's own recovery coverage.
-    let gam_truth_rmse = rmse(&gam_fitted, &y_truth);
-    assert!(
-        gam_truth_rmse < 0.20,
-        "all-on default Duchon failed to recover sin(2πx): RMSE-vs-truth={gam_truth_rmse:.4} \
-         (REML must deselect the unhelpful blocks; trivial predictor ≈ 0.707)"
-    );
-
-    // Same data fit by mgcv bs="ds", m=c(2,0): the mature Duchon baseline.
-    let mut x_all = x.clone();
-    x_all.extend_from_slice(&x_test);
-    let mut y_all = y.clone();
-    y_all.extend(std::iter::repeat_n(0.0, m));
-    let mut is_train = vec![1.0; n];
-    is_train.extend(std::iter::repeat_n(0.0, m));
-    let r = run_r(
-        &[
-            Column::new("x", &x_all),
-            Column::new("y", &y_all),
-            Column::new("is_train", &is_train),
-        ],
-        r#"
-        suppressPackageStartupMessages(library(mgcv))
-        train <- df[df$is_train > 0.5, ]
-        grid  <- df[df$is_train < 0.5, ]
-        m <- gam(y ~ s(x, bs = "ds", k = 20, m = c(2, 0)), data = train, method = "REML")
-        emit("fitted", as.numeric(predict(m, newdata = grid)))
-        "#,
-    );
-    let mgcv_fitted = r.vector("fitted");
-    assert_eq!(mgcv_fitted.len(), m, "mgcv prediction length mismatch");
-
-    let mgcv_truth_rmse = rmse(mgcv_fitted, &y_truth);
-    eprintln!(
-        "duchon-deselection-recovers-truth: n={n} grid={m} sigma=0.05 \
-         gam_truth_rmse={gam_truth_rmse:.4} mgcv_truth_rmse={mgcv_truth_rmse:.4}"
-    );
-
-    // (b) Match-or-beat mgcv on truth recovery within a 10% accuracy margin. The
-    // all-on default must be at least as accurate as the mature Duchon — REML
-    // deselecting the unused tension/mass/ridge blocks is what makes this hold.
-    assert!(
-        gam_truth_rmse <= mgcv_truth_rmse * 1.10,
-        "all-on default Duchon recovers the truth worse than mgcv: \
-         gam RMSE-vs-truth={gam_truth_rmse:.4} > 1.10 * mgcv RMSE-vs-truth={mgcv_truth_rmse:.4} \
-         (the always-on penalties must be deselected by REML, not left to hurt)"
-    );
-}
-
-// ── (3) the term collapses toward the null when x is irrelevant ──────────────
+// ── (2) the term collapses toward the null when x is irrelevant ──────────────
 
 /// NULL RECOVERY. Generate `y` independent of `x` (pure Gaussian noise, no
 /// x-effect). The fitted smooth must collapse toward the null: its fitted values

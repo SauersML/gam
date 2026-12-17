@@ -2,10 +2,8 @@
 covariance mode.
 
 Per the #2296 provenance contract the default covariance mode is the
-smoothing-corrected matrix with no silent fallback; #2346 landed the fit-side
-first-order rho-uncertainty inflation (C = A.V_rho.A^T with
-FirstOrderIdentifiedSubspace provenance) for custom-family (cause-specific)
-fits, so the omitted mode and the explicit spelling must both succeed and
+smoothing-corrected matrix with no silent fallback. Cause-specific fits carry it,
+averaged over their smoothing parameters, so the omitted mode and the explicit spelling must both succeed and
 report the corrected provenance — never relabel the conditional matrix.
 
 Self-contained on purpose: this contract lives in its own module so it cannot

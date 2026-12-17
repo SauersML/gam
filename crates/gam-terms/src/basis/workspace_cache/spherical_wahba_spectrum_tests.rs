@@ -18,8 +18,7 @@ use gam_linalg::faer_ndarray::FaerEigh;
 use ndarray::Array2;
 
 /// Stated spectral resolution for the `m = 1` row. 200 is the documented cap on
-/// `SobolevTruncated { lmax }` (the GPU kernel bakes it in as a compile-time
-/// `#define`), so it is the deepest resolution the shipped kernel offers.
+/// `SobolevTruncated { lmax }`, the deepest resolution the formula surface offers.
 const M1_TRUNCATION_LMAX: u16 = 200;
 
 /// The kernel family used for each penalty order, with the m=1 resolution made

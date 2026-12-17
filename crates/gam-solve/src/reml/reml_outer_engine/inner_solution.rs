@@ -409,7 +409,7 @@ pub struct InnerSolution<'dp> {
     pub gaussian_weight_log_sum_half: f64,
 
     /// The magnitude the profiled deviance is accumulated from, whose unit roundoff floors it
-    /// ([`crate::estimate::smooth_floor_dp`]). Only the `ProfiledGaussian` arm reads it.
+    /// (`smooth_floor_dp`). Only the `ProfiledGaussian` arm reads it.
     pub dp_floor_scale: f64,
 
     /// How the dispersion parameter is handled.

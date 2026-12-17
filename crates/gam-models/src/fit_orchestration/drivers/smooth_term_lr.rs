@@ -6584,7 +6584,7 @@ mod selection_replay_tests {
             )
             .unwrap_or_else(|| {
                 panic!(
-                    "the geometry refused a dense fit at separation {separation} —                      that is a silent `no replay` on every real model"
+                    "the geometry refused a dense fit at separation {separation} — that is a silent `no replay` on every real model"
                 )
             });
             let replay = SmoothLrSelectionReplay::from_geometry(

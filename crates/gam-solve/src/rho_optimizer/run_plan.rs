@@ -77,6 +77,17 @@ fn stopped_run_checkpoint(
     }
 }
 
+/// Let a trust-region run's result carry the refusals after its last accepted step.
+fn with_refused_trials(
+    outcome: Result<OuterResult, EstimationError>,
+    ledger: &AcceptedStepLedger,
+) -> Result<OuterResult, EstimationError> {
+    outcome.map(|mut result| {
+        result.refused_trials = ledger.refused_since_accepted();
+        result
+    })
+}
+
 /// The domain-wall evidence the cost-stall guard published with its incumbent
 /// (#3400) when that incumbent is the point `at` a run stopped on, else zero: the
 /// evidence says the domain ends within an unresolvable step of the incumbent, and
@@ -1166,7 +1177,7 @@ pub(crate) fn run_outer_with_plan(
                     // resumes from the geometry the previous attempt
                     // already learned instead of redoing the trust-radius
                     // adaptation from the configured initial radius.
-                    match report.status {
+                    let outcome = match report.status {
                         OptimizationStatus::Converged
                         | OptimizationStatus::NumericallyConverged => {
                             let mut result =
@@ -1276,7 +1287,8 @@ pub(crate) fn run_outer_with_plan(
                                 "matrix-free TR solver failed with status={:?}", report.status
                             )))
                         }
-                    }
+                    };
+                    with_refused_trials(outcome, &accepted_steps)
                 } else {
                     let hessian_source = the_plan.hessian_source;
                     let (lo, hi) = &bounds_template;
@@ -1434,7 +1446,7 @@ pub(crate) fn run_outer_with_plan(
                     if matches!(hessian_source, HessianSource::Analytic) {
                         optimizer = optimizer.with_fallback_policy(OptFallbackPolicy::Never);
                     }
-                    match optimizer.run() {
+                    let outcome = match optimizer.run() {
                         Ok(sol) => {
                             // #3279 — opt's ARC ends on a trial whose projected gradient
                             // clears its tolerance before that trial meets the ratio test,
@@ -1641,7 +1653,8 @@ pub(crate) fn run_outer_with_plan(
                         Err(e) => Err(EstimationError::RemlOptimizationFailed(format!(
                             "Arc solver failed: {e:?}"
                         ))),
-                    }
+                    };
+                    with_refused_trials(outcome, &accepted_steps)
                 }
             }
             Solver::Bfgs => {
@@ -1658,771 +1671,580 @@ pub(crate) fn run_outer_with_plan(
                         cap.gradient,
                     )));
                 }
-                // Device-resident outer-BFGS dispatch branch.
-                //
-                // Consult the REML objective's `outer_device_admission()`
-                // hook — the only call site that consumes
-                // `RemlOuterAdmission` — and route to
-                // `solver::gpu::reml_outer::run_reml_outer_on_device` when
-                // the (family, n, p, num_rho, gpu_available) admission
-                // accepts. The driver keeps the BFGS state (ρ, gradient,
-                // inverse-Hessian approx, line search) tied to the inner
-                // device session pool and only downloads the per-step
-                // scalar objective for the Armijo check. The per-step
-                // (objective, gradient) pair is computed end-to-end on
-                // device through the already-resident PIRLS loop +
-                // Hutchinson trace + arrow-Schur Cholesky kernels — the
-                // host hop count per outer iteration is exactly one
-                // scalar download.
-                //
-                // The dispatch is magic-by-default: nothing the caller
-                // sees changes, the host BFGS branch below remains the
-                // unconditional fallback when admission declines (small
-                // fit, custom inverse-link family, num_rho < 2, no GPU
-                // runtime, or the objective is not a REML evaluator).
-                if let Some(admission) = obj.outer_device_admission() {
-                    let (lo_dev, hi_dev) = &bounds_template;
-                    let bounds_dev = (lo_dev.clone(), hi_dev.clone());
-                    let grad_tol_dev = outer_gradient_tolerance(config);
-                    // Validate the iteration count via the same `MaxIterations`
-                    // wrapper the host BFGS / ARC / matrix-free TR branches use;
-                    // the device input below carries it as a raw `usize`, so we
-                    // only need the wrapper for its bail-on-invalid behaviour.
-                    outer_max_iterations(config.max_iter)?;
-                    let seed_eval_dev = match eval_seed_restoring_rays(
-                            obj,
-                            config,
-                            seed,
-                            OuterEvalOrder::ValueAndGradient,
-                            RayRestorationDomain { upper: &bounds_template.1, rho_dim: layout.rho_dim() },
-                            context,
+                let seed_eval = eval_seed_restoring_rays(
+                        obj,
+                        config,
+                        seed,
+                        OuterEvalOrder::ValueAndGradient,
+                        RayRestorationDomain { upper: &bounds_template.1, rho_dim: layout.rho_dim() },
+                        context,
+                        seed_idx,
+                    )
+                    .map_err(|err| into_objective_error("outer eval failed", err));
+                let (seed_eval, seed_evidence) = match seed_eval {
+                    Ok(evaluated) => evaluated,
+                    Err(err) if err.is_recoverable() => {
+                        log::debug!(
+                            "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
+                        );
+                        seed_rejections.push(SeedRejection::from_objective_error(
                             seed_idx,
-                        )
-                        .map_err(|err| into_objective_error("outer eval failed", err))
-                    {
-                        Ok((e, _)) => e,
-                        Err(err) if err.is_recoverable() => {
-                            log::debug!(
-                                "[OUTER] {context}: rejecting seed {seed_idx} before device-BFGS start: {err}"
-                            );
-                            seed_rejections.push(SeedRejection::from_objective_error(
-                                seed_idx,
-                                "validation",
-                                &err,
-                            ));
-                            break 'seed_attempt;
-                        }
-                        Err(err) => {
-                            return Err(EstimationError::fatal_objective_evaluation(
-                                "outer device-BFGS seed evaluation",
-                                err,
-                            ));
-                        }
-                    };
-                    started_seeds += 1;
-                    let device_input = crate::gpu::reml_outer::RemlOuterGpuInput {
-                        seed_rho: seed.clone(),
-                        bounds: bounds_dev,
-                        gradient_tolerance: grad_tol_dev,
-                        max_iterations: config.max_iter,
-                        // The host BFGS arm's cost-stall resolution, so the device
-                        // walk ends on the same progress test instead of its
-                        // iteration count (#2817).
-                        // A per-step stall threshold, as the host guard charges an
-                        // unbanded value: `τ` floored at the seed value's own
-                        // representation error, never `0` (#3286).
-                        cost_stall_resolution: super::run::outer_criterion_resolution(config).max(
-                            super::decrement_bands::value_representation_band(seed_eval_dev.cost),
-                        ),
-                        // opt's cost stall takes one number before the walk
-                        // starts, so it gets the solver band this walk was driven
-                        // to; the 1e-3 floor it used to add had no derivation, and
-                        // the terminal certificate judges the point it stops at
-                        // regardless (#2817).
-                        cost_stall_projected_grad_tol: grad_tol_dev.abs,
-                        admission,
-                        seed_objective: seed_eval_dev.cost,
-                        seed_gradient: seed_eval_dev.gradient.clone(),
-                    };
-                    // The per-step evaluator routes the on-device
-                    // (cost, gradient) assembly through the same
-                    // `OuterObjective::eval_with_order` hook the host
-                    // branch uses: the REML evaluator's inner kernels
-                    // are device-resident already, so the gradient
-                    // computed here lands on the host as a length-
-                    // `num_rho` vector with all heavy work having
-                    // happened on the device.
-                    let device_outcome = {
-                        let obj_cell = std::cell::RefCell::new(&mut *obj);
-                        let evaluator = |rho_trial: &Array1<f64>| {
-                            let mut obj_ref = obj_cell.borrow_mut();
-                            let eval = obj_ref
-                                .eval_with_order(rho_trial, OuterEvalOrder::ValueAndGradient)?;
-                            Ok(crate::gpu::reml_outer::RemlOuterDeviceEval {
-                                objective: eval.cost,
-                                gradient: eval.gradient,
-                            })
-                        };
-                        crate::gpu::reml_outer::run_reml_outer_on_device(device_input, evaluator)
-                    };
-                    match device_outcome {
-                        Ok(outcome) => {
-                            log::debug!(
-                                "[OUTER summary] device-BFGS finished in {} iters \
-                                 final_value={:.6e} |g|∞={:.3e} converged={}",
-                                outcome.iterations,
-                                outcome.objective,
-                                outcome.final_grad_norm.unwrap_or(f64::NAN),
-                                outcome.converged,
-                            );
-                            let result = outer_result_with_gradient(
-                                outcome.rho,
-                                outcome.objective,
-                                outcome.iterations,
-                                outcome.final_grad_norm,
-                                outcome.final_gradient,
-                                outcome.converged,
-                                *the_plan,
-                            );
-                            Ok::<OuterResult, EstimationError>(result)
-                        }
-                        Err(err) => {
-                            if err.is_fatal_outer_evaluation() {
-                                return Err(err);
-                            }
-                            log::debug!(
-                                "[OUTER] {context}: device-BFGS failed at seed {seed_idx}: {err}; falling back to host BFGS"
-                            );
-                            // Fall through to the host BFGS path below by
-                            // re-running the seed evaluation; the
-                            // existing branch will re-validate it and
-                            // proceed.
-                            let seed_eval = eval_seed_restoring_rays(
-                            obj,
-                            config,
-                            seed,
-                            OuterEvalOrder::ValueAndGradient,
-                            RayRestorationDomain { upper: &bounds_template.1, rho_dim: layout.rho_dim() },
-                            context,
-                            seed_idx,
-                        )
-                                .map_err(|err| into_objective_error("outer eval failed", err));
-                            let seed_eval = match seed_eval {
-                                Ok((eval, _)) => eval,
-                                Err(eval_error) if eval_error.is_recoverable() => {
-                                    seed_rejections.push(SeedRejection::from_objective_error(
-                                        seed_idx,
-                                        "validation",
-                                        &eval_error,
-                                    ));
-                                    break 'seed_attempt;
-                                }
-                                Err(eval_error) => {
-                                    return Err(EstimationError::fatal_objective_evaluation(
-                                        "outer host-BFGS fallback seed evaluation",
-                                        eval_error,
-                                    ));
-                                }
-                            };
-                            match finite_outer_first_order_eval_or_error(
-                                "outer eval failed",
-                                layout,
-                                seed_eval,
-                            ) {
-                                Ok(_) => Err(err),
-                                Err(eval_error) if eval_error.is_recoverable() => {
-                                    seed_rejections.push(SeedRejection::from_objective_error(
-                                        seed_idx,
-                                        "validation",
-                                        &eval_error,
-                                    ));
-                                    break 'seed_attempt;
-                                }
-                                Err(eval_error) => {
-                                    return Err(EstimationError::fatal_objective_evaluation(
-                                        "outer host-BFGS fallback seed validation",
-                                        eval_error,
-                                    ));
-                                }
-                            }
-                        }
+                            "validation",
+                            &err,
+                        ));
+                        break 'seed_attempt;
                     }
-                } else {
-                    let seed_eval = eval_seed_restoring_rays(
-                            obj,
-                            config,
-                            seed,
-                            OuterEvalOrder::ValueAndGradient,
-                            RayRestorationDomain { upper: &bounds_template.1, rho_dim: layout.rho_dim() },
-                            context,
+                    Err(err) => {
+                        return Err(EstimationError::fatal_objective_evaluation(
+                            "outer BFGS seed evaluation",
+                            err,
+                        ));
+                    }
+                };
+                let seed_eval = match finite_outer_first_order_eval_or_error(
+                    "outer eval failed",
+                    layout,
+                    seed_eval,
+                ) {
+                    Ok(eval) => eval,
+                    Err(err) if err.is_recoverable() => {
+                        log::debug!(
+                            "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
+                        );
+                        seed_rejections.push(SeedRejection::from_objective_error(
                             seed_idx,
-                        )
-                        .map_err(|err| into_objective_error("outer eval failed", err));
-                    let (seed_eval, seed_evidence) = match seed_eval {
-                        Ok(evaluated) => evaluated,
-                        Err(err) if err.is_recoverable() => {
-                            log::debug!(
-                                "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                            );
-                            seed_rejections.push(SeedRejection::from_objective_error(
-                                seed_idx,
-                                "validation",
-                                &err,
-                            ));
-                            break 'seed_attempt;
-                        }
-                        Err(err) => {
-                            return Err(EstimationError::fatal_objective_evaluation(
-                                "outer BFGS seed evaluation",
-                                err,
-                            ));
-                        }
-                    };
-                    let seed_eval = match finite_outer_first_order_eval_or_error(
-                        "outer eval failed",
-                        layout,
-                        seed_eval,
-                    ) {
-                        Ok(eval) => eval,
-                        Err(err) if err.is_recoverable() => {
-                            log::debug!(
-                                "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                            );
-                            seed_rejections.push(SeedRejection::from_objective_error(
-                                seed_idx,
-                                "validation",
-                                &err,
-                            ));
-                            break 'seed_attempt;
-                        }
-                        Err(err) => {
-                            return Err(EstimationError::fatal_objective_evaluation(
-                                "outer BFGS seed validation",
-                                err,
-                            ));
-                        }
-                    };
-                    started_seeds += 1;
-                    // The seed a BFGS run is handed, and the (cost, gradient)
-                    // it is handed WITH it. `with_initial_sample` below means
-                    // `opt::Bfgs` never re-evaluates here, so a zero gradient
-                    // in this sample is a zero-iteration "convergence" at
-                    // whatever rho this seed happens to be.
-                    log::debug!(
-                        "[OUTER] {context}: BFGS start cost={:.6e} \
-                         |g|={:.6e} rho={:?}",
-                        seed_eval.cost,
-                        seed_eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt(),
-                        seed.iter().map(|r| (r * 1e6).round() / 1e6).collect::<Vec<_>>(),
+                            "validation",
+                            &err,
+                        ));
+                        break 'seed_attempt;
+                    }
+                    Err(err) => {
+                        return Err(EstimationError::fatal_objective_evaluation(
+                            "outer BFGS seed validation",
+                            err,
+                        ));
+                    }
+                };
+                started_seeds += 1;
+                // The seed a BFGS run is handed, and the (cost, gradient)
+                // it is handed WITH it. `with_initial_sample` below means
+                // `opt::Bfgs` never re-evaluates here, so a zero gradient
+                // in this sample is a zero-iteration "convergence" at
+                // whatever rho this seed happens to be.
+                log::debug!(
+                    "[OUTER] {context}: BFGS start cost={:.6e} \
+                     |g|={:.6e} rho={:?}",
+                    seed_eval.cost,
+                    seed_eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt(),
+                    seed.iter().map(|r| (r * 1e6).round() / 1e6).collect::<Vec<_>>(),
+                );
+                // #2765: the criterion prices `½·log|ZᵀMZ|₊` over a kept rank that moves
+                // where the inner mode changes face, and two ranks price two criteria. So
+                // one BFGS run searches one stratum: the bridge refuses a trial whose kept
+                // rank differs from the run's start and keeps the lowest trial it refused.
+                // A run that converges or stalls above that trial by more than the
+                // criterion's roundoff restarts there, on that trial's rank, and logs the
+                // crossing. Every crossing lowers the criterion by more than its roundoff,
+                // so crossings cannot cycle.
+                let bfgs_start = std::time::Instant::now();
+                let mut stratum_start = seed.clone();
+                let mut stratum_eval = seed_eval;
+                let mut stratum_evidence = seed_evidence;
+                let mut crossed_iterations = 0usize;
+                let (outcome, cost_stall_exit, last_objective_error, rank_boundary) = loop {
+                    let stratum_rank = obj.criterion_rank();
+                    let stratum_probe: Arc<Mutex<Option<StratumProbe>>> = Arc::default();
+                    let (lo, hi) = &bounds_template;
+                    let bounds = outer_bounds(lo, hi)?;
+                    let grad_tol = outer_gradient_tolerance(config);
+                    let max_iter = outer_max_iterations(config.max_iter)?;
+                    // Cost-stall convergence shared cell (#1089). The bridge is
+                    // moved into `opt::Bfgs`, so the best iterate it captures on
+                    // a flat-valley stall is handed back through this `Arc`.
+                    // A window of accepted steps that each improve the best
+                    // value by at most the criterion's statistical resolution
+                    // bought no resolvable descent.
+                    let cost_stall_exit: Arc<Mutex<Option<CostStallExit>>> =
+                        Arc::new(Mutex::new(None));
+                    // Accepted-outer-step channel from the observer back into
+                    // the bridge's cost-stall guard (#2613). Same shape as the
+                    // exit cell above and for the same reason: the observer and
+                    // the objective are two values both moved into `opt::Bfgs`.
+                    let accepted_steps: Arc<AcceptedStepLedger> = Arc::default();
+                    // Convergence must mean stationarity, not cost-flatness: a
+                    // cost stall claims a converged optimum only when the
+                    // projected gradient at its best iterate is inside the
+                    // band the terminal certificate applies at that value
+                    // (`CostStallGuard::stationarity_band`, #2817).
+                    let seed_grad_norm =
+                        stratum_eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
+                    let mut cost_stall_guard =
+                        CostStallGuard::new(config, cost_stall_exit.clone());
+                    let seed_resolution =
+                        cost_stall_guard.value_resolution(stratum_eval.cost, &stratum_evidence);
+                    cost_stall_guard.observe_seed(
+                        &stratum_start,
+                        stratum_eval.cost,
+                        seed_resolution,
+                        seed_grad_norm,
                     );
-                    // #2765: the criterion prices `½·log|ZᵀMZ|₊` over a kept rank that moves
-                    // where the inner mode changes face, and two ranks price two criteria. So
-                    // one BFGS run searches one stratum: the bridge refuses a trial whose kept
-                    // rank differs from the run's start and keeps the lowest trial it refused.
-                    // A run that converges or stalls above that trial by more than the
-                    // criterion's roundoff restarts there, on that trial's rank, and logs the
-                    // crossing. Every crossing lowers the criterion by more than its roundoff,
-                    // so crossings cannot cycle.
-                    let bfgs_start = std::time::Instant::now();
-                    let mut stratum_start = seed.clone();
-                    let mut stratum_eval = seed_eval;
-                    let mut stratum_evidence = seed_evidence;
-                    let mut crossed_iterations = 0usize;
-                    let (outcome, cost_stall_exit, last_objective_error, rank_boundary) = loop {
-                        let stratum_rank = obj.criterion_rank();
-                        let stratum_probe: Arc<Mutex<Option<StratumProbe>>> = Arc::default();
-                        let (lo, hi) = &bounds_template;
-                        let bounds = outer_bounds(lo, hi)?;
-                        let grad_tol = outer_gradient_tolerance(config);
-                        let max_iter = outer_max_iterations(config.max_iter)?;
-                        // Cost-stall convergence shared cell (#1089). The bridge is
-                        // moved into `opt::Bfgs`, so the best iterate it captures on
-                        // a flat-valley stall is handed back through this `Arc`.
-                        // A window of accepted steps that each improve the best
-                        // value by at most the criterion's statistical resolution
-                        // bought no resolvable descent.
-                        let cost_stall_exit: Arc<Mutex<Option<CostStallExit>>> =
-                            Arc::new(Mutex::new(None));
-                        // Accepted-outer-step channel from the observer back into
-                        // the bridge's cost-stall guard (#2613). Same shape as the
-                        // exit cell above and for the same reason: the observer and
-                        // the objective are two values both moved into `opt::Bfgs`.
-                        let accepted_steps: Arc<AcceptedStepLedger> = Arc::default();
-                        // Convergence must mean stationarity, not cost-flatness: a
-                        // cost stall claims a converged optimum only when the
-                        // projected gradient at its best iterate is inside the
-                        // band the terminal certificate applies at that value
-                        // (`CostStallGuard::stationarity_band`, #2817).
-                        let seed_grad_norm =
-                            stratum_eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
-                        let mut cost_stall_guard =
-                            CostStallGuard::new(config, cost_stall_exit.clone());
-                        let seed_resolution =
-                            cost_stall_guard.value_resolution(stratum_eval.cost, &stratum_evidence);
-                        cost_stall_guard.observe_seed(
-                            &stratum_start,
-                            stratum_eval.cost,
-                            seed_resolution,
-                            seed_grad_norm,
-                        );
-                        let last_objective_error: Arc<Mutex<Option<ObjectiveEvalError>>> =
-                            Arc::new(Mutex::new(None));
-                        let mut bridge = OuterFirstOrderBridge {
-                                obj,
-                                layout,
-                                inner_progress: config.inner_progress.clone(),
-                                first_order_evals: 0,
-                                last_value_grad_rho: None,
-                                value_probe_cache: Vec::new(),
-                                cost_stall: Some(cost_stall_guard),
-                                cost_stall_bounds: Some((lo.clone(), hi.clone())),
-                                accepted_steps: Arc::clone(&accepted_steps),
-                                pending_first_order: Vec::new(),
-                                incumbent: Some(OuterIncumbent {
-                                    rho: stratum_start.clone(),
-                                    cost: stratum_eval.cost,
-                                    gradient: stratum_eval.gradient.clone(),
-                                }),
-                                stratum_rank: stratum_rank.clone(),
-                                stratum_probe: Some(Arc::clone(&stratum_probe)),
-                            };
-                        let objective = RetainingObjective::new(
-                            &mut bridge,
-                            Arc::clone(&last_objective_error),
-                        );
-                        // Hand the precomputed (cost, gradient) seed eval to
-                        // `opt::Bfgs` so its first internal `eval_grad` call is
-                        // served from cache instead of re-running the outer
-                        // objective. Inner P-IRLS solves dominate outer cost
-                        // at large scale; skipping one re-eval at the seed
-                        // is one of the cheapest wins available. (opt 0.3.0
-                        // API; before that this was implemented via a
-                        // gam-side cache on the bridge.)
-                        let initial_sample = FirstOrderSample {
-                            value: stratum_eval.cost,
-                            gradient: stratum_eval.gradient.clone(),
-                        };
-                        let mut optimizer = Bfgs::new(stratum_start.clone(), objective)
-                            .with_initial_sample(stratum_start.clone(), initial_sample)
-                            .with_bounds(bounds)
-                            .with_gradient_tolerance(grad_tol)
-                            .with_max_iterations(max_iter)
-                            // GAM owns the authoritative six-iterate cost-stall
-                            // guard in `OuterFirstOrderBridge` and independently
-                            // certifies the terminal KKT residual. `opt`'s generic
-                            // three-iterate relative-stall gate multiplies the
-                            // gradient tolerance by `(1 + ||rho||_inf)`; a railed
-                            // smoothing parameter can therefore make that duplicate
-                            // gate claim convergence while a different interior
-                            // coordinate still has measurable descent (#2524).
-                            .without_relative_stall();
-                        // First-step scaling. `opt::Bfgs` begins with an
-                        // UNSCALED identity inverse-Hessian (`B_inv = I`) on iter 0:
-                        // the search direction is the raw `d = -g`, so the unit
-                        // line-search step (`α = 1`) is `-g` in ρ-space. The
-                        // optimizer's Barzilai-Borwein self-scaling (`γ = sᵀy/yᵀy`)
-                        // only fires AFTER the first line search completes. When a
-                        // seed's residual gradient has a large component along a
-                        // weakly-curved (heavily penalized) log-lambda direction, the
-                        // raw `-g` step overshoots and the StrongWolfe search has to
-                        // bracket/zoom; in the SAE manifold objective each bracketing
-                        // probe is a full inner joint-Newton re-solve. K=1 circle
-                        // fits hit this especially hard because the saturated single
-                        // assignment gate leaves the outer objective nearly flat in
-                        // one direction but still returns a large scale gradient at
-                        // the seed.
-                        //
-                        // Seed the iter-0 metric with the one-point magnitude estimate
-                        // the `InitialMetric::Scalar` API is designed for ("a previous
-                        // run's gradient norm"): `H₀⁻¹ = (1/‖g₀‖)·I` makes the first
-                        // direction `d = -g₀/‖g₀‖` a unit-ℓ²-norm ρ step — bounded,
-                        // still exactly steepest-descent (so still a descent
-                        // direction), and almost always Wolfe-acceptable at `α = 1`.
-                        // This changes only the LINE-SEARCH PATH, never the accepted
-                        // optimum: BFGS converges to the same stationary point
-                        // `∇_ρ V(ρ*) = 0` under any symmetric-positive-definite initial
-                        // metric, and the gradient/KKT convergence tests are unchanged.
-                        // This scalar normalization is safe for every finite seed:
-                        // it changes only the line-search path, not the stationary
-                        // point. Dense transferred curvature stays gated on true warm
-                        // starts, because it is local to the parent fit. Every
-                        // warm-start mechanism pins `initial_rho`, so seed identity
-                        // is the complete authority for transferred curvature. The
-                        // scalar scale is clamped
-                        // to the same `[1e-3, 1e3]` band the optimizer applies to its
-                        // own BB estimate so a pathological seed gradient cannot
-                        // produce a degenerate metric.
-                        let is_warm_seed = config
-                            .initial_rho
-                            .as_ref()
-                            .is_some_and(|initial| outer_theta_bitwise_eq(initial, &stratum_start));
-                        let mut installed_initial_metric = false;
-                        if is_warm_seed {
-                            // Prefer the converged outer curvature transferred from
-                            // the prior structurally-matching fit (`H(θ̂)_parent`):
-                            // its inverse is the ideal BFGS iter-0 metric, making the
-                            // first outer direction a quasi-Newton step `d = -H⁻¹g₀`
-                            // rather than the unscaled `-g₀`. Across LOSO folds the
-                            // curvature differs by one held-out row, so the parent's
-                            // anisotropic Hessian is a far better local model than the
-                            // single-magnitude scalar — it eliminates most of the
-                            // StrongWolfe bracketing whose every probe is a full inner
-                            // joint-Newton re-solve. Only an exact certified SPD
-                            // transferred Hessian can seed this metric; an indefinite
-                            // or singular parent curvature is rejected without
-                            // perturbing it and the scalar metric is selected. Either
-                            // way the converged
-                            // optimum is unchanged: BFGS reaches ∇V=0 under any SPD
-                            // initial metric, and the gradient/KKT tests are identical.
-                            let dense_metric = eligible_transferred_outer_hessian(
-                                config.warm_start_outer_hessian.as_ref(),
-                                cap.hessian,
-                                layout.n_params,
-                            )
-                                .or_else(|| {
-                                    bound_initial_curvature(
-                                        config.initial_curvature.as_ref(),
-                                        &stratum_start,
-                                        layout.n_params,
-                                    )
-                                })
-                                .and_then(|h| {
-                                    // A BFGS metric is the symmetric part of the
-                                    // transferred ρ-Hessian (Clairaut): its two
-                                    // triangles may come from different derivative
-                                    // formulas, so the metric is symmetrized here
-                                    // and certified as mirrored (#4350).
-                                    let mut metric = h.clone();
-                                    gam_linalg::matrix::symmetrize_in_place(&mut metric);
-                                    match gam_linalg::utils::certified_spd_inverse(
-                                        &metric,
-                                        gam_linalg::roundoff::SymmetricAssembly::Mirrored,
-                                        "transferred outer-Hessian BFGS metric",
-                                    ) {
-                                        Ok(inverse) => Some(inverse.into_inverse()),
-                                        Err(error) => {
-                                            log::debug!(
-                                                "[OUTER] {context}: rejected transferred BFGS metric: {error}"
-                                            );
-                                            None
-                                        }
-                                    }
-                                });
-                            if let Some(h_inv) = dense_metric {
-                                log::debug!(
-                                    "[OUTER] {context}: warm-start BFGS metric = transferred \
-                                     H(θ̂)⁻¹ (dim={}); quasi-Newton first step",
-                                    layout.n_params,
-                                );
-                                optimizer = optimizer
-                                    .with_initial_metric(InitialMetric::DenseInverseHessian(h_inv));
-                                installed_initial_metric = true;
-                            }
-                        }
-                        if !installed_initial_metric {
-                            let g0_norm = stratum_eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
-                            // `H_0^{-1} = I/‖g₀‖` makes the first trial step unit length in
-                            // ρ; a norm with no finite positive reciprocal keeps opt's default.
-                            let scale = 1.0 / g0_norm;
-                            if scale.is_finite() && scale > 0.0 {
-                                optimizer = optimizer.with_initial_metric(InitialMetric::Scalar(scale));
-                            }
-                        }
-                        // The observer is installed UNCONDITIONALLY on this route
-                        // (#2613). It used to be gated on `inner_progress`, the
-                        // only consumer at the time; the cost-stall guard now
-                        // depends on the same accepted-step signal to tell an
-                        // accepted outer iterate from a line-search trial, and that
-                        // guard is present on every BFGS seed.
-                        optimizer = optimizer.with_observer(OuterAcceptObserver {
-                            feedback: config.inner_progress.clone(),
+                    let last_objective_error: Arc<Mutex<Option<ObjectiveEvalError>>> =
+                        Arc::new(Mutex::new(None));
+                    let mut bridge = OuterFirstOrderBridge {
+                            obj,
+                            layout,
+                            inner_progress: config.inner_progress.clone(),
+                            first_order_evals: 0,
+                            last_value_grad_rho: None,
+                            value_probe_cache: Vec::new(),
+                            cost_stall: Some(cost_stall_guard),
+                            cost_stall_bounds: Some((lo.clone(), hi.clone())),
                             accepted_steps: Arc::clone(&accepted_steps),
-                            // BFGS reports no trust radius, so a region census would
-                            // be a column of `None`s; its own non-convergence
-                            // reporting is the line-search failure path.
-                            census: None,
-                        });
-                        let outcome = optimizer.run();
-                        drop(optimizer);
-                        let rank_boundary = match &outcome {
-                            Err(BfgsError::LineSearchFailed { last_solution, .. }) =>
-                                bridge.terminal_rank_boundary(&last_solution.final_point),
-                            _ => None,
+                            pending_first_order: Vec::new(),
+                            incumbent: Some(OuterIncumbent {
+                                rho: stratum_start.clone(),
+                                cost: stratum_eval.cost,
+                                gradient: stratum_eval.gradient.clone(),
+                            }),
+                            stratum_rank: stratum_rank.clone(),
+                            stratum_probe: Some(Arc::clone(&stratum_probe)),
                         };
-                        drop(bridge);
-                        let probe = stratum_probe.lock().ok().and_then(|mut slot| slot.take());
-                        let run_end = stratum_run_end(&outcome, &cost_stall_exit);
-                        let (Some(from_rank), Some(probe), Some((final_value, run_iterations))) =
-                            (stratum_rank, probe, run_end)
-                        else {
-                            break (outcome, cost_stall_exit, last_objective_error, rank_boundary);
-                        };
-                        // The criterion value's own roundoff: a value lower by no more than
-                        // this is not a lower criterion.
-                        let resolution = f64::EPSILON * (1.0 + final_value.abs());
-                        // WHICH refused trial is held is decided by its inner mode (gam#3173,
-                        // `better_stratum_probe`); WHETHER the run crosses to it is still decided
-                        // by the criterion, and deliberately so. The crossing loop terminates
-                        // because every crossing lowers the criterion by more than its roundoff,
-                        // and that is the only monotone quantity it has. The mode excess is not
-                        // one: it is measured at the probe's own θ, and the next run moves θ, so
-                        // crossing on it alone admits a cycle. What the excess does is name the
-                        // trial the value test is applied to.
-                        if !(probe.cost < final_value - resolution) {
-                            break (outcome, cost_stall_exit, last_objective_error, rank_boundary);
-                        }
-                        let (crossing_eval, crossing_evidence) =
-                            super::bridges::evaluate_with_certificate_evidence(true, || {
-                                obj.eval_with_order(
-                                    &probe.rho,
-                                    OuterEvalOrder::ValueAndGradient,
-                                )
-                            });
-                        let crossing_eval = crossing_eval
-                        .map_err(|err| into_objective_error("outer eval failed", err))
-                        .and_then(|eval| {
-                            finite_outer_first_order_eval_or_error("outer eval failed", layout, eval)
-                        });
-                        match crossing_eval {
-                            Ok(eval) if eval.cost < final_value - resolution => {
-                                log::debug!(
-                                    "[OUTER] {context}: seed {seed_idx} crosses from kept rank \
-                                     {from_rank} to {} at criterion {:.6e} -> {:.6e} (delta {:.3e}) \
-                                     and restarts BFGS there; the trial's own mode sat below the \
-                                     incumbent branch's there by {} (#2765, gam#3173)",
-                                    obj.criterion_rank()
-                                        .map_or_else(|| "none".to_string(), |rank| rank.to_string()),
-                                    final_value,
-                                    eval.cost,
-                                    eval.cost - final_value,
-                                    probe.incumbent_mode_excess.map_or_else(
-                                        || "no published mode".to_string(),
-                                        |excess| format!("{excess:.3e}")
-                                    ),
-                                );
-                                crossed_iterations = crossed_iterations.saturating_add(run_iterations);
-                                stratum_start = probe.rho;
-                                stratum_eval = eval;
-                                stratum_evidence = crossing_evidence;
-                            }
-                            Ok(eval) => {
-                                log::debug!(
-                                    "[OUTER] {context}: seed {seed_idx} stays on kept rank {from_rank}: \
-                                     the refused rank-{} trial re-evaluates at {:.6e}, not below the \
-                                     run's {:.6e} by more than {:.3e}; its own mode sat below the \
-                                     incumbent branch's by {} (#2765, gam#3173)",
-                                    probe.rank,
-                                    eval.cost,
-                                    final_value,
-                                    resolution,
-                                    probe.incumbent_mode_excess.map_or_else(
-                                        || "no published mode".to_string(),
-                                        |excess| format!("{excess:.3e}")
-                                    ),
-                                );
-                                break (outcome, cost_stall_exit, last_objective_error, rank_boundary);
-                            }
-                            Err(err) => {
-                                log::debug!(
-                                    "[OUTER] {context}: seed {seed_idx} stays on kept rank {from_rank}: \
-                                     the refused rank-{} trial did not re-evaluate: {err} (#2765)",
-                                    probe.rank,
-                                );
-                                break (outcome, cost_stall_exit, last_objective_error, rank_boundary);
-                            }
-                        }
+                    let objective = RetainingObjective::new(
+                        &mut bridge,
+                        Arc::clone(&last_objective_error),
+                    );
+                    // Hand the precomputed (cost, gradient) seed eval to
+                    // `opt::Bfgs` so its first internal `eval_grad` call is
+                    // served from cache instead of re-running the outer
+                    // objective. Inner P-IRLS solves dominate outer cost
+                    // at large scale; skipping one re-eval at the seed
+                    // is one of the cheapest wins available. (opt 0.3.0
+                    // API; before that this was implemented via a
+                    // gam-side cache on the bridge.)
+                    let initial_sample = FirstOrderSample {
+                        value: stratum_eval.cost,
+                        gradient: stratum_eval.gradient.clone(),
                     };
-                    let bfgs_elapsed = bfgs_start.elapsed().as_secs_f64();
-                    match &outcome {
-                        Ok(sol) => log::debug!(
-                            "[OUTER summary] BFGS converged in {} iters elapsed={:.3}s final_value={:.6e}",
-                            sol.iterations,
-                            bfgs_elapsed,
-                            sol.final_value
-                        ),
-                        Err(BfgsError::MaxIterationsReached { last_solution }) => log::debug!(
-                            // Include `in N iters` for symmetry with the
-                            // converged log line — the runner aggregator
-                            // (commit afd66d6a) reads the optional iters
-                            // group to build `bfgs_iters_p50/_max` across
-                            // both successful and cap-hit runs. Without
-                            // this, the iter-count distribution would be
-                            // biased toward fast-converged runs.
-                            "[OUTER summary] BFGS hit max_iter in {} iters elapsed={:.3}s final_value={:.6e}",
-                            last_solution.iterations,
-                            bfgs_elapsed,
-                            last_solution.final_value
-                        ),
-                        Err(BfgsError::LineSearchFailed {
-                            last_solution,
-                            max_attempts,
-                            failure_reason,
-                            last_armijo_miss,
-                        }) => log::debug!(
-                            // Same rationale as the MaxIterationsReached
-                            // arm: surface `in N iters` so the runner can
-                            // include line-search-failed runs in the
-                            // iter-count distribution. A line-search
-                            // failure at iter 1 (cold start collapses
-                            // immediately) is a different signal from
-                            // failure at iter 50 (the optimizer made
-                            // substantial progress before stalling).
-                            // `last_armijo_miss` says whether the last rejected trial's
-                            // predicted decrease was inside the evaluations' band (the
-                            // test could not see it) or resolvable and not realized
-                            // (opt#17).
-                            "[OUTER summary] BFGS line-search failed in {} iters elapsed={:.3}s final_value={:.6e} reason={:?} max_attempts={} |g|={:.3e} last_armijo_miss={:?} band_limited={:?}",
-                            last_solution.iterations,
-                            bfgs_elapsed,
-                            last_solution.final_value,
-                            failure_reason,
-                            max_attempts,
-                            last_solution.final_gradient_norm.unwrap_or(f64::NAN),
-                            last_armijo_miss,
-                            last_armijo_miss.map(|miss| miss.within_band()),
-                        ),
-                        Err(e) => log::debug!(
-                            "[OUTER summary] BFGS failed elapsed={:.3}s err={:?}",
-                            bfgs_elapsed,
-                            e
-                        ),
+                    let mut optimizer = Bfgs::new(stratum_start.clone(), objective)
+                        .with_initial_sample(stratum_start.clone(), initial_sample)
+                        .with_bounds(bounds)
+                        .with_gradient_tolerance(grad_tol)
+                        .with_max_iterations(max_iter)
+                        // GAM owns the authoritative six-iterate cost-stall
+                        // guard in `OuterFirstOrderBridge` and independently
+                        // certifies the terminal KKT residual. `opt`'s generic
+                        // three-iterate relative-stall gate multiplies the
+                        // gradient tolerance by `(1 + ||rho||_inf)`; a railed
+                        // smoothing parameter can therefore make that duplicate
+                        // gate claim convergence while a different interior
+                        // coordinate still has measurable descent (#2524).
+                        .without_relative_stall();
+                    // First-step scaling. `opt::Bfgs` begins with an
+                    // UNSCALED identity inverse-Hessian (`B_inv = I`) on iter 0:
+                    // the search direction is the raw `d = -g`, so the unit
+                    // line-search step (`α = 1`) is `-g` in ρ-space. The
+                    // optimizer's Barzilai-Borwein self-scaling (`γ = sᵀy/yᵀy`)
+                    // only fires AFTER the first line search completes. When a
+                    // seed's residual gradient has a large component along a
+                    // weakly-curved (heavily penalized) log-lambda direction, the
+                    // raw `-g` step overshoots and the StrongWolfe search has to
+                    // bracket/zoom; in the SAE manifold objective each bracketing
+                    // probe is a full inner joint-Newton re-solve. K=1 circle
+                    // fits hit this especially hard because the saturated single
+                    // assignment gate leaves the outer objective nearly flat in
+                    // one direction but still returns a large scale gradient at
+                    // the seed.
+                    //
+                    // Seed the iter-0 metric with the one-point magnitude estimate
+                    // the `InitialMetric::Scalar` API is designed for ("a previous
+                    // run's gradient norm"): `H₀⁻¹ = (1/‖g₀‖)·I` makes the first
+                    // direction `d = -g₀/‖g₀‖` a unit-ℓ²-norm ρ step — bounded,
+                    // still exactly steepest-descent (so still a descent
+                    // direction), and almost always Wolfe-acceptable at `α = 1`.
+                    // This changes only the LINE-SEARCH PATH, never the accepted
+                    // optimum: BFGS converges to the same stationary point
+                    // `∇_ρ V(ρ*) = 0` under any symmetric-positive-definite initial
+                    // metric, and the gradient/KKT convergence tests are unchanged.
+                    // This scalar normalization is safe for every finite seed:
+                    // it changes only the line-search path, not the stationary
+                    // point. Dense transferred curvature stays gated on true warm
+                    // starts, because it is local to the parent fit. Every
+                    // warm-start mechanism pins `initial_rho`, so seed identity
+                    // is the complete authority for transferred curvature. The
+                    // scalar scale is clamped
+                    // to the same `[1e-3, 1e3]` band the optimizer applies to its
+                    // own BB estimate so a pathological seed gradient cannot
+                    // produce a degenerate metric.
+                    let is_warm_seed = config
+                        .initial_rho
+                        .as_ref()
+                        .is_some_and(|initial| outer_theta_bitwise_eq(initial, &stratum_start));
+                    let mut installed_initial_metric = false;
+                    if is_warm_seed {
+                        // Prefer the converged outer curvature transferred from
+                        // the prior structurally-matching fit (`H(θ̂)_parent`):
+                        // its inverse is the ideal BFGS iter-0 metric, making the
+                        // first outer direction a quasi-Newton step `d = -H⁻¹g₀`
+                        // rather than the unscaled `-g₀`. Across LOSO folds the
+                        // curvature differs by one held-out row, so the parent's
+                        // anisotropic Hessian is a far better local model than the
+                        // single-magnitude scalar — it eliminates most of the
+                        // StrongWolfe bracketing whose every probe is a full inner
+                        // joint-Newton re-solve. Only an exact certified SPD
+                        // transferred Hessian can seed this metric; an indefinite
+                        // or singular parent curvature is rejected without
+                        // perturbing it and the scalar metric is selected. Either
+                        // way the converged
+                        // optimum is unchanged: BFGS reaches ∇V=0 under any SPD
+                        // initial metric, and the gradient/KKT tests are identical.
+                        let dense_metric = eligible_transferred_outer_hessian(
+                            config.warm_start_outer_hessian.as_ref(),
+                            cap.hessian,
+                            layout.n_params,
+                        )
+                            .or_else(|| {
+                                bound_initial_curvature(
+                                    config.initial_curvature.as_ref(),
+                                    &stratum_start,
+                                    layout.n_params,
+                                )
+                            })
+                            .and_then(|h| {
+                                // A BFGS metric is the symmetric part of the
+                                // transferred ρ-Hessian (Clairaut): its two
+                                // triangles may come from different derivative
+                                // formulas, so the metric is symmetrized here
+                                // and certified as mirrored (#4350).
+                                let mut metric = h.clone();
+                                gam_linalg::matrix::symmetrize_in_place(&mut metric);
+                                match gam_linalg::utils::certified_spd_inverse(
+                                    &metric,
+                                    gam_linalg::roundoff::SymmetricAssembly::Mirrored,
+                                    "transferred outer-Hessian BFGS metric",
+                                ) {
+                                    Ok(inverse) => Some(inverse.into_inverse()),
+                                    Err(error) => {
+                                        log::debug!(
+                                            "[OUTER] {context}: rejected transferred BFGS metric: {error}"
+                                        );
+                                        None
+                                    }
+                                }
+                            });
+                        if let Some(h_inv) = dense_metric {
+                            log::debug!(
+                                "[OUTER] {context}: warm-start BFGS metric = transferred \
+                                 H(θ̂)⁻¹ (dim={}); quasi-Newton first step",
+                                layout.n_params,
+                            );
+                            optimizer = optimizer
+                                .with_initial_metric(InitialMetric::DenseInverseHessian(h_inv));
+                            installed_initial_metric = true;
+                        }
                     }
-                    let stratum_result = match outcome {
-                        Ok(sol) => Ok(solution_into_outer_result(sol, true, *the_plan)),
-                        Err(BfgsError::MaxIterationsReached { last_solution }) => {
+                    if !installed_initial_metric {
+                        let g0_norm = stratum_eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
+                        // `H_0^{-1} = I/‖g₀‖` makes the first trial step unit length in
+                        // ρ; a norm with no finite positive reciprocal keeps opt's default.
+                        let scale = 1.0 / g0_norm;
+                        if scale.is_finite() && scale > 0.0 {
+                            optimizer = optimizer.with_initial_metric(InitialMetric::Scalar(scale));
+                        }
+                    }
+                    // The observer is installed UNCONDITIONALLY on this route
+                    // (#2613). It used to be gated on `inner_progress`, the
+                    // only consumer at the time; the cost-stall guard now
+                    // depends on the same accepted-step signal to tell an
+                    // accepted outer iterate from a line-search trial, and that
+                    // guard is present on every BFGS seed.
+                    optimizer = optimizer.with_observer(OuterAcceptObserver {
+                        feedback: config.inner_progress.clone(),
+                        accepted_steps: Arc::clone(&accepted_steps),
+                        // BFGS reports no trust radius, so a region census would
+                        // be a column of `None`s; its own non-convergence
+                        // reporting is the line-search failure path.
+                        census: None,
+                    });
+                    let outcome = optimizer.run();
+                    drop(optimizer);
+                    let rank_boundary = match &outcome {
+                        Err(BfgsError::LineSearchFailed { last_solution, .. }) =>
+                            bridge.terminal_rank_boundary(&last_solution.final_point),
+                        _ => None,
+                    };
+                    drop(bridge);
+                    let probe = stratum_probe.lock().ok().and_then(|mut slot| slot.take());
+                    let run_end = stratum_run_end(&outcome, &cost_stall_exit);
+                    let (Some(from_rank), Some(probe), Some((final_value, run_iterations))) =
+                        (stratum_rank, probe, run_end)
+                    else {
+                        break (outcome, cost_stall_exit, last_objective_error, rank_boundary);
+                    };
+                    // The criterion value's own roundoff: a value lower by no more than
+                    // this is not a lower criterion.
+                    let resolution = f64::EPSILON * (1.0 + final_value.abs());
+                    // WHICH refused trial is held is decided by its inner mode (gam#3173,
+                    // `better_stratum_probe`); WHETHER the run crosses to it is still decided
+                    // by the criterion, and deliberately so. The crossing loop terminates
+                    // because every crossing lowers the criterion by more than its roundoff,
+                    // and that is the only monotone quantity it has. The mode excess is not
+                    // one: it is measured at the probe's own θ, and the next run moves θ, so
+                    // crossing on it alone admits a cycle. What the excess does is name the
+                    // trial the value test is applied to.
+                    if !(probe.cost < final_value - resolution) {
+                        break (outcome, cost_stall_exit, last_objective_error, rank_boundary);
+                    }
+                    let (crossing_eval, crossing_evidence) =
+                        super::bridges::evaluate_with_certificate_evidence(true, || {
+                            obj.eval_with_order(
+                                &probe.rho,
+                                OuterEvalOrder::ValueAndGradient,
+                            )
+                        });
+                    let crossing_eval = crossing_eval
+                    .map_err(|err| into_objective_error("outer eval failed", err))
+                    .and_then(|eval| {
+                        finite_outer_first_order_eval_or_error("outer eval failed", layout, eval)
+                    });
+                    match crossing_eval {
+                        Ok(eval) if eval.cost < final_value - resolution => {
+                            log::debug!(
+                                "[OUTER] {context}: seed {seed_idx} crosses from kept rank \
+                                 {from_rank} to {} at criterion {:.6e} -> {:.6e} (delta {:.3e}) \
+                                 and restarts BFGS there; the trial's own mode sat below the \
+                                 incumbent branch's there by {} (#2765, gam#3173)",
+                                obj.criterion_rank()
+                                    .map_or_else(|| "none".to_string(), |rank| rank.to_string()),
+                                final_value,
+                                eval.cost,
+                                eval.cost - final_value,
+                                probe.incumbent_mode_excess.map_or_else(
+                                    || "no published mode".to_string(),
+                                    |excess| format!("{excess:.3e}")
+                                ),
+                            );
+                            crossed_iterations = crossed_iterations.saturating_add(run_iterations);
+                            stratum_start = probe.rho;
+                            stratum_eval = eval;
+                            stratum_evidence = crossing_evidence;
+                        }
+                        Ok(eval) => {
+                            log::debug!(
+                                "[OUTER] {context}: seed {seed_idx} stays on kept rank {from_rank}: \
+                                 the refused rank-{} trial re-evaluates at {:.6e}, not below the \
+                                 run's {:.6e} by more than {:.3e}; its own mode sat below the \
+                                 incumbent branch's by {} (#2765, gam#3173)",
+                                probe.rank,
+                                eval.cost,
+                                final_value,
+                                resolution,
+                                probe.incumbent_mode_excess.map_or_else(
+                                    || "no published mode".to_string(),
+                                    |excess| format!("{excess:.3e}")
+                                ),
+                            );
+                            break (outcome, cost_stall_exit, last_objective_error, rank_boundary);
+                        }
+                        Err(err) => {
+                            log::debug!(
+                                "[OUTER] {context}: seed {seed_idx} stays on kept rank {from_rank}: \
+                                 the refused rank-{} trial did not re-evaluate: {err} (#2765)",
+                                probe.rank,
+                            );
+                            break (outcome, cost_stall_exit, last_objective_error, rank_boundary);
+                        }
+                    }
+                };
+                let bfgs_elapsed = bfgs_start.elapsed().as_secs_f64();
+                match &outcome {
+                    Ok(sol) => log::debug!(
+                        "[OUTER summary] BFGS converged in {} iters elapsed={:.3}s final_value={:.6e}",
+                        sol.iterations,
+                        bfgs_elapsed,
+                        sol.final_value
+                    ),
+                    Err(BfgsError::MaxIterationsReached { last_solution }) => log::debug!(
+                        // Include `in N iters` for symmetry with the
+                        // converged log line — the runner aggregator
+                        // (commit afd66d6a) reads the optional iters
+                        // group to build `bfgs_iters_p50/_max` across
+                        // both successful and cap-hit runs. Without
+                        // this, the iter-count distribution would be
+                        // biased toward fast-converged runs.
+                        "[OUTER summary] BFGS hit max_iter in {} iters elapsed={:.3}s final_value={:.6e}",
+                        last_solution.iterations,
+                        bfgs_elapsed,
+                        last_solution.final_value
+                    ),
+                    Err(BfgsError::LineSearchFailed {
+                        last_solution,
+                        max_attempts,
+                        failure_reason,
+                        last_armijo_miss,
+                    }) => log::debug!(
+                        // Same rationale as the MaxIterationsReached
+                        // arm: surface `in N iters` so the runner can
+                        // include line-search-failed runs in the
+                        // iter-count distribution. A line-search
+                        // failure at iter 1 (cold start collapses
+                        // immediately) is a different signal from
+                        // failure at iter 50 (the optimizer made
+                        // substantial progress before stalling).
+                        // `last_armijo_miss` says whether the last rejected trial's
+                        // predicted decrease was inside the evaluations' band (the
+                        // test could not see it) or resolvable and not realized
+                        // (opt#17).
+                        "[OUTER summary] BFGS line-search failed in {} iters elapsed={:.3}s final_value={:.6e} reason={:?} max_attempts={} |g|={:.3e} last_armijo_miss={:?} band_limited={:?}",
+                        last_solution.iterations,
+                        bfgs_elapsed,
+                        last_solution.final_value,
+                        failure_reason,
+                        max_attempts,
+                        last_solution.final_gradient_norm.unwrap_or(f64::NAN),
+                        last_armijo_miss,
+                        last_armijo_miss.map(|miss| miss.within_band()),
+                    ),
+                    Err(e) => log::debug!(
+                        "[OUTER summary] BFGS failed elapsed={:.3}s err={:?}",
+                        bfgs_elapsed,
+                        e
+                    ),
+                }
+                let stratum_result = match outcome {
+                    Ok(sol) => Ok(solution_into_outer_result(sol, true, *the_plan)),
+                    Err(BfgsError::MaxIterationsReached { last_solution }) => {
+                        let wall_refusals = published_wall_refusals(
+                            &cost_stall_exit,
+                            &last_solution.final_point,
+                        );
+                        let mut outer_result =
+                            solution_into_outer_result(*last_solution, false, *the_plan);
+                        outer_result.domain_wall_refusals = wall_refusals;
+                        Ok(outer_result)
+                    }
+                    Err(BfgsError::LineSearchFailed {
+                        last_solution,
+                        max_attempts,
+                        failure_reason,
+                        ..
+                    }) => {
+                        if last_solution.final_value.is_finite()
+                            && last_solution.final_point.iter().all(|v| v.is_finite())
+                            && last_solution
+                                .final_gradient
+                                .as_ref()
+                                .is_none_or(|g| g.iter().all(|v| v.is_finite()))
+                        {
+                            // Carry the line search's own verdict (#2465).
+                            //
+                            // This arm turns a line-search failure with a
+                            // finite last iterate into `Ok(non-converged)`,
+                            // which is right -- the iterate is usable as a
+                            // checkpoint -- but it means the caller NEVER
+                            // sees the `Err` that holds `failure_reason` and
+                            // `max_attempts`. Downstream the certificate
+                            // could say only `termination=line_search_failed`,
+                            // and `StepSizeTooSmall` (the direction descended
+                            // but nothing improved the objective) and
+                            // `MaxAttempts` (the bracket never closed) are
+                            // different defects with different repairs.
                             let wall_refusals = published_wall_refusals(
                                 &cost_stall_exit,
                                 &last_solution.final_point,
                             );
                             let mut outer_result =
                                 solution_into_outer_result(*last_solution, false, *the_plan);
+                            outer_result.line_search_failure =
+                                Some((failure_reason, max_attempts));
+                            outer_result.rank_boundary_stall = rank_boundary;
                             outer_result.domain_wall_refusals = wall_refusals;
                             Ok(outer_result)
-                        }
-                        Err(BfgsError::LineSearchFailed {
-                            last_solution,
-                            max_attempts,
-                            failure_reason,
-                            ..
-                        }) => {
-                            if last_solution.final_value.is_finite()
-                                && last_solution.final_point.iter().all(|v| v.is_finite())
-                                && last_solution
-                                    .final_gradient
-                                    .as_ref()
-                                    .is_none_or(|g| g.iter().all(|v| v.is_finite()))
-                            {
-                                // Carry the line search's own verdict (#2465).
-                                //
-                                // This arm turns a line-search failure with a
-                                // finite last iterate into `Ok(non-converged)`,
-                                // which is right -- the iterate is usable as a
-                                // checkpoint -- but it means the caller NEVER
-                                // sees the `Err` that holds `failure_reason` and
-                                // `max_attempts`. Downstream the certificate
-                                // could say only `termination=line_search_failed`,
-                                // and `StepSizeTooSmall` (the direction descended
-                                // but nothing improved the objective) and
-                                // `MaxAttempts` (the bracket never closed) are
-                                // different defects with different repairs.
-                                let wall_refusals = published_wall_refusals(
-                                    &cost_stall_exit,
-                                    &last_solution.final_point,
-                                );
-                                let mut outer_result =
-                                    solution_into_outer_result(*last_solution, false, *the_plan);
-                                outer_result.line_search_failure =
-                                    Some((failure_reason, max_attempts));
-                                outer_result.rank_boundary_stall = rank_boundary;
-                                outer_result.domain_wall_refusals = wall_refusals;
-                                Ok(outer_result)
-                            } else {
-                                Err(EstimationError::RemlOptimizationFailed(
-                                    bfgs_line_search_failure_message(
-                                        context,
-                                        &last_solution,
-                                        max_attempts,
-                                        failure_reason,
-                                    ),
-                                ))
-                            }
-                        }
-                        Err(BfgsError::ObjectiveFailed { message })
-                            if message == COST_STALL_CONVERGED_SENTINEL =>
-                        {
-                            // The bridge's cost-stall guard halted BFGS because
-                            // the REML score stopped decreasing (#1089). Rebuild
-                            // the outer result from the best iterate it
-                            // published. Whether the run is CONVERGED is decided
-                            // by the guard's stationarity test and rides on
-                            // `exit.claim.converged()`: `true` only when the projected
-                            // gradient at the best iterate cleared the outer
-                            // gradient tolerance (a stationary optimum on a flat
-                            // surface); `false` for a flat-valley floor with
-                            // residual non-stationarity. A non-converged
-                            // cost-stall flows into the same non-convergence
-                            // reporting as MaxIterations / line-search-failed
-                            // (best-so-far returned, `converged = false`), not a
-                            // panic and not a silently-relabeled optimum.
-                            let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
-                            match exit {
-                                Some(exit) => {
-                                    let mut result = outer_result_with_gradient_norm(
-                                        exit.rho,
-                                        exit.value,
-                                        exit.iterations,
-                                        Some(exit.grad_norm),
-                                        exit.claim.converged(),
-                                        *the_plan,
-                                    );
-                                    result.origin = OuterResultOrigin::BfgsCostStallExit;
-                                    // The stall window's evidence travels with the
-                                    // result as reported text only (#2817).
-                                    result.cost_stall_probe_scale = exit.probe_scale;
-                                    // So does a halt where the search's kept rank
-                                    // ends (#2939).
-                                    result.rank_boundary_stall = exit.rank_boundary;
-                                    // And so does the evidence that the incumbent is
-                                    // pinned at a domain wall, which the plan ladder
-                                    // reads before resuming it (#3400).
-                                    result.domain_wall_refusals = exit.wall_refusals;
-                                    // The mandatory final analytic certificate
-                                    // judges this point by its own ladder, and
-                                    // the guard claimed it only inside that
-                                    // ladder's band at the incumbent (#2817).
-                                    // The two used to disagree: the guard
-                                    // claimed through a score-relative band the
-                                    // certificate never applied (#1689 in ARC;
-                                    // the GPT-2 E1 structured pass on the BFGS
-                                    // route: guard accepted |g|=4.97e-1 on a
-                                    // score of 2.7e3, certificate refused at
-                                    // its 4.4e-2 bound and the fit died with
-                                    // RemlConvergenceError).
-                                    Ok(result)
-                                }
-                                None => Err(EstimationError::RemlOptimizationFailed(format!(
-                                    "BFGS cost-stall sentinel fired without a published best \
-                                     iterate ({context})"
-                                ))),
-                            }
-                        }
-                        Err(BfgsError::ObjectiveFailed { message }) => {
-                            Err(objective_failure_from_publication(
-                                "outer BFGS evaluation",
-                                message,
-                                &last_objective_error,
+                        } else {
+                            Err(EstimationError::RemlOptimizationFailed(
+                                bfgs_line_search_failure_message(
+                                    context,
+                                    &last_solution,
+                                    max_attempts,
+                                    failure_reason,
+                                ),
                             ))
                         }
-                        Err(e) => Err(EstimationError::RemlOptimizationFailed(format!(
-                            "BFGS solver failed: {e:?}"
-                        ))),
-                    };
-                    // A crossing ends one run and starts another; the seed spent both (#2817).
-                    stratum_result.map(|mut result| {
-                        result.iterations = result.iterations.saturating_add(crossed_iterations);
-                        result
-                    })
-                }
+                    }
+                    Err(BfgsError::ObjectiveFailed { message })
+                        if message == COST_STALL_CONVERGED_SENTINEL =>
+                    {
+                        // The bridge's cost-stall guard halted BFGS because
+                        // the REML score stopped decreasing (#1089). Rebuild
+                        // the outer result from the best iterate it
+                        // published. Whether the run is CONVERGED is decided
+                        // by the guard's stationarity test and rides on
+                        // `exit.claim.converged()`: `true` only when the projected
+                        // gradient at the best iterate cleared the outer
+                        // gradient tolerance (a stationary optimum on a flat
+                        // surface); `false` for a flat-valley floor with
+                        // residual non-stationarity. A non-converged
+                        // cost-stall flows into the same non-convergence
+                        // reporting as MaxIterations / line-search-failed
+                        // (best-so-far returned, `converged = false`), not a
+                        // panic and not a silently-relabeled optimum.
+                        let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
+                        match exit {
+                            Some(exit) => {
+                                let mut result = outer_result_with_gradient_norm(
+                                    exit.rho,
+                                    exit.value,
+                                    exit.iterations,
+                                    Some(exit.grad_norm),
+                                    exit.claim.converged(),
+                                    *the_plan,
+                                );
+                                result.origin = OuterResultOrigin::BfgsCostStallExit;
+                                // The stall window's evidence travels with the
+                                // result as reported text only (#2817).
+                                result.cost_stall_probe_scale = exit.probe_scale;
+                                // So does a halt where the search's kept rank
+                                // ends (#2939).
+                                result.rank_boundary_stall = exit.rank_boundary;
+                                // And so does the evidence that the incumbent is
+                                // pinned at a domain wall, which the plan ladder
+                                // reads before resuming it (#3400).
+                                result.domain_wall_refusals = exit.wall_refusals;
+                                // The mandatory final analytic certificate
+                                // judges this point by its own ladder, and
+                                // the guard claimed it only inside that
+                                // ladder's band at the incumbent (#2817).
+                                // The two used to disagree: the guard
+                                // claimed through a score-relative band the
+                                // certificate never applied (#1689 in ARC;
+                                // the GPT-2 E1 structured pass on the BFGS
+                                // route: guard accepted |g|=4.97e-1 on a
+                                // score of 2.7e3, certificate refused at
+                                // its 4.4e-2 bound and the fit died with
+                                // RemlConvergenceError).
+                                Ok(result)
+                            }
+                            None => Err(EstimationError::RemlOptimizationFailed(format!(
+                                "BFGS cost-stall sentinel fired without a published best \
+                                 iterate ({context})"
+                            ))),
+                        }
+                    }
+                    Err(BfgsError::ObjectiveFailed { message }) => {
+                        Err(objective_failure_from_publication(
+                            "outer BFGS evaluation",
+                            message,
+                            &last_objective_error,
+                        ))
+                    }
+                    Err(e) => Err(EstimationError::RemlOptimizationFailed(format!(
+                        "BFGS solver failed: {e:?}"
+                    ))),
+                };
+                // A crossing ends one run and starts another; the seed spent both (#2817).
+                stratum_result.map(|mut result| {
+                    result.iterations = result.iterations.saturating_add(crossed_iterations);
+                    result
+                })
             }
             Solver::Efs => {
                 match run_fixed_point_outer_solver(

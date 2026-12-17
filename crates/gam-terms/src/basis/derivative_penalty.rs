@@ -103,19 +103,15 @@ fn bspline_unit_energy_factor(
     let (normalized_knots, domain_scale) =
         normalized_open_knot_vector(knot_vector, degree, num_basis)?;
 
-    // The modeling interval is covered by spans `[t_k, t_{k+1}]` for
-    // `k = degree .. num_basis`; clamped boundary knots make the exterior
-    // spans degenerate and they carry no integral mass.
-    let factor = derivative_energy_factor_spans(
-        normalized_knots.view(),
-        degree,
-        order,
-        degree..num_basis,
-        num_basis,
-        num_basis,
-        |col| col,
-    )?;
-    Ok((factor, domain_scale))
+    let spans: Vec<(f64, f64)> = (degree..num_basis)
+        .map(|k| (normalized_knots[k], normalized_knots[k + 1]))
+        .filter(|(start, end)| start < end)
+        .collect();
+    let rows = BsplineRows::new(normalized_knots.view(), degree, order)?;
+    Ok((
+        derivative_energy_factor(&rows, &spans, degree - order),
+        domain_scale,
+    ))
 }
 
 /// Exact function-space penalties for the anchored I-spline basis.
@@ -223,8 +219,9 @@ pub fn ispline_function_penalties(
 
 /// Exact L² Gram `G_ij = ∫ I_i(x) I_j(x) dx` for an anchored I-spline basis.
 ///
-/// The value functions have per-span degree `ispline_degree + 1`, so
-/// `ispline_degree + 2` Gauss–Legendre nodes integrate every product exactly.
+/// The basis is the B-spline basis of degree `ispline_degree + 1` summed from the
+/// right and set to zero at the left end, so its Gram is that basis's in the
+/// chart of those sums.
 pub fn ispline_function_gram(
     knot_vector: ArrayView1<f64>,
     ispline_degree: usize,
@@ -235,30 +232,47 @@ pub fn ispline_function_gram(
     let value_degree = ispline_degree
         .checked_add(1)
         .ok_or_else(|| BasisError::InvalidInput("I-spline degree overflow".to_string()))?;
-    validate_knots_for_degree(knot_vector, value_degree)?;
-    let knot_count = knot_vector.len();
-    if knot_count < 2 * (value_degree + 1) {
-        crate::bail_invalid_basis!(
-            "I-spline function Gram requires at least {} knots for value degree {value_degree}, got {knot_count}",
-            2 * (value_degree + 1)
-        );
+    let mass = bspline_mass_factor(knot_vector, value_degree)?;
+    // `I_j = Σ_{r > j} B_r`, less its value at the left end.
+    let left = bspline_endpoint_row(&knot_vector.to_owned(), value_degree, 0, false)?;
+    let columns = mass.ncols() - 1;
+    let mut cumulative = Array2::<f64>::zeros((columns + 1, columns));
+    for column in 0..columns {
+        let anchor = left.slice(s![column + 1..]).sum();
+        let mut entries = cumulative.column_mut(column);
+        entries.slice_mut(s![column + 1..]).fill(1.0);
+        entries -= anchor;
     }
-    let mut breaks = Vec::<f64>::with_capacity(knot_count - 2 * value_degree);
-    for index in value_degree..=(knot_count - 1 - value_degree) {
-        let knot = knot_vector[index];
-        if breaks.last().is_none_or(|&previous| knot > previous) {
-            breaks.push(knot);
-        }
+    Ok(fast_ata(&fast_ab(&mass, &cumulative)))
+}
+
+/// Energy factor of `∫f²` over the interval where the B-splines sum to one.
+pub(crate) fn bspline_mass_factor(
+    knots: ArrayView1<f64>,
+    degree: usize,
+) -> Result<Array2<f64>, BasisError> {
+    validate_knots_for_degree(knots, degree)?;
+    validate_knot_spans_nondegenerate(knots, degree)?;
+    let spans: Vec<(f64, f64)> = (degree..knots.len() - degree - 1)
+        .map(|k| (knots[k], knots[k + 1]))
+        .filter(|(start, end)| start < end)
+        .collect();
+    if spans.is_empty() {
+        crate::bail_invalid_basis!("the B-spline basis has no interval to integrate over");
     }
-    piecewise_polynomial_function_gram(&breaks, value_degree + 1, &mut |points| {
-        let (basis, _) = create_basis::<Dense>(
-            points,
-            KnotSource::Provided(knot_vector),
-            ispline_degree,
-            BasisOptions::i_spline(),
-        )?;
-        Ok((*basis).clone())
-    })
+    let rows = BsplineRows::new(knots, degree, 0)?;
+    Ok(derivative_energy_factor(&rows, &spans, degree))
+}
+
+/// Energy factor of `∮f²` over one period of `num_basis` wrapped translates.
+pub(crate) fn cyclic_mass_factor(
+    degree: usize,
+    num_basis: usize,
+    period: f64,
+) -> Result<Array2<f64>, BasisError> {
+    let rows = PeriodicBsplineRows::new(0.0, 1.0, degree, num_basis, 0)?;
+    let cells = unit_circle_cells(num_basis);
+    Ok(derivative_energy_factor(&rows, &cells, degree) * period.sqrt())
 }
 
 /// Exact cyclic (periodic) B-spline roughness penalty over one full period:
@@ -316,31 +330,23 @@ fn cyclic_unit_energy_factor(
 ) -> Result<Array2<f64>, BasisError> {
     validate_cyclic_roughness(degree, num_basis, period, order)?;
 
-    // The wrapped basis is `B_a(θ) = Σ_k C(θ/h − a − k·num_basis)` for the
-    // cardinal degree-`p` B-spline `C`. Realize it as the OPEN uniform basis on
-    // the extended knot line (the exact construction the cyclic design
-    // evaluator folds, see `bspline_raw_row_chunk`) and fold columns modulo
-    // `num_basis` while accumulating: with `num_basis > degree` no translate
-    // overlaps its own wrap, so the fold is an exact identification. The Gram
-    // is anchor-invariant, so the extended knots are anchored at zero.
     // Assemble in a dimensionless unit-period coordinate; the caller applies the
-    // exact covariance `S_x = period^(1-2m) S_u` afterwards. Besides making the
-    // unit behavior explicit, this avoids interpreting a perfectly valid small
-    // physical period as a numerically degenerate knot grid.
-    let knots = cyclic_uniform_knot_vector(0.0, 1.0, degree, num_basis);
-    let num_basis_extended = knots.len() - degree - 1;
+    // exact covariance `S_x = period^(1-2m) S_u` afterwards. The Gram is an
+    // integral over the whole circle, so it does not depend on the origin.
+    let rows = PeriodicBsplineRows::new(0.0, 1.0, degree, num_basis, order)?;
+    Ok(derivative_energy_factor(
+        &rows,
+        &unit_circle_cells(num_basis),
+        degree - order,
+    ))
+}
 
-    // One period = the `num_basis` spans `[t_k, t_{k+1}]`,
-    // `k = degree .. degree + num_basis`, of the extended knot line.
-    derivative_energy_factor_spans(
-        knots.view(),
-        degree,
-        order,
-        degree..degree + num_basis,
-        num_basis_extended,
-        num_basis,
-        |col| col % num_basis,
-    )
+/// The knot cells of `num_basis` uniform translates on the circle `[0, 1)`.
+fn unit_circle_cells(num_basis: usize) -> Vec<(f64, f64)> {
+    let cells = num_basis as f64;
+    (0..num_basis)
+        .map(|cell| (cell as f64 / cells, (cell + 1) as f64 / cells))
+        .collect()
 }
 
 /// Validate a cyclic roughness request: more wrapped translates than the
@@ -417,57 +423,33 @@ pub(crate) fn cyclic_bspline_harmonic_penalty_factor(
     if order < 2 {
         return Err(BasisError::InvalidPenaltyOrder { order, num_basis });
     }
-    // Unit-period coordinate on the extended open knot line, folded modulo
-    // `num_basis`, exactly as in `cyclic_unit_energy_factor`.
-    let knots = cyclic_uniform_knot_vector(0.0, 1.0, degree, num_basis);
-    let num_basis_extended = knots.len() - degree - 1;
+    let highest = PeriodicBsplineRows::new(0.0, 1.0, degree, num_basis, order)?;
+    let lower = PeriodicBsplineRows::new(0.0, 1.0, degree, num_basis, order - 2)?;
     let omega_squared = (2.0 * std::f64::consts::PI).powi(2);
-    let mean_weight = 1.0 / num_basis as f64;
-    let quad_points = degree - order + 3;
-    let (nodes, weights) = gauss_legendre(quad_points);
-    let mut factor = Array2::<f64>::zeros((num_basis * quad_points, num_basis));
-    let mut highest = vec![0.0_f64; num_basis_extended];
-    let mut lower = vec![0.0_f64; num_basis_extended];
-    let mut workspace = BsplineDerivativeWorkspace::new();
-    let mut scratch = SplineScratch::new(degree);
-    for (span, k) in (degree..degree + num_basis).enumerate() {
-        let mid = 0.5 * (knots[k] + knots[k + 1]);
-        let half = 0.5 * (knots[k + 1] - knots[k]);
-        for (node_index, (node, weight)) in nodes.iter().zip(weights.iter()).enumerate() {
+    // `− ω² f̄` at order 2: the mean is a functional of the whole coefficient
+    // vector, so it charges every translate equally.
+    let mean_term = if order == 2 {
+        omega_squared / num_basis as f64
+    } else {
+        0.0
+    };
+    let (nodes, weights) = gauss_legendre(degree - order + 3);
+    let mut factor = Array2::<f64>::zeros((num_basis * nodes.len(), num_basis));
+    let mut row = vec![0.0_f64; degree + 1];
+    let mut lower_row = vec![0.0_f64; degree + 1];
+    let mut factor_rows = factor.rows_mut().into_iter();
+    for (start, end) in unit_circle_cells(num_basis) {
+        let (mid, half) = (0.5 * (start + end), 0.5 * (end - start));
+        for ((node, weight), mut entries) in nodes.iter().zip(&weights).zip(&mut factor_rows) {
             let x = mid + half * node;
-            evaluate_bspline_derivative_recurrence_into(
-                order,
-                x,
-                knots.view(),
-                degree,
-                &mut highest,
-                &mut workspace,
-                0,
-            )?;
-            if order == 2 {
-                evaluate_bspline_basis_scalar(x, knots.view(), degree, &mut lower, &mut scratch)?;
-            } else {
-                evaluate_bspline_derivative_recurrence_into(
-                    order - 2,
-                    x,
-                    knots.view(),
-                    degree,
-                    &mut lower,
-                    &mut workspace,
-                    0,
-                )?;
-            }
             let root_weight = (weight * half).sqrt();
-            let row = span * quad_points + node_index;
-            for i in k - degree..=k {
-                factor[[row, i % num_basis]] +=
-                    root_weight * (highest[i] + omega_squared * lower[i]);
-            }
-            if order == 2 {
-                // `− ω² f̄`: the mean is a functional of the whole coefficient
-                // vector, so it charges every translate equally.
-                let mean_term = root_weight * omega_squared * mean_weight;
-                factor.row_mut(row).mapv_inplace(|value| value - mean_term);
+            entries.fill(-root_weight * mean_term);
+            // Both orders have the same support at `x`.
+            let first = highest.row(x, &mut row);
+            lower.row(x, &mut lower_row);
+            for (offset, (high, low)) in row.iter().zip(&lower_row).enumerate() {
+                entries[highest.column(first, offset)] +=
+                    root_weight * (high + omega_squared * low);
             }
         }
     }
@@ -640,68 +622,31 @@ fn rescale_derivative_factor(
     Ok(())
 }
 
-/// Span-by-span exact Gauss–Legendre accumulation of
-/// `∫ B_i^{(order)} B_j^{(order)}` into `s[fold(i), fold(j)]`.
+/// Energy factor `A` with `AᵀA = Σ_spans ∫ b(x) b(x)ᵀ dx` for the basis `rows`,
+/// whose functions are polynomials of degree `piece_degree` on every span.
 ///
-/// `spans` indexes knot intervals `[t_k, t_{k+1}]`; `out_len` is the raw
-/// (pre-fold) basis dimension of `knot_vector`. On each span only the
-/// `degree + 1` basis functions `k − degree ..= k` are supported, so the
-/// inner accumulation is restricted to that window.
-fn derivative_energy_factor_spans(
-    knot_vector: ArrayView1<f64>,
-    degree: usize,
-    order: usize,
-    spans: std::ops::Range<usize>,
-    out_len: usize,
-    output_dim: usize,
-    fold: impl Fn(usize) -> usize,
-) -> Result<Array2<f64>, BasisError> {
-    // Integrand degree per span is 2(p − m); `p − m + 1` Gauss points are
-    // exact through degree 2(p − m) + 1.
-    let quad_points = degree - order + 1;
-    let (nodes, weights) = gauss_legendre(quad_points);
-    let active_span_count = spans
-        .clone()
-        .filter(|&k| knot_vector[k + 1] > knot_vector[k])
-        .count();
-    let mut factor = Array2::<f64>::zeros((active_span_count * quad_points, output_dim));
-    let mut row = vec![0.0_f64; out_len];
-    let mut workspace = BsplineDerivativeWorkspace::new();
-
-    for (active_span, k) in spans
-        .filter(|&k| knot_vector[k + 1] > knot_vector[k])
-        .enumerate()
-    {
-        let left = knot_vector[k];
-        let right = knot_vector[k + 1];
-        let width = right - left;
-        let mid = 0.5 * (left + right);
-        let half = 0.5 * width;
-        for (quadrature_node, (node, weight)) in nodes.iter().zip(weights.iter()).enumerate() {
-            let factor_row = active_span * quad_points + quadrature_node;
-            let x = mid + half * node;
-            evaluate_bspline_derivative_recurrence_into(
-                order,
-                x,
-                knot_vector,
-                degree,
-                &mut row,
-                &mut workspace,
-                0,
-            )?;
+/// The integrand has degree `2·piece_degree`, which `piece_degree + 1`
+/// Gauss–Legendre points per span integrate exactly.
+fn derivative_energy_factor(
+    rows: &dyn BandedRows,
+    spans: &[(f64, f64)],
+    piece_degree: usize,
+) -> Array2<f64> {
+    let (nodes, weights) = gauss_legendre(piece_degree + 1);
+    let mut factor = Array2::<f64>::zeros((spans.len() * nodes.len(), rows.ncols()));
+    let mut row = vec![0.0_f64; rows.support()];
+    let mut factor_rows = factor.rows_mut().into_iter();
+    for &(start, end) in spans {
+        let (mid, half) = (0.5 * (start + end), 0.5 * (end - start));
+        for ((node, weight), mut entries) in nodes.iter().zip(&weights).zip(&mut factor_rows) {
             let root_weight = (weight * half).sqrt();
-            let support_start = k - degree;
-            for i in support_start..=k {
-                let vi = row[i];
-                if vi == 0.0 {
-                    continue;
-                }
-                let fi = fold(i);
-                factor[[factor_row, fi]] += root_weight * vi;
+            let first = rows.row(mid + half * node, &mut row);
+            for (offset, value) in row.iter().enumerate() {
+                entries[rows.column(first, offset)] = root_weight * value;
             }
         }
     }
-    Ok(factor)
+    factor
 }
 
 #[cfg(test)]
@@ -1273,8 +1218,7 @@ mod tests {
             // Re-accumulate with a deliberately excessive rule by treating the
             // integrand as if it were of much higher degree.
             let (nodes, weights) = gauss_legendre(2 * (degree - order + 1) + 5);
-            let mut row = vec![0.0_f64; num_basis];
-            let mut ws = BsplineDerivativeWorkspace::new();
+            let rows = BsplineRows::new(knots.view(), degree, order).unwrap();
             for k in degree..num_basis {
                 let (a, b) = (knots[k], knots[k + 1]);
                 if b <= a {
@@ -1282,20 +1226,11 @@ mod tests {
                 }
                 for (node, weight) in nodes.iter().zip(weights.iter()) {
                     let x = 0.5 * (a + b) + 0.5 * (b - a) * node;
-                    evaluate_bspline_derivative_recurrence_into(
-                        order,
-                        x,
-                        knots.view(),
-                        degree,
-                        &mut row,
-                        &mut ws,
-                        0,
-                    )
-                    .unwrap();
+                    let row = rows.dense(ndarray::aview1(&[x]));
                     let w = weight * 0.5 * (b - a);
                     for i in 0..num_basis {
                         for j in 0..num_basis {
-                            s_over[[i, j]] += w * row[i] * row[j];
+                            s_over[[i, j]] += w * row[[0, i]] * row[[0, j]];
                         }
                     }
                 }
@@ -1448,22 +1383,12 @@ mod tests {
         }
 
         let points = Array1::linspace(0.0, period, 137);
-        let (coarse_basis, _) = crate::basis::cyclic::create_cyclic_bspline_basis_dense(
-            points.view(),
-            0.0,
-            period,
-            degree,
-            n,
-        )
-        .unwrap();
-        let (fine_basis, _) = crate::basis::cyclic::create_cyclic_bspline_basis_dense(
-            points.view(),
-            0.0,
-            period,
-            degree,
-            2 * n,
-        )
-        .unwrap();
+        let coarse_basis = PeriodicBsplineRows::new(0.0, period, degree, n, 0)
+            .unwrap()
+            .dense(points.view());
+        let fine_basis = PeriodicBsplineRows::new(0.0, period, degree, 2 * n, 0)
+            .unwrap()
+            .dense(points.view());
         let value_error = (&coarse_basis.dot(&coarse) - &fine_basis.dot(&fine))
             .iter()
             .fold(0.0_f64, |error, value| error.max(value.abs()));
@@ -1501,14 +1426,9 @@ mod tests {
 
         let eval = |x: f64| -> f64 {
             let pts = Array1::from(vec![crate::basis::cyclic::wrap_to_period(x, 0.0, period)]);
-            let (b, _) = crate::basis::cyclic::create_cyclic_bspline_basis_dense(
-                pts.view(),
-                0.0,
-                period,
-                degree,
-                n,
-            )
-            .unwrap();
+            let b = PeriodicBsplineRows::new(0.0, period, degree, n, 0)
+            .unwrap()
+            .dense(pts.view());
             (0..n).map(|j| b[[0, j]] * beta[j]).sum()
         };
         // Midpoint rule over a fine grid; central second difference of the value.

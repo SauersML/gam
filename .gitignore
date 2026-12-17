@@ -58,16 +58,5 @@ scripts/geometric_shapes_demo_data/
 # Run results
 *artifacts*
 bench/datasets/hgdp_1kg_pc_data.tsv
-bench/plots/
-bench/runtime/
-bench/results-shards/
-bench/baselines/*.json
-bench/*results*.json
-bench/**/results*.json
-bench/**/RESULTS*
-bench/fuzz_results*.jsonl
-bench/scenarios.*.json
-bench/gam_bench_*/
-bench/tmp_*
-bench/pvalue_calibration/pv-*/results*
 speed.jsonl
+bench/pvalue_calibration/pv-*/results*

@@ -537,7 +537,7 @@ def scan_registrations(tokens: Sequence[Token], crate: Crate) -> None:
             if len(args) == 2:
                 reg.values.append((args[0][0].text, args[1]))
         elif token.text == "exception_class" and tokens[index + 1].text == "!":
-            # `exception_class!(Name, [Base, ...], doc)` (`ffi/ffi_errors.rs`).
+            # `exception_class!(Name, [Base, ...], doc)` (`errors.rs`).
             close = matching(tokens, index + 2)
             args = split_top_level(tokens[index + 3 : close])
             listed = split_top_level(args[1][1:-1])
@@ -1071,6 +1071,9 @@ def exports(crate: Crate, mapper: TypeMapper) -> Exports:
     exceptions = sorted(
         (e for e in crate.exceptions.values() if e.name in exception_names), key=lambda e: e.name
     )
+    forgotten = sorted(crate.functions.keys() - set(reg.functions))
+    if forgotten:
+        raise ValueError(f"no `wrap_pyfunction!` gives Python the functions {forgotten}")
     functions = [crate.functions[name] for name in sorted(set(reg.functions))]
     names = registered | {name for name, _ in reg.values} | {f.name for f in functions}
     return Exports(classes, registered, exceptions, sorted(values), functions, names)

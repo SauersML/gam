@@ -1,11 +1,10 @@
 """Frontend/native-boundary regressions; these do not substitute for native fits."""
-import importlib.util
-from pathlib import Path
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+
+from gamfit import _event_history
 
 
 @pytest.fixture
@@ -14,29 +13,14 @@ def frontend(monkeypatch):
 
     def fit(*args):
         calls.append(args)
-        return SimpleNamespace(subject_ids=lambda: args[3], inference_notes=lambda: [])
+        return SimpleNamespace(
+            predictor=SimpleNamespace, subject_ids=lambda: args[3], inference_notes=lambda: []
+        )
 
-    package = ModuleType("event_history_input_contract")
-    package.__path__ = []
-    binding = ModuleType("event_history_input_contract._binding")
-    binding.rust_module = lambda: SimpleNamespace(fit_event_history=fit)
-    monkeypatch.setitem(sys.modules, package.__name__, package)
-    monkeypatch.setitem(sys.modules, binding.__name__, binding)
-    source = Path(__file__).parents[1] / "gamfit"
-    # The frontend's advisory channel is pure Python: load the real one.
-    warnings_spec = importlib.util.spec_from_file_location(
-        "event_history_input_contract._warnings", source / "_warnings.py"
+    monkeypatch.setattr(
+        _event_history, "rust_module", lambda: SimpleNamespace(fit_event_history=fit)
     )
-    warnings_module = importlib.util.module_from_spec(warnings_spec)
-    monkeypatch.setitem(sys.modules, warnings_spec.name, warnings_module)
-    warnings_spec.loader.exec_module(warnings_module)
-    spec = importlib.util.spec_from_file_location(
-        "event_history_input_contract._event_history",
-        source / "_event_history.py",
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module, calls
+    return _event_history, calls
 
 
 def fit_reference(frontend, profiles, strata=None):
@@ -94,10 +78,9 @@ def test_forecast_strata_are_not_truncated(frontend, stratum):
     module, _ = frontend
     native_calls = []
     native = SimpleNamespace(
-        subject_ids=lambda: [], covariate_names=lambda: ["x"],
-        covariate_levels=lambda: [[]],
+        covariate_names=lambda: ["x"], covariate_levels=lambda: [[]],
         population_forecast=lambda *args: native_calls.append(args),
     )
     with pytest.raises(ValueError):
-        module.EventHistoryModel(native).population_forecast({"x": 0.0}, 0.0, [1.0], stratum=stratum)
+        module.EventHistoryPredictor(native).population_forecast({"x": 0.0}, 0.0, [1.0], stratum=stratum)
     assert native_calls == []

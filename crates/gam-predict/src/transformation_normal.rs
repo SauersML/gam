@@ -195,11 +195,9 @@ impl PredictableModel for TransformationNormalPredictor {
             ));
         }
         Err(EstimationError::InvalidInput(format!(
-            "transformation-normal models cannot report coefficient-uncertainty intervals \
-             (level {} requested for {} rows): propagating the coefficient covariance through \
-             the inverse transform h⁻¹ requires the I-spline basis Jacobian, which is not part \
-             of the persisted quantile grid. Use predict_posterior_mean for the point E[Y|x] \
-             and its response-scale observation (predictive) interval.",
+            "a transformation-normal model has no interval for its mean (level {} requested for \
+             {} rows). For an interval for a new observation, add observation_interval=True \
+             (--observation-interval on the command line).",
             options.confidence_level,
             input.offset.len(),
         )))

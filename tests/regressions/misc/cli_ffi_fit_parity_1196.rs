@@ -97,17 +97,7 @@ fn load_sqrt_dataset(n: usize) -> gam::inference::data::EncodedDataset {
 
 /// Materialize `formula`, then fit it two ways that the CLI and FFI binaries
 /// respectively reduce to, and assert the fits are identical.
-///
-/// `compare_beta` is `false` for the unconstrained `s(x)` control: a single 1-D
-/// Gaussian cubic smooth is detected by the exact O(n) spline-scan fast path,
-/// which `fit_from_formula` routes to (returning `FitResult::SplineScan`) but a
-/// bare `fit_model(request)` does not — both the CLI and the FFI run this same
-/// scan-detection step *before* `fit_model`, so the dense-vs-scan representation
-/// is not a CLI/FFI divergence and the β̂ vectors are not directly comparable.
-/// The shared FitOptions-policy assertion still runs for that case; the β̂
-/// comparison runs on the four shape-constrained smooths (which carry linear
-/// constraints, are ineligible for the scan, and are the #1191 critical cases).
-fn assert_parity_for(formula: &str, ds: &gam::inference::data::EncodedDataset, compare_beta: bool) {
+fn assert_parity_for(formula: &str, ds: &gam::inference::data::EncodedDataset) {
     let cfg = FitConfig::default(); // gaussian / identity / REML — the CLI `fit` default
 
     // ---- The request the formula/FFI path builds. -----------------------------
@@ -140,12 +130,6 @@ fn assert_parity_for(formula: &str, ds: &gam::inference::data::EncodedDataset, c
         got.compute_inference, canonical.compute_inference,
         "materialized FitOptions.compute_inference must equal the shared canonical policy"
     );
-    if !compare_beta {
-        // Unconstrained control: the policy parity above is the assertion of
-        // interest; the scan/dense representation split (see fn docs) makes the
-        // coefficient vectors non-comparable.
-        return;
-    }
 
     // (2a) The FFI's standard entry is `fit_formula_to_payload`, which materializes
     // with the adaptive-resolution loop armed, exactly as the CLI's
@@ -214,14 +198,14 @@ fn cli_and_ffi_standard_fit_paths_are_identical_by_construction() {
     // Unconstrained control plus all four #1191 shape-constrained smooths: the
     // shape constraint is what drove the indefinite-Hessian ALO abort that made
     // the CLI and FFI behave differently, so it is the critical parity case.
-    for (formula, compare_beta) in [
-        ("y ~ s(x)", false),
-        ("y ~ s(x, shape=monotone_increasing)", true),
-        ("y ~ s(x, shape=monotone_decreasing)", true),
-        ("y ~ s(x, shape=convex)", true),
-        ("y ~ s(x, shape=concave)", true),
+    for formula in [
+        "y ~ s(x)",
+        "y ~ s(x, shape=monotone_increasing)",
+        "y ~ s(x, shape=monotone_decreasing)",
+        "y ~ s(x, shape=convex)",
+        "y ~ s(x, shape=concave)",
     ] {
-        assert_parity_for(formula, &ds, compare_beta);
+        assert_parity_for(formula, &ds);
     }
 
     // Touch the module path so the import is exercised even if the inner asserts

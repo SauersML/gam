@@ -10,8 +10,7 @@
 //! simulation divergence") corrupt. A recycled or mis-scaled SE under-covers a
 //! new observation even when the mean band looks fine.
 //!
-//! Model: `y ~ s(x1) + s(x2)`, family = gaussian (two smooths ⇒ dense standard
-//! path). The predictive interval is requested via
+//! Model: `y ~ s(x1) + s(x2)`, family = gaussian. The predictive interval is requested via
 //! `PredictUncertaintyOptions::includeobservation_interval`, giving
 //! `observation_lower/upper = μ̂ ± z·√(Var(μ̂) + σ̂²)`. Coverage sweep: draw a
 //! low-frequency additive truth, fit, then draw a genuinely NEW observation
@@ -94,8 +93,7 @@ fn simulate_dataset(
 fn predictive_interval(fit: &FitResult, level: f64) -> (Array1<f64>, Array1<f64>) {
     let FitResult::Standard(standard) = fit else {
         panic!(
-            "gaussian `y ~ s(x1) + s(x2)` must fit through the dense standard path, \
-             got a different FitResult variant"
+            "gaussian `y ~ s(x1) + s(x2)` must give a standard fit"
         );
     };
     let design = standard.design.design.clone();

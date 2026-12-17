@@ -123,7 +123,7 @@ impl StudentTScale {
         // `O(ν^{−k−1})` against polygammas of size `ln ν` or `ν^{−k}`, and their
         // direct difference keeps only seven digits of the ν-score at `ν ≈ 5·10⁷`.
         let [digamma_gap, trigamma_gap, ..] =
-            gam_math::special::polygamma_half_shift_gap_stack(0.5 * nu, 2);
+            gam_math::special::polygamma_shift_gap_stack(0.5 * nu, 0.5, 2);
         let half_digamma_gap = 0.5 * digamma_gap;
         let quarter_trigamma_gap = 0.25 * trigamma_gap;
         let scale = Self {

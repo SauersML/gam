@@ -1,7 +1,7 @@
 use super::*;
+use gam::families::inference::coefficient_layout::draw_names;
 use gam::families::inference::saved_summary::{saved_model_report_input, saved_model_summary};
 use gam::families::inference::summary_text::render_summary_text;
-
 
 fn saved_alo_report_data(
     alo: gam_predict::SavedModelAloDiagnostics,
@@ -79,7 +79,7 @@ fn saved_alo_report_data(
 
 pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
     validate_positive_optional_usize("--samples", args.samples)?;
-    reject_multinomial_model(&args.model, "sample")?;
+    refuse_multi_output_model(&args.model, "sample")?;
     let model = SavedModel::load_from_path(&args.model)?;
     let ds = load_datasetwith_model_schema_for_diagnostics(&args.data, &model)?;
     require_dataset_rows("sample", &args.data, ds.values.nrows())?;
@@ -107,16 +107,15 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
         .unwrap_or_else(|| default_output_path_from_model(&args.model, ".posterior.csv"));
 
     let n_coeffs = nuts.samples.ncols();
-    let coeff_name = |j: usize| -> String { format!("beta_{j}") };
+    let names = draw_names(&model, n_coeffs)?;
 
     // Write raw posterior samples CSV with appropriate column headers.
     {
-        let headers: Vec<String> = (0..n_coeffs).map(&coeff_name).collect();
         let mut wtr = csv::WriterBuilder::new()
             .has_headers(true)
             .from_path(&out)
             .map_err(|e| format!("failed to create output csv '{}': {e}", out.display()))?;
-        wtr.write_record(&headers)
+        wtr.write_record(&names)
             .map_err(|e| format!("failed to write csv header: {e}"))?;
         for i in 0..nuts.samples.nrows() {
             let row: Vec<String> = (0..n_coeffs)
@@ -136,24 +135,24 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
     );
 
     // Print posterior coefficient summary with 95% credible intervals.
+    let width = names.iter().map(|name| name.chars().count()).fold(5, usize::max);
     cli_out!();
     cli_out!(
-        "  {:<10} {:>12} {:>12} {:>12} {:>12}",
+        "  {:<width$} {:>12} {:>12} {:>12} {:>12}",
         "coeff",
         "post_mean",
         "post_std",
         "ci_2.5%",
         "ci_97.5%"
     );
-    cli_out!("  {}", "-".repeat(62));
-    for j in 0..n_coeffs {
+    cli_out!("  {}", "-".repeat(width + 52));
+    for (j, name) in names.iter().enumerate() {
         // Use posterior_mean_of to compute per-coefficient posterior mean from
         // the MCMC draws (functional API over the sample matrix).
         let pm = nuts.posterior_mean_of(|row| row[j]);
         let (lo, hi) = nuts.posterior_interval_of(|row| row[j], 2.5, 97.5);
         cli_out!(
-            "  {:<10} {:>12.6} {:>12.6} {:>12.6} {:>12.6}",
-            coeff_name(j),
+            "  {name:<width$} {:>12.6} {:>12.6} {:>12.6} {:>12.6}",
             pm,
             nuts.posterior_std[j],
             lo,
@@ -197,11 +196,11 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
             "ci_97.5",
         ])
         .map_err(|e| format!("failed to write summary csv header: {e}"))?;
-        for j in 0..n_coeffs {
+        for (j, name) in names.iter().enumerate() {
             let pm = nuts.posterior_mean_of(|row| row[j]);
             let (lo, hi) = nuts.posterior_interval_of(|row| row[j], 2.5, 97.5);
             wtr.write_record(&[
-                coeff_name(j),
+                name.clone(),
                 format!("{pm:.8}"),
                 format!("{:.8}", nuts.posterior_std[j]),
                 format!("{lo:.8}"),
@@ -218,10 +217,12 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
 }
 
 pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
-    reject_multinomial_model(&args.model, "generate")?;
+    refuse_multi_output_model(&args.model, "generate")?;
     let model = SavedModel::load_from_path(&args.model)?;
 
-    let ds = load_datasetwith_model_schema(&args.data, &model)?;
+    // A weighted fit draws each row at its own weight, so the weight column is an input here.
+    let weight_column = model.weight_column.clone();
+    let ds = load_datasetwith_model_schema_extra(&args.data, &model, weight_column.as_slice())?;
     require_dataset_rows("generate", &args.data, ds.values.nrows())?;
     let col_map = ds.column_map();
     let training_headers = model.training_headers.as_ref();
@@ -357,7 +358,10 @@ pub(crate) fn run_generate_unified(
 }
 
 pub(crate) fn run_summary(args: SummaryArgs) -> CliResult<()> {
-    reject_multinomial_model(&args.model, "summary")?;
+    if saved_model_kind(&args.model).as_deref() == Some(SAVED_RESPONSE_GEOMETRY_KIND) {
+        return run_summary_response_geometry(&args);
+    }
+    refuse_multi_output_model(&args.model, "summary")?;
     let model = SavedModel::load_from_path(&args.model)?;
     let summary = saved_model_summary(&model).map_err(|err| err.to_string())?;
     // `--json` prints the payload itself, the document gamfit's
@@ -377,19 +381,18 @@ pub(crate) fn run_summary(args: SummaryArgs) -> CliResult<()> {
 }
 
 pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
-    reject_multinomial_model(&args.model, "report")?;
+    refuse_multi_output_model(&args.model, "report")?;
     let model = SavedModel::load_from_path(&args.model)?;
     // The report card of the saved model has one owner, which gamfit's
     // `Model.report()` renders too. This command adds only what the data it is
     // given can show.
     let mut input = saved_model_report_input(&model, args.model.display().to_string())?;
-    // Spline-scan (#1030/#1034/#1046) and residual-cascade (#1032) models keep
-    // only their exact smoother's posterior, not a dense fit_result, so the card
+    // Residual-cascade (#1032) models keep only their smoother's posterior, not a dense fit_result, so the card
     // shows the reconstructed scalar quantities and nothing is computed from data.
-    if model.spline_scan.is_some() || model.residual_cascade.is_some() {
+    if model.residual_cascade.is_some() {
         if args.data.is_some() {
             input.notes.push(
-                "Data provided, but held-out diagnostics for exact state-space smoother \
+                "Data provided, but held-out diagnostics for residual-cascade \
                  models are served through the predict() path; the CLI report shows the \
                  fitted scalar quantities only."
                     .to_string(),
@@ -598,7 +601,6 @@ pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
                         matches!(term.metadata, gam::basis::BasisMetadata::MeasureJet { .. })
                     }) {
                         gam::inference::model::saved_lambdas_index_rebuilt_layout(
-                            &spec,
                             design.penalties.len(),
                             &fit,
                             "report measure-jet spectrum",
@@ -631,14 +633,9 @@ pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
                             else {
                                 break;
                             };
-                            let gam::basis::PenaltySource::Other(label) = &info.penalty.source
+                            let gam::basis::PenaltySource::MeasureJetScale { level } =
+                                info.penalty.source
                             else {
-                                continue;
-                            };
-                            let Some(level_txt) = label.strip_prefix("measure_jet_scale_") else {
-                                continue;
-                            };
-                            let Ok(level) = level_txt.parse::<usize>() else {
                                 continue;
                             };
                             let Some(&c_raw) = raw_penalty_normalization_scales.get(level) else {

@@ -52,8 +52,8 @@ pub(crate) const DEFAULT_MATERN_NU: MaternNu = MaternNu::FiveHalves;
 
 /// Admissible `lmax=` for the truncated Wahba sphere kernels, matching the
 /// documented range on [`SphereWahbaKernel::SobolevTruncated`]. The lower end
-/// keeps at least a few degrees of resolution; the upper end is the bound the
-/// device kernel bakes in as a compile-time `#define`.
+/// keeps at least a few degrees of resolution; the upper end bounds the work of
+/// one kernel entry, which is one recurrence step per degree.
 const SPHERE_TRUNCATION_LMAX_RANGE: std::ops::RangeInclusive<usize> = 5..=200;
 
 /// Default row-chunk size for the out-of-core PCA-basis smooth when the
@@ -3662,8 +3662,7 @@ pub(crate) fn build_smooth_basis(
                     if !(SPHERE_TRUNCATION_LMAX_RANGE).contains(&lmax) {
                         return Err(format!(
                             "sphere smooth: lmax={lmax} is out of range; the truncated Wahba \
-                             kernels support lmax in {}..={} (the device kernel bakes it in as a \
-                             compile-time bound)",
+                             kernels support lmax in {}..={}",
                             SPHERE_TRUNCATION_LMAX_RANGE.start(),
                             SPHERE_TRUNCATION_LMAX_RANGE.end()
                         ));
@@ -4737,7 +4736,8 @@ pub(crate) fn build_smooth_basis(
             ) {
                 Some(canonical) => crate::removed_spellings::smooth_type_error(other, canonical),
                 None => TermBuilderError::unsupported_feature(format!(
-                    "unsupported smooth type '{other}'"
+                    "unsupported smooth type '{other}'; bs= takes ps, cr, cyclic, tps, duchon, \
+                     matern, sphere, curv, mjs, pca, fs, sz or re"
                 ))
                 .to_string(),
             },

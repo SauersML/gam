@@ -21,7 +21,6 @@ gam-terms = { path = "../gam-terms", version = "=0.3.157" }
 csv = "1.4.0"
 faer = "0.24.4"
 ndarray = { version = "0.17.2", features = ["serde", "rayon"] }
-npyz = "0.9.1"
 rand = "0.10.1"
 
 [dev-dependencies]

@@ -388,7 +388,6 @@ fn saved_marginal_slope_hazard_replay_differentiates_moving_slope_2767() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
-        latent_z_calibration: None,
         latent_z_conditional_calibration: None,
         latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
         residual_repair: None,

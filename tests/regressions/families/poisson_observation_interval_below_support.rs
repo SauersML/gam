@@ -1,7 +1,7 @@
 //! Bug hunt: the response-scale *observation* (prediction) interval is not
 //! clamped to the family's response support, so a Poisson model — whose response
 //! is a non-negative count (`y >= 0`, see
-//! `ResponseFamily::response_support_requirement` in `src/types.rs`) — reports
+//! `ResponseFamily::response_support_requirement`) — reports
 //! observation-interval lower bounds that are strictly negative.
 //!
 //! The mean (confidence) interval respects the support: for a log-link family it

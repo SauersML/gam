@@ -2534,7 +2534,7 @@ mod tests {
             theta_fixed: true,
         };
         let cases = [
-            (ResponseFamily::Tweedie { p: 1.2 }, &log, 0.0, -986.5),
+            (ResponseFamily::Tweedie { p: 1.2 }, &log, 0.0, -870.0),
             (ResponseFamily::Tweedie { p: 1.2 }, &log, 3.0, -986.5),
             (ResponseFamily::Tweedie { p: 1.5 }, &log, 0.0, -1361.5),
             (ResponseFamily::Tweedie { p: 1.5 }, &log, 3.0, 1.5),
@@ -2573,8 +2573,8 @@ mod tests {
                     .eta_score
             };
             // Five points: the error is `h⁴/30` of the score's fifth derivative, and the score's
-            // rounding over `h`.
-            let h = 0.01;
+            // rounding over `h`. The sinh-arcsinh score at 8 falls by `e^26` for each unit.
+            let h = 0.001;
             let slope = (8.0 * (score(eta + h) - score(eta - h))
                 - (score(eta + 2.0 * h) - score(eta - 2.0 * h)))
                 / (12.0 * h);

@@ -49,10 +49,7 @@
 //! (`outer_gradient_tolerance`, `src/solver/outer_strategy/run.rs:1724-1735`).
 //! When the whole Gaussian objective is `O(a²) ≪ 1`, those absolute floors swamp
 //! the real signal, so the outer optimizer declares premature convergence at an
-//! over-smoothed λ instead of descending to the (scale-invariant) optimum. The
-//! exact O(n) state-space spline scan (`double_penalty=false`), which selects λ
-//! by a scale-free golden section on `log λ`, is by contrast invariant to ~1e-15
-//! at `a = 1e-6` — isolating the defect to the general double-penalty REML path.
+//! over-smoothed λ instead of descending to the (scale-invariant) optimum.
 //!
 //! When the selection is made scale-equivariant (e.g. by normalizing the
 //! convergence scale by the weighted response variance, mirroring the existing

@@ -100,7 +100,7 @@ def test_summary_renders_every_lambda_no_truncation() -> None:
     )
     m = gamfit.fit(df, "y ~ s(x) + s(z)", family="multinomial")
 
-    saved = json.loads(m.dumps())["saved"]
+    saved = json.loads(m.dumps())["model"]
     per_block = saved["lambdas_per_block"]
     assert len(per_block) == 3
     # The double penalty must produce more λ per block than smooth terms,

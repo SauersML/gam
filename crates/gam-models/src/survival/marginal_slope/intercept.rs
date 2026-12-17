@@ -87,7 +87,7 @@ impl SurvivalMarginalSlopeFamily {
                 .and_then(|cache| cache.load(row, kind, beta_tag))
         });
         let a_init = cached_a.unwrap_or(a_closed_form);
-        let solve_result = monotone_root::solve_monotone_root_detailed(
+        let solve_result = monotone_root::solve_monotone_root(
             eval,
             a_init,
             "survival intercept",
@@ -163,7 +163,7 @@ impl SurvivalMarginalSlopeFamily {
     /// its own positive probability, and on a finite law every node does, so
     /// nothing subtracts probabilities near one and nothing subtracts the
     /// target `Φ(∓q)`.
-    fn calibration_smaller_tail(
+    pub(crate) fn calibration_smaller_tail(
         &self,
         law: Option<AnchorGrid<'_>>,
         a: f64,

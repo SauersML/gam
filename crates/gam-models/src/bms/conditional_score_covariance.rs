@@ -89,9 +89,7 @@
 //! Each fitted linear predictor (`φ_{jk}(a)` and `log d_j(a)`) is clamped at
 //! evaluation to the range it took over the TRAINING rows. The bound is the
 //! data's, not a constant: a linear predictor is identified only on the range
-//! the sample explored, and holding the boundary value beyond it is the same
-//! monotone-extrapolation contract [`crate::bms::LatentZRankIntCalibration`]
-//! already states for out-of-support scores. Without it a predict row far
+//! the sample explored, so its boundary value is held beyond it. Without it a predict row far
 //! outside the training hull could return an arbitrarily large `Σ(a)` from a
 //! model that had no evidence there.
 //!

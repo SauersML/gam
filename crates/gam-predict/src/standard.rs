@@ -1,5 +1,4 @@
 use super::*;
-use std::borrow::Cow;
 
 /// Standard (single-block) GAM predictor.
 pub(crate) struct StandardPredictor {
@@ -56,17 +55,26 @@ impl StandardPredictor {
 }
 
 impl StandardPredictor {
-    /// The design in this predictor's whole coefficient frame, and those
-    /// coefficients. With a link wiggle this is [`frozen_warp_design`].
-    fn joint_design<'a>(
+    /// The linear predictor, with standard errors when a covariance `backend` is given.
+    fn eta_from_backend(
         &self,
-        input: &'a PredictInput,
-    ) -> Result<(Cow<'a, DesignMatrix>, Array1<f64>), EstimationError> {
+        input: &PredictInput,
+        backend: Option<&PredictionCovarianceBackend<'_>>,
+    ) -> Result<(Array1<f64>, Option<Array1<f64>>), EstimationError> {
         let Some(runtime) = self.link_wiggle.as_ref() else {
-            return Ok((Cow::Borrowed(&input.design), self.beta.clone()));
+            let eta = input.design.dot(&self.beta) + &input.offset;
+            let se = backend.map(|backend| eta_standard_errors_from_backend(&input.design, backend));
+            return Ok((eta, se.transpose()?));
         };
-        let coefficients = self.beta.iter().chain(&runtime.beta).copied().collect();
-        Ok((Cow::Owned(frozen_warp_design(runtime, input)?), coefficients))
+        let warped = WarpedIndex::new(runtime, input, &self.beta)?;
+        let se = backend.map(|backend| warped.standard_errors(&input.design, backend));
+        let se = se.transpose()?;
+        Ok((warped.eta, se))
+    }
+
+    /// The number of coefficients of the mean and of a learned link together.
+    fn coefficient_count(&self) -> usize {
+        self.beta.len() + self.link_wiggle.as_ref().map_or(0, |runtime| runtime.beta.len())
     }
 
     /// The point prediction, with standard errors when a covariance `backend`
@@ -76,14 +84,10 @@ impl StandardPredictor {
         input: &PredictInput,
         backend: Option<&PredictionCovarianceBackend<'_>>,
     ) -> Result<PredictionWithSE, EstimationError> {
-        let (design, coefficients) = self.joint_design(input)?;
-        let eta = design.dot(&coefficients) + &input.offset;
+        let (eta, eta_se) = self.eta_from_backend(input, backend)?;
         let strategy = strategy_for_family(self.family.clone(), self.link_kind.as_ref());
         // One jet evaluation gives the mean and the slope its delta-method SE needs.
         let (mean, dmu_deta) = inverse_link_mean_and_d1(&strategy, eta.view())?;
-        let eta_se = backend
-            .map(|backend| eta_standard_errors_from_backend(&design, backend))
-            .transpose()?;
         let mean_se = eta_se
             .as_ref()
             .map(|se| delta_method_mean_se_from_d1(&dmu_deta, se));
@@ -103,15 +107,16 @@ impl StandardPredictor {
         input: &PredictInput,
         fit: &UnifiedFitResult,
     ) -> Result<LinearState, EstimationError> {
-        let (design, coefficients) = self.joint_design(input)?;
         let backend = require_posterior_mean_backend(
             fit,
             self.covariance.as_ref(),
-            coefficients.len(),
+            self.coefficient_count(),
             "standard link-wiggle posterior mean",
         )?;
-        let eta = design.dot(&coefficients) + &input.offset;
-        let eta_se = eta_standard_errors_from_backend(&design, &backend)?;
+        let (eta, eta_se) = self.eta_from_backend(input, Some(&backend))?;
+        let eta_se = eta_se.ok_or_else(|| {
+            EstimationError::InvalidInput("a covariance gave no standard errors".to_string())
+        })?;
         let strategy = strategy_for_family(self.family.clone(), self.link_kind.as_ref());
         let quadctx = gam_solve::quadrature::QuadratureContext::new();
         // `E[g⁻¹(η)]` can genuinely overflow f64 on a degenerate fit (se in the
@@ -178,10 +183,8 @@ impl PredictionTransform for StandardPredictor {
                 // here; the wiggle-free path is served by the dedicated
                 // `predict_gamwith_uncertainty` engine, which already threads the
                 // mode through `select_uncertainty_backend`.
-                let p_total = self.beta.len()
-                    + self.link_wiggle.as_ref().map_or(0, |runtime| runtime.beta.len());
                 let (backend, covariance_source) = fit.select_uncertainty_backend(
-                    p_total,
+                    self.coefficient_count(),
                     covariance_mode,
                     "standard link-wiggle",
                 )?;
@@ -249,8 +252,7 @@ impl PredictableModel for StandardPredictor {
         &self,
         input: &PredictInput,
     ) -> Result<PredictResult, EstimationError> {
-        let (design, coefficients) = self.joint_design(input)?;
-        let eta = design.dot(&coefficients) + &input.offset;
+        let (eta, _) = self.eta_from_backend(input, None)?;
         let strategy = strategy_for_family(self.family.clone(), self.link_kind.as_ref());
         let mean = strategy.inverse_link_array(eta.view())?;
         Ok(PredictResult { eta, mean })
@@ -400,9 +402,8 @@ impl PredictableModel for StandardPredictor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_models::wiggle::monotone_wiggle_basis_with_derivative_order;
     use gam_problem::StandardLink;
-    use ndarray::{Array2, array, s};
+    use ndarray::{Array2, array};
 
     fn make_std(beta: Array1<f64>, family: LikelihoodSpec) -> StandardPredictor {
         StandardPredictor {
@@ -425,51 +426,52 @@ mod tests {
         }
     }
 
-    /// #2141: a flexible-link fit holds its warp index fixed, and its saved
-    /// covariance is the solver's one lifted through `β_saved = β − A·β_w`. So
-    /// `Var(η)` is `x·V_β·xᵀ + b⊥·V_w·b⊥ᵀ` with `b⊥ = B(u) − x·A`, and moving the
-    /// mean coefficients by `δ` moves `η` by `x·δ`. A warp index that follows
-    /// `β_saved` breaks both, the first by the whole aliased variance `A·V_w·Aᵀ`.
+    /// The standard errors of a fit with a learned link are those of the predictor it reports,
+    /// whose index moves with the mean coefficients. The derivative here comes from predictions
+    /// at moved coefficients.
     #[test]
-    fn frozen_warp_uncertainty_is_that_of_the_fitted_model() {
-        let knots = array![-2.0, -2.0, -2.0, -2.0, -0.7, 0.3, 1.1, 2.0, 2.0, 2.0, 2.0];
-        let width = monotone_wiggle_basis_with_derivative_order(array![0.0].view(), &knots, 3, 0)
-            .expect("warp basis")
-            .ncols();
-        let source = array![0.2, 0.9];
+    fn a_learned_links_standard_errors_follow_its_own_predictor_4630() {
+        let knots = array![-5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let warp = [0.3, -0.2, 0.25, 0.1, -0.15];
         let x = Array2::from_shape_fn((7, 2), |(i, j)| [1.0, -1.5 + 0.5 * i as f64][j]);
-        let offset = Array1::from_elem(7, 0.1);
-        let runtime = SavedLinkWiggleRuntime {
-            knots: knots.to_vec(),
-            degree: 3,
-            penalty_metadata: None,
-            beta: vec![0.4; width],
-            frozen_index_beta: Some(source.to_vec()),
+        let input = simple_input(x, Array1::from_elem(7, 0.1));
+        let predictor_at = |coefficients: &Array1<f64>| {
+            let mean = coefficients.slice(ndarray::s![..2]).to_owned();
+            let mut predictor = make_std(mean, LikelihoodSpec::gaussian_identity());
+            predictor.link_wiggle = Some(SavedLinkWiggleRuntime {
+                knots: knots.to_vec(),
+                degree: 4,
+                penalty_metadata: None,
+                beta: coefficients.iter().skip(2).copied().collect(),
+                centred: true,
+            });
+            predictor
         };
-        let alias = Array2::from_shape_fn((2, width), |(i, j)| [0.5, 0.1 * (j + 1) as f64][i]);
-        let index = x.dot(&source) + &offset;
-        let residual_warp = runtime.design(&index).expect("warp at the index") - x.dot(&alias);
-        let (v_beta, v_warp) = (0.01, 4.0);
-        let solver = Array1::from_shape_fn(2 + width, |j| if j < 2 { v_beta } else { v_warp });
-        let mut lift = Array2::<f64>::eye(2 + width);
-        lift.slice_mut(s![..2, 2..]).assign(&(-&alias));
-        let mut predictor = make_std(array![-0.6, 0.3], LikelihoodSpec::gaussian_identity());
-        predictor.covariance = Some((&lift * &solver).dot(&lift.t()));
-        predictor.link_wiggle = Some(runtime);
-        let input = simple_input(x.clone(), offset);
-
+        let fitted: Array1<f64> = [0.2, 0.9].into_iter().chain(warp).collect();
+        let width = fitted.len();
+        let spread = Array2::from_shape_fn((width, width), |(i, j)| {
+            (0.7 * i as f64 + 1.9 * j as f64).sin()
+        });
+        let covariance = spread.dot(&spread.t()) + Array2::<f64>::eye(width) * 0.1;
+        let mut predictor = predictor_at(&fitted);
+        predictor.covariance = Some(covariance.clone());
         let state = predictor.predict_with_uncertainty(&input).expect("prediction");
-        let se = state.eta_se.expect("standard errors");
-        for (row, &se) in se.iter().enumerate() {
-            let (x, warp) = (x.row(row), residual_warp.row(row));
-            let expected = (v_beta * x.dot(&x) + v_warp * warp.dot(&warp)).sqrt();
-            assert!((se - expected).abs() < 1e-9 * expected, "row {row}: {se} vs {expected}");
+        let step = 1e-5;
+        let mut gradient = Array2::<f64>::zeros((7, width));
+        for k in 0..width {
+            let eta = |signed: f64| {
+                let mut moved = fitted.clone();
+                moved[k] += signed;
+                predictor_at(&moved).predict_plugin_response(&input).expect("moved").eta
+            };
+            gradient.column_mut(k).assign(&((eta(step) - eta(-step)) / (2.0 * step)));
         }
-        let step = array![1.0, -2.0];
-        predictor.beta += &step;
-        let moved = predictor.predict_plugin_response(&input).expect("moved").eta;
-        for (change, expected) in (moved - &state.eta).iter().zip(&x.dot(&step)) {
-            assert!((change - expected).abs() < 1e-12, "{change} vs {expected}");
+        let straight = (&gradient.column(0) - 1.0).mapv(f64::abs).sum();
+        assert!(straight > 0.1, "the warp has to bend the link here: {straight}");
+        let variance = gradient.dot(&covariance);
+        for (row, &se) in state.eta_se.expect("standard errors").iter().enumerate() {
+            let expected = variance.row(row).dot(&gradient.row(row)).sqrt();
+            assert!((se - expected).abs() < 1e-7 * expected, "row {row}: {se} vs {expected}");
         }
     }
 

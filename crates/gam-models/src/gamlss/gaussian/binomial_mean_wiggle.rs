@@ -6,85 +6,40 @@ use super::*;
 
 use gam_row_macros::row_program;
 
+/// A binomial response with a learned link, `g(μ) = q = η + h(η)` for the warp `h` of a
+/// [`CentredWarp`]. The index `η` and the warp are solved for together, so the warp's columns
+/// move with the index.
 #[derive(Clone)]
 pub struct BinomialMeanWiggleFamily {
     pub y: Array1<f64>,
     pub weights: Array1<f64>,
     pub link_kind: InverseLink,
-    pub wiggle_knots: Array1<f64>,
-    pub wiggle_degree: usize,
-    /// Resource policy threaded into PsiDesignMap construction during
-    /// exact-Newton joint psi evaluation. Defaults to
-    /// `ResourcePolicy::default_library()` when the family is built without
-    /// an explicit policy.
+    pub warp: CentredWarp,
+    /// The memory policy of the designs that the length scales move.
     pub policy: gam_runtime::resource::ResourcePolicy,
-    /// The **frozen, identifiable** warp design
-    /// `B⊥ = (I - P_X) B(η̂)` used for the duration of one inner joint-Newton
-    /// solve (#1596). `None` preserves the original dynamic-basis behaviour;
-    /// `Some(B⊥)` switches the family into the
-    /// frozen-basis Gauss-Newton mode.
-    ///
-    /// **Why frozen.** The fully-coupled `q = η + B(η)·β_w` model regenerates the
-    /// monotone I-spline basis at the *moving* `η` every cycle. The trust-region
-    /// quadratic model freezes `B` at the cycle-start `η`, but the line search
-    /// re-evaluates the objective with `B` rebuilt at the trial `η`; for any step
-    /// that moves `η` the actual reduction diverges from the model, the trust
-    /// radius collapses, and the constrained KKT certificate refuses every
-    /// iterate (`active_set_incomplete`) even when the optimal warp is flat.
-    /// Freezing `B(η̂)` makes `q = η + B⊥·β_w` linear in `(β_η, β_w)` with
-    /// `∂q/∂η = 1` and no `∂B/∂η` chain term — a well-conditioned two-block GLM
-    /// that certifies. The caller re-freezes at the refit `η̂` and returns only
-    /// after the caller-supplied outer convergence policy certifies the resulting
-    /// Gauss-Newton fixed point (`fit_binomial_mean_wiggle`).
-    ///
-    /// **Why observation-space residualized (identifiable).** A monotone
-    /// I-spline of the linear predictor `η` can represent mean-block directions,
-    /// so the raw `B(η̂)` columns alias `X`. The caller fits
-    /// `B⊥ = B - X A`, with `A = (XᵀX)^+XᵀB`, removing only that aliased
-    /// observation-space component while preserving the standard I-spline
-    /// coefficient coordinate. Consequently the exact structural constraint is
-    /// still simply `β_w ≥ 0`; prediction reconstructs `B(η_new)·β_w` and
-    /// compensates the saved mean coefficient by `-Aβ_w`.
-    pub frozen_warp_design: Option<Arc<Array2<f64>>>,
 }
 
 impl MonotoneWiggleFamily for BinomialMeanWiggleFamily {
     fn wiggle_knots(&self) -> &Array1<f64> {
-        &self.wiggle_knots
+        self.warp.knots()
     }
 
     fn wiggle_degree(&self) -> usize {
-        self.wiggle_degree
+        self.warp.degree()
+    }
+
+    fn wiggle_basiswith_options(
+        &self,
+        q0: ArrayView1<'_, f64>,
+        options: BasisOptions,
+    ) -> Result<Array2<f64>, String> {
+        self.warp.basis(q0, options.derivative_order)
     }
 }
 
-pub(crate) struct BinomialMeanWiggleGeometry {
-    pub(crate) basis: Array2<f64>,
-    pub(crate) basis_d1: Array2<f64>,
-    pub(crate) basis_d2: Array2<f64>,
-    pub(crate) basis_d3: Array2<f64>,
-    pub(crate) dq_dq0: Array1<f64>,
-    pub(crate) d2q_dq02: Array1<f64>,
-    pub(crate) d3q_dq03: Array1<f64>,
-    pub(crate) d4q_dq04: Array1<f64>,
-}
-
-/// The direction-independent pieces every directional Hessian operator of one binomial
-/// mean-wiggle workspace reads: the wiggle geometry at the workspace's frozen states and every
-/// design as a shared channel. The workspace builds this once, so its operators share one
-/// geometry and one pair-gram identity per design (#2940).
-pub(crate) struct BmwOperatorGeometry {
-    pub(crate) geometry: BinomialMeanWiggleGeometry,
-    pub(crate) x_eta: SharedDesign,
-    pub(crate) basis: SharedDesign,
-    pub(crate) basis_d1: SharedDesign,
-    pub(crate) basis_d2: SharedDesign,
-    pub(crate) basis_d3: SharedDesign,
-}
-
 // The row loss `ℓ(q)` with `q = η + w(η)`, in the Taylor coordinates of the wiggle
-// at the row's `η`: channel `wiggle_d` moves the `d`th derivative of `w` there.
-// `slope` and `warp_d` are the derivatives of `q` in `η`, `m_k` those of `ℓ` in `q`.
+// at the row's `η` (see [`binomial_ls_wiggle_loss`]). `slope` and `warp_d` are the
+// derivatives of `q` in `η`, `m_k` those of `ℓ` in `q`.
 row_program! {
     pub(crate) fn mean_wiggle_loss(
         eta, wiggle_0, wiggle_1, wiggle_2, wiggle_3;
@@ -119,6 +74,8 @@ pub(crate) struct MeanWiggleRow {
 }
 
 impl ChannelRow<5> for MeanWiggleRow {
+    const TAYLOR_ORDER: [i32; 5] = [-1, 0, 1, 2, 3];
+
     fn gradient_hessian(&self) -> ([f64; 5], [[f64; 5]; 5]) {
         let ([d1, d2, d3, d4], [m1, m2, m3, m4]) = (self.warp, self.loss);
         let (_, gradient, hessian, _) =
@@ -161,22 +118,12 @@ impl ChannelRowFamily<5> for BinomialMeanWiggleFamily {
             }
             .into());
         }
-        let (basis, warp) = match self.frozen_warp_design.as_ref() {
-            // The pinned warp design does not move with the live `η`, so
-            // `q = η + B⊥·β_w` has slope one and no basis derivative (#1596).
-            Some(frozen) => (vec![frozen.as_ref().clone()], vec![[1.0, 0.0, 0.0, 0.0]; n]),
-            None => self.wiggle_taylor(eta.view(), betaw.view(), directions + 2)?,
-        };
+        let (basis, warp) = self.wiggle_taylor(eta.view(), betaw.view(), directions + 2)?;
         let rows = (0..n).into_par_iter().map(|i| {
-            let (y, weight, q) = (self.y[i], self.weights[i], eta[i] + etaw[i]);
-            let (m1, m2, m3) = self.neglog_q_derivatives(y, weight, q)?;
-            let m4 = match directions {
-                2 => self.neglog_q_fourth_derivative(y, weight, q)?,
-                _ => 0.0,
-            };
+            let q = eta[i] + etaw[i];
             Ok(MeanWiggleRow {
                 warp: warp[i],
-                loss: [m1, m2, m3, m4],
+                loss: self.loss_derivatives(self.y[i], self.weights[i], q, directions == 2)?,
             })
         });
         Ok(LikelihoodRows {
@@ -187,116 +134,22 @@ impl ChannelRowFamily<5> for BinomialMeanWiggleFamily {
 }
 
 impl BinomialMeanWiggleFamily {
-    /// Check a caller-supplied block-state set against this family's fixed
-    /// two-block layout (η, wiggle).
-    ///
-    /// The per-block hooks are handed the whole state set alongside a
-    /// `block_idx` into it, so a set of the wrong length means `block_idx` is
-    /// indexing a layout this family does not own. Callers are permitted to
-    /// pass an empty slice when they have no states to offer (the constraint
-    /// cone and the non-negativity projection are both β-local), and an empty
-    /// slice makes no layout claim to check.
-    fn check_supplied_block_states(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<(), String> {
-        if block_states.is_empty() {
-            return Ok(());
-        }
-        validate_block_count::<String>("BinomialMeanWiggleFamily", 2, block_states.len())
-    }
-
     pub const BLOCK_ETA: usize = 0;
     pub(crate) const BLOCK_WIGGLE: usize = 1;
 
-    pub(crate) fn wiggle_geometry(
-        &self,
-        q0: ArrayView1<'_, f64>,
-        beta_link_wiggle: ArrayView1<'_, f64>,
-    ) -> Result<BinomialMeanWiggleGeometry, String> {
-        // Frozen-basis (#1596): the warp offset `s = B⊥·β_w` uses the pinned,
-        // identifiable design `B⊥ = (I-P_X)B(η̂)`, so it is a per-row constant w.r.t.
-        // the *live* linear predictor `η`. Then `q = η + s` gives `∂q/∂η = 1`
-        // exactly and every higher derivative of `q` in `η` vanishes, and the
-        // `∂B/∂η` chain bases drop out (the warp basis does not move with `η`).
-        // The value basis `B⊥` — the column block carrying `∂q/∂β_w` — is the
-        // only surviving geometry term.
-        if let Some(frozen) = self.frozen_warp_design.as_ref() {
-            let n = frozen.nrows();
-            let pw = frozen.ncols();
-            return Ok(BinomialMeanWiggleGeometry {
-                basis: frozen.as_ref().clone(),
-                basis_d1: Array2::zeros((n, pw)),
-                basis_d2: Array2::zeros((n, pw)),
-                basis_d3: Array2::zeros((n, pw)),
-                dq_dq0: Array1::ones(n),
-                d2q_dq02: Array1::zeros(n),
-                d3q_dq03: Array1::zeros(n),
-                d4q_dq04: Array1::zeros(n),
-            });
-        }
-        let basis = self.wiggle_design(q0)?;
-        let basis_d1 = self.wiggle_basiswith_options(q0, BasisOptions::first_derivative())?;
-        let basis_d2 = self.wiggle_basiswith_options(q0, BasisOptions::second_derivative())?;
-        let basis_d3 = self.wiggle_d3basis_constrained(q0)?;
-        let dq_dq0 = self.wiggle_dq_dq0(q0, beta_link_wiggle)?;
-        let d2q_dq02 = self.wiggle_d2q_dq02(q0, beta_link_wiggle)?;
-        let d3q_dq03 = self.wiggle_d3q_dq03(q0, beta_link_wiggle)?;
-        let d4q_dq04 = self.wiggle_d4q_dq04(q0, beta_link_wiggle)?;
-        Ok(BinomialMeanWiggleGeometry {
-            basis,
-            basis_d1,
-            basis_d2,
-            basis_d3,
-            dq_dq0,
-            d2q_dq02,
-            d3q_dq03,
-            d4q_dq04,
-        })
-    }
-
-    pub(crate) fn neglog_q_derivatives(
+    /// Derivatives one to four of a row's loss in the index, at index `q`. The
+    /// fourth is there only if `fourth` asks for it.
+    pub(crate) fn loss_derivatives(
         &self,
         y: f64,
         weight: f64,
         q: f64,
-    ) -> Result<(f64, f64, f64), String> {
+        fourth: bool,
+    ) -> Result<[f64; 4], String> {
         let jet = inverse_link_jet_for_inverse_link(&self.link_kind, q)
             .map_err(|e| format!("fixed-link wiggle inverse-link evaluation failed: {e}"))?;
-        // Pass μ RAW: the dispatch returns the exact q-derivatives of the
-        // evaluated loss for every representable μ in (0,1) and handles the
-        // saturated boundary itself. See binomial_location_scalerow (#948).
-        Ok(binomial_neglog_q_derivatives_dispatch(
-            y,
-            weight,
-            q,
-            jet.mu,
-            jet.d1,
-            jet.d2,
-            jet.d3,
-            &self.link_kind,
-        ))
-    }
-
-    pub(crate) fn neglog_q_fourth_derivative(
-        &self,
-        y: f64,
-        weight: f64,
-        q: f64,
-    ) -> Result<f64, String> {
-        let jet = inverse_link_jet_for_inverse_link(&self.link_kind, q)
-            .map_err(|e| format!("fixed-link wiggle inverse-link evaluation failed: {e}"))?;
-        // Pass μ RAW — see neglog_q_derivatives above (#948).
-        binomial_neglog_q_fourth_derivative_dispatch(
-            y,
-            weight,
-            q,
-            jet.mu,
-            jet.d1,
-            jet.d2,
-            jet.d3,
-            &self.link_kind,
-        )
+        let jet = [jet.mu, jet.d1, jet.d2, jet.d3];
+        binomial_neglog_q_derivative_stack(y, weight, q, jet, &self.link_kind, fourth)
     }
 
     pub(crate) fn dense_eta_design_fromspecs<'a>(
@@ -327,305 +180,6 @@ impl BinomialMeanWiggleFamily {
             ),
         })
     }
-
-    pub(crate) fn bmw_static_hessian_operator(
-        &self,
-        block_states: &[ParameterBlockState],
-        x_eta_arc: Arc<Array2<f64>>,
-    ) -> Result<Arc<RowCoeffOperator>, String> {
-        validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
-        let eta = &block_states[Self::BLOCK_ETA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        let betaw = &block_states[Self::BLOCK_WIGGLE].beta;
-        let n = self.y.len();
-        if eta.len() != n || etaw.len() != n || self.weights.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialMeanWiggleFamily input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let geom = self.wiggle_geometry(eta.view(), betaw.view())?;
-        let p_eta = x_eta_arc.ncols();
-        let pw = geom.basis.ncols();
-        let mut coeff_eta = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_b = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_d1 = Array1::<f64>::zeros(n);
-        let mut coeff_ww = Array1::<f64>::zeros(n);
-        for row in 0..n {
-            let q = eta[row] + etaw[row];
-            let (m1, m2, _) = self.neglog_q_derivatives(self.y[row], self.weights[row], q)?;
-            let a = geom.dq_dq0[row];
-            let b = geom.d2q_dq02[row];
-            coeff_eta[row] = hessian_coeff_fromobjective_q_terms(m1, m2, a, a, b);
-            coeff_etaw_b[row] = m2 * a;
-            coeff_etaw_d1[row] = m1;
-            coeff_ww[row] = m2;
-        }
-        Ok(Arc::new(RowCoeffOperator::from_directions(
-            vec![p_eta, pw],
-            vec![
-                (0, SharedDesign::from_arc(x_eta_arc)),
-                (1, SharedDesign::new(geom.basis)),
-                (1, SharedDesign::new(geom.basis_d1)),
-            ],
-            vec![
-                (0, 0, coeff_eta),
-                (0, 1, coeff_etaw_b),
-                (0, 2, coeff_etaw_d1),
-                (1, 1, coeff_ww),
-            ],
-            n,
-        )))
-    }
-
-    /// The operator geometry at `block_states`: the wiggle geometry at those states and every
-    /// design as a shared channel, with identities minted here. A workspace builds it once and
-    /// hands it to every directional operator it builds (#2940).
-    pub(crate) fn bmw_operator_geometry(
-        &self,
-        block_states: &[ParameterBlockState],
-        x_eta_arc: Arc<Array2<f64>>,
-    ) -> Result<BmwOperatorGeometry, String> {
-        validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
-        let eta = &block_states[Self::BLOCK_ETA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        let betaw = &block_states[Self::BLOCK_WIGGLE].beta;
-        let n = self.y.len();
-        if eta.len() != n || etaw.len() != n || self.weights.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialMeanWiggleFamily input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let geometry = self.wiggle_geometry(eta.view(), betaw.view())?;
-        Ok(BmwOperatorGeometry {
-            x_eta: SharedDesign::from_arc(x_eta_arc),
-            basis: SharedDesign::new(geometry.basis.clone()),
-            basis_d1: SharedDesign::new(geometry.basis_d1.clone()),
-            basis_d2: SharedDesign::new(geometry.basis_d2.clone()),
-            basis_d3: SharedDesign::new(geometry.basis_d3.clone()),
-            geometry,
-        })
-    }
-
-    /// The first directional Hessian operator along `d_beta_flat`, at the states
-    /// `operator_geometry` was built from.
-    pub(crate) fn bmw_directional_operator(
-        &self,
-        block_states: &[ParameterBlockState],
-        operator_geometry: &BmwOperatorGeometry,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String> {
-        let BmwOperatorGeometry {
-            geometry: geom,
-            x_eta,
-            basis,
-            basis_d1,
-            basis_d2,
-            ..
-        } = operator_geometry;
-        let eta = &block_states[Self::BLOCK_ETA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        let n = self.y.len();
-        let p_eta = x_eta.matrix().ncols();
-        let pw = geom.basis.ncols();
-        let total = p_eta + pw;
-        if d_beta_flat.len() != total {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BinomialMeanWiggleFamily joint d_beta length mismatch: got {}, expected {}",
-                    d_beta_flat.len(),
-                    total
-                ),
-            }
-            .into());
-        }
-        let u_eta = d_beta_flat.slice(s![0..p_eta]).to_owned();
-        let uw = d_beta_flat.slice(s![p_eta..total]).to_owned();
-        let xi = fast_av(x_eta.matrix().as_ref(), &u_eta);
-        let phi = fast_av(&geom.basis, &uw);
-        let basis1_u = fast_av(&geom.basis_d1, &uw);
-        let basis2_u = fast_av(&geom.basis_d2, &uw);
-
-        let mut coeff_eta = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_b = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_d1 = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_d2 = Array1::<f64>::zeros(n);
-        let mut coeff_ww_bb = Array1::<f64>::zeros(n);
-        let mut coeff_ww_db = Array1::<f64>::zeros(n);
-        for row in 0..n {
-            let q = eta[row] + etaw[row];
-            let (m1, m2, m3) = self.neglog_q_derivatives(self.y[row], self.weights[row], q)?;
-            let a = geom.dq_dq0[row];
-            let b = geom.d2q_dq02[row];
-            let c = geom.d3q_dq03[row];
-            let q_u = a * xi[row] + phi[row];
-            let a_u = b * xi[row] + basis1_u[row];
-            let b_u = c * xi[row] + basis2_u[row];
-            let [eta_eta, eta_w_b, eta_w_d1, eta_w_d2, ww_bb, ww_db] =
-                mean_wiggle_directional_coefficients(
-                    [m1, m2, m3],
-                    q_u,
-                    a,
-                    b,
-                    a_u,
-                    b_u,
-                    xi[row],
-                );
-            coeff_eta[row] = eta_eta;
-            coeff_etaw_b[row] = eta_w_b;
-            coeff_etaw_d1[row] = eta_w_d1;
-            coeff_etaw_d2[row] = eta_w_d2;
-            coeff_ww_bb[row] = ww_bb;
-            coeff_ww_db[row] = ww_db;
-        }
-        Ok(Some(Arc::new(RowCoeffOperator::from_directions(
-            vec![p_eta, pw],
-            vec![
-                (0, x_eta.clone()),
-                (1, basis.clone()),
-                (1, basis_d1.clone()),
-                (1, basis_d2.clone()),
-            ],
-            vec![
-                (0, 0, coeff_eta),
-                (0, 1, coeff_etaw_b),
-                (0, 2, coeff_etaw_d1),
-                (0, 3, coeff_etaw_d2),
-                (1, 1, coeff_ww_bb),
-                (1, 2, coeff_ww_db),
-            ],
-            n,
-        ))))
-    }
-
-    /// The second directional Hessian operator along `(d_beta_u_flat, d_beta_v_flat)`, at the
-    /// states `operator_geometry` was built from.
-    pub(crate) fn bmw_second_directional_operator(
-        &self,
-        block_states: &[ParameterBlockState],
-        operator_geometry: &BmwOperatorGeometry,
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String> {
-        let BmwOperatorGeometry {
-            geometry: geom,
-            x_eta,
-            basis,
-            basis_d1,
-            basis_d2,
-            basis_d3,
-        } = operator_geometry;
-        let eta = &block_states[Self::BLOCK_ETA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        let n = self.y.len();
-        let p_eta = x_eta.matrix().ncols();
-        let pw = geom.basis.ncols();
-        let total = p_eta + pw;
-        if d_beta_u_flat.len() != total || d_beta_v_flat.len() != total {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "BinomialMeanWiggleFamily joint second d_beta length mismatch: got {} and {}, expected {}",
-                d_beta_u_flat.len(),
-                d_beta_v_flat.len(),
-                total
-            ) }.into());
-        }
-        let u_eta = d_beta_u_flat.slice(s![0..p_eta]).to_owned();
-        let v_eta = d_beta_v_flat.slice(s![0..p_eta]).to_owned();
-        let uw = d_beta_u_flat.slice(s![p_eta..total]).to_owned();
-        let vw = d_beta_v_flat.slice(s![p_eta..total]).to_owned();
-
-        let xi_u = fast_av(x_eta.matrix().as_ref(), &u_eta);
-        let xi_v = fast_av(x_eta.matrix().as_ref(), &v_eta);
-        let phi_u = fast_av(&geom.basis, &uw);
-        let phi_v = fast_av(&geom.basis, &vw);
-        let b1u = fast_av(&geom.basis_d1, &uw);
-        let b1v = fast_av(&geom.basis_d1, &vw);
-        let b2u = fast_av(&geom.basis_d2, &uw);
-        let b2v = fast_av(&geom.basis_d2, &vw);
-        let b3u = fast_av(&geom.basis_d3, &uw);
-        let b3v = fast_av(&geom.basis_d3, &vw);
-
-        let mut coeff_eta = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_b = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_d1 = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_d2 = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_d3 = Array1::<f64>::zeros(n);
-        let mut coeff_ww_bb = Array1::<f64>::zeros(n);
-        let mut coeff_ww_db = Array1::<f64>::zeros(n);
-        let mut coeff_ww_ddb = Array1::<f64>::zeros(n);
-        let mut coeff_ww_dd = Array1::<f64>::zeros(n);
-
-        for row in 0..n {
-            let q = eta[row] + etaw[row];
-            let (m1, m2, m3) = self.neglog_q_derivatives(self.y[row], self.weights[row], q)?;
-            let m4 = self.neglog_q_fourth_derivative(self.y[row], self.weights[row], q)?;
-            let a = geom.dq_dq0[row];
-            let b = geom.d2q_dq02[row];
-            let c = geom.d3q_dq03[row];
-            let d = geom.d4q_dq04[row];
-
-            let q_u = a * xi_u[row] + phi_u[row];
-            let a_u = b * xi_u[row] + b1u[row];
-            let b_u = c * xi_u[row] + b2u[row];
-            let q_v = a * xi_v[row] + phi_v[row];
-            let a_v = b * xi_v[row] + b1v[row];
-            let b_v = c * xi_v[row] + b2v[row];
-            let q_uv = b * xi_u[row] * xi_v[row] + b1u[row] * xi_v[row] + b1v[row] * xi_u[row];
-            let a_uv = c * xi_u[row] * xi_v[row] + b2u[row] * xi_v[row] + b2v[row] * xi_u[row];
-            let b_uv = d * xi_u[row] * xi_v[row] + b3u[row] * xi_v[row] + b3v[row] * xi_u[row];
-
-            let [
-                eta_eta,
-                eta_w_b,
-                eta_w_d1,
-                eta_w_d2,
-                eta_w_d3,
-                ww_bb,
-                ww_db,
-                ww_ddb,
-                ww_dd,
-            ] = mean_wiggle_second_directional_coefficients(
-                    [m1, m2, m3, m4],
-                    [q_u, q_v, q_uv],
-                    [a, a_u, a_v, a_uv],
-                    [b, b_u, b_v, b_uv],
-                    [xi_u[row], xi_v[row]],
-                );
-            coeff_eta[row] = eta_eta;
-            coeff_etaw_b[row] = eta_w_b;
-            coeff_etaw_d1[row] = eta_w_d1;
-            coeff_etaw_d2[row] = eta_w_d2;
-            coeff_etaw_d3[row] = eta_w_d3;
-            coeff_ww_bb[row] = ww_bb;
-            coeff_ww_db[row] = ww_db;
-            coeff_ww_ddb[row] = ww_ddb;
-            coeff_ww_dd[row] = ww_dd;
-        }
-
-        Ok(Some(Arc::new(RowCoeffOperator::from_directions(
-            vec![p_eta, pw],
-            vec![
-                (0, x_eta.clone()),
-                (1, basis.clone()),
-                (1, basis_d1.clone()),
-                (1, basis_d2.clone()),
-                (1, basis_d3.clone()),
-            ],
-            vec![
-                (0, 0, coeff_eta),
-                (0, 1, coeff_etaw_b),
-                (0, 2, coeff_etaw_d1),
-                (0, 3, coeff_etaw_d2),
-                (0, 4, coeff_etaw_d3),
-                (1, 1, coeff_ww_bb),
-                (1, 2, coeff_ww_db),
-                (1, 3, coeff_ww_ddb),
-                (2, 2, coeff_ww_dd),
-            ],
-            n,
-        ))))
-    }
 }
 
 impl CustomFamily for BinomialMeanWiggleFamily {
@@ -633,39 +187,31 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         true
     }
 
-
     fn block_linear_constraints(
         &self,
         block_states: &[ParameterBlockState],
         block_idx: usize,
         spec: &ParameterBlockSpec,
     ) -> Result<Option<ConstraintSet>, String> {
-        self.check_supplied_block_states(block_states)?;
+        // An empty set of states makes no claim about the blocks: the bound needs none.
+        if !block_states.is_empty() {
+            validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
+        }
         if block_idx != Self::BLOCK_WIGGLE {
             return Ok(None);
         }
-        // Frozen-basis residualization preserves the original I-spline
-        // coefficient coordinate, so the same exact non-negative cone applies
-        // in both dynamic and frozen modes. For β_w ≥ 0, the M-spline
-        // derivative gives dq/dη = 1 + B'(η)·β_w ≥ 1 everywhere.
-        Ok(monotone_wiggle_nonnegative_constraints(spec.design.ncols()))
-    }
-
-    fn post_update_block_beta(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        block_spec: &ParameterBlockSpec,
-        beta: Array1<f64>,
-    ) -> Result<Array1<f64>, String> {
-        self.check_supplied_block_states(block_states)?;
-        assert!(!block_spec.name.is_empty());
-        if block_idx != Self::BLOCK_WIGGLE {
-            return Ok(beta);
+        let bound = self.warp.never_falling();
+        if bound.a.ncols() != spec.design.ncols() {
+            return Err(GamlssError::DimensionMismatch {
+                reason: format!(
+                    "the warp has {} coefficients but its block has {} columns",
+                    bound.a.ncols(),
+                    spec.design.ncols()
+                ),
+            }
+            .into());
         }
-        let beta = project_monotone_wiggle_beta_nonnegative(beta);
-        validate_monotone_wiggle_beta_nonnegative(&beta, "BinomialMeanWiggleFamily post-update")?;
-        Ok(beta)
+        Ok(Some(ConstraintSet::Dense(bound)))
     }
 
     /// The classical binomial deviance at the wiggled probabilities
@@ -706,24 +252,7 @@ impl CustomFamily for BinomialMeanWiggleFamily {
             }
             .into());
         }
-        // Frozen-basis (#1596): with `B⊥` pinned, `q = η + B⊥·β_w` so
-        // `∂q/∂η = 1` exactly (the warp offset is constant in the live `η`).
-        // Otherwise `∂q/∂η = 1 + B'(η)·β_w`, the dynamic warp slope.
-        let dq_dq0 = if self.frozen_warp_design.is_some() {
-            Array1::<f64>::ones(n)
-        } else {
-            self.wiggle_dq_dq0(eta.view(), betaw.view())?
-        };
-        if dq_dq0.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BinomialMeanWiggleFamily dq/dq0 length mismatch: got {}, expected {}",
-                    dq_dq0.len(),
-                    n
-                ),
-            }
-            .into());
-        }
+        let dq_dq0 = self.wiggle_dq_dq0(eta.view(), betaw.view())?;
 
         // Certify the entire batch before constructing any working array.  The
         // q-space NLL derivative stack is the single source of truth for both
@@ -874,8 +403,14 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         // sets (X_bᵀ score per block), the same source of truth the inner
         // joint-Newton RHS uses — consistent with the family's explicit joint
         // Hessian and matching FD of the log-likelihood.
+        //
+        // The warp's columns move with the index. `specs` keep them at the starting index, so
+        // its score goes through the columns at these states.
         let eval = self.evaluate(block_states)?;
-        gamlss_joint_gradient_from_working_sets(&eval, specs, block_states).map(Some)
+        let mut specs = specs.to_vec();
+        let warp = self.block_geometry(block_states, &specs[Self::BLOCK_WIGGLE])?;
+        specs[Self::BLOCK_WIGGLE].design = warp.0;
+        gamlss_joint_gradient_from_working_sets(&eval, &specs, block_states).map(Some)
     }
 
     fn block_geometry(
@@ -899,15 +434,7 @@ impl CustomFamily for BinomialMeanWiggleFamily {
             }
             .into());
         }
-        // Frozen-basis (#1596): return the pinned, identifiable warp design
-        // `B⊥ = (I-P_X)B(η̂)` rather than the live `B(η)`. `B⊥` is constant across
-        // inner cycles, so the engine rebuilds the *same* matrix every cycle —
-        // the death-spiral source (a basis that moves under the line search) is
-        // gone, while the dynamic-geometry plumbing is preserved unchanged.
-        let x = match self.frozen_warp_design.as_ref() {
-            Some(frozen) => frozen.as_ref().clone(),
-            None => self.wiggle_design(eta.view())?,
-        };
+        let x = self.wiggle_design(eta.view())?;
         if x.ncols() != spec.design.ncols() {
             return Err(GamlssError::DimensionMismatch {
                 reason: format!(
@@ -935,13 +462,13 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
         let x_eta = self.dense_eta_design_fromspecs(specs)?.into_owned();
-        let workspace = BinomialMeanWiggleHessianWorkspace::new(
+        Ok(Some(Arc::new(WiggleHessianWorkspace::<5, _>::new(
             self.clone(),
-            block_states.to_vec(),
-            specs.to_vec(),
-            x_eta,
-        )?;
-        Ok(Some(Arc::new(workspace)))
+            block_states,
+            specs,
+            vec![x_eta],
+            None,
+        )?)))
     }
 
     fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
@@ -953,44 +480,10 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Array2<f64>>, String> {
-        validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
         let x_eta = self.dense_eta_design_fromspecs(specs)?;
-        let eta = &block_states[Self::BLOCK_ETA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        let betaw = &block_states[Self::BLOCK_WIGGLE].beta;
-        let n = self.y.len();
-        if eta.len() != n || etaw.len() != n || self.weights.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialMeanWiggleFamily input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let geom = self.wiggle_geometry(eta.view(), betaw.view())?;
-        let p_eta = x_eta.ncols();
-        let pw = geom.basis.ncols();
-        let mut coeff_eta = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_b = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_d1 = Array1::<f64>::zeros(n);
-        let mut coeff_ww = Array1::<f64>::zeros(n);
-        for row in 0..n {
-            let q = eta[row] + etaw[row];
-            let (m1, m2, _) = self.neglog_q_derivatives(self.y[row], self.weights[row], q)?;
-            let a = geom.dq_dq0[row];
-            let b = geom.d2q_dq02[row];
-            coeff_eta[row] = hessian_coeff_fromobjective_q_terms(m1, m2, a, a, b);
-            coeff_etaw_b[row] = m2 * a;
-            coeff_etaw_d1[row] = m1;
-            coeff_ww[row] = m2;
-        }
-        let h_eta_eta = xt_diag_x_dense(&x_eta, &coeff_eta)?;
-        let h_eta_w = xt_diag_y_dense(&x_eta, &coeff_etaw_b, &geom.basis)?
-            + &xt_diag_y_dense(&x_eta, &coeff_etaw_d1, &geom.basis_d1)?;
-        let h_ww = xt_diag_x_dense(&geom.basis, &coeff_ww)?;
-        assert_eq!(h_eta_eta.nrows(), p_eta);
-        assert_eq!(h_ww.nrows(), pw);
-        Ok(Some(binomial_pack_mean_wiggle_joint_symmetrichessian(
-            &h_eta_eta, &h_eta_w, &h_ww,
-        )))
+        let rows = self.likelihood_rows(block_states, 0)?;
+        let (_, hessian) = rows.gradient_hessian(&[&x_eta])?;
+        Ok(Some(hessian))
     }
 
     fn exact_newton_joint_hessian_directional_derivative_with_specs(
@@ -999,142 +492,12 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         specs: &[ParameterBlockSpec],
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
         let x_eta = self.dense_eta_design_fromspecs(specs)?;
-        let eta = &block_states[Self::BLOCK_ETA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        let betaw = &block_states[Self::BLOCK_WIGGLE].beta;
-        let n = self.y.len();
-        if eta.len() != n || etaw.len() != n || self.weights.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialMeanWiggleFamily input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let geom = self.wiggle_geometry(eta.view(), betaw.view())?;
-        let p_eta = x_eta.ncols();
-        let pw = geom.basis.ncols();
-        if d_beta_flat.len() != p_eta + pw {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BinomialMeanWiggleFamily joint d_beta length mismatch: got {}, expected {}",
-                    d_beta_flat.len(),
-                    p_eta + pw
-                ),
-            }
-            .into());
-        }
-        let u_eta = d_beta_flat.slice(s![0..p_eta]).to_owned();
-        let uw = d_beta_flat.slice(s![p_eta..p_eta + pw]).to_owned();
-        let xi = x_eta.dot(&u_eta);
-        let phi = geom.basis.dot(&uw);
-        let basis1_u = geom.basis_d1.dot(&uw);
-        let basis2_u = geom.basis_d2.dot(&uw);
-
-        let mut coeff_eta = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_b = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_d1 = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_d2 = Array1::<f64>::zeros(n);
-        let mut coeff_ww_bb = Array1::<f64>::zeros(n);
-        let mut coeff_ww_db = Array1::<f64>::zeros(n);
-        for row in 0..n {
-            let q = eta[row] + etaw[row];
-            let (m1, m2, m3) = self.neglog_q_derivatives(self.y[row], self.weights[row], q)?;
-            let a = geom.dq_dq0[row];
-            let b = geom.d2q_dq02[row];
-            let c = geom.d3q_dq03[row];
-            let q_u = a * xi[row] + phi[row];
-            let a_u = b * xi[row] + basis1_u[row];
-            let b_u = c * xi[row] + basis2_u[row];
-            let [eta_eta, eta_w_b, eta_w_d1, eta_w_d2, ww_bb, ww_db] =
-                mean_wiggle_directional_coefficients(
-                    [m1, m2, m3],
-                    q_u,
-                    a,
-                    b,
-                    a_u,
-                    b_u,
-                    xi[row],
-                );
-            coeff_eta[row] = eta_eta;
-            coeff_etaw_b[row] = eta_w_b;
-            coeff_etaw_d1[row] = eta_w_d1;
-            coeff_etaw_d2[row] = eta_w_d2;
-            coeff_ww_bb[row] = ww_bb;
-            coeff_ww_db[row] = ww_db;
-        }
-
-        let d_h_eta_eta = xt_diag_x_dense(&x_eta, &coeff_eta)?;
-        let d_h_eta_w = xt_diag_y_dense(&x_eta, &coeff_etaw_b, &geom.basis)?
-            + &xt_diag_y_dense(&x_eta, &coeff_etaw_d1, &geom.basis_d1)?
-            + &xt_diag_y_dense(&x_eta, &coeff_etaw_d2, &geom.basis_d2)?;
-        let a_ww = xt_diag_y_dense(&geom.basis_d1, &coeff_ww_db, &geom.basis)?;
-        let d_h_ww = xt_diag_x_dense(&geom.basis, &coeff_ww_bb)? + &a_ww + a_ww.t();
-        Ok(Some(binomial_pack_mean_wiggle_joint_symmetrichessian(
-            &d_h_eta_eta,
-            &d_h_eta_w,
-            &d_h_ww,
-        )))
+        self.likelihood_rows(block_states, 1)?
+            .hessian_along(&[&x_eta], d_beta_flat)
+            .map(Some)
     }
 
-    /// Exact second-order directional derivative D²H\[u,v\] of the joint Hessian
-    /// for the BinomialMeanWiggle two-block model (eta, wiggle).
-    ///
-    /// # Mathematical derivation
-    ///
-    /// The negative log-likelihood Hessian element for indices (a, b) in the
-    /// joint coefficient vector is:
-    ///
-    ///   H_ab = m2 * q_a * q_b + m1 * q_ab
-    ///
-    /// where m_k = d^k F / dq^k (k-th derivative of the negative log-likelihood
-    /// w.r.t. the effective predictor q), q_a = dq/d(beta_a), and q_ab =
-    /// d²q/(d(beta_a) d(beta_b)).
-    ///
-    /// The effective predictor is q = q0 + w(q0) where q0 = X_eta * beta_eta
-    /// and w(q0) = B(q0) * beta_w is the link wiggle.  Write:
-    ///   a = dq/dq0 = 1 + B'·beta_w       (geometry first derivative)
-    ///   b = d²q/dq0² = B''·beta_w         (geometry second derivative)
-    ///   c = d³q/dq0³ = B'''·beta_w        (geometry third derivative)
-    ///   d = d⁴q/dq0⁴ = B''''·beta_w       (geometry fourth derivative)
-    ///
-    /// For a perturbation direction u = (u_eta, u_w), the chain-rule
-    /// perturbations are:
-    ///   q_u   = a·xi_u + phi_u             (first-order predictor perturbation)
-    ///   a_u   = b·xi_u + basis1_u          (perturbation of geometry factor a)
-    ///   b_u   = c·xi_u + basis2_u          (perturbation of geometry factor b)
-    ///   c_u   = d·xi_u + basis3_u          (perturbation of geometry factor c)
-    ///
-    /// where xi_u = X_eta·u_eta, phi_u = B·u_w, basis_k_u = B^(k)·u_w.
-    ///
-    /// Mixed second-order perturbations (u,v) are:
-    ///   q_uv  = b·xi_u·xi_v + basis1_u·xi_v + basis1_v·xi_u
-    ///   a_uv  = c·xi_u·xi_v + basis2_u·xi_v + basis2_v·xi_u
-    ///   b_uv  = d·xi_u·xi_v + basis3_u·xi_v + basis3_v·xi_u
-    ///
-    /// ## Block decomposition
-    ///
-    /// **eta-eta block** (X_eta' diag(coeff) X_eta):
-    ///   The Hessian element for eta indices (i,j) factors as
-    ///     H(eta_i, eta_j) = [m2·a² + m1·b] · x_eta(i)·x_eta(j)
-    ///   so D²H_eta_eta\[u,v\] = X_eta' diag(coeff_eta) X_eta
-    ///   where `coeff_eta` is the eta-eta output of the shared order-four
-    ///   curve/wiggle channel bundle with q_a=a, q_b=a, q_ab=b and their
-    ///   chain-rule perturbations.
-    ///
-    /// **eta-w block** (X_eta' diag(...) [B, B', B'', B''']):
-    ///   The static Hessian is:
-    ///     H(eta_i, w_j) = (m2·a)·x_eta(i)·B_j + m1·x_eta(i)·B'_j
-    ///   Taking D²\[u,v\] requires differentiating both the scalar coefficients
-    ///   (m2·a, m1) and the basis matrices (B, B' depend on q0 via the chain
-    ///   rule dB_j/du = B'_j·xi_u).  The full product rule gives four basis-matrix
-    ///   tiers: B, B', B'', B'''.
-    ///
-    /// **w-w block** (B' diag(...) B, etc.):
-    ///   The static Hessian is H(w_i, w_j) = m2·B_i·B_j.
-    ///   D²\[u,v\] expands via the product rule on m2, B_i, B_j, each of which
-    ///   depends on beta through q and q0.  This gives terms involving
-    ///   B·B, B'·B, B'·B', and B''·B (all symmetrised).
     fn exact_newton_joint_hessian_second_directional_derivative_with_specs(
         &self,
         block_states: &[ParameterBlockState],
@@ -1142,374 +505,13 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
         let x_eta = self.dense_eta_design_fromspecs(specs)?;
-        let eta = &block_states[Self::BLOCK_ETA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        let betaw = &block_states[Self::BLOCK_WIGGLE].beta;
-        let n = self.y.len();
-        if eta.len() != n || etaw.len() != n || self.weights.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialMeanWiggleFamily input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let geom = self.wiggle_geometry(eta.view(), betaw.view())?;
-        let p_eta = x_eta.ncols();
-        let pw = geom.basis.ncols();
-        let total = p_eta + pw;
-        if d_beta_u_flat.len() != total || d_beta_v_flat.len() != total {
-            return Err(GamlssError::DimensionMismatch { reason: format!(
-                "BinomialMeanWiggleFamily joint second d_beta length mismatch: got {} and {}, expected {}",
-                d_beta_u_flat.len(),
-                d_beta_v_flat.len(),
-                total
-            ) }.into());
-        }
-
-        // Split directions into eta and wiggle components.
-        let u_eta = d_beta_u_flat.slice(s![0..p_eta]).to_owned();
-        let v_eta = d_beta_v_flat.slice(s![0..p_eta]).to_owned();
-        let uw = d_beta_u_flat.slice(s![p_eta..total]).to_owned();
-        let vw = d_beta_v_flat.slice(s![p_eta..total]).to_owned();
-
-        // Per-row linear-predictor perturbations from each direction.
-        let xi_u = x_eta.dot(&u_eta); // eta perturbation in direction u
-        let xi_v = x_eta.dot(&v_eta); // eta perturbation in direction v
-        let phi_u = geom.basis.dot(&uw); // direct wiggle basis, direction u
-        let phi_v = geom.basis.dot(&vw); // direct wiggle basis, direction v
-        let b1u = geom.basis_d1.dot(&uw); // first-derivative basis, direction u
-        let b1v = geom.basis_d1.dot(&vw);
-        let b2u = geom.basis_d2.dot(&uw); // second-derivative basis, direction u
-        let b2v = geom.basis_d2.dot(&vw);
-        let b3u = geom.basis_d3.dot(&uw); // third-derivative basis, direction u
-        let b3v = geom.basis_d3.dot(&vw);
-
-        // Per-row chain-rule perturbations of q, a = dq/dq0, b = d²q/dq0²:
-        //   q_u = a·xi_u + phi_u
-        //   a_u = b·xi_u + basis1_u
-        //   b_u = c·xi_u + basis2_u
-        //   c_u = d·xi_u + basis3_u
-        // Mixed second-order perturbations:
-        //   q_uv = b·xi_u·xi_v + basis1_u·xi_v + basis1_v·xi_u
-        //   a_uv = c·xi_u·xi_v + basis2_u·xi_v + basis2_v·xi_u
-        //   b_uv = d·xi_u·xi_v + basis3_u·xi_v + basis3_v·xi_u
-
-        // Scaled basis matrices for the cross-product terms in the w-w and eta-w
-        // blocks (same pattern as GaussianLocationScaleWiggleFamily).
-        let basis_u = scale_matrix_rows(&geom.basis_d1, &xi_u)?; // dB/du = B'·xi_u
-        let basis_v = scale_matrix_rows(&geom.basis_d1, &xi_v)?; // dB/dv = B'·xi_v
-        let basis_uv = scale_matrix_rows(&geom.basis_d2, &(&xi_u * &xi_v))?; // d²B/dudv = B''·xi_u·xi_v
-        // Per-row coefficient arrays for assembling the block-matrix products.
-        // All nine mathematical tiers below are projections of the same
-        // F(q(theta)) jet and are lowered together by the universal
-        // Faà-di-Bruno bundle in the row loop.
-        let mut coeff_eta = Array1::<f64>::zeros(n);
-
-        // Coefficients for the eta-w block: X_eta' diag(c_*) M where M ∈ {B, B', B'', B'''}
-        //
-        // The static cross-Hessian is:
-        //   H(eta_i, w_j) = (m2·a)·x_i·B_j + m1·x_i·B'_j
-        // where B_j and B'_j are row evaluations of basis column j.
-        //
-        // Write C_B = m2·a (scalar coefficient multiplying B in the cross block)
-        // and   C_B1 = m1  (scalar coefficient multiplying B' in the cross block).
-        //
-        // Product rule on C_B·B:
-        //   d(C_B·B)/du = (dC_B/du)·B + C_B·B'·xi_u
-        //   d²(C_B·B)/dudv = (d²C_B/dudv)·B + (dC_B/du)·B'·xi_v
-        //                   + (dC_B/dv)·B'·xi_u + C_B·B''·xi_u·xi_v
-        //
-        // Product rule on C_B1·B':
-        //   d²(C_B1·B')/dudv = (d²C_B1/dudv)·B' + (dC_B1/du)·B''·xi_v
-        //                     + (dC_B1/dv)·B''·xi_u + C_B1·B'''·xi_u·xi_v
-        //
-        // Derivatives of the scalar coefficients:
-        //   C_B  = m2·a
-        //   dC_B/du  = m3·q_u·a + m2·a_u
-        //   dC_B/dv  = m3·q_v·a + m2·a_v
-        //   d²C_B/dudv = m4·q_u·q_v·a + m3·(q_uv·a + q_u·a_v + q_v·a_u) + m2·a_uv
-        //
-        //   C_B1 = m1
-        //   dC_B1/du = m2·q_u
-        //   dC_B1/dv = m2·q_v
-        //   d²C_B1/dudv = m3·q_u·q_v + m2·q_uv
-        //
-        // Grouping by basis-matrix tier:
-        //   B:   d²C_B/dudv
-        //   B':  (dC_B/du)·xi_v + (dC_B/dv)·xi_u + d²C_B1/dudv
-        //   B'': C_B·xi_u·xi_v + (dC_B1/du)·xi_v + (dC_B1/dv)·xi_u
-        //   B''': C_B1·xi_u·xi_v
-        let mut coeff_etaw_b = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_d1 = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_d2 = Array1::<f64>::zeros(n);
-        let mut coeff_etaw_d3 = Array1::<f64>::zeros(n);
-
-        // Coefficients for the w-w block.
-        //
-        // The static w-w Hessian is:
-        //   H(w_i, w_j) = m2·B_i·B_j
-        //
-        // Note: there is no m1·q_ij term because d²q/(d(beta_w_i) d(beta_w_j)) = 0
-        // (the basis vectors B_i enter q linearly in beta_w).
-        //
-        // Product rule on m2·B_i·B_j, treating each factor as depending on beta:
-        //   d²(m2·B_i·B_j)/dudv
-        //     = (d²m2/dudv)·B_i·B_j                        → B'diag B  (symmetrised)
-        //     + (dm2/du)·(B'_i·xi_v·B_j + B_i·B'_j·xi_v)  → dw_u terms
-        //     + (dm2/dv)·(B'_i·xi_u·B_j + B_i·B'_j·xi_u)  → dw_v terms
-        //     + m2·(B''_i·xi_u·xi_v·B_j + B'_i·xi_u·B'_j·xi_v
-        //          + B'_i·xi_v·B'_j·xi_u + B_i·B''_j·xi_u·xi_v)
-        //
-        // where dm2/du = m3·q_u, dm2/dv = m3·q_v, d²m2/dudv = m4·q_u·q_v + m3·q_uv.
-        //
-        // Following the Gaussian LS wiggle pattern, we express this via:
-        //   xt_diag_x_dense(B, dw_uv)                    — coeff: d²m2
-        //   xt_diag_y_dense(basis_u, dw_v, B) + transpose — dB/du weighted by dm2/dv
-        //   xt_diag_y_dense(basis_v, dw_u, B) + transpose — dB/dv weighted by dm2/du
-        //   xt_diag_y_dense(basis_uv, w, B) + transpose   — d²B/dudv weighted by m2
-        //   xt_diag_y_dense(basis_u, w, basis_v) + transpose — dB/du·dB/dv weighted by m2
-        let mut dw = Array1::<f64>::zeros(n);
-        let mut dw_u = Array1::<f64>::zeros(n);
-        let mut dw_v = Array1::<f64>::zeros(n);
-        let mut dw_uv = Array1::<f64>::zeros(n);
-
-        for row in 0..n {
-            let q = eta[row] + etaw[row];
-            let (m1, m2, m3) = self.neglog_q_derivatives(self.y[row], self.weights[row], q)?;
-            let m4 = self.neglog_q_fourth_derivative(self.y[row], self.weights[row], q)?;
-            let a = geom.dq_dq0[row];
-            let b = geom.d2q_dq02[row];
-            let c = geom.d3q_dq03[row];
-            let d = geom.d4q_dq04[row];
-
-            // Chain-rule perturbations in direction u.
-            let q_u = a * xi_u[row] + phi_u[row];
-            let a_u = b * xi_u[row] + b1u[row];
-            let b_u = c * xi_u[row] + b2u[row];
-
-            // Chain-rule perturbations in direction v.
-            let q_v = a * xi_v[row] + phi_v[row];
-            let a_v = b * xi_v[row] + b1v[row];
-            let b_v = c * xi_v[row] + b2v[row];
-
-            // Mixed second-order perturbations.
-            let q_uv = b * xi_u[row] * xi_v[row] + b1u[row] * xi_v[row] + b1v[row] * xi_u[row];
-            let a_uv = c * xi_u[row] * xi_v[row] + b2u[row] * xi_v[row] + b2v[row] * xi_u[row];
-            let b_uv = d * xi_u[row] * xi_v[row] + b3u[row] * xi_v[row] + b3v[row] * xi_u[row];
-
-            let [eta_eta, eta_w_b, eta_w_d1, eta_w_d2, eta_w_d3, _, _, _, _] =
-                mean_wiggle_second_directional_coefficients(
-                    [m1, m2, m3, m4],
-                    [q_u, q_v, q_uv],
-                    [a, a_u, a_v, a_uv],
-                    [b, b_u, b_v, b_uv],
-                    [xi_u[row], xi_v[row]],
-                );
-            coeff_eta[row] = eta_eta;
-            coeff_etaw_b[row] = eta_w_b;
-            coeff_etaw_d1[row] = eta_w_d1;
-            coeff_etaw_d2[row] = eta_w_d2;
-            coeff_etaw_d3[row] = eta_w_d3;
-
-            // ── w-w block coefficients ──
-            // The w-w static Hessian coefficient is m2 (for B'diag B).
-            dw[row] = m2;
-            dw_u[row] = m3 * q_u;
-            dw_v[row] = m3 * q_v;
-            dw_uv[row] = m4 * q_u * q_v + m3 * q_uv;
-        }
-
-        // ── Assemble eta-eta block ──
-        let d2_h_eta_eta = xt_diag_x_dense(&x_eta, &coeff_eta)?;
-
-        // ── Assemble eta-w block ──
-        // The second-order directional derivative of the cross block H_eta_w is:
-        //   d²H_eta_w[u,v] = X_eta' diag(coeff_etaw_b)  B
-        //                   + X_eta' diag(coeff_etaw_d1) B'
-        //                   + X_eta' diag(coeff_etaw_d2) B''
-        //                   + X_eta' diag(coeff_etaw_d3) B'''
-        let d2_h_eta_w = xt_diag_y_dense(&x_eta, &coeff_etaw_b, &geom.basis)?
-            + &xt_diag_y_dense(&x_eta, &coeff_etaw_d1, &geom.basis_d1)?
-            + &xt_diag_y_dense(&x_eta, &coeff_etaw_d2, &geom.basis_d2)?
-            + &xt_diag_y_dense(&x_eta, &coeff_etaw_d3, &geom.basis_d3)?;
-
-        // ── Assemble w-w block ──
-        // Following the Gaussian LS wiggle pattern (lines 6351-6363), the w-w
-        // second directional derivative is assembled from scaled basis products:
-        //
-        //   d²(m2·B_i·B_j)/dudv decomposition:
-        //     (d²m2)     · B_i·B_j        → xt_diag_x(B, dw_uv)
-        //     (dm2/du)   · dB_j/dv · B_i  → xt_diag_y(basis_v, dw_u, B) + transpose
-        //     (dm2/dv)   · dB_j/du · B_i  → xt_diag_y(basis_u, dw_v, B) + transpose
-        //     m2 · d²B_j/dudv · B_i       → xt_diag_y(basis_uv, dw, B) + transpose
-        //     m2 · dB_i/du · dB_j/dv      → xt_diag_y(basis_u, dw, basis_v) + transpose
-        let a_ab = xt_diag_y_dense(&basis_uv, &dw, &geom.basis)?;
-        let a_ij = xt_diag_y_dense(&basis_u, &dw, &basis_v)?;
-        let a_iwj = xt_diag_y_dense(&basis_u, &dw_v, &geom.basis)?;
-        let a_jwi = xt_diag_y_dense(&basis_v, &dw_u, &geom.basis)?;
-        let d2_h_ww = &a_ab
-            + &a_ab.t()
-            + &a_ij
-            + a_ij.t()
-            + &a_iwj
-            + a_iwj.t()
-            + &a_jwi
-            + a_jwi.t()
-            + &xt_diag_x_dense(&geom.basis, &dw_uv)?;
-
-        Ok(Some(binomial_pack_mean_wiggle_joint_symmetrichessian(
-            &d2_h_eta_eta,
-            &d2_h_eta_w,
-            &d2_h_ww,
-        )))
+        self.likelihood_rows(block_states, 2)?
+            .hessian_along_both(&[&x_eta], d_beta_u_flat, d_beta_v_flat)
+            .map(Some)
     }
 
     design_motion_hooks!();
-}
-
-pub(crate) struct BinomialMeanWiggleHessianWorkspace {
-    pub(crate) family: BinomialMeanWiggleFamily,
-    pub(crate) block_states: Vec<ParameterBlockState>,
-    /// The block specs the workspace was built against. Held so the workspace
-    /// can answer `joint_gradient_evaluation` from its own captured state; the
-    /// designs are `Arc`-backed, so this clone is O(1) in the matrix data.
-    pub(crate) specs: Vec<ParameterBlockSpec>,
-    pub(crate) x_eta: Arc<Array2<f64>>,
-    pub(crate) hessian_operator: Arc<RowCoeffOperator>,
-    /// The geometry every directional operator of this workspace shares, built on the first
-    /// request so value-only evaluations never build it (#2940).
-    pub(crate) operator_geometry: std::sync::OnceLock<BmwOperatorGeometry>,
-}
-
-impl BinomialMeanWiggleHessianWorkspace {
-    pub(crate) fn new(
-        family: BinomialMeanWiggleFamily,
-        block_states: Vec<ParameterBlockState>,
-        specs: Vec<ParameterBlockSpec>,
-        x_eta: Array2<f64>,
-    ) -> Result<Self, String> {
-        let x_eta = Arc::new(x_eta);
-        let hessian_operator = family.bmw_static_hessian_operator(&block_states, x_eta.clone())?;
-        Ok(Self {
-            family,
-            block_states,
-            specs,
-            x_eta,
-            hessian_operator,
-            operator_geometry: std::sync::OnceLock::new(),
-        })
-    }
-
-    /// The shared operator geometry at this workspace's frozen states, built on first use. Two
-    /// concurrent first requests may both build one; `get_or_init` keeps the first, so every
-    /// operator reads one set of design identities.
-    fn shared_operator_geometry(&self) -> Result<&BmwOperatorGeometry, String> {
-        if let Some(geometry) = self.operator_geometry.get() {
-            return Ok(geometry);
-        }
-        let built = self
-            .family
-            .bmw_operator_geometry(&self.block_states, self.x_eta.clone())?;
-        Ok(self.operator_geometry.get_or_init(|| built))
-    }
-}
-
-impl ExactNewtonJointHessianWorkspace for BinomialMeanWiggleHessianWorkspace {
-    /// The terminal constrained-posterior assembly places the ambient centre at
-    /// `beta_unc = beta_hat - Sigma * grad(l_p)`, so it needs the exact
-    /// likelihood score at the certified mode. This family answers
-    /// `exact_newton_joint_gradient_evaluation` analytically, which makes the
-    /// inner solve skip the `FamilyEvaluation` whose working sets would
-    /// otherwise carry that score forward, leaving this workspace as the sole
-    /// retained source at assembly. Without this method it exposes none and a
-    /// converged constrained fit is refused outright (#2474).
-    ///
-    /// Reporting it here does not re-evaluate a live family: the workspace the
-    /// assembly holds is built at the converged states (fresh, by the
-    /// returned-mode curvature certificate) and owns its own family clone, and
-    /// the delegate is the same working-set identity the inner joint-Newton RHS
-    /// uses, so the score reported is the one the mode was certified with.
-    fn joint_gradient_evaluation(
-        &self,
-    ) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
-        self.family
-            .exact_newton_joint_gradient_evaluation(&self.block_states, &self.specs)
-    }
-
-    fn warm_up_outer_caches_for_mode(
-        &self,
-        eval_mode: gam_problem::EvalMode,
-    ) -> Result<(), String> {
-        match eval_mode {
-            gam_problem::EvalMode::ValueOnly
-            | gam_problem::EvalMode::ValueAndGradient
-            | gam_problem::EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
-    fn hessian_matvec_available(&self) -> bool {
-        true
-    }
-
-    fn hessian_matvec(&self, v: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        Ok(Some(gam_problem::HyperOperator::mul_vec(
-            self.hessian_operator.as_ref(),
-            v,
-        )))
-    }
-
-    fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        // The source resolver requires a finite diagonal alongside the HVP to
-        // build an operator curvature source; `None` here made every
-        // joint-workspace fit of this family die at the inner-solve boundary
-        // with "supplied no inner-solve curvature source" (#2299 link-wiggle
-        // gate). The static operator's diagonal is exact and O(n·(p_η+p_w)).
-        Ok(Some(self.hessian_operator.diagonal()))
-    }
-
-    fn directional_derivative(
-        &self,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        Ok(self
-            .directional_derivative_operator(d_beta_flat)?
-            .map(|operator| operator.to_dense()))
-    }
-
-    fn directional_derivative_operator(
-        &self,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String> {
-        self.family.bmw_directional_operator(
-            &self.block_states,
-            self.shared_operator_geometry()?,
-            d_beta_flat,
-        )
-    }
-
-    fn second_directional_derivative(
-        &self,
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        Ok(self
-            .second_directional_derivative_operator(d_beta_u_flat, d_beta_v_flat)?
-            .map(|operator| operator.to_dense()))
-    }
-
-    fn second_directional_derivative_operator(
-        &self,
-        d_beta_u: &Array1<f64>,
-        d_beta_v: &Array1<f64>,
-    ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String> {
-        self.family.bmw_second_directional_operator(
-            &self.block_states,
-            self.shared_operator_geometry()?,
-            d_beta_u,
-            d_beta_v,
-        )
-    }
 }
 
 impl CustomFamilyGenerative for BinomialMeanWiggleFamily {
@@ -1539,25 +541,24 @@ impl CustomFamilyGenerative for BinomialMeanWiggleFamily {
 }
 
 #[cfg(test)]
-mod exact_frozen_monotonicity_tests {
+mod learned_link_tests {
     use super::*;
 
-    fn frozen_family_and_wiggle_spec() -> (BinomialMeanWiggleFamily, ParameterBlockSpec) {
+    fn family_and_wiggle_spec() -> (BinomialMeanWiggleFamily, ParameterBlockSpec) {
         let n = 4;
-        let p = 3;
-        let frozen = Array2::<f64>::zeros((n, p));
+        let knots = gam_terms::basis::monotone_warp_knots(-1.0, 1.0, 4, 3).expect("knots");
+        let warp = CentredWarp::new(&knots, 4).expect("warp");
+        let design = warp.basis(Array1::zeros(n).view(), 0).expect("warp basis");
         let family = BinomialMeanWiggleFamily {
             y: Array1::zeros(n),
             weights: Array1::ones(n),
             link_kind: InverseLink::Standard(StandardLink::Logit),
-            wiggle_knots: Array1::linspace(-1.0, 1.0, 8),
-            wiggle_degree: 3,
+            warp,
             policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            frozen_warp_design: Some(Arc::new(frozen.clone())),
         };
         let spec = ParameterBlockSpec {
             name: "wiggle".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(frozen)),
+            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
             offset: Array1::zeros(n),
             penalties: vec![],
             nullspace_dims: vec![],
@@ -1583,7 +584,7 @@ mod exact_frozen_monotonicity_tests {
         let n = 4;
         let etaw = Array1::from(vec![0.3, -0.5, 9.0, 40.0]);
         for link in [StandardLink::Probit, StandardLink::Logit] {
-            let (mut family, wiggle_spec) = frozen_family_and_wiggle_spec();
+            let (mut family, wiggle_spec) = family_and_wiggle_spec();
             family.link_kind = InverseLink::Standard(link);
             let mut eta_spec = wiggle_spec.clone();
             eta_spec.name = "eta".to_string();
@@ -1629,7 +630,7 @@ mod exact_frozen_monotonicity_tests {
     }
 
     /// The two blocks' COEFFICIENT COORDINATES, as this family answers for them
-    /// (gam#2748), at the probe state `pre_fit_coefficient_coordinates` builds:
+    /// (gam#2748), at the state a fit asks them for:
     /// warm start or zeros, at RAW block width.
     ///
     /// The warp coordinate is structural and the mean coordinate is not, and
@@ -1641,7 +642,7 @@ mod exact_frozen_monotonicity_tests {
     /// keeps holding for the right reason rather than by coincidence.
     #[test]
     fn the_warp_coordinate_is_structural_and_the_mean_coordinate_is_not_2748() {
-        let (family, wiggle_spec) = frozen_family_and_wiggle_spec();
+        let (family, wiggle_spec) = family_and_wiggle_spec();
         let n = family.y.len();
         let p_eta = 2;
         let mut eta_spec = wiggle_spec.clone();
@@ -1683,7 +684,7 @@ mod exact_frozen_monotonicity_tests {
                     &specs[1]
                 )
                 .is_structural(),
-            "the monotone warp coordinate carries the beta_w >= 0 cone",
+            "the warp coordinate carries the bound that keeps the link from falling",
         );
         assert_eq!(
             family.block_coefficient_coordinate(
@@ -1696,214 +697,141 @@ mod exact_frozen_monotonicity_tests {
         );
     }
 
-    #[test]
-    fn frozen_warp_keeps_exact_nonnegative_i_spline_cone() {
-        let (family, spec) = frozen_family_and_wiggle_spec();
-        let constraints = family
-            .block_linear_constraints(&[], BinomialMeanWiggleFamily::BLOCK_WIGGLE, &spec)
-            .expect("frozen constraint construction")
-            .expect("wiggle block must be constrained")
-            .to_dense()
-            .expect("wiggle cone is a small dense system");
-        assert_eq!(constraints.a, Array2::<f64>::eye(3));
-        assert_eq!(constraints.b, Array1::<f64>::zeros(3));
-
-        let solver_slop = Array1::from_vec(vec![
-            -0.5 * gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
-            0.2,
-            0.0,
-        ]);
-        let projected = family
-            .post_update_block_beta(
-                &[],
-                BinomialMeanWiggleFamily::BLOCK_WIGGLE,
-                &spec,
-                solver_slop,
-            )
-            .expect("active-set slop projects onto the exact cone");
-        assert_eq!(projected[0], 0.0);
-
-        let material_violation = Array1::from_vec(vec![
-            -2.0 * gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
-            0.2,
-            0.0,
-        ]);
-        assert!(
-            family
-                .post_update_block_beta(
-                    &[],
-                    BinomialMeanWiggleFamily::BLOCK_WIGGLE,
-                    &spec,
-                    material_violation,
-                )
-                .is_err(),
-            "a material negative I-spline coefficient must be rejected"
-        );
+    /// The third derivative of [`mean_wiggle_loss`] along `z` by the strongest
+    /// hand factorization known: the entries it can move, by Taylor order.
+    #[inline(never)]
+    fn hand_third(row: &MeanWiggleRow, z: &[f64; 5]) -> [f64; 6] {
+        let ([a, b, c, _], [m1, m2, m3, _]) = (row.warp, row.loss);
+        let [xi, w0, w1, w2, _] = *z;
+        let (q_u, a_u, b_u) = (a * xi + w0, b * xi + w1, c * xi + w2);
+        let ww_bb = m3 * q_u;
+        let eta_w_b = ww_bb * a + m2 * a_u;
+        [
+            eta_w_b * a + m2 * (a * a_u + q_u * b) + m1 * b_u,
+            eta_w_b,
+            m2 * (a * xi + q_u),
+            m1 * xi,
+            ww_bb,
+            m2 * xi,
+        ]
     }
 
-    /// WHY THE OUTER `[rho, psi]` SEARCH MUST RUN ON THE FROZEN ARM (gam#2748).
-    ///
-    /// The exact-joint spatial driver used to hand its outer evaluator this
-    /// family with `frozen_warp_design = None`, while the baseline it starts from
-    /// and the refit it mints are both the FROZEN arm. Two properties separate
-    /// them, and both are read straight off `wiggle_geometry` and the row
-    /// coefficient the joint Hessian is assembled from
-    /// (`bmw_static_hessian_operator`: `coeff_eta = m2*a^2 + m1*b` with
-    /// `a = dq/dq0`, `b = d2q/dq0^2`).
-    ///
-    /// **Convexity.** Frozen, `a = 1` and `b = 0` for every row, so `coeff_eta`
-    /// collapses to `m2 = w*mu*(1-mu) >= 0` and the joint Hessian is
-    /// `[X B_perp]' diag(m2) [X B_perp] + S`, positive semidefinite by
-    /// construction. Dynamic, `b = B''(q0)*beta_w` is signed and `m1 = mu - y` is
-    /// signed, so `coeff_eta` goes NEGATIVE on real rows — the arm is genuinely
-    /// indefinite, which is what `resolvable_negative_curvature=true` on every
-    /// seed of `papuan_oce4_matern_k6` was.
-    ///
-    /// **psi-independence.** The driver declares
-    /// `CustomFamilyHyperLayout::new(vec![eta_derivs, Vec::new()], ..)`, i.e. that
-    /// the wiggle block's design does not move with psi. Frozen, `block_geometry`
-    /// returns the same matrix whatever the eta state is, so that is exactly
-    /// true. Dynamic, it returns `B(eta)` and moves — so the declaration was
-    /// false and the analytic outer gradient was missing
-    /// `dB/dpsi = B'(eta)*(dX/dpsi)*beta`.
-    ///
-    /// Asserted here rather than argued in a comment, and asserted as a PAIR so
-    /// neither half can pass by the fixture going quiet.
-    #[test]
-    fn the_frozen_arm_is_convex_and_psi_independent_and_the_dynamic_arm_is_neither_2748() {
-        let n = 64;
-        let knots = Array1::linspace(-3.0, 3.0, 10);
-        let degree = 3;
-        let dynamic = BinomialMeanWiggleFamily {
-            y: Array1::from_shape_fn(n, |i| if i % 2 == 0 { 1.0 } else { 0.0 }),
-            weights: Array1::ones(n),
-            link_kind: InverseLink::Standard(StandardLink::Logit),
-            wiggle_knots: knots.clone(),
-            wiggle_degree: degree,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            frozen_warp_design: None,
-        };
-        // An index that spans the knot range, and a SUPERCRITICAL warp: every
-        // coefficient positive and large enough that `max_i B'(q0)_i . beta_w`
-        // exceeds one, which is the regime `papuan_oce4_matern_k6` sits in
-        // (`max_warp_slope` 4.5-9.0 on every pass of its baseline loop).
-        let q0 = Array1::linspace(-2.5, 2.5, n);
-        let basis_width = dynamic
-            .wiggle_design(q0.view())
-            .expect("value basis at the probe index")
-            .ncols();
-        let beta_w = Array1::from_elem(basis_width, 1.5);
-
-        let geom = dynamic
-            .wiggle_geometry(q0.view(), beta_w.view())
-            .expect("dynamic geometry");
-        assert!(
-            geom.dq_dq0.iter().cloned().fold(f64::MIN, f64::max) > 1.0,
-            "NON-VACUITY: the fixture must be in the supercritical warp regime, else the \
-             dynamic arm has nothing to be non-convex about (max dq/dq0 = {})",
-            geom.dq_dq0.iter().cloned().fold(f64::MIN, f64::max),
-        );
-        let dynamic_min_coeff = (0..n)
-            .map(|row| {
-                let q = q0[row] + 0.0;
-                let (m1, m2, _) = dynamic
-                    .neglog_q_derivatives(dynamic.y[row], dynamic.weights[row], q)
-                    .expect("row derivatives");
-                let a = geom.dq_dq0[row];
-                let b = geom.d2q_dq02[row];
-                crate::gamlss::binomial_q_coeffs::hessian_coeff_fromobjective_q_terms(
-                    m1, m2, a, a, b,
-                )
-            })
-            .fold(f64::MAX, f64::min);
-        assert!(
-            dynamic_min_coeff < 0.0,
-            "the dynamic arm's own eta row coefficient must go negative -- that IS the \
-             indefiniteness the outer search could not solve through (min = {dynamic_min_coeff:.6e})"
-        );
-
-        // The frozen arm, on the same data and the same warp.
-        let frozen_basis = dynamic
-            .wiggle_design(q0.view())
-            .expect("frozen basis is the value basis at the frozen index");
-        let frozen = BinomialMeanWiggleFamily {
-            frozen_warp_design: Some(Arc::new(frozen_basis.clone())),
-            ..dynamic.clone()
-        };
-        let frozen_geom = frozen
-            .wiggle_geometry(q0.view(), beta_w.view())
-            .expect("frozen geometry");
-        assert!(
-            frozen_geom.dq_dq0.iter().all(|value| *value == 1.0)
-                && frozen_geom.d2q_dq02.iter().all(|value| *value == 0.0),
-            "the freeze is exactly `dq/dq0 = 1`, `d2q/dq0^2 = 0`"
-        );
-        let frozen_min_coeff = (0..n)
-            .map(|row| {
-                let (m1, m2, _) = frozen
-                    .neglog_q_derivatives(frozen.y[row], frozen.weights[row], q0[row])
-                    .expect("row derivatives");
-                crate::gamlss::binomial_q_coeffs::hessian_coeff_fromobjective_q_terms(
-                    m1, m2, 1.0, 1.0, 0.0,
-                )
-            })
-            .fold(f64::MAX, f64::min);
-        assert!(
-            frozen_min_coeff >= 0.0,
-            "frozen, every row coefficient is `m2 = w*mu*(1-mu) >= 0`, so the joint Hessian \
-             is a Gram plus penalties (min = {frozen_min_coeff:.6e})"
-        );
-
-        // psi-independence: `block_geometry` is a constant function of the eta
-        // state when frozen, and is not when dynamic.
-        let spec = ParameterBlockSpec {
-            name: "wiggle".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                frozen_basis.clone(),
-            )),
-            offset: Array1::zeros(n),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
-        };
-        let states_at = |eta: Array1<f64>| {
-            vec![
-                ParameterBlockState {
-                    beta: Array1::zeros(1),
-                    eta,
-                },
-                ParameterBlockState {
-                    beta: beta_w.clone(),
-                    eta: Array1::zeros(n),
-                },
-            ]
-        };
-        let shifted = &q0 + 0.75;
-        let geometry_of = |fam: &BinomialMeanWiggleFamily, eta: Array1<f64>| {
-            fam.block_geometry(&states_at(eta), &spec)
-                .expect("wiggle block geometry")
-                .0
-                .to_dense()
-        };
-        let frozen_here = geometry_of(&frozen, q0.clone());
-        let frozen_there = geometry_of(&frozen, shifted.clone());
-        assert_eq!(
-            frozen_here, frozen_there,
-            "frozen, the wiggle geometry does not move with the index, which is what the \
-             driver's `vec![eta_derivs, Vec::new()]` psi layout asserts"
-        );
-        let dynamic_here = geometry_of(&dynamic, q0.clone());
-        let dynamic_there = geometry_of(&dynamic, shifted);
-        assert_ne!(
-            dynamic_here, dynamic_there,
-            "NON-VACUITY: dynamic, it MUST move -- otherwise the psi-layout claim would have \
-             been true on that arm too and there would be nothing to repair"
-        );
+    /// The fourth derivative along `u` and `v` by the strongest hand
+    /// factorization known.
+    #[inline(never)]
+    fn hand_fourth(row: &MeanWiggleRow, u: &[f64; 5], v: &[f64; 5]) -> [f64; 9] {
+        let ([a, b, c, d], [m1, m2, m3, m4]) = (row.warp, row.loss);
+        let ([xi_u, u0, u1, u2, u3], [xi_v, v0, v1, v2, v3]) = (*u, *v);
+        let xi_uv = xi_u * xi_v;
+        let (q_u, a_u, b_u) = (a * xi_u + u0, b * xi_u + u1, c * xi_u + u2);
+        let (q_v, a_v, b_v) = (a * xi_v + v0, b * xi_v + v1, c * xi_v + v2);
+        let q_uv = b * xi_uv + u1 * xi_v + v1 * xi_u;
+        let a_uv = c * xi_uv + u2 * xi_v + v2 * xi_u;
+        let b_uv = d * xi_uv + u3 * xi_v + v3 * xi_u;
+        let ww_bb = m4 * q_u * q_v + m3 * q_uv;
+        let ww_db = m3 * (xi_u * q_v + xi_v * q_u);
+        let ww_ddb = m2 * xi_uv;
+        let eta_w_b = ww_bb * a + m3 * (a_u * q_v + a_v * q_u) + m2 * a_uv;
+        [
+            eta_w_b * a
+                + m3 * (a * (q_u * a_v + q_v * a_u) + q_u * q_v * b)
+                + m2 * (a * a_uv + 2.0 * a_u * a_v + q_uv * b + q_u * b_v + q_v * b_u)
+                + m1 * b_uv,
+            eta_w_b,
+            ww_db * a + m3 * q_u * q_v + m2 * (q_uv + a_u * xi_v + a_v * xi_u),
+            ww_ddb * a + m2 * (q_u * xi_v + q_v * xi_u),
+            m1 * xi_uv,
+            ww_bb,
+            ww_db,
+            ww_ddb,
+            2.0 * ww_ddb,
+        ]
     }
 
+    #[inline(never)]
+    fn row_third(row: &MeanWiggleRow, z: &[f64; 5]) -> [f64; 6] {
+        let t = row.third(z);
+        [t[0][0], t[0][1], t[0][2], t[0][3], t[1][1], t[1][2]]
+    }
+
+    #[inline(never)]
+    fn row_fourth(row: &MeanWiggleRow, u: &[f64; 5], v: &[f64; 5]) -> [f64; 9] {
+        let t = row.fourth(u, v);
+        [
+            t[0][0], t[0][1], t[0][2], t[0][3], t[0][4], t[1][1], t[1][2], t[1][3], t[2][2],
+        ]
+    }
+
+    /// The row's third and fourth derivatives against the hand factorizations
+    /// they replaced, in value and in speed (#932). The entries that
+    /// `TAYLOR_ORDER` rules out are exactly zero.
+    #[test]
+    fn mean_wiggle_rows_match_and_are_not_slower_than_hand_932() {
+        let mut state = 0x9324_BA7C_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        };
+        let mut draw = || {
+            let row = MeanWiggleRow {
+                warp: std::array::from_fn(|_| next()),
+                loss: std::array::from_fn(|_| next()),
+            };
+            let u: [f64; 5] = std::array::from_fn(|_| next());
+            let v: [f64; 5] = std::array::from_fn(|_| next());
+            (row, u, v)
+        };
+        let agree = |derived: &[f64], hand: &[f64]| {
+            for (channel, (derived, hand)) in derived.iter().zip(hand).enumerate() {
+                assert!(
+                    (derived - hand).abs() <= 1e-13,
+                    "channel {channel}: derived {derived:e}, hand {hand:e}"
+                );
+            }
+        };
+        let order = MeanWiggleRow::TAYLOR_ORDER;
+        for _ in 0..500 {
+            let (row, u, v) = draw();
+            agree(&row_third(&row, &u), &hand_third(&row, &u));
+            agree(&row_fourth(&row, &u, &v), &hand_fourth(&row, &u, &v));
+            let along = [row.gradient_hessian().1, row.third(&u), row.fourth(&u, &v)];
+            for (directions, matrix) in (0i32..).zip(along) {
+                for c in 0..5 {
+                    for d in 0..5 {
+                        assert_eq!(matrix[c][d], matrix[d][c]);
+                        assert!(order[c] + order[d] <= directions || matrix[c][d] == 0.0);
+                    }
+                }
+            }
+        }
+
+        if cfg!(debug_assertions) {
+            return;
+        }
+        use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
+        let (row, u, v) = draw();
+        let nudged = |nudge: f64| {
+            let mut row = row;
+            row.loss[0] += nudge;
+            row
+        };
+        let mut gate = SpeedGate::open("MEAN-WIGGLE-ROW-932");
+        let third = paired_interleaved(
+            15,
+            3_000,
+            0x9320_3C03,
+            batched(64, |nudge| row_third(&nudged(nudge), &u).iter().sum()),
+            batched(64, |nudge| hand_third(&nudged(nudge), &u).iter().sum()),
+        );
+        gate.not_slower("third", &third, "derived", "strongest_hand");
+        let fourth = paired_interleaved(
+            15,
+            1_500,
+            0x9320_3C04,
+            batched(64, |nudge| row_fourth(&nudged(nudge), &u, &v).iter().sum()),
+            batched(64, |nudge| hand_fourth(&nudged(nudge), &u, &v).iter().sum()),
+        );
+        gate.not_slower("fourth", &fourth, "derived", "strongest_hand");
+        gate.finish();
+    }
 }

@@ -33,16 +33,21 @@ fn next_gauss(state: &mut u64) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
 }
 
-/// Rows of `Φ(ε) = S(T)` with a probit index linear in `log t` and `x` and a
-/// score effect that flattens above zero, which both flexible blocks can follow.
-fn frame() -> EncodedDataset {
+/// Rows of `Φ(ε) = S(T)` with a probit index linear in `log t` and `x`. The case's flexible block
+/// has an effect to find: a score effect that flattens above zero, or skewed noise, which bends
+/// the link.
+fn frame(bent_link: bool) -> EncodedDataset {
     let headers = ["time", "event", "z", "x"].map(str::to_string).to_vec();
     let mut state = 0x3320_0000_5EED_0001;
     let rows = (0..N)
         .map(|_| {
             let (x, z) = (next_gauss(&mut state), next_gauss(&mut state));
-            let noise = next_gauss(&mut state);
-            let score = if z > 0.0 { 0.2 * z } else { 1.1 * z };
+            let gauss = next_gauss(&mut state);
+            let (noise, score) = if bent_link {
+                (((0.5 * gauss).exp() - 1.0) / 0.5, 0.6 * z)
+            } else {
+                (gauss, if z > 0.0 { 0.2 * z } else { 1.1 * z })
+            };
             let event_time = ((-noise + 1.15 - 0.4 * x - score) / 0.95).exp();
             let censoring = 0.35 + 5.0 * next_unit(&mut state);
             let event = u8::from(event_time <= censoring);
@@ -94,11 +99,11 @@ fn predicted_log_likelihood(model: &FittedModel, data: &EncodedDataset) -> f64 {
 #[test]
 fn flexible_blocks_predict_the_training_log_likelihood() {
     super::initialize_cpu_fitting();
-    let data = frame();
-    for (formula, slope) in [
-        ("Surv(time, event) ~ x", "1 + linkwiggle()"),
-        ("Surv(time, event) ~ x + linkwiggle()", "1"),
+    for (formula, slope, bent_link) in [
+        ("Surv(time, event) ~ x", "1 + linkwiggle(internal_knots=2)", false),
+        ("Surv(time, event) ~ x + linkwiggle(internal_knots=2)", "1", true),
     ] {
+        let data = frame(bent_link);
         let config = FitConfig {
             survival_likelihood: Some("marginal-slope".to_string()),
             z_column: Some("z".to_string()),

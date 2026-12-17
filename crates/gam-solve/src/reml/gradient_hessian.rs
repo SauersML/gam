@@ -3638,6 +3638,17 @@ impl<'a> RemlState<'a> {
         })
     }
 
+    /// The residual variance of the least-squares fit, and the energy `β̂ᵀSβ̂` it gives to each
+    /// penalty. `None` for a fit without products, so for every family but the Gaussian.
+    pub(crate) fn least_squares_energies(&self) -> Option<(f64, Vec<f64>)> {
+        let products = self.gaussian_fixed_cache_if_eligible()?;
+        let fit = products.reference.as_ref()?;
+        let (deviance, ..) =
+            crate::estimate::smooth_floor_dp(fit.weighted_rss, self.gaussian_dp_floor_scale());
+        let energies = self.canonical_penalties.iter().map(|penalty| penalty.quadratic(&fit.beta, 1.0));
+        Some((deviance / self.positive_weight_observation_count() as f64, energies.collect()))
+    }
+
     /// The weighted sum of squares of `y − offset` that a least-squares fit on the columns outside
     /// the smooths leaves: those without a penalty, and the linear terms with a ridge of their own.
     /// In a model of linear terms alone the ridges are all there is to choose, and they count.
@@ -4172,9 +4183,6 @@ impl<'a> RemlState<'a> {
             glm_first_step_gram: RwLock::new(None),
             flat_glm_first_step_gram: RwLock::new(None),
             persistent_warm_start_key: RwLock::new(None),
-            persistent_latent_values_fingerprint: None,
-            persistent_latent_values_cache: RwLock::new(PersistentLatentValuesCache::default()),
-            analytic_penalty_registry_fingerprint: 0,
             persistent_warm_start_loaded: AtomicBool::new(false),
             persistent_warm_start_store_suppression: AtomicUsize::new(0),
             persistent_warm_start_store: std::sync::OnceLock::new(),
@@ -4398,26 +4406,6 @@ impl<'a> RemlState<'a> {
             .expect("persistent warm-start key lock poisoned") = None;
         self.persistent_warm_start_loaded
             .store(false, Ordering::Relaxed);
-    }
-
-    pub(in crate::estimate) fn set_analytic_penalty_registry_fingerprint(
-        &mut self,
-        fingerprint: u64,
-    ) {
-        if self.analytic_penalty_registry_fingerprint == fingerprint {
-            return;
-        }
-        self.analytic_penalty_registry_fingerprint = fingerprint;
-        *self
-            .persistent_warm_start_key
-            .write()
-            .expect("persistent warm-start key lock poisoned") = None;
-        self.persistent_warm_start_loaded
-            .store(false, Ordering::Relaxed);
-    }
-
-    pub(crate) fn set_persistent_latent_values_fingerprint(&mut self, fingerprint: u64) {
-        self.persistent_latent_values_fingerprint = Some(fingerprint);
     }
 
     /// Creates a sanitized cache key from rho values.
@@ -5026,7 +5014,7 @@ impl<'a> RemlState<'a> {
     /// has, which for a full-rank model means the pseudo-logdet is the full
     /// logdet at every ρ, and `C∞` again. The band is now H's own rounding band
     /// `p·ε·‖H‖₂` ([`DenseSpectralOperator::identified_rank`], #2901 V22), the
-    /// one the PIRLS minimum-norm solve and the criterion's operator use.
+    /// one the criterion's operator uses.
     ///
     /// It reads an eigensystem the caller already holds, so post-fit inference
     /// summarizes the fit on the subspace the criterion scored it on.
@@ -5397,8 +5385,6 @@ impl<'a> RemlState<'a> {
             return None;
         }
         hash_canonical_penalties(&mut hasher, self.canonical_penalties.as_ref());
-        // Analytic penalties alter the realized fit even when X and canonical S match.
-        hasher.write_u64(self.analytic_penalty_registry_fingerprint);
         hasher.write_usize(self.nullspace_dims.len());
         for &dim in &self.nullspace_dims {
             hasher.write_usize(dim);
@@ -5424,40 +5410,6 @@ impl<'a> RemlState<'a> {
             .expect("persistent warm-start key lock poisoned")
             .replace(key.clone());
         Some(key)
-    }
-
-    pub(crate) fn persistent_latent_values_cache_key(&self) -> Option<String> {
-        let latent_fingerprint = self.persistent_latent_values_fingerprint?;
-        self.persistent_warm_start_cache_key()
-            .map(|key| format!("persistent-latent-values-v2:{key}:{latent_fingerprint:016x}"))
-    }
-
-    pub(crate) fn load_persistent_latent_values(
-        &self,
-        n_obs: usize,
-        latent_dim: usize,
-    ) -> Option<Array2<f64>> {
-        if !self.warm_start_enabled.load(Ordering::Relaxed) {
-            return None;
-        }
-        let key = self.persistent_latent_values_cache_key()?;
-        self.persistent_latent_values_cache
-            .write()
-            .expect("persistent latent-values cache lock poisoned")
-            .lookup(&key, n_obs, latent_dim)
-    }
-
-    pub(crate) fn store_persistent_latent_values(&self, values: &Array2<f64>) {
-        if !self.warm_start_enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(key) = self.persistent_latent_values_cache_key() else {
-            return;
-        };
-        self.persistent_latent_values_cache
-            .write()
-            .expect("persistent latent-values cache lock poisoned")
-            .insert(key, values.clone());
     }
 
     pub(crate) fn load_persistent_warm_start_once(&self) {

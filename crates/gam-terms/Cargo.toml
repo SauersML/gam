@@ -14,7 +14,6 @@ warnings = "deny"
 faer = "0.24.0"
 gam-geometry = { path = "../gam-geometry", version = "=0.3.157" }
 gam-data = { path = "../gam-data", version = "=0.3.157" }
-gam-gpu = { path = "../gam-gpu", version = "=0.3.157" }
 gam-linalg = { path = "../gam-linalg", version = "=0.3.157" }
 gam-math = { path = "../gam-math", version = "=0.3.157" }
 gam-problem = { path = "../gam-problem", version = "=0.3.157" }
@@ -31,9 +30,6 @@ serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
 smallvec = "1"
 statrs = "0.19.0"
 wide = "1.5"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-cudarc.workspace = true
 
 [dev-dependencies]
 gam-workspace-hack = { path = "../gam-workspace-hack" }

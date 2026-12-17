@@ -1,9 +1,6 @@
 use gam::mixture_link::{
     sas_log_delta_domain_bound, state_from_beta_logisticspec, state_from_sasspec, state_fromspec,
 };
-use gam::topology_selector::{
-    AutoTopologyKind, TopologyAutoFitEvidence, TopologyAutoSelector, select_topology_with_fit,
-};
 use gam::types::{LinkComponent, MixtureLinkSpec, SasLinkSpec};
 use ndarray::array;
 
@@ -89,96 +86,5 @@ fn beta_logistic_state_fromspec_uses_same_bounded_delta_parameterization_as_sas(
         "Beta-logistic state delta must use the same bounded SAS transform and saturate to exp(B); got {} want {}",
         state.delta,
         expected_delta
-    );
-}
-
-#[test]
-fn topology_selector_picks_lowest_cost_and_returns_fit_metadata() {
-    // `tk_score` is a minimised REML / TK cost (lower is better; see issue
-    // #396 and `solver::evidence`). Circle (raw_reml 10) must beat Sphere
-    // (raw_reml 20). The pre-fix descending sort returned the worst topology.
-    let selector = TopologyAutoSelector::new(vec![
-        AutoTopologyKind::Circle,
-        AutoTopologyKind::Sphere,
-    ]);
-    let out = select_topology_with_fit(&selector, |kind| {
-        Ok::<_, String>(match kind {
-            AutoTopologyKind::Circle => TopologyAutoFitEvidence {
-                topology_name: "circle".to_string(),
-                raw_reml: 10.0,
-                // Exact synthetic literal: zero accumulated forward error. `None` would
-                // state that no bound was established (#2729), which makes the selector
-                // refuse to certify any margin -- the opposite of this fixture\'s intent.
-                raw_reml_roundoff: Some(0.0),
-                null_dim: 0.0,
-                null_space_logdet: None,
-                effective_dim: 2.0,
-                n_obs: 100,
-                fit_handle: 7_i32,
-            },
-            AutoTopologyKind::Sphere => TopologyAutoFitEvidence {
-                topology_name: "sphere".to_string(),
-                raw_reml: 20.0,
-                // Exact synthetic literal: zero accumulated forward error. `None` would
-                // state that no bound was established (#2729), which makes the selector
-                // refuse to certify any margin -- the opposite of this fixture\'s intent.
-                raw_reml_roundoff: Some(0.0),
-                null_dim: 0.0,
-                null_space_logdet: None,
-                effective_dim: 2.0,
-                n_obs: 100,
-                fit_handle: 9_i32,
-            },
-            _ => unreachable!(),
-        })
-    })
-    .expect("Topology selection should succeed when at least one candidate fits");
-
-    let winner = out
-        .winner()
-        .expect("Topology selection should return a winner");
-    assert_eq!(
-        winner.topology_name, "circle",
-        "select_topology_with_fit should return the lowest-cost (best) topology"
-    );
-    assert_eq!(
-        winner.fit_handle, 7,
-        "select_topology_with_fit should preserve fit metadata for the winning candidate"
-    );
-    assert_eq!(
-        winner.n_obs, 100,
-        "select_topology_with_fit should preserve n_obs metadata for the winning candidate"
-    );
-}
-
-#[test]
-fn topology_selector_breaks_exact_ties_deterministically_by_candidate_order() {
-    let selector = TopologyAutoSelector::new(vec![
-        AutoTopologyKind::Torus,
-        AutoTopologyKind::Cylinder,
-    ]);
-    let out = select_topology_with_fit(&selector, |kind| {
-        Ok::<_, String>(TopologyAutoFitEvidence {
-            topology_name: kind.display_name(),
-            raw_reml: 4.0,
-            // Exact synthetic literal: zero accumulated forward error. `None` would
-            // state that no bound was established (#2729), which makes the selector
-            // refuse to certify any margin -- the opposite of this fixture\'s intent.
-            raw_reml_roundoff: Some(0.0),
-            null_dim: 0.0,
-            null_space_logdet: None,
-            effective_dim: 2.0,
-            n_obs: 50,
-            fit_handle: kind.display_name(),
-        })
-    })
-    .expect("Topology selection should succeed on tied candidates");
-
-    let winner = out
-        .winner()
-        .expect("Tied topology selection should still produce a winner");
-    assert_eq!(
-        winner.topology_name, "torus",
-        "When topology scores tie exactly, selection should be deterministic and prefer the first candidate in input order"
     );
 }

@@ -116,22 +116,17 @@ pub struct BasisAdequacyRow {
     /// of saturation when they are evidence of nothing (#2774).
     ///
     /// `None` when the term owns no penalty block whose EDF could be traced.
-    #[serde(default)]
     pub edf: Option<f64>,
     /// Realized column width of the higher-resolution alternative the residuals
     /// were tested against (equal to its center count — the spec-chart builder's
     /// width is a function of the centers alone, so the reference d.f. of the
     /// test cannot depend on which rows the basis was evaluated at).
-    #[serde(default)]
     pub enrichment_dim: Option<usize>,
     /// Estimable enrichment directions left after the design was projected out
     /// — the reference d.f. of the test, and a direct measure of how much NEW
     /// resolution the alternative carried.
-    #[serde(default)]
     pub enrichment_rank: Option<usize>,
-    #[serde(default)]
     pub statistic: Option<f64>,
-    #[serde(default)]
     pub p_value: Option<f64>,
     pub provenance: BasisAdequacyProvenance,
 }
@@ -525,16 +520,14 @@ pub struct BasisAdequacyResponse<'a> {
 
 /// The canonical exponential family a standard fit's likelihood is, when its
 /// row law is exactly that family's: binomial-logit and Poisson-log with no
-/// link wiggle and no latent coordinate (either makes the linear predictor a
-/// non-linear function of estimated parameters, and `Xᵀ(w∘y)` is then no longer
-/// sufficient).
+/// link wiggle (which makes the linear predictor a non-linear function of
+/// estimated parameters, and `Xᵀ(w∘y)` is then no longer sufficient).
 pub fn basis_adequacy_canonical_family(
     likelihood: &LikelihoodSpec,
     has_link_wiggle: bool,
-    has_latent_coordinate: bool,
 ) -> Option<gam_terms::inference::basis_adequacy::CanonicalExponentialFamily> {
     use gam_terms::inference::basis_adequacy::CanonicalExponentialFamily;
-    if has_link_wiggle || has_latent_coordinate {
+    if has_link_wiggle {
         return None;
     }
     match (&likelihood.response, &likelihood.link) {
@@ -672,74 +665,10 @@ pub fn basis_adequacy_report(
             };
             ScoreReference::Conditional(null_fit)
         }
-        None => {
-            let hessian_weights = select_rows(rows_state.hessian_weights.view(), &report_rows);
-            // `G = X_SᵀW_H X_S` over exactly those rows, factored ONCE for the
-            // whole model. It has to be the SELECTED-row Gram: `Z̃ᵀW_H X_S = 0`
-            // is what annihilates the penalized fit's shrinkage bias, and that
-            // orthogonality is a property of the sub-design the test actually
-            // uses. Factoring is once rather than per term because `G` depends
-            // only on the design and the weights, and re-factoring it per term
-            // would charge `O(p³)` per smooth on a fit that runs only a few
-            // dozen IRLS iterations in total.
-            let Some(design_gram) = gam_terms::inference::basis_adequacy::weighted_gram(
-                gathered_design.view(),
-                hessian_weights.view(),
-            )
-            .as_ref()
-            .and_then(|gram| {
-                gam_terms::inference::basis_adequacy::DesignGramFactor::new(gram.view())
-            }) else {
-                return (0..term_count)
-                    .map(|idx| undetermined(idx, BasisAdequacyProvenance::DesignGramUnavailable))
-                    .collect();
-            };
-            let score_weights = select_rows(rows_state.score_weights.view(), &report_rows);
-            let score = select_rows(rows_state.score.view(), &report_rows);
-            let scale = if fit.likelihood_scale.wald_scale_is_estimated() {
-                // The estimated scale is the UNPENALIZED residual on these same
-                // rows, never the fit's `φ̂ = RSS_λ/(n − edf)`: that residual is
-                // the penalized one, biased by the shrinkage and not orthogonal
-                // to the score, and it belongs to all `n` rows rather than the
-                // report's sample (see the gam-terms module header).
-                let Some(residual) = gam_terms::inference::basis_adequacy::unpenalized_residual(
-                    gathered_design.view(),
-                    hessian_weights.view(),
-                    score_weights.view(),
-                    score.view(),
-                    &design_gram,
-                ) else {
-                    return (0..term_count)
-                        .map(|idx| undetermined(idx, BasisAdequacyProvenance::StatisticUnavailable))
-                        .collect();
-                };
-                gam_terms::inference::basis_adequacy::BasisAdequacyScale::Estimated(residual)
-            } else {
-                // A known dispersion is the multiplier the fit publishes on its
-                // coefficient covariance (`1` for every family carrying its
-                // dispersion inside the IRLS weight). One the fit cannot
-                // resolve is a typed absence, never a substituted `1`: that
-                // would publish a p-value on a scale the fit never had.
-                let dispersion = match fit.coefficient_covariance_scale() {
-                    Ok(value) if value.is_finite() && value > 0.0 => value,
-                    _ => {
-                        return (0..term_count)
-                            .map(|idx| {
-                                undetermined(idx, BasisAdequacyProvenance::DispersionUnavailable)
-                            })
-                            .collect();
-                    }
-                };
-                gam_terms::inference::basis_adequacy::BasisAdequacyScale::Known { dispersion }
-            };
-            ScoreReference::Product {
-                hessian_weights,
-                score_weights,
-                score,
-                design_gram,
-                scale,
-            }
-        }
+        None => match product_reference(fit, &rows_state, &report_rows, gathered_design.view()) {
+            Ok(reference) => reference,
+            Err(reason) => return (0..term_count).map(|idx| undetermined(idx, reason)).collect(),
+        },
     };
 
     (0..term_count)
@@ -779,43 +708,7 @@ pub fn basis_adequacy_report(
                 Some((count, level_of_row)) => group_gated_enrichment(&radial, *count, level_of_row),
                 None => radial,
             };
-            let outcome = match &reference {
-                ScoreReference::Conditional(null_fit) => {
-                    use gam_terms::inference::basis_adequacy::ConditionalTestRefusal;
-                    gam_terms::inference::basis_adequacy::conditional_basis_adequacy_test(
-                        enrichment.view(),
-                        gathered_design.view(),
-                        null_fit,
-                    )
-                    .map_err(|refusal| match refusal {
-                        ConditionalTestRefusal::NoTest => {
-                            BasisAdequacyProvenance::StatisticUnavailable
-                        }
-                        ConditionalTestRefusal::OutsideExpansion => {
-                            BasisAdequacyProvenance::ConditionalReferenceUnavailable
-                        }
-                    })
-                }
-                ScoreReference::Product {
-                    hessian_weights,
-                    score_weights,
-                    score,
-                    design_gram,
-                    scale,
-                } => gam_terms::inference::basis_adequacy::basis_adequacy_score_test(
-                    gam_terms::inference::basis_adequacy::BasisAdequacyInput {
-                        enrichment: enrichment.view(),
-                        design: gathered_design.view(),
-                        hessian_weights: hessian_weights.view(),
-                        score_weights: score_weights.view(),
-                        score: score.view(),
-                        design_gram,
-                        scale: *scale,
-                    },
-                )
-                .ok_or(BasisAdequacyProvenance::StatisticUnavailable),
-            };
-            match outcome {
+            match reference.test(enrichment.view(), gathered_design.view()) {
                 Ok(result) => BasisAdequacyRow {
                     name: realized.name.clone(),
                     term_idx: idx,
@@ -834,6 +727,90 @@ pub fn basis_adequacy_report(
         .collect()
 }
 
+/// The first-order reference at the penalized fit, on the design's selected `rows`.
+fn product_reference(
+    fit: &UnifiedFitResult,
+    rows_state: &ScoreRowState,
+    rows: &[usize],
+    design: ArrayView2<'_, f64>,
+) -> Result<ScoreReference, BasisAdequacyProvenance> {
+    let hessian_weights = select_rows(rows_state.hessian_weights.view(), rows);
+    // `G = X_SᵀW_H X_S` over exactly those rows, factored ONCE for the
+    // whole model. It has to be the SELECTED-row Gram: `Z̃ᵀW_H X_S = 0`
+    // is what annihilates the penalized fit's shrinkage bias, and that
+    // orthogonality is a property of the sub-design the test actually
+    // uses. Factoring is once rather than per term because `G` depends
+    // only on the design and the weights, and re-factoring it per term
+    // would charge `O(p³)` per smooth on a fit that runs only a few
+    // dozen IRLS iterations in total.
+    let Some(design_gram) = gam_terms::inference::basis_adequacy::weighted_gram(
+        design,
+        hessian_weights.view(),
+    )
+    .as_ref()
+    .and_then(|gram| {
+        gam_terms::inference::basis_adequacy::DesignGramFactor::new(gram.view())
+    }) else {
+        return Err(BasisAdequacyProvenance::DesignGramUnavailable);
+    };
+    let score_weights = select_rows(rows_state.score_weights.view(), rows);
+    let score = select_rows(rows_state.score.view(), rows);
+    let scale = if fit.likelihood_scale.wald_scale_is_estimated() {
+        // The estimated scale is the UNPENALIZED residual on these same
+        // rows, never the fit's `φ̂ = RSS_λ/(n − edf)`: that residual is
+        // the penalized one, biased by the shrinkage and not orthogonal
+        // to the score, and it belongs to all `n` rows rather than the
+        // report's sample (see the gam-terms module header).
+        let Some(residual) = gam_terms::inference::basis_adequacy::unpenalized_residual(
+            design,
+            hessian_weights.view(),
+            score_weights.view(),
+            score.view(),
+            &design_gram,
+        ) else {
+            return Err(BasisAdequacyProvenance::StatisticUnavailable);
+        };
+        gam_terms::inference::basis_adequacy::BasisAdequacyScale::Estimated(residual)
+    } else {
+        // A known dispersion is the multiplier the fit publishes on its
+        // coefficient covariance (`1` for every family carrying its
+        // dispersion inside the IRLS weight). One the fit cannot
+        // resolve is a typed absence, never a substituted `1`: that
+        // would publish a p-value on a scale the fit never had.
+        let dispersion = match fit.coefficient_covariance_scale() {
+            Ok(value) if value.is_finite() && value > 0.0 => value,
+            _ => return Err(BasisAdequacyProvenance::DispersionUnavailable),
+        };
+        gam_terms::inference::basis_adequacy::BasisAdequacyScale::Known { dispersion }
+    };
+    Ok(ScoreReference::Product { hessian_weights, score_weights, score, design_gram, scale })
+}
+
+/// The lack-of-fit p-value of one refinement of a smooth: do the residuals of
+/// `fit` on `design` follow the columns that `finer`, the smooth's design at a
+/// larger size, adds to it? `None` where the rows leave no test.
+///
+/// The report asks for any structure at all, with a radial alternative of at
+/// most [`ENRICHMENT_WIDTH_MAX`] directions, so it has no answer for a wider
+/// smooth. This asks about the refinement at hand and has one at every size.
+/// Its row cap keeps the products near [`CONDITIONAL_REFERENCE_FLOP_BUDGET`]
+/// and leaves three rows for the scale per column tested.
+pub(crate) fn refinement_lack_of_fit(
+    design: &DesignMatrix,
+    finer: &DesignMatrix,
+    fit: &UnifiedFitResult,
+) -> Option<f64> {
+    let rows_state = score_row_state(fit, design.nrows())?;
+    let width = design.ncols() + finer.ncols();
+    let affordable = CONDITIONAL_REFERENCE_FLOP_BUDGET / (width as f64).powi(2);
+    let rows = report_rows(design.nrows(), width, (affordable as usize).max(4 * width));
+    let gather = gam_terms::inference::basis_adequacy::gather_design_rows;
+    let (design, finer) = (gather(design, &rows)?, gather(finer, &rows)?);
+    let reference = product_reference(fit, &rows_state, &rows, design.view()).ok()?;
+    let tested = reference.test(finer.view(), design.view()).ok()?;
+    Some(tested.p_value)
+}
+
 /// The reference law a report's rows are tested against, fixed once per model.
 enum ScoreReference {
     /// The first-order score reference at the penalized fit: exact for a
@@ -847,6 +824,54 @@ enum ScoreReference {
     },
     /// The conditional reference for a canonical binomial/Poisson fit.
     Conditional(gam_terms::inference::basis_adequacy::CanonicalNullFit),
+}
+
+impl ScoreReference {
+    /// Test `enrichment` against the residuals of the fit on `design`, both on
+    /// the rows of this reference.
+    fn test(
+        &self,
+        enrichment: ArrayView2<'_, f64>,
+        design: ArrayView2<'_, f64>,
+    ) -> Result<gam_terms::inference::basis_adequacy::BasisAdequacyResult, BasisAdequacyProvenance>
+    {
+        match self {
+            Self::Conditional(null_fit) => {
+                use gam_terms::inference::basis_adequacy::ConditionalTestRefusal;
+                gam_terms::inference::basis_adequacy::conditional_basis_adequacy_test(
+                    enrichment,
+                    design,
+                    null_fit,
+                )
+                .map_err(|refusal| match refusal {
+                    ConditionalTestRefusal::NoTest => {
+                        BasisAdequacyProvenance::StatisticUnavailable
+                    }
+                    ConditionalTestRefusal::OutsideExpansion => {
+                        BasisAdequacyProvenance::ConditionalReferenceUnavailable
+                    }
+                })
+            }
+            Self::Product {
+                hessian_weights,
+                score_weights,
+                score,
+                design_gram,
+                scale,
+            } => gam_terms::inference::basis_adequacy::basis_adequacy_score_test(
+                gam_terms::inference::basis_adequacy::BasisAdequacyInput {
+                    enrichment,
+                    design,
+                    hessian_weights: hessian_weights.view(),
+                    score_weights: score_weights.view(),
+                    score: score.view(),
+                    design_gram,
+                    scale: *scale,
+                },
+            )
+            .ok_or(BasisAdequacyProvenance::StatisticUnavailable),
+        }
+    }
 }
 
 /// Family-wise level at which a fit-time note is raised.
@@ -865,9 +890,8 @@ pub const BASIS_ADEQUACY_NOTE_LEVEL: f64 = 1.0e-3;
 /// The rows whose lack-of-fit test rejects basis adequacy at the family-wise
 /// [`BASIS_ADEQUACY_NOTE_LEVEL`], Bonferroni-corrected over the tested terms.
 ///
-/// This is the advisory reading only. The adaptive resolution loop does not
-/// act on a significance level: it screens with the statistic's own
-/// deviance-per-parameter reading and lets the refit's REML evidence decide.
+/// This is the advisory reading only. The adaptive resolution loop asks about
+/// each refinement by itself ([`refinement_lack_of_fit`]).
 pub(crate) fn basis_adequacy_rows_lacking_fit(
     rows: &[BasisAdequacyRow],
 ) -> impl Iterator<Item = &BasisAdequacyRow> {
@@ -906,13 +930,11 @@ pub(crate) fn basis_adequacy_notes(rows: &[BasisAdequacyRow]) -> Vec<String> {
                 _ => String::new(),
             };
             format!(
-                "basis adequacy: smooth '{}' has {} coefficient columns ({} of them the \
-                 unpenalized null space{occupancy}), and the fit's residuals still carry \
-                 structure in its covariates that this basis cannot represent (lack-of-fit \
-                 p = {p_value:.3e} against {rank} higher-resolution directions). Refit with a \
-                 larger basis for this term and compare; the reported convergence certificate \
-                 covers the optimizer only, not the adequacy of the basis it converged on. \
-                 See gam#2774.",
+                "basis adequacy: smooth '{}' is too coarse. The residuals still have a pattern \
+                 in its variables that it cannot follow (lack-of-fit p = {p_value:.3e} against \
+                 {rank} finer directions). Refit with a larger basis (a larger k) for this term and \
+                 compare. The convergence certificate covers the optimizer only, not the basis. The \
+                 term has {} coefficient columns, {} of them unpenalized{occupancy}.",
                 row.name, row.basis_dim, row.nullspace_dim,
             )
         })

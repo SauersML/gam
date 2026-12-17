@@ -8,12 +8,11 @@
 //!
 //! `gamfit.fit` (the in-process Python path) generalized strictly better than
 //! the `gam` CLI binary on identical data/model across every seed. Root cause:
-//! a typed Python frame stamps a categorical-dtype column with
-//! `CATEGORICAL_CELL_SENTINEL`, which forces it to a factor even when its labels
-//! parse as numbers ("0","1","2"). An untyped CSV cannot carry that sentinel,
-//! so the delimited inferer demoted a numeric-coded grouping column to a single
-//! `Continuous` ramp — a strictly lower-capacity design than the factor the
-//! Python path built — and so generalized worse.
+//! a typed Python frame declares its categorical columns, also when their labels
+//! parse as numbers ("0","1","2"). An untyped CSV cannot, so the delimited
+//! inferer demoted a numeric-coded grouping column to a single `Continuous`
+//! ramp — a strictly lower-capacity design than the factor the Python path
+//! built — and so generalized worse.
 //!
 //! The fix keys the categorical forcing on the *formula role* the user
 //! declared (`group(region)`), not on a value heuristic, via

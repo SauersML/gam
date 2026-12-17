@@ -136,12 +136,6 @@ fn penalty_moments(
 pub fn penalty_posterior_moments(
     model: &FittedModel,
 ) -> Result<Vec<PenaltyPosteriorMoments>, String> {
-    if let Some((feature_column, _)) = model.saved_spline_scan().map_err(|err| err.to_string())? {
-        return Err(format!(
-            "the model is an O(n) spline-scan fit of s({feature_column}), which keeps no \
-             coefficient covariance, so its penalty posterior moments are not available"
-        ));
-    }
     let fit = saved_fit_result(model)?;
     let p = fit.beta.len();
     let covariance = fit.beta_covariance().ok_or_else(|| {

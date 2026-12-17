@@ -1,9 +1,80 @@
 use super::*;
-pub use gam_problem::WeightField;
 
 // ---------------------------------------------------------------------------
 // Isometry penalty
 // ---------------------------------------------------------------------------
+
+/// Per-observation behavioral-metric field `W_n ∈ ℝ^{p × p}`, stored in
+/// **low-rank factored form** `W_n = U_n U_n^T` with `U_n ∈ ℝ^{p × r_n}`.
+///
+/// The canonical coordinate is the one where one unit of motion in `t` is one
+/// unit of behavioral change in the output space, so the `W_n` weighting is
+/// load-bearing: the pullback metric is `g_n = J_n^T W_n J_n`. Storing as
+/// `U_n` lets every contraction in this module run in
+/// `(J^T U_n)(U_n^T J)` order, which is `O(p · r · d + r · d²)` per row — we
+/// **never** materialize the `p × p` `W_n`, which is essential when `p`
+/// (number of observation channels) is large but rank is small (e.g. one or
+/// two behavioral dimensions per latent observation).
+///
+/// `Identity` is the gauge-fix default and corresponds to `U_n = I_p` so the
+/// pullback reduces to the standard `J_n^T J_n`. `Factored` stores the
+/// per-row `U_n` blocks contiguously: every row's factor is `p × rank`, and
+/// rows may share the same rank (uniform-rank case) or vary if the field is
+/// data-driven. For the uniform-rank case the storage is
+/// `(n_obs, p * rank)` row-major.
+#[derive(Clone)]
+pub enum WeightField {
+    /// `W_n = I_p` for every `n`. Reduces to the bare pullback `J^T J`.
+    Identity,
+    /// Per-row low-rank factor `U_n ∈ ℝ^{p × rank}`. Storage layout: a
+    /// `(n_obs, p * rank)` row-major matrix where row `n` packs `U_n` in
+    /// column-major-within-row order `U_n[i, k] = u[n, i * rank + k]`.
+    Factored {
+        u: Arc<Array2<f64>>,
+        rank: usize,
+        p_out: usize,
+    },
+}
+
+impl std::fmt::Debug for WeightField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WeightField::Identity => f.write_str("Identity"),
+            WeightField::Factored { u, rank, p_out } => f
+                .debug_struct("Factored")
+                .field("shape", &format_args!("{}×{}", u.nrows(), u.ncols()))
+                .field("rank", rank)
+                .field("p_out", p_out)
+                .finish(),
+        }
+    }
+}
+
+impl WeightField {
+    /// Apply `U_n^T J_n` for a specific row, given both the row's `J_n` flat
+    /// `(p * d)` slice and the row's `U_n` flat `(p * rank)` slice. Returns
+    /// the `(rank × d)` matrix and its row count.
+    pub fn project_jac_row_with_u(
+        u_row: &[f64],
+        jac_row: &[f64],
+        p: usize,
+        rank: usize,
+        d: usize,
+    ) -> Array2<f64> {
+        // M[k, a] = Σ_i U[i, k] · J[i, a].
+        let mut m = Array2::<f64>::zeros((rank, d));
+        for k in 0..rank {
+            for a in 0..d {
+                let mut s = 0.0;
+                for i in 0..p {
+                    s += u_row[i * rank + k] * jac_row[i * d + a];
+                }
+                m[[k, a]] = s;
+            }
+        }
+        m
+    }
+}
 
 /// Choice of reference Riemannian metric `g^ref(t)` on the latent manifold.
 ///
@@ -32,8 +103,8 @@ impl std::fmt::Debug for IsometryReference {
 
 /// Isometry-to-reference penalty (canonical-coordinate gauge term).
 ///
-/// Lives on ext-coords: the target slice is a row of the `LatentCoordValues` flat
-/// vector (row-major `n_obs × d`). Owns one ρ-axis (`log μ_iso`).
+/// Lives on ext-coords: the target slice is a row of the flat vector of
+/// coordinates (row-major `n_obs × d`). Owns one ρ-axis (`log μ_iso`).
 ///
 /// Penalizes `½ μ Σ_n ‖g_n(t) − g^ref(t_n)‖²_F`, where the pullback metric
 /// at row `n` is
@@ -58,8 +129,8 @@ impl std::fmt::Debug for IsometryReference {
 /// once and then `g_n = M_n^T M_n` (`d × d`). Cost per row:
 /// `O(p · r · d + r · d²)`, independent of `p²`.
 ///
-/// **When to use.** Whenever a `LatentCoord` block is in play without an
-/// auxiliary variable (`AuxPrior`) to break the diffeomorphism gauge. Fixes
+/// **When to use.** Whenever a block of latent coordinates is in play without an
+/// auxiliary variable (`IvaeRidgeMeanGauge`) to break the diffeomorphism gauge. Fixes
 /// the audit finding that ARD is not a standalone gauge fix. With a Euclidean
 /// reference, the penalty pulls the decoder toward a local isometry, which is
 /// enough to make the inner Hessian on `t` full-rank and the IFT well-defined.
@@ -1288,5 +1359,30 @@ impl AnalyticPenalty for IsometryPenalty {
 
     fn name(&self) -> &str {
         "isometry"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WeightField;
+
+    #[test]
+    fn project_jac_with_identity_returns_jac() {
+        // p=2, rank=2, d=2; U=I_2, J=[[1,2],[3,4]] → M = U^T J = J
+        let u_row = [1.0_f64, 0.0, 0.0, 1.0]; // U[i,k]=u[i*rank+k], I_2
+        let j_row = [1.0_f64, 2.0, 3.0, 4.0]; // J[i,a]=j[i*d+a]
+        let m = WeightField::project_jac_row_with_u(&u_row, &j_row, 2, 2, 2);
+        assert!((m[[0, 0]] - 1.0).abs() < 1e-14);
+        assert!((m[[0, 1]] - 2.0).abs() < 1e-14);
+        assert!((m[[1, 0]] - 3.0).abs() < 1e-14);
+        assert!((m[[1, 1]] - 4.0).abs() < 1e-14);
+    }
+
+    #[test]
+    fn project_jac_with_zeros_returns_zero_matrix() {
+        let u_row = [0.0_f64, 0.0];
+        let j_row = [1.0_f64, 2.0];
+        let m = WeightField::project_jac_row_with_u(&u_row, &j_row, 2, 1, 1);
+        assert_eq!(m[[0, 0]], 0.0);
     }
 }

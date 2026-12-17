@@ -1,7 +1,7 @@
 use gam::ResourcePolicy;
 use gam::custom_family::{CustomFamily, ParameterBlockSpec, ParameterBlockState};
 use gam::families::gamlss::{
-    BinomialLocationScaleFamily, BinomialMeanWiggleFamily, GaussianLocationScaleFamily,
+    BinomialLocationScaleFamily, GaussianLocationScaleFamily,
 };
 use gam::matrix::DesignMatrix;
 use gam::types::{InverseLink, StandardLink};
@@ -132,29 +132,6 @@ fn gamlss_joint_derivatives_match_finite_difference() {
             }),
             vec![spec("threshold", &x), spec("log_sigma", &z)],
             array![0.1, 0.15],
-            Some((0, 1)),
-        ),
-        (
-            // The wiggle warp is pinned to a frozen design (`frozen_warp_design`)
-            // so `∂q/∂q0 = 1` and no live degree-3 spline basis is rebuilt from
-            // `wiggle_knots` (that dynamic basis needs ≥ 8 knots and a β_w whose
-            // length matches its column count — inconsistent with this test's
-            // uniform scalar-per-block layout). The frozen design equals `z`, so
-            // the wiggle block η_w = z·β_w matches the shared block-1 state
-            // construction below exactly (identical convention to the log-σ
-            // block of the other location-scale families), keeping the analytic
-            // score and joint Hessian consistent with the finite differences.
-            Box::new(BinomialMeanWiggleFamily {
-                y: y_b.clone(),
-                weights: w.clone(),
-                link_kind: InverseLink::Standard(StandardLink::Logit),
-                wiggle_knots: array![-1.0, -0.3, 0.4, 1.1],
-                wiggle_degree: 3,
-                policy: ResourcePolicy::default_library(),
-                frozen_warp_design: Some(std::sync::Arc::new(z.clone())),
-            }),
-            vec![spec("eta", &x), spec("wiggle", &z)],
-            array![0.05, 0.02],
             Some((0, 1)),
         ),
     ];

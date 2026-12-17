@@ -819,13 +819,15 @@ impl ExactNewtonJointHessianWorkspace for GaussianLocationScaleHessianWorkspace 
         let eta_ls = &self.block_states[GaussianLocationScaleFamily::BLOCK_LOG_SIGMA].eta;
         let rows = self.family.get_or_compute_row_scalars(etamu, eta_ls)?;
         let n = etamu.len();
-        let zero = Array1::<f64>::zeros(n);
-        let weights = gaussian_joint_psi_firstweights(&rows, &zero, &zero);
-        let absolute_design_sums = |design: &Array2<f64>, score: &Array1<f64>| {
-            design.t().mapv(f64::abs).dot(&score.mapv(f64::abs))
-        };
-        let mu_sums = absolute_design_sums(self.xmu.as_ref(), &weights.scoremu);
-        let ls_sums = absolute_design_sums(self.x_ls.as_ref(), &weights.score_ls);
+        let mut mu_score = Array1::<f64>::zeros(n);
+        let mut ls_score = Array1::<f64>::zeros(n);
+        for i in 0..n {
+            let score = rows.row(i).order2().gradient();
+            mu_score[i] = score[0].abs();
+            ls_score[i] = score[1].abs();
+        }
+        let mu_sums = self.xmu.t().mapv(f64::abs).dot(&mu_score);
+        let ls_sums = self.x_ls.t().mapv(f64::abs).dot(&ls_score);
         Ok(Some(gam_linalg::roundoff::GradientAccumulation {
             accumulation_depth: n,
             absolute_sums: gaussian_pack_joint_score(&mu_sums, &ls_sums),
@@ -850,8 +852,7 @@ impl ExactNewtonJointHessianWorkspace for GaussianLocationScaleHessianWorkspace 
             .family
             .get_or_compute_row_scalars(&mu_state.eta, &ls_state.eta)?;
         let n = mu_state.eta.len();
-        let zero = Array1::<f64>::zeros(n);
-        let weights = gaussian_joint_psi_firstweights(&rows, &zero, &zero);
+        let (hmumu, hmu_ls, h_ls_ls) = gaussian_locscale_observed_joint_row_coeffs(&rows);
         let predictor_formation = |design: &Array2<f64>, beta: &Array1<f64>, block: &str| {
             if design.ncols() != beta.len() || design.nrows() != n {
                 return Err(format!(
@@ -869,10 +870,8 @@ impl ExactNewtonJointHessianWorkspace for GaussianLocationScaleHessianWorkspace 
         let mut mu_term = Array1::<f64>::zeros(n);
         let mut ls_term = Array1::<f64>::zeros(n);
         for i in 0..n {
-            mu_term[i] = weights.hmumu[i].abs() * mu_formation[i]
-                + weights.hmu_ls[i].abs() * ls_formation[i];
-            ls_term[i] = weights.hmu_ls[i].abs() * mu_formation[i]
-                + weights.h_ls_ls[i].abs() * ls_formation[i];
+            mu_term[i] = hmumu[i].abs() * mu_formation[i] + hmu_ls[i].abs() * ls_formation[i];
+            ls_term[i] = hmu_ls[i].abs() * mu_formation[i] + h_ls_ls[i].abs() * ls_formation[i];
         }
         let mu_bands = self.xmu.t().mapv(f64::abs).dot(&mu_term);
         let ls_bands = self.x_ls.t().mapv(f64::abs).dot(&ls_term);

@@ -11,9 +11,10 @@ on:
     paths:
       - "tests/**"
       - "gamfit/**"
-      - "bench/pygam_compare/**"
       - "bench/speed/**"
+      - "bench/convergence_fuzz/**"
       - "bench/pvalue_calibration/**"
+      - "bench/isolated.py"
       - "src/inference/model.rs"
       - "src/inference/predict/mod.rs"
       - "src/inference/predict/standard.rs"
@@ -101,7 +102,7 @@ jobs:
           set -euo pipefail
           # Its own venv keeps pyGAM's scipy<1.17 pin away from the full suite.
           python -m venv --system-site-packages bench-venv
-          bench-venv/bin/python -m pip install -r "$GITHUB_WORKSPACE/bench/pygam_compare/requirements.txt"
+          bench-venv/bin/python -m pip install -r "$GITHUB_WORKSPACE/bench/requirements.txt"
 
       - name: Run bench-package Python tests (#1512 orphans)
         if: ${{ !cancelled() && steps.extension.outcome == 'success' && steps.test-extras.outcome == 'success' && steps.bench-venv.outcome == 'success' }}

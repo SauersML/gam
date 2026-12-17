@@ -88,3 +88,4 @@ geo_disease_eas3_matern_k12	one region	4800	3	matern	12	marginal slope	none					
 geo_latlon_equatornoise_matern_k12	by longitude	768	6	matern	12	marginal slope	none						gam refused it in the old suite: the outer search ended at a point it could not certify
 geo_subpop16_matern_k12	by population	768	16	matern	12	marginal slope	none						gam refused it in the old suite: the outer search ended at a point it could not certify
 geo_subpop16_matern_k24	by population	768	16	matern	24	marginal slope	none						gam refused it in the old suite: the outer search ended at a point it could not certify
+five_groups_pooled_law	five groups	20000	7	default duchon	9	marginal slope, pooled score law	none						new; the old suite had no model of this kind
