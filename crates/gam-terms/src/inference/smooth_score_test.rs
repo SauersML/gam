@@ -482,8 +482,9 @@ pub fn smooth_score_test(
     let b_j = select_vector(&b, &term);
     let g_jj = select(g, &term, &term);
     let v_jj = select(v, &term, &term);
-    let (score, score_cov, a) = if other.is_empty() {
-        (b_j, v_jj.clone(), Array2::zeros((0, m)))
+    let trace = v_jj.diag().iter().map(|v| v.abs()).sum::<f64>();
+    let (score, score_cov, a, summed) = if other.is_empty() {
+        (b_j, v_jj, Array2::zeros((0, m)), trace)
     } else {
         let random = |i: usize| input.random_effects.iter().position(|range| range.contains(&i));
         let nuisance = Array2::from_shape_fn((other.len(), other.len()), |(r, c)| {
@@ -501,9 +502,15 @@ pub fn smooth_score_test(
         // `V_oo + P`. With `V = G` the sum below is `G_jj − G_jo A`, written as the
         // congruence it is so that rounding in `A` enters only to second order.
         let spread = nuisance - select(g, &other, &other) + select(v, &other, &other);
-        let cross = select(v, &other, &term).t().dot(&a);
+        let v_oj = select(v, &other, &term);
+        let cross = v_oj.t().dot(&a);
         let cov = &v_jj - &cross - &cross.t() + &a.t().dot(&spread.dot(&a));
-        (score, symmetrized(&cov), a)
+        // The trace of the same sum without its signs.
+        let reach = a.mapv(f64::abs);
+        let summed = trace
+            + 2.0 * (&v_oj.mapv(f64::abs) * &reach).sum()
+            + (&reach * &spread.mapv(f64::abs).dot(&reach)).sum();
+        (score, symmetrized(&cov), a, summed)
     };
     // `C` is a covariance whenever `G` is; a likelihood curvature that is not (an
     // observed information away from a likelihood maximum) gives the score no
@@ -513,10 +520,10 @@ pub fn smooth_score_test(
         .eigh(faer::Side::Lower)
         .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?;
     let score_cov_tolerance = crate::basis::spectral_noise_tolerance(&score_cov_evals);
-    // `C` is a difference of quantities of the size of `V_jj`, so a direction the
-    // other columns span leaves the rounding of that difference, not zero. It
-    // carries no score: `s` and `C` are both restricted to the resolved ones.
-    let resolution = p as f64 * f64::EPSILON * v_jj.diag().iter().map(|v| v.abs()).sum::<f64>();
+    // A direction the other columns span leaves the rounding of the sum behind `C`, not
+    // zero. It carries no score: `s` and `C` are both restricted to the resolved ones.
+    // Among nearly equal columns `A` is large, and what the sum cancels is far above `V_jj`.
+    let resolution = p as f64 * f64::EPSILON * summed;
     if score_cov_evals.iter().any(|&e| e < -score_cov_tolerance.max(resolution)) {
         return Err(SmoothScoreTestRefusal::IndefiniteCurvature);
     }
@@ -1173,6 +1180,28 @@ mod tests {
         assert!((a.p_value - b.p_value).abs() <= 1e-9, "{a:?} vs {b:?}");
         assert!((a.statistic - b.statistic).abs() <= 1e-8 * a.statistic, "{a:?} vs {b:?}");
         assert_eq!(a.ref_df, b.ref_df);
+    }
+
+    /// Two other columns that differ by a ten-thousandth of a tested one span the same space as one of
+    /// them and the tested one, so the test is the same beside either pair. The tested column has no
+    /// score of its own left. Beside the nearly equal pair its variance is a difference of numbers
+    /// 1e8 times as large, and its rounding was read as a direction of the term, or as an indefinite
+    /// covariance.
+    #[test]
+    fn nearly_equal_neighbours_leave_no_direction_of_rounding() {
+        let mut nearly_equal = design(100);
+        let tested = nearly_equal.x.column(4).to_owned();
+        let mixed = &nearly_equal.x.column(2) + &(&tested * 1e-4);
+        nearly_equal.x.column_mut(3).assign(&mixed);
+        let mut apart = design(100);
+        apart.x.column_mut(3).assign(&tested);
+        let mut rng = StdRng::seed_from_u64(0xc011);
+        let y = null_response(&apart, &mut rng) + &(&apart.x.column(6) * 0.2);
+        let [a, b] = [&nearly_equal, &apart].map(|design| test(design, &fit(design, &y), Scale::Known));
+        assert_eq!(b.ref_df, (apart.term.len() - 1) as f64);
+        assert_eq!(a.ref_df, b.ref_df);
+        assert!((a.p_value - b.p_value).abs() <= 1e-6, "{a:?} vs {b:?}");
+        assert!((a.statistic - b.statistic).abs() <= 1e-6 * a.statistic, "{a:?} vs {b:?}");
     }
 
     /// Two centerings of one smooth are one model: `X₂ = X₁ + 1·cᵀ` on the term
