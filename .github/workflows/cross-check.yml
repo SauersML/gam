@@ -1,6 +1,6 @@
 name: Compile gate (native Linux + non-Linux cross)
 
-# The push gate on main: does this commit compile, with the repository's own
+# The nightly gate on main: does this commit compile, with the repository's own
 # bans enforced (the root build.rs, which `cargo check -p <member>` never runs)?
 #
 # Native Linux checks every target of every crate, gam-pyffi included. The
@@ -10,20 +10,13 @@ name: Compile gate (native Linux + non-Linux cross)
 # The rustdoc and doctest gates run nightly (rustdoc.yml).
 
 on:
-  push:
-    branches:
-      - main
-    # Results commits (bench/gha_results/**) are data, not code: they are
-    # pushed by the publish-gha-results action and must not re-trigger the
-    # compile gate, which is already starved for runners (#2582).
-    paths-ignore:
-      - 'bench/gha_results/**'
+  schedule:
+    - cron: "40 4 * * *"
   workflow_dispatch:
 
 concurrency:
   # A running gate is never cancelled, so every verdict that starts completes.
-  # Only the newest waiting push follows it, and covers the ones it superseded.
-  group: cross-check-${{ github.event_name == 'push' && github.ref || github.sha }}
+  group: cross-check-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
