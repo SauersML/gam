@@ -1,19 +1,6 @@
 use super::*;
 use gam_solve::gauge::Gauge;
 
-pub(crate) fn symmetrize_and_clip_covariance(cov: &Array2<f64>) -> Array2<f64> {
-    let mut out = cov.clone();
-    for i in 0..out.nrows() {
-        out[[i, i]] = out[[i, i]].max(0.0);
-        for j in (i + 1)..out.ncols() {
-            let avg = 0.5 * (out[[i, j]] + out[[j, i]]);
-            out[[i, j]] = avg;
-            out[[j, i]] = avg;
-        }
-    }
-    out
-}
-
 /// A factor `F` of a possibly singular covariance, `F·Fᵀ = covariance`, with one column per
 /// direction that carries variance, in ascending order of it. A Gaussian is then integrated over
 /// those standard-normal coordinates, without jitter and without inverting the covariance.
@@ -21,8 +8,7 @@ pub fn factorize_psd_covariance(
     covariance: &Array2<f64>,
     label: &str,
 ) -> Result<Array2<f64>, String> {
-    let covariance = symmetrize_and_clip_covariance(covariance);
-    let (eigenvalues, eigenvectors) = covariance
+    let (eigenvalues, eigenvectors) = symmetrize(covariance)
         .eigh(faer::Side::Lower)
         .map_err(|e| format!("{label} eigendecomposition failed: {e}"))?;
     let max_abs_eigenvalue = eigenvalues

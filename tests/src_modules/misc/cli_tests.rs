@@ -1827,7 +1827,7 @@ fn cli_predict_noise_with_explicit_probit_keeps_binomial_probit_base_link() {
 fn cli_fit_saves_covariance_so_default_predict_succeeds() {
     let binomial = "x1,x2,y\n-1.0,-0.5,0\n-0.8,0.2,0\n-0.3,-0.1,0\n0.1,0.0,0\n0.4,0.2,1\n\
                     0.8,0.5,1\n1.1,0.9,1\n1.4,1.0,1\n";
-    let slope = ["--slope-formula", "1", "--z-column", "z", "--firth"];
+    let slope = ["--slope-formula", "1", "--z-column", "z"];
     let cases: [(&str, &str, &[&str]); 3] = [
         (binomial, "y ~ x1 + x2", &[]),
         (binomial, "y ~ x1 + x2 + link(type=logit)", &["--firth"]),
@@ -3068,7 +3068,7 @@ fn parse_linkwiggle_rejects_unknown_options() {
 #[test]
 fn marginal_slope_linkwiggle_routes_into_anchored_deviation_config() {
     let parsed = parse_formula(
-            "y ~ x + linkwiggle(degree=3, internal_knots=9, penalty_order=\"1,3\", double_penalty=false)",
+            "y ~ x + linkwiggle(degree=3, internal_knots=9, penalty_order=[1, 3], double_penalty=false)",
         )
         .expect("formula");
     let routed = route_marginal_slope_deviation_blocks(parsed.linkwiggle.as_ref(), None)
@@ -3118,11 +3118,11 @@ fn marginal_slope_linkwiggle_rejects_non_cubic_degree_at_routing_boundary() {
 #[test]
 fn marginal_slope_deviation_routing_splits_main_and_slope_linkwiggles() {
     let parsed_main = parse_formula(
-            "y ~ x + linkwiggle(degree=3, internal_knots=9, penalty_order=\"1,3\", double_penalty=false)",
+            "y ~ x + linkwiggle(degree=3, internal_knots=9, penalty_order=[1, 3], double_penalty=false)",
         )
         .expect("main formula");
     let (_, parsed_slope) = parse_matching_auxiliary_formula(
-        "1 + linkwiggle(degree=3, internal_knots=7, penalty_order=\"2,3\")",
+        "1 + linkwiggle(degree=3, internal_knots=7, penalty_order=[2, 3])",
         "y",
         "--slope-formula",
     )
@@ -4791,24 +4791,18 @@ fn parse_link_choice_rejects_flexible_blended_link() {
 }
 
 #[test]
-fn parse_link_choice_accepts_binomial_aliases() {
-    let probit = parse_link_choice(Some("binomial-probit"))
-        .expect("parse binomial-probit")
-        .expect("link choice");
-    assert!(matches!(probit.link, LinkFunction::Probit));
-    assert!(probit.mixture_components.is_none());
-
-    let logit = parse_link_choice(Some("binomial-logit"))
-        .expect("parse binomial-logit")
-        .expect("link choice");
-    assert!(matches!(logit.link, LinkFunction::Logit));
-    assert!(logit.mixture_components.is_none());
-
-    let cloglog = parse_link_choice(Some("binomial-cloglog"))
-        .expect("parse binomial-cloglog")
-        .expect("link choice");
-    assert!(matches!(cloglog.link, LinkFunction::CLogLog));
-    assert!(cloglog.mixture_components.is_none());
+fn a_family_with_its_link_is_no_link() {
+    for (link, expected) in [
+        ("probit", LinkFunction::Probit),
+        ("logit", LinkFunction::Logit),
+        ("cloglog", LinkFunction::CLogLog),
+    ] {
+        let choice = parse_link_choice(Some(link)).expect(link).expect("link choice");
+        assert_eq!(choice.link, expected);
+        assert!(choice.mixture_components.is_none());
+        let refused = parse_link_choice(Some(&format!("binomial-{link}"))).expect_err(link);
+        assert!(refused.to_string().contains(&format!("use `{link}`")), "{refused}");
+    }
 }
 
 fn parse_survival_inverse_link(
