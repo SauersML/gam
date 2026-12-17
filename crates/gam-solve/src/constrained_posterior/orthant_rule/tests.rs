@@ -656,20 +656,21 @@ fn a_face_with_more_walls_than_coordinates_keeps_its_covariance() {
 
     let face = ordered_face(&mean, &walls, &w).expect("ordered");
     let own = face.rows.select(Axis(0), &face.coordinate);
-    // A settled row gives up what is left of it below its resolution. That is up to 1.6e-6 of its
-    // deviation with 11 coordinates, and the moments are right to 1e-3.
+    // A settled row gives up what is left of it below its resolution. That is up to 1e-6 of its
+    // deviation with 11 coordinates, and the moments are right to 3e-3.
     for ((i, j), product) in own.dot(&own.t()).indexed_iter() {
         let gap = (product - w[[i, j]]) / (deviation[i] * deviation[j]);
         assert!(gap.abs() < 2e-6, "the rows of coordinates {i} and {j} are off by {gap:.2e}");
     }
 
     let (found, covariance) = truncated_moments(&mean, &walls, &w).expect("moments");
+    let band = 3.0 * ORTHANT_MOMENT_RELATIVE_TOLERANCE;
     for i in 0..mean.len() {
         let center = found[i] / deviation[i];
         let variance = covariance[[i, i]] / w[[i, i]];
         let references = (fixture.reference_mean[i], fixture.reference_variance[i]);
         assert!(
-            (center - references.0).abs() < 5e-3 && (variance - references.1).abs() < 5e-3,
+            (center - references.0).abs() < band && (variance - references.1).abs() < band,
             "coordinate {i}: mean {center}, variance {variance}, not {references:?}"
         );
     }
