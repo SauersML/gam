@@ -4,6 +4,7 @@
 //!
 //! `Σ_c` is averaged over the smoothing parameters. Where the data hardly support a term, its best
 //! strength is often infinite, and an interval at that strength treats the vanished term as known.
+//! With two penalized terms the average also has to keep their strengths apart.
 
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
@@ -16,6 +17,8 @@ const ROWS: usize = 5 * GROUPS;
 const LEVEL: f64 = 0.95;
 const FREE: &str = "y ~ linear(x, double_penalty=false) + group(g)";
 const BOUNDED: &str = "y ~ linear(x, min=-100, max=100, double_penalty=false) + group(g)";
+const TWO_FREE: &str = "y ~ x + group(g)";
+const TWO_BOUNDED: &str = "y ~ linear(x, min=-100, max=100) + group(g)";
 
 /// One table with unit noise, and its true mean at the rows.
 struct Table {
@@ -83,14 +86,15 @@ fn interval(fit: &StandardFitResult, mode: InferenceCovarianceMode) -> [Array1<f
 }
 
 /// The share of the first `points` rows whose smoothing-corrected interval holds the truth, over
-/// 200 tables whose truth is drawn anew. The shares and mean widths of both intervals are printed.
+/// 200 tables whose truth is drawn anew, and how many times as wide it is on average as the
+/// conditional interval. The shares and mean widths of both intervals are printed.
 fn coverage(
     label: &str,
     formula: &str,
     points: usize,
     seed: u64,
     simulate: impl Fn(&mut CalibrationRng) -> Table,
-) -> f64 {
+) -> [f64; 2] {
     let mut rng = CalibrationRng::new(seed);
     let tables: Vec<[[f64; 2]; 2]> = (0..200)
         .map(|_| {
@@ -108,7 +112,7 @@ fn coverage(
             )
         })
         .collect();
-    let [_, corrected] = [("conditional", 0), ("corrected", 1)].map(|(name, mode)| {
+    let [conditional, corrected] = [("conditional", 0), ("corrected", 1)].map(|(name, mode)| {
         let shares: Vec<f64> = tables.iter().map(|table| table[mode][0]).collect();
         let width = tables.iter().map(|table| table[mode][1]).sum::<f64>() / tables.len() as f64;
         let share = audit_replicate_coverage(&shares, LEVEL);
@@ -116,9 +120,9 @@ fn coverage(
             "[coverage] {label}, {name}: {:.4} (se {:.4}), mean width {width:.4}",
             share.mean, share.se_mc,
         );
-        share.mean
+        [share.mean, width]
     });
-    corrected
+    [corrected[0], corrected[1] / conditional[1]]
 }
 
 /// The two searches for the smoothing strength may stop at slightly different points. A width
@@ -165,11 +169,37 @@ fn intervals_cover_where_the_data_hardly_support_a_term() {
         coverage("no groups", FREE, GROUPS, 0x3229_0004, |rng| groups(rng, 0.0)),
         coverage("a weak wave", "y ~ s(x)", ROWS, 0x3229_0005, |rng| wave(rng, 0.4)),
         coverage("a straight line", "y ~ s(x)", ROWS, 0x3229_0006, |rng| wave(rng, 0.0)),
-    ];
+    ]
+    .map(|[share, _]| share);
     assert!(
         [groups_free, groups_bounded].iter().all(|share| (0.93..=0.97).contains(share))
             && no_groups.min(straight) >= 0.93
             && weak_wave >= 0.90,
         "the 95 % intervals hold the truth in {shares:?} of the cases"
+    );
+}
+
+/// `x` carries a penalty here, so two strengths are averaged over, and the intercept takes up one
+/// direction of the groups. An average that loses the groups' strength to rounding holds weak
+/// groups in 83 % of the cases instead of 93 to 94 %, and makes clear groups 1.28 times as wide as
+/// the conditional interval instead of 1.02 times. The bars lie between the two.
+#[test]
+fn group_intervals_cover_beside_a_second_penalized_term() {
+    let weak @ [[free, _], [bounded, _]] = [("free", TWO_FREE), ("bounded", TWO_BOUNDED)].map(
+        |(slope, formula)| {
+            let label = format!("weak groups, {slope} penalized slope");
+            coverage(&label, formula, GROUPS, 0x3229_0007, |rng| groups(rng, 0.3))
+        },
+    );
+    let clear @ [share, widening] =
+        coverage("clear groups, penalized slope", TWO_FREE, GROUPS, 0x3229_0008, |rng| {
+            groups(rng, 1.0)
+        });
+    assert!(
+        [free, bounded].iter().all(|share| (0.90..=0.97).contains(share))
+            && (0.93..=0.97).contains(&share)
+            && widening <= 1.10,
+        "share of the truth held and width against the conditional interval: weak groups {weak:?}, \
+         clear groups {clear:?}"
     );
 }
