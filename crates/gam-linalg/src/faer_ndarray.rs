@@ -5,12 +5,13 @@ use faer::linalg::svd::{self, ComputeSvdVectors};
 use faer::perm::{Perm, PermRef};
 use faer::prelude::ReborrowMut;
 use faer::{Conj, Mat, MatMut, MatRef, Par, Side, get_global_parallelism, unzip, zip};
-use ndarray::{Array1, Array2, ArrayBase, Data, DataMut, Ix1, Ix2};
+use ndarray::{Array1, Array2, ArrayBase, Data, DataMut, Ix1, Ix2, ShapeBuilder};
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
+use crate::pivoted_qr::PivotedQr;
 pub use crate::products::{
     compensated_dot, fast_ab, fast_ab_into, fast_abt, fast_ata, fast_ata_into, fast_atb, fast_atb_with_parallelism,
     fast_atv, fast_av, fast_av_into, fast_av_view_into, fast_joint_hessian_2x2, fast_xt_diag_x,
@@ -933,7 +934,7 @@ const HOUSEHOLDER_BINADE: i32 = 480;
 /// unscales `R` and nothing else. No step overflows: orthogonal transforms
 /// keep every entry within its column's norm, and reflector essentials are at
 /// most one in magnitude.
-fn scale_for_householder(target: MatMut<'_, f64>) -> i32 {
+pub(crate) fn scale_for_householder(target: MatMut<'_, f64>) -> i32 {
     let mut largest = 0.0_f64;
     zip!(target.as_ref()).for_each(|unzip!(entry)| largest = largest.max(entry.abs()));
     if largest == 0.0 || !largest.is_finite() {
@@ -1001,7 +1002,7 @@ pub fn inverse_of_upper(r: &Array2<f64>) -> Array2<f64> {
 }
 
 /// The unit lower trapezoidal reflector basis of a factored `QR` buffer.
-fn reflector_basis(qr: MatRef<'_, f64>) -> Mat<f64> {
+pub(crate) fn reflector_basis(qr: MatRef<'_, f64>) -> Mat<f64> {
     let (m, n) = qr.shape();
     let mut basis = Mat::<f64>::zeros(m, m.min(n));
     for j in 0..basis.ncols() {
@@ -1014,7 +1015,7 @@ fn reflector_basis(qr: MatRef<'_, f64>) -> Mat<f64> {
 }
 
 /// `R` of a factored `QR` buffer that holds it scaled by `2^exponent`.
-fn upper_trapezoid(qr: MatRef<'_, f64>, exponent: i32) -> Mat<f64> {
+pub(crate) fn upper_trapezoid(qr: MatRef<'_, f64>, exponent: i32) -> Mat<f64> {
     let (m, n) = qr.shape();
     let mut r = Mat::<f64>::zeros(m.min(n), n);
     for j in 0..n {
@@ -1251,9 +1252,9 @@ pub fn shortest_least_squares(
     let mut order: Vec<usize> = (0..m).collect();
     order.sort_by(|&one, &other| lengths[other].total_cmp(&lengths[one]));
 
-    let sorted = Mat::<f64>::from_fn(m, n, |i, j| scaled[[order[i], j]]);
-    let qr = ColumnPivotedQr::new(sorted.as_ref());
-    let r = qr.thin_r();
+    let sorted = Array2::from_shape_fn((m, n).f(), |(i, j)| scaled[[order[i], j]]);
+    let qr = PivotedQr::new(sorted);
+    let r = qr.r.as_ref();
     let mut left = vec![0.0_f64; m + 1];
     for k in (0..m).rev() {
         left[k] = left[k + 1].hypot(lengths[order[k]].max(rounded_at[order[k]]));
@@ -1261,7 +1262,7 @@ pub fn shortest_least_squares(
     let growth = m.max(n) as f64 * f64::EPSILON;
     let rank = (0..m.min(n)).take_while(|&k| r[(k, k)].abs() > growth * left[k]).count();
     let mut turned = Mat::<f64>::from_fn(m, 1, |i, _| b[order[i]]);
-    apply_householder_transpose_on_the_left(qr.basis.as_ref(), qr.coeff.as_ref(), turned.as_mut());
+    qr.apply_transpose(turned.as_mut());
     // `R = [T U]` over the kept rows. The first column of `T⁻¹[c U]` solves for the pivots with
     // the other columns at zero, the rest say what those columns are made of.
     let free = n - rank;
@@ -1275,13 +1276,13 @@ pub fn shortest_least_squares(
     );
     let mut solution = Array1::<f64>::zeros(n);
     let mut unseen = Array2::<f64>::zeros((n, free));
-    for (i, &column) in qr.forward[..rank].iter().enumerate() {
+    for (i, &column) in qr.order[..rank].iter().enumerate() {
         solution[column] = solved[(i, 0)] / size[column];
         for j in 0..free {
             unseen[[column, j]] = -solved[(i, 1 + j)];
         }
     }
-    for (j, &column) in qr.forward[rank..].iter().enumerate() {
+    for (j, &column) in qr.order[rank..].iter().enumerate() {
         unseen[[column, j]] = 1.0;
     }
     for mut direction in unseen.columns_mut() {
@@ -1300,8 +1301,7 @@ pub fn shortest_least_squares(
         });
     }
 
-    let mut span = Mat::<f64>::identity(m, rank);
-    apply_householder_on_the_left(qr.basis.as_ref(), qr.coeff.as_ref(), span.as_mut());
+    let span = qr.range(rank);
     let mut range = Array2::<f64>::zeros((m, rank));
     for (i, &row) in order.iter().enumerate() {
         for j in 0..rank {
@@ -1309,7 +1309,7 @@ pub fn shortest_least_squares(
         }
     }
     let factor = Array2::from_shape_fn((rank, n), |(i, j)| r[(i, j)]);
-    Ok(ShortestLeastSquares { solution, range, factor, order: qr.forward, unseen, reach })
+    Ok(ShortestLeastSquares { solution, range, factor, order: qr.order, unseen, reach })
 }
 
 #[inline]

@@ -37,6 +37,7 @@ pub mod packed_symmetric_spectrum;
 pub mod pairwise_reduce;
 pub mod parallel;
 pub mod pcg;
+mod pivoted_qr;
 mod products;
 pub mod roundoff;
 pub mod sparse_exact;
