@@ -1769,6 +1769,11 @@ struct LinearInformationFamily {
 }
 
 impl CustomFamily for LinearInformationFamily {
+    /// The information is written down and not that of the blocks' designs.
+    fn jeffreys_span_basis(&self) -> Result<Option<Array2<f64>>, String> {
+        Ok(Some(Array2::eye(self.information.nrows())))
+    }
+
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         assert_states_finite(block_states, "linear-information family evaluate");
         Ok(FamilyEvaluation {
