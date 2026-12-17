@@ -4,6 +4,7 @@ use gam_linalg::faer_ndarray::{FaerEigh, fast_ab};
 use gam_solve::pirls::LinearInequalityConstraints;
 use gam_terms::basis::ispline_ramp_basis_dense;
 use ndarray::{Array1, Array2, ArrayView1};
+use serde::{Deserialize, Serialize};
 
 /// Require a breakpoint sequence suitable for BMS span lookup: finite,
 /// strictly increasing, and long enough to define at least one span.
@@ -102,7 +103,11 @@ pub(crate) fn integrate_polynomial_product(left: &[f64], right: &[f64], width: f
 ///
 /// Monotonicity of the full transform `x + w(x)` is enforced by lower bounds
 /// on each span's Bernstein controls for `w'(x)`.
-#[derive(Clone, Debug)]
+///
+/// A saved model holds the breakpoints and the tables, not the knots: rebuilding from knots would
+/// choose the directions again and could change both the coefficients' frame and the function.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "DeviationTables", into = "DeviationTables")]
 pub struct DeviationRuntime {
     basis_dim: usize,
     monotonicity_eps: f64,
@@ -116,6 +121,33 @@ pub struct DeviationRuntime {
     /// Used for constant-tail continuation outside support: the deviation
     /// saturates at this value for all z > right endpoint.
     pub(crate) right_boundary_value_row: Array1<f64>,
+}
+
+/// What determines a [`DeviationRuntime`] ([`DeviationRuntime::from_tables`]).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviationTables {
+    breakpoints: Vec<f64>,
+    monotonicity_eps: f64,
+    span_coefficients: Vec<Array2<f64>>,
+}
+
+impl From<DeviationRuntime> for DeviationTables {
+    fn from(runtime: DeviationRuntime) -> Self {
+        Self {
+            breakpoints: runtime.endpoint_points.to_vec(),
+            monotonicity_eps: runtime.monotonicity_eps,
+            span_coefficients: runtime.span_coefficients,
+        }
+    }
+}
+
+impl TryFrom<DeviationTables> for DeviationRuntime {
+    type Error = String;
+
+    fn try_from(tables: DeviationTables) -> Result<Self, String> {
+        Self::from_tables(tables.breakpoints, tables.monotonicity_eps, tables.span_coefficients)
+    }
 }
 
 /// `Σ_m coefficients[m]·(x − left)^m`: a deviation, or one of its basis functions, on the span from
@@ -277,33 +309,28 @@ fn derivative_controls(endpoints: &Array1<f64>, tables: &[Array2<f64>]) -> Array
 }
 
 impl DeviationRuntime {
-    /// Rehydrate the exact post-compilation tables carried by a saved
-    /// model for likelihood replay.
-    ///
-    /// This is deliberately not a spline constructor: rebuilding a runtime
-    /// from knots would rerun rank selection and cross-block
-    /// orthogonalisation, potentially changing both the coefficient frame and
-    /// the function.  Saved-model inference must instead consume the frozen
-    /// span coefficients byte-for-byte.  The caller is responsible for validating
-    /// the saved schema marker before entering this constructor.
-    pub(crate) fn from_saved_tables(
-        breakpoints: Array1<f64>,
+    /// The deviation of these tables: `span_coefficients[m][[s, k]]` is the coefficient of
+    /// `(x − breakpoints[s])^m` of basis function `k` on span `s`. A fit and a saved model both come
+    /// through here, so what follows from the tables is the same in both.
+    pub fn from_tables(
+        breakpoints: Vec<f64>,
+        monotonicity_eps: f64,
         span_coefficients: Vec<Array2<f64>>,
     ) -> Result<Self, String> {
-        validate_breakpoints(
-            breakpoints.as_slice().ok_or_else(|| {
-                String::from(DeviationRuntimeError::InvalidInput {
-                    reason: "saved deviation breakpoints are not contiguous".to_string(),
-                })
-            })?,
-            "saved deviation replay breakpoints",
-        )?;
+        if !monotonicity_eps.is_finite() || monotonicity_eps < 0.0 {
+            return Err(DeviationRuntimeError::InvalidInput {
+                reason: format!(
+                    "DeviationRuntime monotonicity_eps must be finite and non-negative, got {monotonicity_eps}"
+                ),
+            }
+            .into());
+        }
+        validate_breakpoints(&breakpoints, "DeviationRuntime")?;
         let n_spans = breakpoints.len() - 1;
         let basis_dim = span_coefficients.first().map_or(0, Array2::ncols);
         if basis_dim == 0 || span_coefficients.len() < 2 {
             return Err(DeviationRuntimeError::DimensionMismatch {
-                reason: "saved deviation replay requires a basis column and a derivative"
-                    .to_string(),
+                reason: "a deviation needs a basis function and a derivative".to_string(),
             }
             .into());
         }
@@ -311,52 +338,36 @@ impl DeviationRuntime {
             if table.dim() != (n_spans, basis_dim) {
                 return Err(DeviationRuntimeError::DimensionMismatch {
                     reason: format!(
-                        "saved deviation replay table {power} is {}x{}; expected \
-                         {n_spans}x{basis_dim}",
+                        "deviation table {power} is {}x{}; expected {n_spans}x{basis_dim}",
                         table.nrows(),
                         table.ncols(),
                     ),
                 }
                 .into());
             }
-            if let Some(((row, column), value)) =
+            if let Some(((span, basis), value)) =
                 table.indexed_iter().find(|(_, value)| !value.is_finite())
             {
                 return Err(DeviationRuntimeError::InvalidInput {
-                    reason: format!(
-                        "saved deviation replay table {power} [{row},{column}] is non-finite \
-                         ({value})"
-                    ),
+                    reason: format!("deviation table {power} [{span},{basis}] is {value}"),
                 }
                 .into());
             }
         }
-
-        let width = breakpoints[n_spans] - breakpoints[n_spans - 1];
+        let endpoint_points = Array1::from_vec(breakpoints);
+        let width = endpoint_points[n_spans] - endpoint_points[n_spans - 1];
         let right_boundary_value_row = span_coefficients
             .iter()
             .rev()
             .fold(Array1::<f64>::zeros(basis_dim), |sum, table| {
                 sum * width + &table.row(n_spans - 1)
             });
-        if let Some((basis, value)) =
-            right_boundary_value_row.iter().enumerate().find(|(_, value)| !value.is_finite())
-        {
-            return Err(DeviationRuntimeError::InvalidInput {
-                reason: format!(
-                    "saved deviation replay right-boundary value[{basis}] is non-finite ({value})"
-                ),
-            }
-            .into());
-        }
-        let monotonicity_constraint_rows = derivative_controls(&breakpoints, &span_coefficients);
+        let monotonicity_constraint_rows =
+            derivative_controls(&endpoint_points, &span_coefficients);
         Ok(Self {
             basis_dim,
-            // The persisted tables are already the fitted constrained
-            // function.  Replay never re-solves feasibility, so there is no
-            // configuration-space epsilon to reconstruct here.
-            monotonicity_eps: 0.0,
-            endpoint_points: breakpoints,
+            monotonicity_eps,
+            endpoint_points,
             span_coefficients,
             monotonicity_constraint_rows,
             right_boundary_value_row,
@@ -383,14 +394,6 @@ impl DeviationRuntime {
         monotonicity_eps: f64,
         max_penalty_derivative_order: usize,
     ) -> Result<Self, String> {
-        if !monotonicity_eps.is_finite() || monotonicity_eps < 0.0 {
-            return Err(DeviationRuntimeError::InvalidInput {
-                reason: format!(
-                    "DeviationRuntime monotonicity_eps must be finite and non-negative, got {monotonicity_eps}"
-                ),
-            }
-            .into());
-        }
         // An order-0 (mass) penalty alone has no null space and would not require any drop.
         if !(1..=degree).contains(&max_penalty_derivative_order) || degree < 2 {
             return Err(format!(
@@ -456,8 +459,6 @@ impl DeviationRuntime {
                 Ok(ramps(points, power)? / falling_factorial(power, power))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let raw_right_boundary_value_row =
-            ramps(Array1::from_elem(1, endpoint_points[n_spans]), 0)?.row(0).to_owned();
         let raw_smoothness_penalty = integrated_derivative_penalty(
             &endpoint_points,
             &raw_span_coefficients,
@@ -465,23 +466,11 @@ impl DeviationRuntime {
         );
         let coefficient_transform =
             smoothness_nullspace_orthogonal_complement(&raw_smoothness_penalty)?;
-        let basis_dim = coefficient_transform.ncols();
-        let span_coefficients: Vec<_> = raw_span_coefficients
+        let span_coefficients = raw_span_coefficients
             .iter()
             .map(|table| fast_ab(table, &coefficient_transform))
             .collect();
-        let right_boundary_value_row = raw_right_boundary_value_row.dot(&coefficient_transform);
-        let monotonicity_constraint_rows =
-            derivative_controls(&endpoint_points, &span_coefficients);
-
-        Ok(Self {
-            basis_dim,
-            monotonicity_eps,
-            endpoint_points,
-            span_coefficients,
-            monotonicity_constraint_rows,
-            right_boundary_value_row,
-        })
+        Self::from_tables(endpoint_points.to_vec(), monotonicity_eps, span_coefficients)
     }
 
     // The per-block `smoothness_nullspace_orthogonal_complement` transform
@@ -539,19 +528,12 @@ impl DeviationRuntime {
             }
             .into());
         }
-        for table in &mut self.span_coefficients {
-            *table = fast_ab(table, right_selector);
-        }
-        // `right_boundary_value_row` is a 1-D row vector of length basis_dim;
-        // right-multiplying by V (basis_dim × new_dim) gives the new row.
-        self.right_boundary_value_row = self.right_boundary_value_row.dot(right_selector);
-        // Monotonicity rows (n_constraints × basis_dim) follow the same
-        // right-multiplication. The constraint inequality `A β ≥ ε - 1`
-        // becomes `(A · V) β_new ≥ ε - 1` under the reparameterisation
-        // β = V β_new, so the row matrix is right-multiplied directly.
-        self.monotonicity_constraint_rows =
-            fast_ab(&self.monotonicity_constraint_rows, right_selector);
-        self.basis_dim = new_dim;
+        // The rows `A β ≥ ε − 1` of the new tables are `(A·V) β_new ≥ ε − 1` under `β = V β_new`.
+        *self = Self::from_tables(
+            self.endpoint_points.to_vec(),
+            self.monotonicity_eps,
+            self.span_coefficients.iter().map(|table| fast_ab(table, right_selector)).collect(),
+        )?;
         Ok(())
     }
 
@@ -1065,6 +1047,44 @@ mod degree_tests {
                     "degree {degree}, order {order}: {exact} against {sum}"
                 );
             }
+        }
+    }
+
+    /// A saved deviation is the fitted one, bit for bit, at any degree, and tables that are none are
+    /// refused when they are read.
+    #[test]
+    fn a_saved_deviation_is_the_fitted_one_or_refused() {
+        for degree in [3, 5] {
+            let fitted = runtime(degree);
+            let text = serde_json::to_string(&fitted).expect("saved");
+            let read: DeviationRuntime = serde_json::from_str(&text).expect("read");
+            assert_eq!(read.basis_dim(), fitted.basis_dim());
+            assert_eq!(read.degree(), degree);
+            let values = Array1::linspace(-3.0, 2.0, 41);
+            for order in 0..=degree {
+                assert_eq!(
+                    read.evaluate_span_polynomial_design_raw(&values, order).expect("read"),
+                    fitted.evaluate_span_polynomial_design_raw(&values, order).expect("fitted"),
+                );
+            }
+            let [read, fitted] =
+                [&read, &fitted].map(DeviationRuntime::structural_monotonicity_constraints);
+            assert_eq!((read.a, read.b), (fitted.a, fitted.b));
+
+            let refused = |change: &dyn Fn(&mut serde_json::Value)| {
+                let mut broken = serde_json::from_str(&text).expect("a document");
+                change(&mut broken);
+                serde_json::from_value::<DeviationRuntime>(broken).expect_err("refused").to_string()
+            };
+            let message = refused(&|value: &mut serde_json::Value| {
+                value["breakpoints"][1] = value["breakpoints"][0].clone();
+            });
+            assert!(message.contains("strictly increasing"), "{message}");
+            let message = refused(&|value: &mut serde_json::Value| {
+                value["span_coefficients"][1] =
+                    serde_json::to_value(Array2::<f64>::zeros((1, 1))).expect("table");
+            });
+            assert!(message.contains("deviation table 1 is 1x1"), "{message}");
         }
     }
 }

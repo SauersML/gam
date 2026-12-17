@@ -7,8 +7,6 @@
 //! optimizer, and returns one exact coefficient score/Hessian per row.
 
 use super::*;
-use crate::bms::exact_runtime_from_saved;
-use crate::inference::model::SavedCompiledFlexBlock;
 use gam_solve::inference::alo::{AloRowGeometry, AloRowProgram};
 
 pub struct SurvivalMarginalSlopeSavedAloReplayInput<'a> {
@@ -49,8 +47,8 @@ pub struct SurvivalMarginalSlopeSavedAloReplayInput<'a> {
     pub slope_beta: &'a Array1<f64>,
     pub score_warp_beta: Option<&'a Array1<f64>>,
     pub link_deviation_beta: Option<&'a Array1<f64>>,
-    pub score_warp_runtime: Option<&'a SavedCompiledFlexBlock>,
-    pub link_deviation_runtime: Option<&'a SavedCompiledFlexBlock>,
+    pub score_warp_runtime: Option<&'a DeviationRuntime>,
+    pub link_deviation_runtime: Option<&'a DeviationRuntime>,
     pub gaussian_frailty_sd: Option<f64>,
     /// The latent measure the saved fit integrated against (gam#2923). A
     /// declared empirical law is replayed by the anchored frame, exactly as the
@@ -183,11 +181,11 @@ fn validate_replay_input(
     ] {
         match (runtime, beta) {
             (None, None) => {}
-            (Some(runtime), Some(beta)) if runtime.basis_dim == beta.len() => {}
+            (Some(runtime), Some(beta)) if runtime.basis_dim() == beta.len() => {}
             (Some(runtime), Some(beta)) => {
                 return Err(format!(
                     "saved survival marginal-slope ALO {label} runtime width is {}; beta has {} entries",
-                    runtime.basis_dim,
+                    runtime.basis_dim(),
                     beta.len(),
                 ));
             }
@@ -207,14 +205,8 @@ pub fn replay_saved_survival_marginal_slope_alo(
 ) -> Result<SurvivalMarginalSlopeSavedAloReplay, String> {
     validate_replay_input(&input)?;
     let n = input.event.len();
-    let score_warp = input
-        .score_warp_runtime
-        .map(|saved| exact_runtime_from_saved(saved, "score-warp"))
-        .transpose()?;
-    let link_dev = input
-        .link_deviation_runtime
-        .map(|saved| exact_runtime_from_saved(saved, "link-deviation"))
-        .transpose()?;
+    let score_warp = input.score_warp_runtime.cloned();
+    let link_dev = input.link_deviation_runtime.cloned();
 
     let z_matrix = input.latent_z.clone().insert_axis(Axis(1));
     let score_covariance =

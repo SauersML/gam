@@ -1,11 +1,8 @@
-//! Tests for the Bernoulli marginal-slope predictor's intrinsic evaluation
-//! and the saved score-warp deviation runtime it carries.
+//! Tests for the Bernoulli marginal-slope predictor's intrinsic evaluation.
 //!
-//! These exercise gam-crate types ([`BernoulliMarginalSlopePredictor`], the
-//! [`crate::bms`] deviation runtimes, and [`SavedCompiledFlexBlock`])
-//! through crate-internal (`pub(crate)`) seams —
-//! [`BernoulliMarginalSlopePredictor::probit_frailty_scale`],
-//! [`build_score_warp_deviation_block_from_seed`], and
+//! These exercise [`BernoulliMarginalSlopePredictor`] through crate-internal
+//! (`pub(crate)`) seams —
+//! [`BernoulliMarginalSlopePredictor::probit_frailty_scale`] and
 //! [`empirical_intercept`]. The #1521 crate split swept them up
 //! into the carved `gam-inference` crate's lib test module, which left that
 //! crate's test build red: the seams are `pub(crate)` to `gam-models` and are
@@ -15,8 +12,7 @@
 
 use crate::bms::gradient_paths::empirical_intercept;
 use crate::bms::{EmpiricalZGrid, LatentMeasureKind};
-use crate::inference::model::{SavedCompiledFlexBlock, SavedLatentZNormalization};
-use crate::inference::model_payload_builders::serialize_anchored_deviation_runtime;
+use crate::inference::model::SavedLatentZNormalization;
 use crate::inference::predict_io::{
     BernoulliMarginalSlopePredictor, LatentConditioningSpan, PredictInput,
 };
@@ -24,51 +20,6 @@ use crate::probability::normal_cdf;
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::types::InverseLink;
 use ndarray::{Array1, Array2, array};
-
-#[test]
-fn a_saved_deviation_block_with_an_unknown_kernel_or_a_short_row_is_refused() {
-    let seed = array![-1.5, -0.2, 0.6, 1.4];
-    let prepared = crate::bms::build_score_warp_deviation_block_from_seed(
-        &seed,
-        &crate::bms::DeviationBlockConfig {
-            degree: 3,
-            num_internal_knots: 3,
-            ..Default::default()
-        },
-    )
-    .expect("production score-warp runtime");
-    let production_runtime = serialize_anchored_deviation_runtime(&prepared.runtime)
-        .expect("a cubic deviation is saved");
-    let unknown_kernel = SavedCompiledFlexBlock {
-        kernel: "OldQuadrature".to_string(),
-        ..production_runtime.clone()
-    };
-    let err = unknown_kernel.validate_exact_replay_contract().unwrap_err();
-    assert!(err.to_string().contains("DenestedCubicTransport"));
-
-    let quintic = crate::bms::build_score_warp_deviation_block_from_seed(
-        &seed,
-        &crate::bms::DeviationBlockConfig {
-            degree: 5,
-            num_internal_knots: 3,
-            ..Default::default()
-        },
-    )
-    .expect("a deviation of degree five");
-    let err = serialize_anchored_deviation_runtime(&quintic.runtime)
-        .expect_err("the saved format holds cubics");
-    assert!(err.contains("degree 5"), "{err}");
-
-    let mut structurally_invalid = production_runtime.clone();
-    structurally_invalid.span_c0[0].pop();
-    let err = structurally_invalid.validate_exact_replay_contract().unwrap_err();
-    assert!(err.to_string().contains("c0 row 0 has width"));
-
-    production_runtime
-        .validate_exact_replay_contract()
-        .expect("the block a fit saves");
-    assert!(production_runtime.design(&array![0.0]).is_ok());
-}
 
 #[test]
 fn bernoulli_marginal_slope_rigid_gaussian_frailty_uses_scaled_closed_form() {

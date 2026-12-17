@@ -7,7 +7,6 @@
 use crate::bms::{
     BernoulliMarginalSlopeFitResult, DeviationRuntime, LatentLawConsumed, LatentMeasureKind, LatentZConditionalCalibration,
 };
-use crate::cubic_cell_kernel::ANCHORED_DEVIATION_KERNEL;
 use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
 pub use crate::fit_orchestration::fit_formula_to_payload;
 use crate::fit_orchestration::{
@@ -17,7 +16,7 @@ use crate::fit_orchestration::{
 use crate::gamlss::{BinomialLocationScaleFitResult, GaussianLocationScaleFitResult};
 use crate::inference::model::{
     FittedEstimator, FittedFamily, FittedModelPayload, JOINT_EXPECTILE_FAMILY_TAG,
-    SavedCompiledFlexBlock, SavedLatentZNormalization,
+    SavedLatentZNormalization,
     SavedResidualCascade, SavedSurvivalLocationScaleStructure,
 };
 use crate::survival::construction::{
@@ -51,31 +50,6 @@ const FAMILY_BERNOULLI_MARGINAL_SLOPE: &str = "bernoulli-marginal-slope";
 
 /// Family tag persisted for transformation-normal saved models.
 const FAMILY_TRANSFORMATION_NORMAL: &str = "transformation-normal";
-
-/// Serialize an anchored-deviation [`DeviationRuntime`] (score-warp or
-/// link-deviation block) into its persistable [`SavedCompiledFlexBlock`] form.
-///
-/// This is the single source of truth for that conversion; the CLI and FFI
-/// payload builders both route through it so the serialized flex contract
-/// cannot diverge between the two save paths.
-///
-/// The saved format holds cubics; a deviation of another degree is refused.
-pub(crate) fn serialize_anchored_deviation_runtime(
-    runtime: &DeviationRuntime,
-) -> Result<SavedCompiledFlexBlock, String> {
-    let [span_c0, span_c1, span_c2, span_c3] = runtime
-        .cubic_tables()?
-        .map(|table| table.outer_iter().map(|row| row.to_vec()).collect::<Vec<_>>());
-    Ok(SavedCompiledFlexBlock {
-        kernel: ANCHORED_DEVIATION_KERNEL.to_string(),
-        breakpoints: runtime.breakpoints().to_vec(),
-        basis_dim: runtime.basis_dim(),
-        span_c0,
-        span_c1,
-        span_c2,
-        span_c3,
-    })
-}
 
 /// Source-specific metadata that the CLI and FFI populate differently but that
 /// every saved payload carries.
@@ -591,10 +565,8 @@ pub fn assemble_bernoulli_marginal_slope_payload(
     payload.link = Some(base_link);
     payload.resolved_termspec = Some(resolved_marginalspec);
     payload.resolved_slopespecs = vec![resolved_slopespec];
-    payload.score_warp_runtime =
-        score_warp_runtime.map(serialize_anchored_deviation_runtime).transpose()?;
-    payload.link_deviation_runtime =
-        link_dev_runtime.map(serialize_anchored_deviation_runtime).transpose()?;
+    payload.score_warp_runtime = score_warp_runtime.cloned();
+    payload.link_deviation_runtime = link_dev_runtime.cloned();
     payload.residual_repair = residual_repair;
     source.apply_to(&mut payload);
     Ok(payload)
@@ -929,14 +901,8 @@ pub fn assemble_survival_marginal_slope_payload(
     if let Some(timewiggle) = inputs.timewiggle {
         timewiggle.apply_to(&mut payload);
     }
-    payload.score_warp_runtime = inputs
-        .score_warp_runtime
-        .map(serialize_anchored_deviation_runtime)
-        .transpose()?;
-    payload.link_deviation_runtime = inputs
-        .link_dev_runtime
-        .map(serialize_anchored_deviation_runtime)
-        .transpose()?;
+    payload.score_warp_runtime = inputs.score_warp_runtime.cloned();
+    payload.link_deviation_runtime = inputs.link_dev_runtime.cloned();
     payload.survival_marginal_slope_score_covariance = Some(
         inputs
             .score_covariance

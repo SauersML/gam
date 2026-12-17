@@ -1,5 +1,5 @@
 use crate::bms::{
-    LatentLawConsumed, LatentMeasureKind, LatentZConditionalCalibration,
+    DeviationRuntime, LatentLawConsumed, LatentMeasureKind, LatentZConditionalCalibration,
 };
 use crate::survival::construction::{
     SurvivalBaselineConfig, SurvivalLikelihoodMode, SurvivalTimeBasisConfig,
@@ -20,7 +20,6 @@ use gam_problem::types::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, MixtureLinkState, ResponseFamily, SasLinkSpec,
     SasLinkState, StandardLink,
 };
-use gam_runtime::span::span_index_for_breakpoints;
 use gam_solve::estimate::{BlockRole, FittedLinkState, UnifiedFitResult};
 use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec};
 use gam_terms::basis::BasisOptions;
@@ -36,7 +35,7 @@ use gam_terms::smooth::TermCollectionSpec;
 // and by saved-payload consumers. Re-export them so that public path stays
 // valid rather than forcing every caller onto the relocated crate path.
 pub use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
-use ndarray::{Array1, Array2, ArrayView1};
+use ndarray::{Array1, Array2};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -96,7 +95,9 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// 53 stores which bounds hold the mode of a constrained fit.
 ///
 /// 54 has no anchor correction beside a score warp or a link deviation, which no fit made.
-pub const MODEL_PAYLOAD_VERSION: u32 = 54;
+///
+/// 55 keeps a score warp and a link deviation as the tables the fit evaluates, of any degree.
+pub const MODEL_PAYLOAD_VERSION: u32 = 55;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.
@@ -411,8 +412,8 @@ pub struct FittedModelPayload {
     /// are fit-time values, never prediction-time estimates — the same contract
     /// `threshold_time_basis` / `log_sigma_time_basis` hold for location-scale.
     pub slope_time_basis: Option<SurvivalCovariateTimeBasis>,
-    pub score_warp_runtime: Option<SavedCompiledFlexBlock>,
-    pub link_deviation_runtime: Option<SavedCompiledFlexBlock>,
+    pub score_warp_runtime: Option<DeviationRuntime>,
+    pub link_deviation_runtime: Option<DeviationRuntime>,
     /// Exact latent-score covariance used by the fitted survival
     /// marginal-slope preservation map.
     pub survival_marginal_slope_score_covariance: Option<Vec<Vec<f64>>>,
@@ -1002,17 +1003,6 @@ pub struct SavedBaselineTimeWiggleRuntime {
     pub beta: Vec<f64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SavedCompiledFlexBlock {
-    pub kernel: String,
-    pub breakpoints: Vec<f64>,
-    pub basis_dim: usize,
-    pub span_c0: Vec<Vec<f64>>,
-    pub span_c1: Vec<Vec<f64>>,
-    pub span_c2: Vec<Vec<f64>>,
-    pub span_c3: Vec<Vec<f64>>,
-}
-
 #[derive(Clone, Debug)]
 pub struct SavedPredictionRuntime {
     pub model_class: PredictModelClass,
@@ -1020,8 +1010,8 @@ pub struct SavedPredictionRuntime {
     pub inverse_link: Option<InverseLink>,
     pub link_wiggle: Option<SavedLinkWiggleRuntime>,
     pub baseline_time_wiggle: Option<SavedBaselineTimeWiggleRuntime>,
-    pub score_warp: Option<SavedCompiledFlexBlock>,
-    pub link_deviation: Option<SavedCompiledFlexBlock>,
+    pub score_warp: Option<DeviationRuntime>,
+    pub link_deviation: Option<DeviationRuntime>,
     /// Conditional location-scale latent-z calibration (#905) carried into the
     /// predictor build. `None` for non-BMS models and for BMS fits whose Auto
     /// path did not detect a conditional `E[z|C]`/`Var(z|C)` shift. When
@@ -1357,8 +1347,8 @@ fn validate_survival_location_scale_saved_fit(
 fn validate_marginal_slope_saved_fit(
     fit: &UnifiedFitResult,
     residual_repair: Option<&crate::bms::ResidualRepairGeometry>,
-    score_warp: Option<&SavedCompiledFlexBlock>,
-    link_deviation: Option<&SavedCompiledFlexBlock>,
+    score_warp: Option<&DeviationRuntime>,
+    link_deviation: Option<&DeviationRuntime>,
     fit_label: &str,
 ) -> Result<(), FittedModelError> {
     validate_marginal_slope_saved_fit_impl(
@@ -1401,8 +1391,8 @@ fn validate_survival_marginal_slope_saved_fit(
 fn validate_marginal_slope_saved_fit_impl(
     fit: &UnifiedFitResult,
     residual_width: Option<usize>,
-    score_warp: Option<&SavedCompiledFlexBlock>,
-    link_deviation: Option<&SavedCompiledFlexBlock>,
+    score_warp: Option<&DeviationRuntime>,
+    link_deviation: Option<&DeviationRuntime>,
     fit_label: &str,
     family_kind: &str,
     base_block_count: usize,
@@ -1451,12 +1441,12 @@ fn validate_marginal_slope_saved_fit_impl(
     let base_block_count = base_block_count + usize::from(residual_width.is_some());
     if let Some(runtime) = score_warp {
         let beta = &fit.blocks[base_block_count].beta;
-        if beta.len() != runtime.basis_dim {
+        if beta.len() != runtime.basis_dim() {
             return Err(FittedModelError::SchemaMismatch {
                 reason: format!(
                     "{family_kind} marginal-slope saved {fit_label} score-warp coefficient mismatch: beta has {} entries but runtime expects {}",
                     beta.len(),
-                    runtime.basis_dim
+                    runtime.basis_dim()
                 ),
             });
         }
@@ -1464,12 +1454,12 @@ fn validate_marginal_slope_saved_fit_impl(
     if let Some(runtime) = link_deviation {
         let idx = base_block_count + usize::from(score_warp.is_some());
         let beta = &fit.blocks[idx].beta;
-        if beta.len() != runtime.basis_dim {
+        if beta.len() != runtime.basis_dim() {
             return Err(FittedModelError::SchemaMismatch {
                 reason: format!(
                     "{family_kind} marginal-slope saved {fit_label} link-deviation coefficient mismatch: beta has {} entries but runtime expects {}",
                     beta.len(),
-                    runtime.basis_dim
+                    runtime.basis_dim()
                 ),
             });
         }
@@ -1720,391 +1710,6 @@ impl SavedBaselineTimeWiggleRuntime {
     pub(crate) fn validate_global_monotonicity(&self) -> Result<(), FittedModelError> {
         validate_monotone_wiggle_beta_nonnegative(&self.beta, "saved baseline-timewiggle")
             .map_err(|reason| FittedModelError::PayloadCorrupt { reason })
-    }
-}
-
-impl SavedCompiledFlexBlock {
-    /// The contract every evaluation below relies on. It walks the whole span table,
-    /// so it runs once where a block enters: when a model is loaded or saved and when
-    /// a predictor is built, never per evaluated value.
-    pub(crate) fn validate_exact_replay_contract(&self) -> Result<(), FittedModelError> {
-        if self.kernel.is_empty() {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: "saved anchored deviation runtime is missing the exact kernel marker"
-                    .to_string(),
-            });
-        }
-        if self.kernel != crate::cubic_cell_kernel::ANCHORED_DEVIATION_KERNEL {
-            return Err(FittedModelError::IncompatibleConfig {
-                reason: format!(
-                    "saved anchored deviation runtime uses unsupported kernel '{}'; expected {}",
-                    self.kernel,
-                    crate::cubic_cell_kernel::ANCHORED_DEVIATION_KERNEL
-                ),
-            });
-        }
-        if self.basis_dim == 0 {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "saved anchored deviation runtime basis_dim must be positive, got {}",
-                    self.basis_dim
-                ),
-            });
-        }
-        if self.breakpoints.len() < 2 {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "saved anchored deviation runtime requires at least two breakpoints, got {}",
-                    self.breakpoints.len()
-                ),
-            });
-        }
-        for window in self.breakpoints.windows(2) {
-            let left = window[0];
-            let right = window[1];
-            if !left.is_finite() || !right.is_finite() || right <= left {
-                return Err(FittedModelError::PayloadCorrupt {
-                    reason: format!(
-                        "saved anchored deviation runtime breakpoints must be finite and strictly increasing, got [{left}, {right}]"
-                    ),
-                });
-            }
-        }
-        let span_count = self.breakpoints.len() - 1;
-        self.validate_coefficient_matrix(&self.span_c0, "c0", span_count)?;
-        self.validate_coefficient_matrix(&self.span_c1, "c1", span_count)?;
-        self.validate_coefficient_matrix(&self.span_c2, "c2", span_count)?;
-        self.validate_coefficient_matrix(&self.span_c3, "c3", span_count)?;
-        self.validate_c2_span_continuity()?;
-        Ok(())
-    }
-
-    fn validate_c2_span_continuity(&self) -> Result<(), FittedModelError> {
-        const TOL: f64 = 1e-8;
-        for span_idx in 1..self.breakpoints.len() - 1 {
-            let left_span = span_idx - 1;
-            let right_span = span_idx;
-            let width = self.breakpoints[span_idx] - self.breakpoints[left_span];
-            for basis_idx in 0..self.basis_dim {
-                let left_value = self.span_c0[left_span][basis_idx]
-                    + self.span_c1[left_span][basis_idx] * width
-                    + self.span_c2[left_span][basis_idx] * width * width
-                    + self.span_c3[left_span][basis_idx] * width * width * width;
-                let left_d1 = self.span_c1[left_span][basis_idx]
-                    + 2.0 * self.span_c2[left_span][basis_idx] * width
-                    + 3.0 * self.span_c3[left_span][basis_idx] * width * width;
-                let left_d2 = 2.0 * self.span_c2[left_span][basis_idx]
-                    + 6.0 * self.span_c3[left_span][basis_idx] * width;
-                let right_value = self.span_c0[right_span][basis_idx];
-                let right_d1 = self.span_c1[right_span][basis_idx];
-                let right_d2 = 2.0 * self.span_c2[right_span][basis_idx];
-                if (left_value - right_value).abs() > TOL
-                    || (left_d1 - right_d1).abs() > TOL
-                    || (left_d2 - right_d2).abs() > TOL
-                {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "saved anchored deviation runtime must be C2 cubic at breakpoint {span_idx}, basis {basis_idx}: value jump={:.3e}, d1 jump={:.3e}, d2 jump={:.3e}",
-                            left_value - right_value,
-                            left_d1 - right_d1,
-                            left_d2 - right_d2
-                        ),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_coefficient_matrix(
-        &self,
-        matrix: &[Vec<f64>],
-        label: &str,
-        expected_rows: usize,
-    ) -> Result<(), FittedModelError> {
-        if matrix.len() != expected_rows {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "saved anchored deviation runtime {label} row count mismatch: got {}, expected {}",
-                    matrix.len(),
-                    expected_rows
-                ),
-            });
-        }
-        for (row_idx, row) in matrix.iter().enumerate() {
-            if row.len() != self.basis_dim {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "saved anchored deviation runtime {label} row {} has width {}, expected {}",
-                        row_idx,
-                        row.len(),
-                        self.basis_dim
-                    ),
-                });
-            }
-            for (j, &value) in row.iter().enumerate() {
-                if !value.is_finite() {
-                    return Err(FittedModelError::PayloadCorrupt {
-                        reason: format!(
-                            "saved anchored deviation runtime {label} entry ({row_idx},{j}) is non-finite"
-                        ),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn right_boundary_basis_value(&self, basis_idx: usize) -> f64 {
-        let last_span = self.breakpoints.len() - 2;
-        let width = self.breakpoints[last_span + 1] - self.breakpoints[last_span];
-        self.span_c0[last_span][basis_idx]
-            + self.span_c1[last_span][basis_idx] * width
-            + self.span_c2[last_span][basis_idx] * width * width
-            + self.span_c3[last_span][basis_idx] * width * width * width
-    }
-
-    fn evaluate_span_polynomial_design(
-        &self,
-        values: &Array1<f64>,
-        derivative_order: usize,
-    ) -> Result<Array2<f64>, FittedModelError> {
-        let (left_ep, right_ep) = self.support_interval()?;
-        let mut out = Array2::<f64>::zeros((values.len(), self.basis_dim));
-        for (row_idx, &value) in values.iter().enumerate() {
-            if !value.is_finite() {
-                return Err(FittedModelError::PayloadCorrupt {
-                    reason: format!(
-                        "saved anchored deviation runtime design value at row {row_idx} is non-finite ({value})"
-                    ),
-                });
-            }
-            if value < left_ep {
-                if derivative_order == 0 {
-                    for basis_idx in 0..self.basis_dim {
-                        out[[row_idx, basis_idx]] = self.span_c0[0][basis_idx];
-                    }
-                }
-                continue;
-            }
-            if value > right_ep {
-                if derivative_order == 0 {
-                    for basis_idx in 0..self.basis_dim {
-                        out[[row_idx, basis_idx]] = self.right_boundary_basis_value(basis_idx);
-                    }
-                }
-                continue;
-            }
-            let span_idx = self.left_biased_span_index_for(value)?;
-            let t = value - self.breakpoints[span_idx];
-            for basis_idx in 0..self.basis_dim {
-                let c0 = self.span_c0[span_idx][basis_idx];
-                let c1 = self.span_c1[span_idx][basis_idx];
-                let c2 = self.span_c2[span_idx][basis_idx];
-                let c3 = self.span_c3[span_idx][basis_idx];
-                out[[row_idx, basis_idx]] = match derivative_order {
-                    0 => c0 + c1 * t + c2 * t * t + c3 * t * t * t,
-                    1 => c1 + 2.0 * c2 * t + 3.0 * c3 * t * t,
-                    2 => 2.0 * c2 + 6.0 * c3 * t,
-                    3 => 6.0 * c3,
-                    4 => 0.0,
-                    other => {
-                        return Err(FittedModelError::IncompatibleConfig {
-                            reason: format!(
-                                "saved anchored deviation runtime only supports derivative orders up to 4, got {other}"
-                            ),
-                        });
-                    }
-                };
-            }
-        }
-        Ok(out)
-    }
-
-    /// The span holding `value`; an interior breakpoint belongs to the span on
-    /// its left, as in `DeviationRuntime` (`span_index_for_breakpoints`).
-    fn left_biased_span_index_for(&self, value: f64) -> Result<usize, FittedModelError> {
-        span_index_for_breakpoints(
-            &self.breakpoints,
-            value,
-            "saved anchored deviation span lookup",
-        )
-        .map_err(|reason| FittedModelError::PayloadCorrupt { reason })
-    }
-
-    fn local_cubic_on_span_validated(
-        &self,
-        beta: ArrayView1<'_, f64>,
-        span_idx: usize,
-    ) -> Result<crate::cubic_cell_kernel::LocalSpanCubic, FittedModelError> {
-        let points = &self.breakpoints;
-        if span_idx + 1 >= points.len() {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "saved anchored deviation span index {} out of range for {} spans",
-                    span_idx,
-                    points.len() - 1
-                ),
-            });
-        }
-        let left = points[span_idx];
-        let right = points[span_idx + 1];
-        Ok(crate::cubic_cell_kernel::LocalSpanCubic {
-            left,
-            right,
-            c0: self.span_c0[span_idx]
-                .iter()
-                .zip(beta.iter())
-                .map(|(coeff, weight)| coeff * weight)
-                .sum(),
-            c1: self.span_c1[span_idx]
-                .iter()
-                .zip(beta.iter())
-                .map(|(coeff, weight)| coeff * weight)
-                .sum(),
-            c2: self.span_c2[span_idx]
-                .iter()
-                .zip(beta.iter())
-                .map(|(coeff, weight)| coeff * weight)
-                .sum(),
-            c3: self.span_c3[span_idx]
-                .iter()
-                .zip(beta.iter())
-                .map(|(coeff, weight)| coeff * weight)
-                .sum(),
-        })
-    }
-
-    fn basis_span_cubic_validated(
-        &self,
-        span_idx: usize,
-        basis_idx: usize,
-    ) -> Result<crate::cubic_cell_kernel::LocalSpanCubic, FittedModelError> {
-        let points = &self.breakpoints;
-        if span_idx + 1 >= points.len() {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "saved anchored deviation span index {} out of range for {} spans",
-                    span_idx,
-                    points.len() - 1
-                ),
-            });
-        }
-        Ok(crate::cubic_cell_kernel::LocalSpanCubic {
-            left: points[span_idx],
-            right: points[span_idx + 1],
-            c0: self.span_c0[span_idx][basis_idx],
-            c1: self.span_c1[span_idx][basis_idx],
-            c2: self.span_c2[span_idx][basis_idx],
-            c3: self.span_c3[span_idx][basis_idx],
-        })
-    }
-
-    pub fn basis_cubic_at(
-        &self,
-        basis_idx: usize,
-        value: f64,
-    ) -> Result<crate::cubic_cell_kernel::LocalSpanCubic, FittedModelError> {
-        if basis_idx >= self.basis_dim {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "saved anchored deviation basis index {} out of range for {} coefficients",
-                    basis_idx, self.basis_dim
-                ),
-            });
-        }
-        let (left_ep, right_ep) = self.support_interval()?;
-        if value < left_ep {
-            return Ok(crate::cubic_cell_kernel::LocalSpanCubic {
-                left: left_ep,
-                right: left_ep + 1.0,
-                c0: self.span_c0[0][basis_idx],
-                c1: 0.0,
-                c2: 0.0,
-                c3: 0.0,
-            });
-        }
-        if value > right_ep {
-            return Ok(crate::cubic_cell_kernel::LocalSpanCubic {
-                left: right_ep,
-                right: right_ep + 1.0,
-                c0: self.right_boundary_basis_value(basis_idx),
-                c1: 0.0,
-                c2: 0.0,
-                c3: 0.0,
-            });
-        }
-        let span_idx = self.left_biased_span_index_for(value)?;
-        self.basis_span_cubic_validated(span_idx, basis_idx)
-    }
-
-    pub fn local_cubic_at(
-        &self,
-        beta: ArrayView1<'_, f64>,
-        value: f64,
-    ) -> Result<crate::cubic_cell_kernel::LocalSpanCubic, FittedModelError> {
-        if beta.len() != self.basis_dim {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "saved anchored deviation coefficient length mismatch: got {}, expected {}",
-                    beta.len(),
-                    self.basis_dim
-                ),
-            });
-        }
-        let (left_ep, right_ep) = self.support_interval()?;
-        if value < left_ep {
-            return Ok(crate::cubic_cell_kernel::LocalSpanCubic {
-                left: left_ep,
-                right: left_ep + 1.0,
-                c0: self.span_c0[0]
-                    .iter()
-                    .zip(beta.iter())
-                    .map(|(coeff, weight)| coeff * weight)
-                    .sum(),
-                c1: 0.0,
-                c2: 0.0,
-                c3: 0.0,
-            });
-        }
-        if value > right_ep {
-            return Ok(crate::cubic_cell_kernel::LocalSpanCubic {
-                left: right_ep,
-                right: right_ep + 1.0,
-                c0: (0..self.basis_dim)
-                    .map(|basis_idx| self.right_boundary_basis_value(basis_idx) * beta[basis_idx])
-                    .sum(),
-                c1: 0.0,
-                c2: 0.0,
-                c3: 0.0,
-            });
-        }
-        let span_idx = self.left_biased_span_index_for(value)?;
-        self.local_cubic_on_span_validated(beta, span_idx)
-    }
-
-    fn support_interval(&self) -> Result<(f64, f64), FittedModelError> {
-        match (self.breakpoints.first(), self.breakpoints.last()) {
-            (Some(&left), Some(&right)) => Ok((left, right)),
-            _ => Err(FittedModelError::MissingField {
-                reason: "saved anchored deviation runtime is missing support breakpoints"
-                    .to_string(),
-            }),
-        }
-    }
-
-    pub fn design(&self, values: &Array1<f64>) -> Result<Array2<f64>, FittedModelError> {
-        self.evaluate_span_polynomial_design(values, BasisOptions::value().derivative_order)
-    }
-
-    pub fn first_derivative_design(
-        &self,
-        values: &Array1<f64>,
-    ) -> Result<Array2<f64>, FittedModelError> {
-        self.evaluate_span_polynomial_design(
-            values,
-            BasisOptions::first_derivative().derivative_order,
-        )
     }
 }
 
@@ -3282,25 +2887,6 @@ impl FittedModel {
     }
 
     pub fn saved_prediction_runtime(&self) -> Result<SavedPredictionRuntime, FittedModelError> {
-        if matches!(
-            self.predict_model_class(),
-            PredictModelClass::BernoulliMarginalSlope | PredictModelClass::Survival
-        ) {
-            if let Some(runtime) = self.payload().score_warp_runtime.as_ref() {
-                runtime.validate_exact_replay_contract().map_err(|err| {
-                    FittedModelError::PayloadCorrupt {
-                        reason: format!("saved anchored score-warp runtime is invalid: {err}"),
-                    }
-                })?;
-            }
-            if let Some(runtime) = self.payload().link_deviation_runtime.as_ref() {
-                runtime.validate_exact_replay_contract().map_err(|err| {
-                    FittedModelError::PayloadCorrupt {
-                        reason: format!("saved anchored link-deviation runtime is invalid: {err}"),
-                    }
-                })?;
-            }
-        }
         let runtime = SavedPredictionRuntime {
             model_class: self.predict_model_class(),
             likelihood: self.likelihood(),
@@ -4502,29 +4088,6 @@ impl FittedModel {
         }
         self.validate_required_posterior_mean_state()?;
 
-        // Validate anchored-deviation replay contracts at LOAD/SAVE time rather
-        // than waiting for first predict call. Previously these contracts
-        // (span table dimensions, coefficient matrices, etc.) were only
-        // asserted inside `saved_prediction_runtime`, which runs on the first
-        // predict invocation. A corrupted runtime would therefore pass
-        // `load_from_path` silently and fail later under a different error
-        // surface. Enforcing the same check here makes the model self-
-        // diagnostic: `gam fit` catches its own bad output at save, and
-        // `gam predict` catches bad input at load rather than mid-pipeline.
-        if let Some(runtime) = self.score_warp_runtime.as_ref() {
-            runtime.validate_exact_replay_contract().map_err(|err| {
-                FittedModelError::PayloadCorrupt {
-                    reason: format!("saved anchored score-warp runtime is invalid: {err}"),
-                }
-            })?;
-        }
-        if let Some(runtime) = self.link_deviation_runtime.as_ref() {
-            runtime.validate_exact_replay_contract().map_err(|err| {
-                FittedModelError::PayloadCorrupt {
-                    reason: format!("saved anchored link-deviation runtime is invalid: {err}"),
-                }
-            })?;
-        }
         if matches!(self.family_state, FittedFamily::MarginalSlope { .. }) {
             validate_marginal_slope_saved_fit(
                 self.fit_result.as_ref().expect("checked above"),
@@ -4841,7 +4404,6 @@ pub fn load_survival_time_basis_config_from_model(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cubic_cell_kernel::ANCHORED_DEVIATION_KERNEL;
     use crate::survival::lognormal_kernel::FrailtySpec;
     use gam_data::SchemaColumn;
     use gam_problem::types::{LikelihoodScaleMetadata, LogLikelihoodNormalization};
@@ -4990,16 +4552,9 @@ mod tests {
         );
     }
 
-    fn anchored_runtime(basis_dim: usize) -> SavedCompiledFlexBlock {
-        SavedCompiledFlexBlock {
-            kernel: ANCHORED_DEVIATION_KERNEL.to_string(),
-            breakpoints: vec![-1.0, 1.0],
-            basis_dim,
-            span_c0: vec![vec![0.0; basis_dim]],
-            span_c1: vec![vec![0.0; basis_dim]],
-            span_c2: vec![vec![0.0; basis_dim]],
-            span_c3: vec![vec![0.0; basis_dim]],
-        }
+    fn anchored_runtime(basis_dim: usize) -> DeviationRuntime {
+        DeviationRuntime::from_tables(vec![-1.0, 1.0], 0.0, vec![Array2::zeros((1, basis_dim)); 4])
+            .expect("a deviation of zero")
     }
 
     fn saved_fit(blocks: Vec<FittedBlock>) -> UnifiedFitResult {
