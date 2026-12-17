@@ -3,7 +3,59 @@
 //! as `#[cfg(test)] mod tests;`; reaches the FD helper via `super::test_support`.
 
 use super::*;
-use crate::test_support::outerobjectivegradienthessian_labeled;
+use crate::test_support::{
+    certified_mode, exact_newton_block, label_layout, outerobjectivegradienthessian_labeled,
+    penalized_coefficient,
+};
+use gam_linalg::matrix::{FiniteSignedWeightsView, SymmetricMatrix};
+use gam_problem::test_support::spec_from_dense;
+
+/// The ψ coordinates of `family` on the row measures given, with its Jeffreys term where it has
+/// one, and their callbacks with `second_order`.
+fn psi_coordinates<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    states: &[ParameterBlockState],
+    specs: &[ParameterBlockSpec],
+    layout: CustomFamilyHyperLayout,
+    likelihood: Arc<dyn ExactNewtonJointPsiWorkspace>,
+    jeffreys_rows: JeffreysPsiWorkspace,
+    second_order: bool,
+) -> Result<ExtCoordBundle, CustomFamilyError> {
+    let jeffreys = OuterJeffreys::at(family, states, specs)?
+        .map(|jeffreys| jeffreys.calculus);
+    let unpenalized =
+        BlockPenaltyRoots::new(specs, &vec![Array1::zeros(0); specs.len()], None)?;
+    PsiCalculus::with_workspace(
+        family,
+        states,
+        specs,
+        &Arc::new(layout),
+        &unpenalized,
+        Some(likelihood),
+        jeffreys_rows,
+        jeffreys.as_ref(),
+        false,
+        second_order,
+    )
+}
+
+/// A family that leaves every ψ term to its workspace.
+#[derive(Clone)]
+struct WorkspaceOnlyFamily;
+
+impl CustomFamily for WorkspaceOnlyFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        assert_states_finite(block_states, "workspace-only family evaluate");
+        Ok(FamilyEvaluation {
+            log_likelihood: 0.0,
+            blockworking_sets: vec![],
+        })
+    }
+
+    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+        true
+    }
+}
 
 pub(crate) fn test_design_hyper_layout(
     design_derivative_blocks: Vec<Vec<CustomFamilyBlockPsiDerivative>>,
@@ -49,6 +101,30 @@ pub(crate) fn assert_states_finite(block_states: &[ParameterBlockState], context
             state.eta.iter().all(|value| value.is_finite()),
             "{context}: block {block_idx} linear predictor must be finite"
         );
+    }
+}
+
+/// Both of the above, for a hook that receives states and specs.
+pub(crate) fn assert_hook_inputs(
+    block_states: &[ParameterBlockState],
+    specs: &[ParameterBlockSpec],
+    context: &str,
+) {
+    assert_states_finite(block_states, context);
+    assert_specs_consistent(specs, context);
+}
+
+/// The evaluation of a constant likelihood, for a fixture that pins another hook.
+pub(crate) fn flat_evaluation(block_states: &[ParameterBlockState]) -> FamilyEvaluation {
+    FamilyEvaluation {
+        log_likelihood: 0.0,
+        blockworking_sets: block_states
+            .iter()
+            .map(|state| BlockWorkingSet::Diagonal {
+                working_response: Array1::zeros(state.eta.len()),
+                working_weights: Array1::ones(state.eta.len()),
+            })
+            .collect(),
     }
 }
 
@@ -113,17 +189,17 @@ pub(crate) fn assert_options_well_formed(options: &BlockwiseFitOptions, context:
     );
 }
 
-/// The inequality face a family returns for `block_idx` lives in that block's
-/// coefficient coordinates: it must be as wide as the block's design, as tall
+/// The inequality face `aβ ≥ b` a family returns for `block_idx`. It lives in that
+/// block's coefficient coordinates: it must be as wide as the block's design, as tall
 /// as its own right-hand side, and it describes the face at the current mode,
 /// which must therefore be finite.
-pub(crate) fn assert_block_face(
+pub(crate) fn block_face(
     block_states: &[ParameterBlockState],
     block_idx: usize,
     block_spec: &ParameterBlockSpec,
-    a: &Array2<f64>,
-    b: &Array1<f64>,
-) {
+    a: Array2<f64>,
+    b: Array1<f64>,
+) -> Result<Option<ConstraintSet>, String> {
     assert!(
         !block_spec.name.is_empty(),
         "block {block_idx} constraint face: the block must be named"
@@ -139,6 +215,7 @@ pub(crate) fn assert_block_face(
         block_spec.design.ncols(),
         "block {block_idx} constraint face must live in that block's coefficient coordinates"
     );
+    Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints { a, b })))
 }
 
 #[test]
@@ -163,7 +240,6 @@ pub(crate) fn blockwise_fit_from_parts_accepts_stacked_solver_eta_with_canonical
             log_likelihood: -1.0,
             deviance: None,
             log_lambdas: Array1::zeros(0),
-            lambdas: Array1::zeros(0),
             covariance_conditional: Some(Array2::eye(1)),
             stable_penalty_term: 0.0,
             penalized_objective: 1.0,
@@ -171,8 +247,7 @@ pub(crate) fn blockwise_fit_from_parts_accepts_stacked_solver_eta_with_canonical
             outer_gradient_norm: Some(0.0),
             criterion_certificate: None,
             inner_cycles: 0,
-            outer_converged: true,
-            geometry: Some(FitGeometry {
+            geometry: FitGeometry {
                 coefficient_gauge: gam_problem::gauge::Gauge::identity(&[1]),
                 penalized_hessian: Array2::eye(1).into(),
                 constrained_posterior: None,
@@ -180,8 +255,15 @@ pub(crate) fn blockwise_fit_from_parts_accepts_stacked_solver_eta_with_canonical
                     weights: Array1::ones(2),
                     response: Array1::zeros(2),
                 }),
-            }),
-            precomputed_edf: Some((1.0, Vec::new(), vec![1.0], Vec::new(), Vec::new())),
+            },
+            likelihood_curvature: Array2::eye(1),
+            edf: BlockwiseEdf {
+                total: 1.0,
+                by_penalty: Vec::new(),
+                by_block: vec![1.0],
+                penalty_trace: Vec::new(),
+                rank_bound: Vec::new(),
+            },
             joint_log_lambdas: None,
             smoothing_corrected: None,
             smoothing_correction_absence: None,
@@ -204,26 +286,6 @@ pub(crate) fn blockwise_fit_from_parts_accepts_stacked_solver_eta_with_canonical
     );
 }
 
-#[test]
-pub(crate) fn batched_outer_gradient_override_rejected_when_jeffreys_curvature_is_active() {
-    assert!(
-        batched_outer_gradient_contract_allows_override(None),
-        "released objective without robust Jeffreys curvature may use a family-owned batched gradient"
-    );
-
-    let zero_hphi = Array2::<f64>::zeros((2, 2));
-    assert!(
-        batched_outer_gradient_contract_allows_override(Some(&zero_hphi)),
-        "a gated zero Jeffreys curvature leaves the batched gradient contract unchanged"
-    );
-
-    let active_hphi = array![[0.0, 0.0], [0.0, 1.0e-6]];
-    assert!(
-        !batched_outer_gradient_contract_allows_override(Some(&active_hphi)),
-        "nonzero H_phi changes the logdet operator and needs the unified H_phi-aware gradient"
-    );
-}
-
 use approx::assert_relative_eq;
 use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::matrix::DesignMatrix;
@@ -231,23 +293,17 @@ use ndarray::{Array1, Array2, array};
 
 #[test]
 pub(crate) fn joint_preconditioner_preserves_negative_observed_curvature_scale() {
-    let base_diagonal = array![-12.0, 3.0, 0.0];
+    let base_diagonal = array![-12.0, 3.0, 0.5];
     let penalty = array![[2.0, -1.0], [-1.0, 2.0]];
     let diagonal =
-        joint_penalty_preconditioner_diag(&base_diagonal, &[(0, 2), (2, 3)], &[penalty], 0.5, None);
+        joint_penalty_preconditioner_diag(&base_diagonal, &[(0, 2), (2, 3)], &[penalty], None);
 
-    // The penalty contributes its absolute row sum (3) to the first block;
-    // the ridge contributes 0.5 everywhere.  In particular, -12 is a
-    // magnitude-12 trust scale rather than a direction collapsed to the floor.
-    assert_eq!(diagonal, array![15.5, 6.5, 0.5]);
+    // The penalty contributes its absolute row sum (3) to the first block.
+    // In particular, -12 is a magnitude-12 trust scale rather than a direction
+    // collapsed to the floor.
+    assert_eq!(diagonal, array![15.0, 6.0, 0.5]);
 }
 
-/// The marker-free coupled-joint-Hessian gate (#727, #729) trusts a family
-/// that returns a genuinely coupled joint Hessian — nonzero off-diagonal
-/// blocks — without a hand-set `has_explicit_joint_hessian()`. Pin the
-/// structural probe that drives every `_with_specs` dispatch: block-diagonal
-/// (the trait default) is NOT coupling, a single nonzero off-block IS, and a
-/// shape disagreement must never be claimed as coupling.
 pub(crate) fn solve_blockweighted_system(
     x: &DesignMatrix,
     y_star: &Array1<f64>,
@@ -268,6 +324,33 @@ pub(crate) fn solve_blockweighted_system(
         })
 }
 
+/// Intercept and slope at six points of [-1, 1] under one ridge, at log strength and start 0.
+fn penalized_line(name: &str) -> ParameterBlockSpec {
+    let design = Array2::from_shape_fn((6, 2), |(row, column)| {
+        if column == 0 { 1.0 } else { 0.4 * row as f64 - 1.0 }
+    });
+    ParameterBlockSpec {
+        penalties: vec![PenaltyMatrix::Dense(Array2::eye(2))],
+        nullspace_dims: vec![0],
+        initial_log_lambdas: array![0.0],
+        initial_beta: Some(Array1::zeros(2)),
+        ..spec_from_dense(name, design)
+    }
+}
+
+/// The derivatives of a likelihood whose curvature does not move with `β`, as a provider that
+/// supplies none.
+fn curvature_without_drift() -> JointDerivProvider {
+    JointDerivProvider {
+        compute_dh: Arc::new(|_: &Array1<f64>| Ok(None)),
+        compute_dh_many: None,
+        compute_d2h: Arc::new(|_: &Array1<f64>, _: &Array1<f64>| Ok(None)),
+        compute_d2h_many: None,
+        second_correction_traces: None,
+        stationarity: None,
+    }
+}
+
 #[test]
 pub(crate) fn default_inner_cycle_budget_covers_large_scale_joint_newton_tail() {
     let options = BlockwiseFitOptions::default();
@@ -284,9 +367,7 @@ pub(crate) fn default_inner_cycle_budget_covers_large_scale_joint_newton_tail() 
 
 #[test]
 pub(crate) fn joint_penalty_subspace_trace_matches_projected_logdet_derivative() {
-    let ranges = vec![(0, 3)];
-    let s_lambda = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
-    let penalties = vec![s_lambda];
+    let penalty = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
     let h = array![[4.0, 0.2, 7.0], [0.2, 9.0, -3.0], [7.0, -3.0, 30.0]];
     // `∂Sλ/∂ρ` is supported on range(Sλ) (here the leading 2×2 block, the
     // positive-eigenvalue subspace of `S`). Since #901 the kernel is the
@@ -297,18 +378,12 @@ pub(crate) fn joint_penalty_subspace_trace_matches_projected_logdet_derivative()
     // across the kernel generalization).
     let drift = array![[0.7, -0.4, 0.0], [-0.4, 1.3, 0.0], [0.0, 0.0, 0.0]];
 
-    let (logdet, kernel) = joint_penalty_subspace_trace_parts(
-        &JointHessianSource::Dense(h.clone()),
-        &ranges,
-        &penalties,
-        3,
-        0.0,
-        None,
-        None,
-        None,
-    )
-    .expect("projection parts build");
-    let kernel = kernel.expect("rank-deficient penalty still has an identified subspace");
+    let determinant = |h: Array2<f64>| {
+        projected_log_determinant(h + &penalty, &penalty, None)
+            .expect("projection builds")
+            .expect("rank-deficient penalty still has an identified subspace")
+    };
+    let (logdet, kernel) = determinant(h.clone());
     // Kernel basis = kept eigenvectors of M = H + Sλ (full rank 3 here),
     // NOT the rank-2 range(Sλ) basis of the pre-#901 reduced kernel.
     assert_eq!(kernel.u_s.ncols(), 3);
@@ -322,30 +397,8 @@ pub(crate) fn joint_penalty_subspace_trace_matches_projected_logdet_derivative()
 
     let analytic = kernel.trace_projected_logdet(&drift);
     let eps = 1.0e-6;
-    let h_plus = &h + &(drift.mapv(|v| eps * v));
-    let h_minus = &h - &(drift.mapv(|v| eps * v));
-    let (logdet_plus, _) = joint_penalty_subspace_trace_parts(
-        &JointHessianSource::Dense(h_plus),
-        &ranges,
-        &penalties,
-        3,
-        0.0,
-        None,
-        None,
-        None,
-    )
-    .expect("plus projection parts build");
-    let (logdet_minus, _) = joint_penalty_subspace_trace_parts(
-        &JointHessianSource::Dense(h_minus),
-        &ranges,
-        &penalties,
-        3,
-        0.0,
-        None,
-        None,
-        None,
-    )
-    .expect("minus projection parts build");
+    let (logdet_plus, _) = determinant(&h + &(&drift * eps));
+    let (logdet_minus, _) = determinant(&h - &(&drift * eps));
     let finite_difference = (logdet_plus - logdet_minus) / (2.0 * eps);
 
     assert_relative_eq!(
@@ -365,30 +418,19 @@ pub(crate) fn joint_penalty_subspace_refuses_an_indefinite_laplace_precision_330
     // 3 and `M = diag(4, 3, −4.577, 0)`: two resolved positive eigenvalues, one
     // material negative one, one structural zero. No Laplace approximation exists
     // at this saddle, so the criterion refuses the trial point by name.
-    let ranges = vec![(0, 4)];
-    let penalties = vec![array![
+    let penalty = array![
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],
         [0.0, 0.0, 1.0, 0.0],
         [0.0, 0.0, 0.0, 0.0]
-    ]];
+    ];
     let h = array![
         [3.0, 0.0, 0.0, 0.0],
         [0.0, 2.0, 0.0, 0.0],
         [0.0, 0.0, -5.577, 0.0],
         [0.0, 0.0, 0.0, 0.0]
     ];
-    let err = joint_penalty_subspace_trace_parts(
-        &JointHessianSource::Dense(h),
-        &ranges,
-        &penalties,
-        4,
-        0.0,
-        None,
-        None,
-        None,
-    )
-    .expect_err("an indefinite Laplace precision has no Laplace criterion");
+    let err = projected_log_determinant(h + &penalty, &penalty, None).expect_err("an indefinite Laplace precision has no Laplace criterion");
     assert!(
         err.is_trial_point_infeasible(),
         "a saddle at one trial point is rho-local, got {err}"
@@ -416,25 +458,24 @@ pub(crate) fn joint_penalty_subspace_logdet_keeps_the_identified_rank_2901() {
     // `M`'s top three eigenvalues count: `0.5` is kept and `0.25` is not. The band
     // alone keeps two; the rules this replaced keep four (a Cholesky-certified
     // positive-definite `M`) or one (the cutoff `100·p·ε·max σ = 8.9e3`).
-    let ranges = vec![(0, 4)];
-    let penalties = vec![array![
+    let penalty = array![
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],
         [0.0, 0.0, 0.5, 0.0],
         [0.0, 0.0, 0.0, 0.0]
-    ]];
+    ];
     let h = array![
         [1.0e17, 0.0, 0.0, 0.0],
         [0.0, 999.0, 0.0, 0.0],
         [0.0, 0.0, 0.0, 0.0],
         [0.0, 0.0, 0.0, 0.25]
     ];
-    let precision = &h + &penalties[0];
+    let precision = &h + &penalty;
     let (eigenvalues, _) = precision.eigh(faer::Side::Lower).expect("M eigendecomposition");
     let eigenvalues = eigenvalues.as_slice().expect("contiguous eigenvalues");
     assert_eq!(DenseSpectralOperator::identified_rank(eigenvalues, 0), 2);
     assert_eq!(
-        penalty_rank_at_rounding_band(&penalties[0]).expect("penalty rank"),
+        penalty_rank_at_rounding_band(&penalty).expect("penalty rank"),
         3
     );
     assert_eq!(
@@ -443,23 +484,12 @@ pub(crate) fn joint_penalty_subspace_logdet_keeps_the_identified_rank_2901() {
             .len(),
         3
     );
-    let (logdet, kernel) = joint_penalty_subspace_trace_parts(
-        &JointHessianSource::Dense(h.clone()),
-        &ranges,
-        &penalties,
-        4,
-        0.0,
-        None,
-        None,
-        None,
-    )
-    .expect("projection parts build");
-    let kernel = kernel.expect("a penalized precision has a kernel");
+    let (logdet, kernel) = projected_log_determinant(precision.clone(), &penalty, None)
+        .expect("projection builds")
+        .expect("a penalized precision has a kernel");
     assert_eq!(kernel.u_s.ncols(), 3);
     let expected = 1.0e17_f64.ln() + 1.0e3_f64.ln() + 0.5_f64.ln();
     assert_relative_eq!(logdet, expected, epsilon = 1e-10);
-    let strict = strict_exact_pseudo_logdet(&precision, 3, 4).expect("strict logdet");
-    assert_relative_eq!(strict, expected, epsilon = 1e-10);
 }
 
 /// gam#2894 positive control for the face geometry. With the identity as the face
@@ -469,28 +499,16 @@ pub(crate) fn joint_penalty_subspace_logdet_keeps_the_identified_rank_2901() {
 /// unchanged whenever no constraint row is active.
 #[test]
 pub(crate) fn identity_face_tangent_reproduces_the_full_space_kernel_bit_for_bit_2894() {
-    let ranges = vec![(0, 3)];
-    let penalties = vec![array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]]];
+    let penalty = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
     let h = array![[4.0, 0.2, 7.0], [0.2, 9.0, -3.0], [7.0, -3.0, 30.0]];
     let hphi = array![[0.3, -0.1, 0.05], [-0.1, 0.2, 0.0], [0.05, 0.0, 0.4]];
     let parts = |tangent: Option<&Array2<f64>>| {
-        joint_penalty_subspace_trace_parts(
-            &JointHessianSource::Dense(h.clone()),
-            &ranges,
-            &penalties,
-            3,
-            1e-9,
-            Some(&hphi),
-            None,
-            tangent,
-        )
-        .expect("projection parts build")
+        projected_log_determinant(&h + &penalty + &hphi, &penalty, tangent)
+            .expect("projection builds")
+            .expect("a positive-definite precision has a kernel")
     };
     let (full_logdet, full_kernel) = parts(None);
-    let identity = Array2::<f64>::eye(3);
-    let (face_logdet, face_kernel) = parts(Some(&identity));
-    let full_kernel = full_kernel.expect("a positive-definite precision has a kernel");
-    let face_kernel = face_kernel.expect("a positive-definite precision has a kernel");
+    let (face_logdet, face_kernel) = parts(Some(&Array2::<f64>::eye(3)));
     let bits = |matrix: &Array2<f64>| matrix.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
     assert_eq!(full_logdet.to_bits(), face_logdet.to_bits());
     assert_eq!(bits(&full_kernel.u_s), bits(&face_kernel.u_s));
@@ -505,8 +523,7 @@ pub(crate) fn identity_face_tangent_reproduces_the_full_space_kernel_bit_for_bit
 /// fixture discriminates the two geometries.
 #[test]
 pub(crate) fn face_tangent_kernel_prices_and_differentiates_the_face_determinant_2894() {
-    let ranges = vec![(0, 3)];
-    let penalties = vec![array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.5]]];
+    let penalty = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.5]];
     let h = array![[4.0, 0.5, 0.0], [0.5, -1.0, 2.0], [0.0, 2.0, 0.5]];
     let active = array![[0.0, 0.0, 1.0]];
     let ActiveConstraintTangentGeometry::Tangent(z) =
@@ -515,22 +532,14 @@ pub(crate) fn face_tangent_kernel_prices_and_differentiates_the_face_determinant
         panic!("one active row cannot pin a three-coefficient face");
     };
     let try_parts = |h: &Array2<f64>, tangent: Option<&Array2<f64>>| {
-        joint_penalty_subspace_trace_parts(
-            &JointHessianSource::Dense(h.clone()),
-            &ranges,
-            &penalties,
-            3,
-            0.0,
-            None,
-            None,
-            tangent,
-        )
+        projected_log_determinant(h + &penalty, &penalty, tangent)
     };
     let parts = |h: &Array2<f64>, tangent: Option<&Array2<f64>>| {
-        try_parts(h, tangent).expect("projection parts build")
+        try_parts(h, tangent)
+            .expect("projection builds")
+            .expect("a positive-definite face precision has a kernel")
     };
     let (logdet, kernel) = parts(&h, Some(&z));
-    let kernel = kernel.expect("a positive-definite face precision has a kernel");
     assert_eq!(kernel.u_s.ncols(), 2);
     // `M = H + S = [[5, 0.5, 0], [0.5, 1, 2], [0, 2, 1]]`; the face is `span(e₁, e₂)`, so
     // `Zᵀ M Z ≅ [[5, 0.5], [0.5, 1]]` with determinant `5 − 0.25`.
@@ -552,837 +561,186 @@ pub(crate) fn face_tangent_kernel_prices_and_differentiates_the_face_determinant
     assert_relative_eq!(analytic, finite_difference, epsilon = 1e-8, max_relative = 1e-8);
 }
 
-#[test]
-pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penalty() {
-    let ranges = vec![(0, 3)];
-    let rho = array![0.0];
-    let beta = array![1.0, -1.0, 3.0];
-    let s_lambda = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
-    let h = array![[4.0, 0.2, 7.0], [0.2, 9.0, -3.0], [7.0, -3.0, 30.0]];
-    let spec = ParameterBlockSpec {
-        name: "surface".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::zeros(
-            (1, 3),
-        ))),
-        offset: Array1::zeros(1),
-        penalties: vec![PenaltyMatrix::Dense(s_lambda.clone())],
-        nullspace_dims: vec![1],
-        initial_log_lambdas: rho.clone(),
-        initial_beta: Some(beta.clone()),
-        ..ParameterBlockSpec::defaults()
-    };
-    let specs = vec![spec];
-    let inner = BlockwiseInnerResult {
-        cone_normalizer: None,
-        solved_inner_tol: 1e-6,
-        block_states: vec![ParameterBlockState {
-            beta: beta.clone(),
-            eta: Array1::zeros(1),
-        }],
-        terminal_working_sets: None,
-        terminal_likelihood_score: None,
-        active_sets: vec![None],
-        log_likelihood: 0.0,
-        penalty_value: 0.5 * beta.dot(&fast_av(&s_lambda, &beta)),
-        cycles: 1,
-        converged: true,
-        terminal_convergence_state: None,
-        terminal_carrying_block: None,
-        block_logdet_h: Some(0.0),
-        block_logdet_s: Some(0.0),
-        s_lambdas: vec![s_lambda.clone()],
-        joint_workspace: None,
-        kkt_residual: None,
-        active_constraints: None,
-        objective_state: crate::assembly::InnerObjectiveState::unaugmented(&[rho.clone()], None),
-    };
-    let per_block = vec![rho.clone()];
+/// The outer criterion at a mode `beta` of a likelihood whose curvature `h` does not move with the
+/// coefficients. `blocks` holds each block's penalties and their common nullity, `rho` one log
+/// strength per penalty in block order.
+fn quadratic_outer(
+    h: &Array2<f64>,
+    blocks: &[(Vec<Array2<f64>>, usize)],
+    rho: &Array1<f64>,
+    beta: &Array1<f64>,
+    pseudo_logdet_mode: PseudoLogdetMode,
+) -> OuterObjectiveEvalResult {
+    let (mut specs, mut states, mut per_block) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut start, mut first) = (0, 0);
+    for (penalties, nullity) in blocks {
+        let width = penalties[0].nrows();
+        let strengths = rho.slice(s![first..first + penalties.len()]).to_owned();
+        let coefficients = beta.slice(s![start..start + width]).to_owned();
+        specs.push(ParameterBlockSpec {
+            penalties: penalties.iter().cloned().map(PenaltyMatrix::Dense).collect(),
+            nullspace_dims: vec![*nullity; penalties.len()],
+            initial_log_lambdas: strengths.clone(),
+            initial_beta: Some(coefficients.clone()),
+            ..spec_from_dense(&format!("surface {start}"), Array2::zeros((1, width)))
+        });
+        states.push(ParameterBlockState { beta: coefficients, eta: Array1::zeros(1) });
+        first += penalties.len();
+        per_block.push(strengths);
+        start += width;
+    }
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         use_outer_hessian: false,
         ..BlockwiseFitOptions::default()
     };
-    let no_dh =
-        |_: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
-    let no_d2h = |_: &Array1<f64>,
-                  _: &Array1<f64>|
-     -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
-
-    let projected = joint_outer_evaluate(
-        &inner,
-        &specs,
+    let roots = BlockPenaltyRoots::new(&specs, &per_block, None).expect("penalty roots");
+    joint_outer_evaluate(
+        &certified_mode(states, roots, h.clone(), Array1::zeros(h.nrows())),
         &per_block,
-        &rho,
-        &beta,
-        JointHessianSource::Dense(h.clone()),
-        &ranges,
-        3,
-        1.0,
-        0.0,
-        true,
-        true,
-        true,
-        false,
+        rho,
+        beta,
+        LikelihoodCurvature::unscaled(h.clone()),
+        curvature_without_drift(),
+        &specs,
         EvalMode::ValueAndGradient,
         &options,
         gam_problem::RhoPrior::Flat,
-        PseudoLogdetMode::Smooth,
-        &no_dh,
-        None,
-        &no_d2h,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        pseudo_logdet_mode,
         None,
         None,
         None,
     )
-    .expect("projected outer evaluation succeeds");
-
-    let unprojected = joint_outer_evaluate(
-        &inner,
-        &specs,
-        &per_block,
-        &rho,
-        &beta,
-        JointHessianSource::Dense(h.clone()),
-        &ranges,
-        3,
-        1.0,
-        0.0,
-        true,
-        true,
-        false,
-        false,
-        EvalMode::ValueAndGradient,
-        &options,
-        gam_problem::RhoPrior::Flat,
-        PseudoLogdetMode::Smooth,
-        &no_dh,
-        None,
-        &no_d2h,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .expect("unprojected outer evaluation succeeds");
-
-    let (_, kernel) = joint_penalty_subspace_trace_parts(
-        &JointHessianSource::Dense(h.clone()),
-        &ranges,
-        std::slice::from_ref(&s_lambda),
-        3,
-        0.0,
-        None,
-        None,
-        None,
-    )
-    .expect("projection kernel builds");
-    let projected_trace = kernel
-        .expect("rank-deficient penalty has positive subspace")
-        .trace_projected_logdet(&s_lambda);
-    let expected_gradient =
-        0.5 * beta.dot(&fast_av(&s_lambda, &beta)) + 0.5 * projected_trace - 0.5 * 2.0;
-
-    assert_relative_eq!(
-        projected.gradient[0],
-        expected_gradient,
-        epsilon = 1e-12,
-        max_relative = 1e-12
-    );
-    // Post gh#752/#901 contract: the trace kernel is the FULL spectral
-    // pseudo-inverse `M⁺ = (H+Sλ)⁺` over range(H+Sλ). On a NONSINGULAR `M`
-    // (this fixture) that is exactly `M⁻¹`, so the projected route and the
-    // full-space operator route compute the same generalized determinant
-    // and the same ρ-trace — the projection must be INVARIANT here. (The
-    // historical assertion that they differ encoded the pre-#752 range(Sλ)
-    // reduction, which dropped the penalty-null likelihood curvature and
-    // was itself the bug. The case where the routes genuinely diverge — a
-    // singular `M` whose ker(H+Sλ) the pseudo-logdet must drop — is
-    // asserted in `joint_outer_gradient_projected_trace_drops_joint_null`.)
-    assert_relative_eq!(
-        projected.gradient[0],
-        unprojected.gradient[0],
-        epsilon = 1e-8,
-        max_relative = 1e-8
-    );
+    .expect("the outer criterion of a quadratic likelihood")
 }
 
-/// The discriminating case for `project_hessian_logdet`: a joint Hessian
-/// whose ker(H) overlaps ker(Sλ), so `M = H + Sλ` is genuinely singular.
-/// The projected route must drop the unidentified direction (pseudo-logdet
-/// + `M⁺` trace kernel over range(M)) and produce the exact closed-form
-/// gradient; a full-space `M⁻¹` route has no finite answer here. This is
-/// the routing guard the nonsingular fixture above cannot provide (there
-/// the two routes coincide by design).
+/// A mode refused for its softest curvature says which block has to resolve it, and whether a
+/// penalty could (#4592).
+#[test]
+fn an_unresolved_direction_names_its_block_and_its_penalty_curvature_4592() {
+    let specs = [("time", 2), ("slope", 1)]
+        .map(|(name, width)| spec_from_dense(name, Array2::zeros((1, width))));
+    let penalty = Array2::from_diag(&array![2.0, 0.0, 0.0]);
+    let reading = |direction| unresolved_direction(&direction, &penalty, &specs);
+    let mixed = reading(array![0.6, 0.0, 0.8]);
+    assert!(mixed.contains("64 % in block `slope`") && mixed.ends_with("of 7.200e-1"), "{mixed}");
+    let alone = reading(array![0.0, 0.0, 2.0]);
+    assert!(alone.contains("100 % in block `slope`") && alone.ends_with("of 0.000e0"), "{alone}");
+}
+
+/// `½λ_k βᵀS_kβ + ½λ_k tr((H + S_λ)⁻¹S_k) − ½ ∂log|S_λ|₊/∂ρ_k` for a nonsingular `H + S_λ`, with
+/// the derivatives of the penalty determinant given.
+fn quadratic_outer_gradient(
+    h: &Array2<f64>,
+    blocks: &[(Vec<Array2<f64>>, usize)],
+    rho: &Array1<f64>,
+    beta: &Array1<f64>,
+    penalty_logdet: &[f64],
+) -> Vec<f64> {
+    let mut terms = Vec::new();
+    let mut start = 0;
+    for (penalties, _) in blocks {
+        let end = start + penalties[0].nrows();
+        for penalty in penalties {
+            let mut term = Array2::<f64>::zeros(h.dim());
+            term.slice_mut(s![start..end, start..end]).scaled_add(rho[terms.len()].exp(), penalty);
+            terms.push(term);
+        }
+        start = end;
+    }
+    let precision = terms.iter().fold(h.clone(), |sum, term| sum + term);
+    let (values, vectors) = precision.eigh(Side::Lower).expect("spectrum of the precision");
+    let quadratic = |term: &Array2<f64>, at: ndarray::ArrayView1<'_, f64>| at.dot(&term.dot(&at));
+    terms
+        .iter()
+        .zip(penalty_logdet)
+        .map(|(term, logdet)| {
+            let trace: f64 = vectors
+                .columns()
+                .into_iter()
+                .zip(&values)
+                .map(|(vector, value)| quadratic(term, vector) / value)
+                .sum();
+            0.5 * (quadratic(term, beta.view()) + trace - logdet)
+        })
+        .collect()
+}
+
+/// Where `H + S_λ` is nonsingular the projection of its determinant changes nothing, neither at
+/// unit scale nor at the curvature of a fit with 200,000 rows and large strengths (gam#752).
+#[test]
+pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penalty() {
+    let beta = array![1.0, -1.0, 3.0];
+    let blocks = [(vec![array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]]], 1)];
+    let curvature = array![[4.0, 0.2, 7.0], [0.2, 9.0, -3.0], [7.0, -3.0, 30.0]];
+    for scale in [1.0, 2.0e5] {
+        let h = &curvature * scale;
+        for strength in [0.0, 2.0, 4.0, 6.0, 8.0, 10.0] {
+            let rho = array![strength];
+            let exact = quadratic_outer_gradient(&h, &blocks, &rho, &beta, &[2.0])[0];
+            for (mode, tolerance) in
+                [(PseudoLogdetMode::Smooth, 1e-12), (PseudoLogdetMode::HardPseudo, 1e-8)]
+            {
+                assert_relative_eq!(
+                    quadratic_outer(&h, &blocks, &rho, &beta, mode).gradient[0],
+                    exact,
+                    epsilon = tolerance,
+                    max_relative = tolerance
+                );
+            }
+        }
+    }
+}
+
+/// The unpenalized direction carries no curvature either, so `M = H + S` is singular. The
+/// projected route drops it from the determinant and from the trace; `M⁻¹` does not exist. On the
+/// other two directions `M = [[5, 0.2], [0.2, 11]]` and `tr(M⁻¹S) = (11·1 + 5·2) / (5·11 - 0.2²)`,
+/// with `βᵀSβ = 1² + 2(-1)² = 3` and `rank(S) = 2`.
 #[test]
 pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
-    let ranges = vec![(0, 3)];
-    let rho = array![0.0];
-    let beta = array![1.0, -1.0, 3.0];
-    let s_lambda = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
-    // ker(h) = span(e3) = ker(s_lambda) ⇒ M = H + Sλ is singular with the
-    // unidentified direction e3.
+    let blocks = [(vec![array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]]], 1)];
     let h = array![[4.0, 0.2, 0.0], [0.2, 9.0, 0.0], [0.0, 0.0, 0.0]];
-    let spec = ParameterBlockSpec {
-        name: "surface".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::zeros(
-            (1, 3),
-        ))),
-        offset: Array1::zeros(1),
-        penalties: vec![PenaltyMatrix::Dense(s_lambda.clone())],
-        nullspace_dims: vec![1],
-        initial_log_lambdas: rho.clone(),
-        initial_beta: Some(beta.clone()),
-        ..ParameterBlockSpec::defaults()
-    };
-    let specs = vec![spec];
-    let inner = BlockwiseInnerResult {
-        cone_normalizer: None,
-        solved_inner_tol: 1e-6,
-        block_states: vec![ParameterBlockState {
-            beta: beta.clone(),
-            eta: Array1::zeros(1),
-        }],
-        terminal_working_sets: None,
-        terminal_likelihood_score: None,
-        active_sets: vec![None],
-        log_likelihood: 0.0,
-        penalty_value: 0.5 * beta.dot(&fast_av(&s_lambda, &beta)),
-        cycles: 1,
-        converged: true,
-        terminal_convergence_state: None,
-        terminal_carrying_block: None,
-        block_logdet_h: Some(0.0),
-        block_logdet_s: Some(0.0),
-        s_lambdas: vec![s_lambda.clone()],
-        joint_workspace: None,
-        kkt_residual: None,
-        active_constraints: None,
-        objective_state: crate::assembly::InnerObjectiveState::unaugmented(&[rho.clone()], None),
-    };
-    let per_block = vec![rho.clone()];
-    let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        use_outer_hessian: false,
-        ..BlockwiseFitOptions::default()
-    };
-    let no_dh =
-        |_: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
-    let no_d2h = |_: &Array1<f64>,
-                  _: &Array1<f64>|
-     -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
-
-    let projected = joint_outer_evaluate(
-        &inner,
-        &specs,
-        &per_block,
-        &rho,
-        &beta,
-        JointHessianSource::Dense(h.clone()),
-        &ranges,
-        3,
-        1.0,
-        0.0,
-        true,
-        true,
-        true,
-        false,
-        EvalMode::ValueAndGradient,
-        &options,
-        gam_problem::RhoPrior::Flat,
-        PseudoLogdetMode::Smooth,
-        &no_dh,
-        None,
-        &no_d2h,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .expect("projected outer evaluation succeeds on a singular joint Hessian");
-
-    // Independent closed form. On the identified (e1,e2) quotient,
-    // M = H + S = [[5, 0.2], [0.2, 11]], so
-    // tr(M⁻¹S) = (11·1 + 5·2) / (5·11 - 0.2²) = 21/54.96.
-    // The penalty quadratic is βᵀSβ = 1² + 2(-1)² = 3 and rank(S)=2.
-    // Keep this arithmetic independent of the production trace kernel so a
-    // shared kernel defect cannot satisfy both sides of the assertion.
-    let hand_projected_trace = 21.0 / 54.96;
-    let expected_gradient = 0.5 * 3.0 + 0.5 * hand_projected_trace - 0.5 * 2.0;
-
-    assert!(
-        projected.objective.is_finite(),
-        "pseudo-logdet objective must stay finite when ker(H+Sλ) is dropped"
-    );
+    let beta = array![1.0, -1.0, 3.0];
+    let evaluated = quadratic_outer(&h, &blocks, &array![0.0], &beta, PseudoLogdetMode::Smooth);
+    assert!(evaluated.objective.is_finite());
     assert_relative_eq!(
-        projected.gradient[0],
-        expected_gradient,
+        evaluated.gradient[0],
+        0.5 * (3.0 + 21.0 / 54.96 - 2.0),
         epsilon = 1e-10,
         max_relative = 1e-10
     );
 }
 
-// Experimental scan documenting that on THIS fixture's geometry the
-// joint_outer_evaluate path does not show divergence between
-// project_hessian_logdet=true and =false at large-scale ρ: the dominant
-// term ½ λ β'Sβ grows linearly in λ regardless of projection, and the trace
-// pair cancels in both routes here. The clustered-PC marginal-slope failure
-// (#808/#787) is a DIFFERENT geometry — a near-collinear penalty-null trend
-// whose likelihood determinant the range(Sλ)-only route drops. Fits therefore
-// always use the range(H+Sλ) generalized determinant for value and gradient.
+/// Three blocks at the point where a fit with 200,000 rows once reported a gradient of 4e13: three
+/// strengths at the edge of their range, penalties with wide null spaces, and one block with two
+/// penalties on the same directions.
 #[test]
-pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant() {
-    // Same fixture shape as the rank-deficient projected-trace test,
-    // but with H_unpen scaled to data-Hessian magnitude (n ~ 2e5).
-    let ranges = vec![(0, 3)];
-    let beta = array![1.0, -1.0, 3.0];
-    let s_unit: Array2<f64> = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
-    let n_scale = 2.0e5_f64;
-    let h: Array2<f64> =
-        array![[4.0, 0.2, 7.0], [0.2, 9.0, -3.0], [7.0, -3.0, 30.0]].mapv(|v| v * n_scale);
-
-    let no_dh =
-        |_: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
-    let no_d2h = |_: &Array1<f64>,
-                  _: &Array1<f64>|
-     -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
-
-    let mut g_un_at_10 = 0.0_f64;
-    let mut g_pr_at_10 = 0.0_f64;
-
-    for &rho_val in &[0.0_f64, 2.0, 4.0, 6.0, 8.0, 10.0] {
-        let lam = rho_val.exp();
-        let rho = array![rho_val];
-        let s_lambda = s_unit.mapv(|v| v * lam);
-
-        let spec = ParameterBlockSpec {
-            name: "surface".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::zeros((1, 3)),
-            )),
-            offset: Array1::zeros(1),
-            penalties: vec![PenaltyMatrix::Dense(s_unit.clone())],
-            nullspace_dims: vec![1],
-            initial_log_lambdas: rho.clone(),
-            initial_beta: Some(beta.clone()),
-            ..ParameterBlockSpec::defaults()
-        };
-        let specs = vec![spec];
-        let inner = BlockwiseInnerResult {
-            cone_normalizer: None,
-            solved_inner_tol: 1e-6,
-            block_states: vec![ParameterBlockState {
-                beta: beta.clone(),
-                eta: Array1::zeros(1),
-            }],
-            terminal_working_sets: None,
-            terminal_likelihood_score: None,
-            active_sets: vec![None],
-            log_likelihood: 0.0,
-            penalty_value: 0.5 * lam * beta.dot(&fast_av(&s_unit, &beta)),
-            cycles: 1,
-            converged: true,
-            terminal_convergence_state: None,
-            terminal_carrying_block: None,
-            block_logdet_h: Some(0.0),
-            block_logdet_s: Some(0.0),
-            s_lambdas: vec![s_lambda.clone()],
-            joint_workspace: None,
-            kkt_residual: None,
-            active_constraints: None,
-            objective_state: crate::assembly::InnerObjectiveState::unaugmented(
-                &[rho.clone()],
-                None,
-            ),
-        };
-        let per_block = vec![rho.clone()];
-        let options = BlockwiseFitOptions {
-            use_remlobjective: true,
-            use_outer_hessian: false,
-            ..BlockwiseFitOptions::default()
-        };
-
-        // project_hessian_logdet = true (current main behavior)
-        let projected = joint_outer_evaluate(
-            &inner,
-            &specs,
-            &per_block,
-            &rho,
-            &beta,
-            JointHessianSource::Dense(h.clone()),
-            &ranges,
-            3,
-            1.0,
-            0.0,
-            true,
-            true,
-            true,
-            false,
-            EvalMode::ValueAndGradient,
-            &options,
-            gam_problem::RhoPrior::Flat,
-            PseudoLogdetMode::Smooth,
-            &no_dh,
-            None,
-            &no_d2h,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .expect("projected eval ok");
-
-        // project_hessian_logdet = false (the 0.1.92 / pre-fix behavior)
-        let unprojected = joint_outer_evaluate(
-            &inner,
-            &specs,
-            &per_block,
-            &rho,
-            &beta,
-            JointHessianSource::Dense(h.clone()),
-            &ranges,
-            3,
-            1.0,
-            0.0,
-            true,
-            true,
-            false,
-            false,
-            EvalMode::ValueAndGradient,
-            &options,
-            gam_problem::RhoPrior::Flat,
-            PseudoLogdetMode::Smooth,
-            &no_dh,
-            None,
-            &no_d2h,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .expect("unprojected eval ok");
-
-        let g_un = unprojected.gradient[0];
-        let g_pr = projected.gradient[0];
-        if rho_val == 10.0 {
-            g_un_at_10 = g_un.abs();
-            g_pr_at_10 = g_pr.abs();
-        }
-    }
-
-    // Finding: at this fixture geometry the two routes agree to
-    // ~1e-6 relative precision at every ρ in [0, 10].  Both grow
-    // linearly in λ (≈ ½ λ β'Sβ + bounded trace contribution).
-    // The optimizer-visible blow-up in large-scale therefore cannot be
-    // a missing projection in joint_outer_evaluate — it must live
-    // in the survival-marginal-slope custom gradient path.
-    let rel_diff = (g_un_at_10 - g_pr_at_10).abs() / g_pr_at_10.max(1e-30);
-    assert!(
-        rel_diff < 1e-4,
-        "projection should be near-invariant on this fixture at rho=10; \
-             got g_un={:.6e}, g_pr={:.6e}, rel_diff={:.3e}",
-        g_un_at_10,
-        g_pr_at_10,
-        rel_diff
-    );
-}
-
-// ── Large-scale reproducer for the marginal-slope ρ-saturation
-// failure ────────────────────────────────────────────────────────────
-//
-// Failure being investigated:
-//   outer iter=60, |g|=4.18e13, three of four ρ-coords pinned at the
-//   box bound ±10 (`with_rho_bound(10.0)`). The dominant explicit term
-//   ½λβ'Sβ at large scale (n≈2e5, p≈60, β'Sβ~10⁴, λ=exp(10)≈22k) is
-//   only ~10⁸ — observed gradient is ~10¹³, FIVE orders of magnitude
-//   beyond what the projected-trace kernel cancellation predicts.
-//
-// The existing `large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant`
-// test uses single-block, p=3, nullspace_dims=1, and supplies
-// `compute_dh = Ok(None)` — that path SKIPS the trace pair entirely and
-// therefore cannot reproduce the failure. The large-scale fit has:
-//   - 3 blocks (time_surface, marginal_surface, slope_surface)
-//   - 4 penalty coords (time:1, marginal:2 [anisotropic], slope:1)
-//   - Duchon-shape penalties: large nullspace_dims (d+1=4 for d=3 PCs)
-//     producing rank-deficient S with many zero eigenvalues
-//   - n ~ 2e5 → H_unpen scale ~ n × diag-of-design-Gram
-//   - Realistic `compute_dh(d)` returning the per-coord penalty drift
-//     ∂H/∂ρ_k = λ_k S_k (chained through the direction d)
-//
-// This test reproduces the SHAPE: builds large-scale-dimensioned blocks
-// with rank-deficient Duchon-shape penalties, scales H to large-scale
-// magnitude, supplies a realistic penalty-drift `compute_dh`, evaluates
-// `joint_outer_evaluate` at the actual failure ρ point
-// [time=10, marg=10, marg=10, slope=4.5], and asserts every gradient
-// entry is BOUNDED by a physically reasonable multiple of the dominant
-// ½λβ'Sβ term.
-//
-// If this test passes with reasonable bounds: the bug is NOT in
-//   joint_outer_evaluate itself — it must live in the marginal-slope-
-//   specific drift derivatives (`evaluate_exact_newton_joint_gradient_*`
-//   in survival_marginal_slope.rs) that feed the closure.
-// If this test fails: joint_outer_evaluate has a numerical defect that
-//   surfaces at large scale + realistic Ḣ. We then bisect inside the
-//   evaluator.
-//
-#[test]
-pub(crate) fn large_scale_multiblock_outer_gradient_with_realistic_drift_is_bounded() {
-    // LargeScale-realistic dimensions for binary-outcome marginal-slope.
-    // Duchon(PC1,PC2,PC3, centers=10, order=1) → p_basis = centers +
-    // null_basis(d+1=4) = 14 columns per spatial block, nullspace dim=4.
-    // The actual fit has time_surface with a different basis (B-spline
-    // along entry/exit age) — we approximate with p_time=10, null=2.
-    let p_time = 10usize;
-    let p_marg = 14usize;
-    let p_logs = 14usize;
-    let p_total = p_time + p_marg + p_logs;
-
-    // Block ranges in the joint coefficient vector.
-    let ranges = vec![
-        (0, p_time),
-        (p_time, p_time + p_marg),
-        (p_time + p_marg, p_total),
-    ];
-
-    // ── Build rank-deficient Duchon-shape penalty matrices.
-    // S = U diag(σ) Uᵀ where σ has `nullspace_dims` trailing zeros.
-    // We use deterministic orthonormal columns from a simple QR of a
-    // structured matrix to mimic the eigenstructure without random.
-    fn build_duchon_shape(p: usize, nullspace: usize, signal_scale: f64) -> Array2<f64> {
-        // Diagonal eigenvalue spectrum, geometric decay across the
-        // signal subspace then zeros on the nullspace.
-        let rank = p - nullspace;
-        let mut eigvals = vec![0.0_f64; p];
-        for i in 0..rank {
-            // 1.0, 0.5, 0.25, ... — physical Duchon penalty spectrum
-            // has spectrum decaying like 1/k for high-frequency modes;
-            // geometric decay is a faithful caricature.
-            eigvals[i] = signal_scale * 0.5_f64.powi(i as i32);
-        }
-        // Use a deterministic orthogonal basis: discrete cosine basis.
-        // U[i,j] = sqrt(2/p) cos(π (i+0.5) j / p) for j>0; U[i,0]=1/√p.
-        let mut u = Array2::<f64>::zeros((p, p));
-        for i in 0..p {
-            u[[i, 0]] = 1.0 / (p as f64).sqrt();
-            for j in 1..p {
-                u[[i, j]] = (2.0 / p as f64).sqrt()
-                    * (std::f64::consts::PI * (i as f64 + 0.5) * j as f64 / p as f64).cos();
-            }
-        }
-        // S = U diag(eigvals) Uᵀ.
-        let mut s = Array2::<f64>::zeros((p, p));
-        for k in 0..p {
-            if eigvals[k] == 0.0 {
-                continue;
-            }
-            for i in 0..p {
-                for j in 0..p {
-                    s[[i, j]] += eigvals[k] * u[[i, k]] * u[[j, k]];
-                }
-            }
-        }
-        s
-    }
-
-    // time_surface: 1 penalty (nullspace=2: constant + linear in age).
-    let s_time = build_duchon_shape(p_time, 2, 1.0);
-    // marginal_surface: 2 penalties (nullspace=4 each, anisotropic).
-    let s_marg_0 = build_duchon_shape(p_marg, 4, 1.0);
-    let s_marg_1 = build_duchon_shape(p_marg, 4, 0.7);
-    // slope_surface: 1 penalty (nullspace=4).
-    let s_logs = build_duchon_shape(p_logs, 4, 1.0);
-
-    // ── Failure-point ρ = [10, 10, 10, 4.5]. λ = exp(ρ).
-    let rho = array![10.0_f64, 10.0, 10.0, 4.5];
-    let lams: Array1<f64> = rho.mapv(f64::exp);
-
-    // λ-scaled S matrices (per-block, in block-local indexing — this
-    // is what BlockwiseInnerResult.s_lambdas stores).
-    let s_lambdas_local: Vec<Array2<f64>> = vec![
-        s_time.mapv(|v| v * lams[0]),
-        // marginal block has TWO penalties — they are summed into one
-        // local s_lambda (this matches how BlockwiseInnerResult stores
-        // a per-block sum of all penalties in that block):
-        (&s_marg_0 * lams[1]) + &(&s_marg_1 * lams[2]),
-        s_logs.mapv(|v| v * lams[3]),
-    ];
-
-    // β at large scale: |β|∞ ~ 1, β'Sβ ~ trace(S) ~ O(p) ~ 10.
-    let beta_flat = Array1::<f64>::from_iter((0..p_total).map(|i| ((i as f64) * 0.13).sin()));
-
-    // ── Large-scale joint unpenalized Hessian.
-    // Real survival Hessian = Xᵀ W X with W diagonal and n=2e5. We
-    // mimic the SCALE by H = n * (I + small dense perturbation).
-    let n_scale = 2.0e5_f64;
-    let mut h = Array2::<f64>::eye(p_total) * n_scale;
-    // Add a small off-diagonal coupling to make it non-trivial but SPD.
-    for i in 0..p_total {
-        for j in 0..p_total {
-            if i != j {
-                let v = 0.05_f64
-                    * n_scale
-                    * ((i as f64 - j as f64).abs() / p_total as f64).exp().recip();
-                h[[i, j]] = v;
-            }
-        }
-    }
-
-    // ── Hessian β-chain closure.
-    // CONTRACT: `compute_dh(v_k)` takes a β-space direction `v_k`
-    // (length p_total = `∂β/∂ρ_k` under the envelope) and returns
-    // `D_beta H[v_k]` — the third-order tensor of H contracted with
-    // `v_k`. The penalty-drift component `λ_k S_k` is added by
-    // `joint_outer_evaluate` automatically from `inner.s_lambdas` —
-    // this closure adds ONLY the β-chained piece.
-    //
-    // For an idealized H_unpen that is independent of β (linear model
-    // limit, no nonlinear inner geometry), `D_beta H = 0` and the
-    // closure returns `Ok(None)`. This is exactly the regime the
-    // existing single-block `large_scale_rho_scan_*` test exercises
-    // and finds projection-invariant. The marginal-slope family's
-    // Hessian DOES depend on β (through the joint geometry), so the
-    // closure is non-trivial in production — and that is the
-    // candidate source of the gradient blowup.
-    //
-    // This test takes the idealized path (`Ok(None)`) so any blowup
-    // observed here is attributable to `joint_outer_evaluate`'s
-    // multi-block / rank-deficient-S handling alone. If this test
-    // PASSES (gradient bounded), the bug must live in the family's
-    // `hessian_derivative_correction_result` β-chain — not in the
-    // evaluator. If it FAILS, the evaluator itself has the defect at
-    // large scale + Duchon-shape S.
-    let no_dh =
-        |_: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
-    let compute_dh = no_dh;
-    let no_d2h = |_: &Array1<f64>,
-                  _: &Array1<f64>|
-     -> Result<Option<DriftDerivResult>, CustomFamilyError> { Ok(None) };
-
-    // ── ParameterBlockSpec for each block.
-    let mk_spec = |name: &str,
-                   p: usize,
-                   penalties: Vec<Array2<f64>>,
-                   null: usize,
-                   rho_block: Array1<f64>|
-     -> ParameterBlockSpec {
-        ParameterBlockSpec {
-            name: name.to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::<f64>::zeros((1, p)),
-            )),
-            offset: Array1::zeros(1),
-            penalties: penalties.into_iter().map(PenaltyMatrix::Dense).collect(),
-            nullspace_dims: vec![null],
-            initial_log_lambdas: rho_block,
-            initial_beta: Some(beta_flat.slice(s![..p]).to_owned()),
-            ..ParameterBlockSpec::defaults()
-        }
+pub(crate) fn large_scale_multiblock_outer_gradient_is_the_closed_form() {
+    // Eigenvalues `scale·2⁻ⁱ` on the discrete cosine basis, zero on its last `nullity` vectors.
+    let surface = |width: usize, nullity: usize, scale: f64| {
+        let root = Array2::from_shape_fn((width, width - nullity), |(i, j)| {
+            let angle = std::f64::consts::PI * (i as f64 + 0.5) * j as f64 / width as f64;
+            let norm = if j == 0 { 1.0 } else { 2.0 } / width as f64;
+            (norm * scale * 0.5_f64.powi(j as i32)).sqrt() * angle.cos()
+        });
+        root.dot(&root.t())
     };
-    let specs = vec![
-        mk_spec(
-            "time_surface",
-            p_time,
-            vec![s_time.clone()],
-            2,
-            array![rho[0]],
-        ),
-        mk_spec(
-            "marginal_surface",
-            p_marg,
-            vec![s_marg_0.clone(), s_marg_1.clone()],
-            4,
-            array![rho[1], rho[2]],
-        ),
-        mk_spec(
-            "slope_surface",
-            p_logs,
-            vec![s_logs.clone()],
-            4,
-            array![rho[3]],
-        ),
+    let blocks = [
+        (vec![surface(10, 2, 1.0)], 2),
+        (vec![surface(14, 4, 1.0), surface(14, 4, 0.7)], 4),
+        (vec![surface(14, 4, 1.0)], 4),
     ];
-
-    let per_block = vec![array![rho[0]], array![rho[1], rho[2]], array![rho[3]]];
-
-    let inner = BlockwiseInnerResult {
-        cone_normalizer: None,
-        solved_inner_tol: 1e-6,
-        block_states: vec![
-            ParameterBlockState {
-                beta: beta_flat.slice(s![0..p_time]).to_owned(),
-                eta: Array1::zeros(1),
-            },
-            ParameterBlockState {
-                beta: beta_flat.slice(s![p_time..p_time + p_marg]).to_owned(),
-                eta: Array1::zeros(1),
-            },
-            ParameterBlockState {
-                beta: beta_flat.slice(s![p_time + p_marg..p_total]).to_owned(),
-                eta: Array1::zeros(1),
-            },
-        ],
-        terminal_working_sets: None,
-        terminal_likelihood_score: None,
-        active_sets: vec![None, None, None],
-        log_likelihood: 0.0,
-        penalty_value: 0.5
-            * (lams[0]
-                * beta_flat.slice(s![0..p_time]).dot(&fast_av(
-                    &s_time,
-                    &beta_flat.slice(s![0..p_time]).to_owned(),
-                ))
-                + lams[1]
-                    * beta_flat.slice(s![p_time..p_time + p_marg]).dot(&fast_av(
-                        &s_marg_0,
-                        &beta_flat.slice(s![p_time..p_time + p_marg]).to_owned(),
-                    ))
-                + lams[2]
-                    * beta_flat.slice(s![p_time..p_time + p_marg]).dot(&fast_av(
-                        &s_marg_1,
-                        &beta_flat.slice(s![p_time..p_time + p_marg]).to_owned(),
-                    ))
-                + lams[3]
-                    * beta_flat.slice(s![p_time + p_marg..p_total]).dot(&fast_av(
-                        &s_logs,
-                        &beta_flat.slice(s![p_time + p_marg..p_total]).to_owned(),
-                    ))),
-        cycles: 1,
-        converged: true,
-        terminal_convergence_state: None,
-        terminal_carrying_block: None,
-        block_logdet_h: Some(0.0),
-        block_logdet_s: Some(0.0),
-        s_lambdas: s_lambdas_local,
-        joint_workspace: None,
-        kkt_residual: None,
-        active_constraints: None,
-        objective_state: crate::assembly::InnerObjectiveState::unaugmented(&per_block, None),
-    };
-
-    let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        use_outer_hessian: false,
-        ..BlockwiseFitOptions::default()
-    };
-
-    let projected = joint_outer_evaluate(
-        &inner,
-        &specs,
-        &per_block,
-        &rho,
-        &beta_flat,
-        JointHessianSource::Dense(h.clone()),
-        &ranges,
-        p_total,
-        1.0,
-        0.0,
-        true,
-        true,
-        true,
-        false,
-        EvalMode::ValueAndGradient,
-        &options,
-        gam_problem::RhoPrior::Flat,
-        PseudoLogdetMode::Smooth,
-        &compute_dh,
-        None,
-        &no_d2h,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .expect("large-scale projected eval");
-
-    // Physical-bound check: ½λ_k β'_k S_k β_k is the dominant explicit
-    // term per coord. For large-scale shape this is ~10⁸ at ρ=10 with
-    // β-scale O(1). The full gradient including the projected trace
-    // pair should be of THE SAME ORDER (or smaller after cancellation),
-    // never 10⁵× larger.
-    let dominant_terms = [
-        0.5 * lams[0]
-            * beta_flat.slice(s![0..p_time]).dot(&fast_av(
-                &s_time,
-                &beta_flat.slice(s![0..p_time]).to_owned(),
-            )),
-        0.5 * lams[1]
-            * beta_flat.slice(s![p_time..p_time + p_marg]).dot(&fast_av(
-                &s_marg_0,
-                &beta_flat.slice(s![p_time..p_time + p_marg]).to_owned(),
-            )),
-        0.5 * lams[2]
-            * beta_flat.slice(s![p_time..p_time + p_marg]).dot(&fast_av(
-                &s_marg_1,
-                &beta_flat.slice(s![p_time..p_time + p_marg]).to_owned(),
-            )),
-        0.5 * lams[3]
-            * beta_flat.slice(s![p_time + p_marg..p_total]).dot(&fast_av(
-                &s_logs,
-                &beta_flat.slice(s![p_time + p_marg..p_total]).to_owned(),
-            )),
-    ];
-    assert_eq!(
-        projected.gradient.len(),
-        dominant_terms.len(),
-        "projected gradient dimension changed"
-    );
-    for (k, (&g, &dominant_term)) in projected
-        .gradient
-        .iter()
-        .zip(dominant_terms.iter())
-        .enumerate()
-    {
-        // Bound: trace pair adds ~p contributions, plus H⁻¹ Ḣ trace
-        // bounded by Σ |λ_k| / |H_diag| × p ~ λ_k p / n ~ tiny at
-        // large scale. Total gradient should be within 10× of the
-        // dominant term (allowing for projection-correction sign).
-        let bound = dominant_term.abs().max(1.0) * 100.0;
-        assert!(g.is_finite(), "gradient[{k}] is non-finite: {g}");
-        assert!(
-            g.abs() <= bound,
-            "gradient[{k}] = {:.6e} exceeds physical bound 100·|½λβ'Sβ| = {:.6e} \
-                 (dominant_term={:.6e}); this reproduces the large-scale blowup \
-                 inside joint_outer_evaluate.",
-            g,
-            bound,
-            dominant_term
-        );
+    let h = Array2::from_shape_fn((38, 38), |(i, j)| {
+        2.0e5 * if i == j { 1.0 } else { 0.05 * (-(i.abs_diff(j) as f64) / 38.0).exp() }
+    });
+    let rho = array![10.0, 10.0, 10.0, 4.5];
+    let beta = Array1::from_shape_fn(38, |i| (i as f64 * 0.13).sin());
+    // The two penalties of one block share its rank of 10 in the ratio of their scales.
+    let exact =
+        quadratic_outer_gradient(&h, &blocks, &rho, &beta, &[8.0, 10.0 / 1.7, 7.0 / 1.7, 10.0]);
+    let gradient = quadratic_outer(&h, &blocks, &rho, &beta, PseudoLogdetMode::Smooth).gradient;
+    assert_eq!(gradient.len(), exact.len());
+    for (evaluated, exact) in gradient.iter().zip(&exact) {
+        assert_relative_eq!(evaluated, exact, epsilon = 1e-10, max_relative = 1e-10);
     }
 }
 
@@ -1394,8 +752,7 @@ pub(crate) fn direct_joint_hyper_never_loosens_caller_inner_tolerance() {
         inner_max_cycles: 100,
         ..BlockwiseFitOptions::default()
     };
-    let (eval_options, strict_warm_start) =
-        derivative_quality_options_and_warm_start(&options, None, true);
+    let eval_options = derivative_quality_options(&options, true);
 
     assert_eq!(
         eval_options.inner_tol, options.inner_tol,
@@ -1404,9 +761,8 @@ pub(crate) fn direct_joint_hyper_never_loosens_caller_inner_tolerance() {
     // A budget is not a tolerance: carrying ψ derivatives leaves the caller's
     // cycle budget exactly as given (#2695).
     assert_eq!(eval_options.inner_max_cycles, options.inner_max_cycles);
-    assert!(strict_warm_start.is_none());
 
-    let (rho_default, _) = derivative_quality_options_and_warm_start(&options, None, false);
+    let rho_default = derivative_quality_options(&options, false);
     assert_eq!(
         rho_default.inner_tol, options.inner_tol,
         "rho-only exact joint-hyper evaluation must preserve its inner surface"
@@ -1418,11 +774,11 @@ pub(crate) fn direct_joint_hyper_never_loosens_caller_inner_tolerance() {
         inner_max_cycles: 100,
         ..BlockwiseFitOptions::default()
     };
-    let (tightened, _) = derivative_quality_options_and_warm_start(&outer_is_stricter, None, true);
+    let tightened = derivative_quality_options(&outer_is_stricter, true);
     assert_eq!(tightened.inner_tol, outer_is_stricter.outer_tol);
     assert_eq!(tightened.inner_max_cycles, outer_is_stricter.inner_max_cycles);
 
-    let (rho_only, _) = derivative_quality_options_and_warm_start(&outer_is_stricter, None, false);
+    let rho_only = derivative_quality_options(&outer_is_stricter, false);
     assert_eq!(rho_only.inner_tol, outer_is_stricter.inner_tol);
     assert_eq!(
         rho_only.inner_max_cycles,
@@ -1435,7 +791,7 @@ pub(crate) fn direct_joint_hyper_never_loosens_caller_inner_tolerance() {
         inner_max_cycles: 100,
         ..BlockwiseFitOptions::default()
     };
-    let (preserved, _) = derivative_quality_options_and_warm_start(&explicitly_tight, None, true);
+    let preserved = derivative_quality_options(&explicitly_tight, true);
     assert_eq!(preserved.inner_tol, explicitly_tight.inner_tol);
     // Same one-way rule as above: an already-strict inner tolerance and the
     // caller's cycle budget are carried through untouched.
@@ -1452,8 +808,7 @@ pub(crate) fn exact_spatial_joint_hyper_never_loosens_inner_tolerance() {
     };
     let spatial_outer_tol = 1e-4;
     let eval_input = joint_hyper_options_for_outer_tolerance(&options, spatial_outer_tol);
-    let (eval_options, strict_warm_start) =
-        derivative_quality_options_and_warm_start(&eval_input, None, true);
+    let eval_options = derivative_quality_options(&eval_input, true);
 
     assert_eq!(eval_options.outer_tol, spatial_outer_tol);
     assert_eq!(
@@ -1461,7 +816,6 @@ pub(crate) fn exact_spatial_joint_hyper_never_loosens_inner_tolerance() {
         "spatial optimization may set its own outer target but may not degrade coefficient stationarity"
     );
     assert_eq!(eval_options.inner_max_cycles, options.inner_max_cycles);
-    assert!(strict_warm_start.is_none());
 }
 
 pub(crate) fn outerobjective_andgradient<F: CustomFamily + Clone + Send + Sync + 'static>(
@@ -1558,7 +912,6 @@ pub(crate) fn workspace_hessian_source_prefers_dense_without_zero_matvec_probe()
     let source = exact_newton_joint_hessian_source_from_workspace(
         &workspace,
         2,
-        MaterializationIntent::InnerSolve,
         "counting workspace",
     )
     .expect("hessian source should build")
@@ -1568,7 +921,7 @@ pub(crate) fn workspace_hessian_source_prefers_dense_without_zero_matvec_probe()
     assert_eq!(matvec_calls.load(Ordering::Relaxed), 0);
     match source {
         JointHessianSource::Dense(hessian) => assert_eq!(hessian, Array2::<f64>::eye(2)),
-        JointHessianSource::Operator { .. } => panic!("dense source was not preferred"),
+        JointHessianSource::Operator(_) => panic!("dense source was not preferred"),
     }
     assert_eq!(matvec_calls.load(Ordering::Relaxed), 0);
 }
@@ -1586,7 +939,6 @@ pub(crate) fn workspace_hessian_source_honors_operator_preference_before_dense_p
     let source = exact_newton_joint_hessian_source_from_workspace(
         &workspace,
         2,
-        MaterializationIntent::InnerSolve,
         "operator-preferred counting workspace",
     )
     .expect("hessian source should build")
@@ -1598,9 +950,9 @@ pub(crate) fn workspace_hessian_source_honors_operator_preference_before_dense_p
         "operator-preferred source construction must not probe hessian_dense"
     );
     match source {
-        JointHessianSource::Operator { apply, .. } => {
+        JointHessianSource::Operator(operator) => {
             let v = array![3.0, -2.0];
-            assert_eq!(apply(&v).expect("operator apply should succeed"), v);
+            assert_eq!(operator.apply(&v).expect("operator apply should succeed"), v);
             assert_eq!(matvec_calls.load(Ordering::Relaxed), 1);
         }
         JointHessianSource::Dense(_) => panic!("operator source was not preferred"),
@@ -1756,23 +1108,15 @@ pub(crate) fn fused_trial_workspace_error_is_not_scalarized() {
         advertises_log_likelihood: true,
         outcome: FusedTrialWorkspaceOutcome::Workspace(FusedTrialLogLikelihood::Error),
     };
-    let error = match fused_first_attempt_log_likelihood(
+    let error = match joint_line_search_log_likelihood_with_workspace(
         &family,
         &BlockwiseFitOptions::default(),
         &[],
         &[],
-        0,
-        true,
     ) {
         Err(error) => error,
-        Ok(_) => panic!("the trust-attempt gate must propagate workspace evaluation errors"),
+        Ok(_) => panic!("a workspace's evaluation error is no absent capability"),
     };
-    // #2667 made the inner solve carry a TYPED refusal instead of rendering it
-    // to a bare `String`, so the family's own reason is now the payload of
-    // `CustomFamilyError::TrialPoint` rather than the whole rendering. The
-    // assertion is on the reason the family emitted, which is what this test is
-    // about; asserting the un-prefixed rendering would be asserting that the
-    // typing was never done.
     assert_eq!(
         error.to_string(),
         "inner solve refused this trial point: fused-trial-log-likelihood-error"
@@ -1826,10 +1170,7 @@ impl CustomFamily for InnerPreludeWorkspaceFamily {
         self.evaluations.fetch_add(1, Ordering::Relaxed);
         Ok(FamilyEvaluation {
             log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![1.0],
-                hessian: SymmetricMatrix::Dense(array![[1.0]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(array![1.0], array![[1.0]])],
         })
     }
 
@@ -1907,16 +1248,11 @@ pub(crate) fn inner_workspace_prevalidation_reuses_cycle0_hessian_without_family
         advertise_workspace_gradient: false,
     };
     let spec = ParameterBlockSpec {
-        name: "workspace".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         initial_beta: Some(array![0.0]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("workspace", array![[1.0]])
     };
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
-        use_remlobjective: false,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
 
@@ -1957,11 +1293,8 @@ pub(crate) fn advertised_inner_workspace_missing_fails_closed_without_family_fal
         advertise_workspace_gradient: false,
     };
     let spec = ParameterBlockSpec {
-        name: "missing-workspace".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         initial_beta: Some(array![0.0]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("missing-workspace", array![[1.0]])
     };
 
     let error = inner_blockwise_fit(
@@ -1998,11 +1331,8 @@ pub(crate) fn advertised_workspace_gradient_missing_fails_before_row_measure_fal
         advertise_workspace_gradient: true,
     };
     let spec = ParameterBlockSpec {
-        name: "missing-workspace-gradient".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         initial_beta: Some(array![0.0]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("missing-workspace-gradient", array![[1.0]])
     };
 
     let error = inner_blockwise_fit(
@@ -2029,14 +1359,12 @@ pub(crate) fn advertised_workspace_gradient_missing_fails_before_row_measure_fal
 
 /// The quartic's joint curvature served through an HVP workspace AND declared as a
 /// dense p×p, counting every materialization of the declaration (#979, gam#1088).
-/// `declared_non_finite` puts a NaN in the declaration only; `consumed_non_finite`
-/// puts it in the source the inner solve consumes (the workspace's dense build,
+/// `consumed_non_finite` puts a NaN in the source the inner solve consumes (the workspace's dense build,
 /// matvec and diagonal). `source_preference` picks which of the workspace's two
 /// representations the inner solve forms its source from.
 #[derive(Clone)]
 struct DeclaredDenseQuarticWorkspaceFamily {
     inner: OneBlockQuarticExactFamily,
-    declared_non_finite: bool,
     consumed_non_finite: bool,
     source_preference: JointHessianSourcePreference,
     dense_declarations: Arc<AtomicUsize>,
@@ -2126,7 +1454,7 @@ impl CustomFamily for DeclaredDenseQuarticWorkspaceFamily {
         self.dense_declarations.fetch_add(1, Ordering::Relaxed);
         let beta = block_states[0].beta[0];
         let curvature = 1.0 + self.inner.curvature * beta * beta;
-        Ok(Some(array![[if self.declared_non_finite { f64::NAN } else { curvature }]]))
+        Ok(Some(array![[curvature]]))
     }
 
     fn exact_newton_joint_hessian_workspace(
@@ -2153,7 +1481,6 @@ impl CustomFamily for DeclaredDenseQuarticWorkspaceFamily {
 }
 
 fn declared_dense_quartic_family(
-    declared_non_finite: bool,
     consumed_non_finite: bool,
     source_preference: JointHessianSourcePreference,
 ) -> DeclaredDenseQuarticWorkspaceFamily {
@@ -2163,7 +1490,6 @@ fn declared_dense_quartic_family(
             curvature: 0.5,
             second_scale: 1.0,
         },
-        declared_non_finite,
         consumed_non_finite,
         source_preference,
         dense_declarations: Arc::new(AtomicUsize::new(0)),
@@ -2173,103 +1499,35 @@ fn declared_dense_quartic_family(
 
 fn declared_dense_quartic_specs() -> Vec<ParameterBlockSpec> {
     vec![ParameterBlockSpec {
-        name: "declared_dense_quartic".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.75]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("declared_dense_quartic", array![[1.0]])
     }]
 }
 
 fn declared_dense_quartic_options() -> BlockwiseFitOptions {
     BlockwiseFitOptions {
         inner_tol: 1e-11,
-        use_remlobjective: true,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     }
 }
 
-const NON_FINITE_CURVATURE_REFUSAL: &str = "smooth-regularized logdet Hessian contains non-finite entry";
 
-/// #979: a workspace-source family's declared dense curvature is materialized once per
-/// fit, by the fit entry, and never by the inner solves, which consume the workspace's
-/// source. Before, every inner solve materialized it at the same spec seed state.
+/// #979: a fit of a workspace-source family reads its curvature off the workspace alone, and
+/// never materializes the dense one the family declares beside it.
 #[test]
-pub(crate) fn a_workspace_family_materializes_its_declared_curvature_once_per_fit_979() {
-    let family = declared_dense_quartic_family(false, false, JointHessianSourcePreference::Dense);
+pub(crate) fn a_workspace_family_never_materializes_its_declared_curvature_979() {
+    let family = declared_dense_quartic_family(false, JointHessianSourcePreference::Dense);
     let specs = declared_dense_quartic_specs();
     let options = declared_dense_quartic_options();
-
-    for _ in 0..3 {
-        let inner = inner_blockwise_fit(&family, &specs, &[array![0.0]], &options, None)
-            .expect("the quartic inner solve converges through its workspace");
-        assert!(inner.converged, "the quartic inner solve must converge");
-    }
-    assert_eq!(
-        family.dense_declarations.load(Ordering::Relaxed),
-        0,
-        "an inner solve consumes the workspace's source and must not materialize the declaration",
-    );
-    assert!(
-        family.workspace_builds.load(Ordering::Relaxed) >= 3,
-        "the three solves must have run through the workspace for the zero above to mean anything",
-    );
-
-    family.dense_declarations.store(0, Ordering::Relaxed);
-    fit_custom_family_fixed_log_lambdas(&family, &specs, &options, None)
+    fit_custom_family_fixed_log_lambdas(&family, &specs, &options)
         .expect("the fixed-lambda quartic fit assembles");
-    assert_eq!(
-        family.dense_declarations.load(Ordering::Relaxed),
-        1,
-        "the fixed-lambda entry examines the declaration exactly once",
-    );
-
-    family.dense_declarations.store(0, Ordering::Relaxed);
-    family.workspace_builds.store(0, Ordering::Relaxed);
     fit_custom_family(&family, &specs, &options).expect("the quartic REML fit must certify");
-    assert_eq!(
-        family.dense_declarations.load(Ordering::Relaxed),
-        1,
-        "the searching entry examines the declaration exactly once, whatever the number of inner solves",
-    );
+    assert_eq!(family.dense_declarations.load(Ordering::Relaxed), 0);
     assert!(
-        family.workspace_builds.load(Ordering::Relaxed) > 1,
-        "the search must run several inner solves for one materialization to pin anything",
-    );
-}
-
-/// #979, gam#1088: a NaN only in the declared curvature of a workspace-source family is
-/// refused, with the canonical message, by both fit entries.
-#[test]
-pub(crate) fn a_non_finite_declared_curvature_refuses_at_both_fit_entries_979() {
-    let family = declared_dense_quartic_family(true, false, JointHessianSourcePreference::Dense);
-    let specs = declared_dense_quartic_specs();
-    let options = declared_dense_quartic_options();
-
-    let searched = fit_custom_family(&family, &specs, &options)
-        .expect_err("a non-finite declared curvature must refuse the searching entry");
-    assert!(
-        searched.to_string().contains(NON_FINITE_CURVATURE_REFUSAL),
-        "unexpected searching-entry refusal: {searched}",
-    );
-    let fixed = fit_custom_family_fixed_log_lambdas(&family, &specs, &options, None)
-        .expect_err("a non-finite declared curvature must refuse the fixed-lambda entry");
-    assert!(
-        fixed.to_string().contains(NON_FINITE_CURVATURE_REFUSAL),
-        "unexpected fixed-lambda refusal: {fixed}",
-    );
-    assert_eq!(
-        family.dense_declarations.load(Ordering::Relaxed),
-        2,
-        "each entry examines the declaration once and refuses before any inner solve",
-    );
-    assert_eq!(
-        family.workspace_builds.load(Ordering::Relaxed),
-        0,
-        "the refusal must precede every inner solve",
+        family.workspace_builds.load(Ordering::Relaxed) > 2,
+        "both fits must have run through the workspace for the zero above to mean anything",
     );
 }
 
@@ -2287,14 +1545,14 @@ pub(crate) fn the_inner_prevalidation_refuses_a_non_finite_consumed_source_in_a_
     for (source_preference, refusal) in [
         (
             JointHessianSourcePreference::Dense,
-            "joint Newton inner prevalidation Hessian source: dense Hessian contains non-finite values",
+            "joint Newton Hessian source: matrix contains non-finite values",
         ),
         (
             JointHessianSourcePreference::Operator,
-            "joint Newton inner prevalidation Hessian source: operator diagonal contains non-finite values",
+            "joint Newton Hessian source: operator diagonal contains non-finite values",
         ),
     ] {
-        let family = declared_dense_quartic_family(false, true, source_preference);
+        let family = declared_dense_quartic_family(true, source_preference);
 
         let direct = inner_blockwise_fit(&family, &specs, &[array![0.0]], &options, None)
             .expect_err("a non-finite consumed source must refuse the inner solve");
@@ -2330,172 +1588,29 @@ pub(crate) fn the_inner_prevalidation_refuses_a_non_finite_consumed_source_in_a_
     }
 }
 
-/// A workspace that exposes both a dense build and a matrix-free HVP and
-/// refines its representation per intent (#738): matrix-free for the inner
-/// solve, dense for logdet factorization. Mirrors CTN's contract.
-struct IntentRefiningHessianWorkspace {
-    dense_calls: Arc<AtomicUsize>,
-    matvec_calls: Arc<AtomicUsize>,
-}
-
-impl ExactNewtonJointHessianWorkspace for IntentRefiningHessianWorkspace {
-    fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
-        self.dense_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(Array2::eye(2)))
-    }
-
-    fn hessian_source_preference(&self) -> JointHessianSourcePreference {
-        JointHessianSourcePreference::Operator
-    }
-
-    fn hessian_source_preference_for_intent(
-        &self,
-        intent: MaterializationIntent,
-    ) -> JointHessianSourcePreference {
-        match intent {
-            MaterializationIntent::LogdetFactorization => JointHessianSourcePreference::Dense,
-            MaterializationIntent::InnerSolve
-            | MaterializationIntent::OuterEvaluation
-            | MaterializationIntent::OuterGradient => JointHessianSourcePreference::Operator,
-        }
-    }
-
-    fn hessian_matvec_available(&self) -> bool {
-        true
-    }
-
-    fn hessian_matvec(&self, v: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        self.matvec_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(v.clone()))
-    }
-
-    fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        Ok(Some(Array1::ones(2)))
-    }
-
-    fn directional_derivative(&self, arr: &Array1<f64>) -> Result<Option<Array2<f64>>, String> {
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        Ok(None)
-    }
-}
-
-#[test]
-pub(crate) fn logdet_intent_takes_dense_while_inner_solve_takes_operator() {
-    let dense_calls = Arc::new(AtomicUsize::new(0));
-    let matvec_calls = Arc::new(AtomicUsize::new(0));
-    let workspace: Arc<dyn ExactNewtonJointHessianWorkspace> =
-        Arc::new(IntentRefiningHessianWorkspace {
-            dense_calls: Arc::clone(&dense_calls),
-            matvec_calls: Arc::clone(&matvec_calls),
-        });
-
-    // Logdet factorization intent: the consumer factorizes H + S_lambda,
-    // so the workspace hands back the structural dense build directly,
-    // probing hessian_dense and skipping the operator wrapper.
-    let logdet_source = exact_newton_joint_hessian_source_from_workspace(
-        &workspace,
-        2,
-        MaterializationIntent::LogdetFactorization,
-        "intent-refining logdet",
-    )
-    .expect("logdet source should build")
-    .expect("logdet source should be present");
-    assert_eq!(dense_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(matvec_calls.load(Ordering::Relaxed), 0);
-    match logdet_source {
-        JointHessianSource::Dense(hessian) => assert_eq!(hessian, Array2::<f64>::eye(2)),
-        JointHessianSource::Operator { .. } => {
-            panic!("logdet intent must take the dense representation")
-        }
-    }
-
-    // Inner solve intent: only H · v is applied, so the same workspace
-    // hands back the matrix-free operator without touching hessian_dense.
-    let inner_source = exact_newton_joint_hessian_source_from_workspace(
-        &workspace,
-        2,
-        MaterializationIntent::InnerSolve,
-        "intent-refining inner solve",
-    )
-    .expect("inner source should build")
-    .expect("inner source should be present");
-    assert_eq!(
-        dense_calls.load(Ordering::Relaxed),
-        1,
-        "inner-solve intent must not probe hessian_dense"
-    );
-    match inner_source {
-        JointHessianSource::Operator { apply, .. } => {
-            let v = array![1.5, -4.0];
-            assert_eq!(apply(&v).expect("operator apply should succeed"), v);
-            assert_eq!(matvec_calls.load(Ordering::Relaxed), 1);
-        }
-        JointHessianSource::Dense(_) => {
-            panic!("inner-solve intent must take the operator representation")
-        }
-    }
-}
-
-#[test]
-pub(crate) fn finite_working_weight_certificate_preserves_zero_tiny_and_signed_rows_bit_exactly() {
-    let weights = array![0.0, f64::from_bits(1), 1.0e-16, -1.0e-9, 0.25];
-    let certified = certify_finite_working_weights(&weights).expect("finite signed weights");
-    assert!(std::ptr::eq(certified, &weights));
-    for (actual, expected) in certified.iter().zip(weights.iter()) {
-        assert_eq!(actual.to_bits(), expected.to_bits());
-    }
-}
-
-#[test]
-pub(crate) fn finite_working_weight_certificate_rejects_nonfinite_rows_atomically() {
-    let nan = array![0.5, f64::NAN];
-    let err = certify_finite_working_weights(&nan).expect_err("NaN curvature must be rejected");
-    assert!(
-        err.to_string().contains("row 1"),
-        "error should name the row: {err}"
-    );
-
-    let inf = array![f64::INFINITY, 0.5];
-    certify_finite_working_weights(&inf).expect_err("infinite curvature must be rejected");
-}
-
 #[test]
 pub(crate) fn screened_outer_warm_start_reuses_any_matching_rho_dimension() {
     let rho_far = array![2.25, -0.5];
     let cache = Some(ConstrainedWarmStart {
         rho: array![0.0, -0.5],
         block_beta: vec![array![1.0, -1.0]],
-        active_sets: vec![None],
-        cached_inner: None,
+        agreement: None,
     });
 
     let retained = screened_outer_warm_start(cache.as_ref(), &rho_far)
         .expect("matching-dimension warm starts should remain reusable");
     assert_eq!(retained.rho, array![0.0, -0.5]);
     assert_eq!(retained.block_beta[0], array![1.0, -1.0]);
-    assert_eq!(retained.active_sets[0], None);
 }
 
 #[test]
 pub(crate) fn cached_beta_warm_start_splits_blocks_and_validates_shape() {
-    let mk_spec = |name: &str, p: usize| ParameterBlockSpec {
-        name: name.to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::zeros(
-            (3, p),
-        ))),
-        offset: Array1::zeros(3),
-        ..ParameterBlockSpec::defaults()
-    };
-    let specs = vec![mk_spec("a", 2), mk_spec("b", 3)];
-
-    let warm = constrained_warm_start_from_cached_beta(4, &specs, &array![1., 2., 3., 4., 5.])
+    let warm = constrained_warm_start_from_cached_beta(4, &[2, 3], &array![1., 2., 3., 4., 5.])
         .expect("matching beta");
     assert_eq!(warm.rho.len(), 4);
     assert_eq!(warm.block_beta, vec![array![1., 2.], array![3., 4., 5.]]);
-    assert_eq!(warm.active_sets, vec![None, None]);
-    assert!(warm.cached_inner.is_none());
 
-    let err = match constrained_warm_start_from_cached_beta(4, &specs, &array![1., 2., 3.]) {
+    let err = match constrained_warm_start_from_cached_beta(4, &[2, 3], &array![1., 2., 3.]) {
         Ok(_) => panic!("wrong beta length should be rejected"),
         Err(err) => err,
     };
@@ -2508,16 +1623,7 @@ pub(crate) fn cached_beta_warm_start_splits_blocks_and_validates_shape() {
 
 #[test]
 pub(crate) fn cached_beta_warm_start_rejects_nonfinite_entries() {
-    let spec = ParameterBlockSpec {
-        name: "a".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::zeros(
-            (3, 2),
-        ))),
-        offset: Array1::zeros(3),
-        ..ParameterBlockSpec::defaults()
-    };
-
-    let err = match constrained_warm_start_from_cached_beta(1, &[spec], &array![1.0, f64::NAN]) {
+    let err = match constrained_warm_start_from_cached_beta(1, &[2], &array![1.0, f64::NAN]) {
         Ok(_) => panic!("non-finite beta should be rejected"),
         Err(err) => err,
     };
@@ -2530,14 +1636,7 @@ pub(crate) fn cached_beta_warm_start_rejects_nonfinite_entries() {
 
 #[test]
 pub(crate) fn custom_outer_state_reset_preserves_seeded_cached_beta() {
-    let spec = ParameterBlockSpec {
-        name: "a".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::zeros(
-            (3, 2),
-        ))),
-        offset: Array1::zeros(3),
-        ..ParameterBlockSpec::defaults()
-    };
+    let spec = spec_from_dense("a", Array2::zeros((3, 2)));
     let mut state = CustomOuterState::new(None);
     state
         .seed_cached_beta(1, &[spec], &array![4.0, -2.0])
@@ -2552,7 +1651,6 @@ pub(crate) fn custom_outer_state_reset_preserves_seeded_cached_beta() {
         .expect("reset should restore cached beta seed");
     assert_eq!(warm.rho.len(), 1);
     assert_eq!(warm.block_beta, vec![array![4.0, -2.0]]);
-    assert!(warm.cached_inner.is_none());
 }
 
 #[test]
@@ -2560,8 +1658,7 @@ pub(crate) fn custom_outer_state_reset_restores_the_given_warm_start() {
     let given = ConstrainedWarmStart {
         rho: array![0.25],
         block_beta: vec![array![1.0, 2.0]],
-        active_sets: vec![None],
-        cached_inner: None,
+        agreement: None,
     };
     let mut state = CustomOuterState::new(Some(given.clone()));
 
@@ -2582,8 +1679,7 @@ pub(crate) fn public_warm_start_compatibility_checks_rho_dimension() {
         inner: ConstrainedWarmStart {
             rho: array![0.0, -0.5],
             block_beta: vec![array![1.0, -1.0]],
-            active_sets: vec![None],
-            cached_inner: None,
+            agreement: None,
         },
     };
 
@@ -2618,8 +1714,7 @@ pub(crate) fn workspace_first_order_terms_are_single_authority_without_direct_re
             hyper_layout: &CustomFamilyHyperLayout,
             psi_index: usize,
         ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-            assert_states_finite(block_states, "workspace-authority direct psi terms");
-            assert_specs_consistent(specs, "workspace-authority direct psi terms");
+            assert_hook_inputs(block_states, specs, "workspace-authority direct psi terms");
             assert_psi_axis_in_layout(
                 hyper_layout,
                 psi_index,
@@ -2672,12 +1767,7 @@ pub(crate) fn workspace_first_order_terms_are_single_authority_without_direct_re
     let family = CountingFamily {
         direct_calls: Arc::clone(&direct_calls),
     };
-    let spec = ParameterBlockSpec {
-        name: "workspace-authority".to_string(),
-        design: DesignMatrix::from(array![[1.0]]),
-        offset: array![0.0],
-        ..ParameterBlockSpec::defaults()
-    };
+    let spec = spec_from_dense("workspace-authority", array![[1.0]]);
     let state = ParameterBlockState {
         beta: array![0.0],
         eta: array![0.0],
@@ -2685,20 +1775,17 @@ pub(crate) fn workspace_first_order_terms_are_single_authority_without_direct_re
     let layout = CustomFamilyHyperLayout::new(vec![Vec::new()], vec![0], array![0.0])
         .expect("one explicit family axis");
 
-    let coords = build_psi_hyper_coords(
+    let coords = psi_coordinates(
         &family,
         &[state],
         &[spec],
-        &layout,
-        &array![0.0],
-        &[],
-        &[0],
-        None,
-        true,
-        Some(Arc::new(AuthoritativeWorkspace)),
-        &JeffreysPsiWorkspace::Likelihood,
+        layout,
+        Arc::new(AuthoritativeWorkspace),
+        JeffreysPsiWorkspace::Likelihood,
+        false,
     )
-    .expect("workspace-owned first-order coordinate");
+    .expect("workspace-owned first-order coordinate")
+    .coords;
 
     assert_eq!(coords.len(), 1);
     assert_eq!(coords[0].a.to_bits(), 2.0_f64.to_bits());
@@ -2709,73 +1796,119 @@ pub(crate) fn workspace_first_order_terms_are_single_authority_without_direct_re
     );
 }
 
+/// The Jeffreys term on an information that is linear in β, with `drift(a) = ∂H/∂β_a`. The mixed
+/// ψβ derivatives come from the exact ψ workspace, so the direct hook refuses.
+#[derive(Clone)]
+struct LinearInformationFamily {
+    information: Array2<f64>,
+    drift: fn(usize) -> Array2<f64>,
+    full_data_psi: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
+}
+
+impl CustomFamily for LinearInformationFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        assert_states_finite(block_states, "linear-information family evaluate");
+        Ok(FamilyEvaluation {
+            log_likelihood: 0.0,
+            blockworking_sets: Vec::new(),
+        })
+    }
+
+    fn joint_jeffreys_term_required(&self) -> bool {
+        true
+    }
+
+    fn joint_jeffreys_information_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert_hook_inputs(block_states, specs, "linear information");
+        Ok(Some(self.information.clone()))
+    }
+
+    fn joint_jeffreys_information_directional_derivative_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        direction: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert_hook_inputs(block_states, specs, "linear information drift");
+        assert_eq!(direction.len(), self.information.nrows());
+        let mut derivative = Array2::<f64>::zeros(self.information.dim());
+        for (axis, &weight) in direction.iter().enumerate() {
+            derivative.scaled_add(weight, &(self.drift)(axis));
+        }
+        Ok(Some(derivative))
+    }
+
+    fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        weight: &Array2<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert_hook_inputs(block_states, specs, "linear information trace Hessian");
+        Ok(Some(Array2::zeros(weight.dim())))
+    }
+
+    fn exact_newton_joint_psi_workspace(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &CustomFamilyHyperLayout,
+    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
+        assert_hook_inputs(block_states, specs, "linear information psi workspace");
+        assert!(hyper_layout.len() > 0);
+        Ok(self.full_data_psi.clone())
+    }
+
+    fn exact_newton_joint_psihessian_directional_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &CustomFamilyHyperLayout,
+        psi_index: usize,
+        d_beta_flat: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        Err(format!(
+            "a present exact-psi workspace must not be crossed with the direct mixed hook \
+             ({} blocks, {} specs, axis {psi_index} of {}, length-{} direction)",
+            block_states.len(),
+            specs.len(),
+            hyper_layout.len(),
+            d_beta_flat.len()
+        ))
+    }
+}
+
+/// A symmetric 3 x 3 matrix that no other seed repeats.
+fn seeded_symmetric(seed: f64) -> Array2<f64> {
+    let raw = Array2::from_shape_fn((3, 3), |(i, j)| {
+        (seed + 0.37 * i as f64 - 0.19 * j as f64).sin() + 0.5 * ((i + j) as f64 * seed).cos()
+    });
+    (&raw + &raw.t()).mapv(|value| 0.5 * value)
+}
+
+/// Full-data `∂_ψ D_βH[e_a]` of the two tests below.
+fn mixed_axis_tensor(psi: usize, axis: usize) -> Array2<f64> {
+    seeded_symmetric(20.0 + 3.0 * psi as f64 + 1.7 * axis as f64)
+}
+
+/// A family whose information has its smallest eigenvalue inside the absolute conditioning-gate
+/// band, so that both explicit-psi Jeffreys terms are active.
+fn soft_information_family(
+    full_data_psi: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
+) -> LinearInformationFamily {
+    LinearInformationFamily {
+        information: array![[30.0, 1.0, 0.2], [1.0, 12.0, 0.1], [0.2, 0.1, 0.5]],
+        drift: |axis| seeded_symmetric(1.0 + axis as f64),
+        full_data_psi,
+    }
+}
+
 #[test]
 pub(crate) fn jeffreys_psi_mixed_geometry_preserves_workspace_authority() {
-    #[derive(Clone)]
-    struct WorkspaceJeffreysFamily {
-        direct_mixed_calls: Arc<AtomicUsize>,
-    }
-
-    impl CustomFamily for WorkspaceJeffreysFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            assert_states_finite(block_states, "workspace-Jeffreys family evaluate");
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: Vec::new(),
-            })
-        }
-
-        fn joint_jeffreys_term_required(&self) -> bool {
-            true
-        }
-
-        fn joint_jeffreys_information_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert_states_finite(block_states, "workspace-Jeffreys information");
-            assert_specs_consistent(specs, "workspace-Jeffreys information");
-            // Inside the absolute conditioning-gate band, so both the mixed
-            // value derivative and the explicit H_phi derivative are active.
-            Ok(Some(array![[0.5]]))
-        }
-
-        fn joint_jeffreys_information_directional_derivative_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            direction: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert_states_finite(block_states, "workspace-Jeffreys information drift");
-            assert_specs_consistent(specs, "workspace-Jeffreys information drift");
-            assert_eq!(direction.len(), 1);
-            Ok(Some(array![[0.0]]))
-        }
-
-        fn exact_newton_joint_psihessian_directional_derivative(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            hyper_layout: &CustomFamilyHyperLayout,
-            psi_index: usize,
-            d_beta_flat: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            self.direct_mixed_calls.fetch_add(1, Ordering::Relaxed);
-            Err(format!(
-                "a present exact-psi workspace must not be crossed with the direct mixed hook \
-                 ({} blocks, {} specs, axis {psi_index} of {}, length-{} direction)",
-                block_states.len(),
-                specs.len(),
-                hyper_layout.len(),
-                d_beta_flat.len()
-            ))
-        }
-    }
-
     struct WorkspaceJeffreysPsi {
         mixed_calls: Arc<AtomicUsize>,
     }
@@ -2816,20 +1949,18 @@ pub(crate) fn jeffreys_psi_mixed_geometry_preserves_workspace_authority() {
         }
     }
 
-    let direct_mixed_calls = Arc::new(AtomicUsize::new(0));
     let workspace_mixed_calls = Arc::new(AtomicUsize::new(0));
-    let family = WorkspaceJeffreysFamily {
-        direct_mixed_calls: Arc::clone(&direct_mixed_calls),
+    // Inside the absolute conditioning-gate band, so both the mixed value derivative and the
+    // explicit H_phi derivative are active.
+    let family = LinearInformationFamily {
+        information: array![[0.5]],
+        drift: |_| array![[0.0]],
+        full_data_psi: None,
     };
     let workspace = WorkspaceJeffreysPsi {
         mixed_calls: Arc::clone(&workspace_mixed_calls),
     };
-    let spec = ParameterBlockSpec {
-        name: "workspace-jeffreys-authority".to_string(),
-        design: DesignMatrix::from(array![[1.0]]),
-        offset: array![0.0],
-        ..ParameterBlockSpec::defaults()
-    };
+    let spec = spec_from_dense("workspace-jeffreys-authority", array![[1.0]]);
     let state = ParameterBlockState {
         beta: array![0.0],
         eta: array![0.0],
@@ -2837,43 +1968,26 @@ pub(crate) fn jeffreys_psi_mixed_geometry_preserves_workspace_authority() {
     let layout = CustomFamilyHyperLayout::new(vec![Vec::new()], vec![0], array![0.0])
         .expect("one explicit family axis");
 
-    let coords = build_psi_hyper_coords(
+    let coords = psi_coordinates(
         &family,
         &[state],
         &[spec],
-        &layout,
-        &array![0.0],
-        &[],
-        &[0],
-        None,
+        layout,
+        Arc::new(workspace),
+        JeffreysPsiWorkspace::Likelihood,
         false,
-        Some(Arc::new(workspace)),
-        &JeffreysPsiWorkspace::Likelihood,
     )
-    .expect("one coherent workspace-owned Jeffreys psi coordinate");
+    .expect("one coherent workspace-owned Jeffreys psi coordinate")
+    .coords;
 
     assert_eq!(coords.len(), 1);
     assert!(coords[0].g[0].is_finite());
-    assert_eq!(direct_mixed_calls.load(Ordering::Relaxed), 0);
-    // ONE call, not two, since `a20af61da` ("Batch explicit psi Jeffreys
-    // coefficient axes", 2026-07-30) materializes the psi-mixed canonical-axis
-    // batch once per psi axis and has BOTH consumers -- the `-d_beta(d_psi Phi)`
-    // Firth coupling and the `d_psi H_Phi` curvature term -- read those same
-    // matrices. Before it, each consumer called the row-streaming provider
-    // independently, which is the 2 this test was written against on 2026-07-26
-    // (`f158a1740`, #2564). The batching is deliberate: calling twice doubled the
-    // psi-dependent work for an identical result.
-    //
-    // What #2564 exists to protect is unchanged and is asserted above: the
-    // WORKSPACE is the exclusive provider, so `direct_mixed_calls == 0`. The call
-    // count is an implementation detail of who consumes the batch; the authority
-    // is not. Pinned exactly rather than `>= 1` so a future change that
-    // re-splits the two consumers has to say so here.
+    // The Firth coupling `-∂_β(∂_ψ Φ)` and the curvature term `∂_ψ H_Φ` read one batch of mixed
+    // derivatives per axis, from the workspace alone (#2564).
     assert_eq!(
         workspace_mixed_calls.load(Ordering::Relaxed),
         1,
-        "both -d_beta(d_psi Phi) and d_psi H_Phi must read the ONE workspace-provided \
-         psi-mixed batch (batched in a20af61da); the workspace stays the row-measure authority",
+        "both terms read the one batch the workspace provides",
     );
 }
 
@@ -2887,70 +2001,6 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
     const P: usize = 3;
     const PSI: usize = 2;
 
-    fn symmetric(seed: f64) -> Array2<f64> {
-        let raw = Array2::from_shape_fn((P, P), |(i, j)| {
-            (seed + 0.37 * i as f64 - 0.19 * j as f64).sin()
-                + 0.5 * ((i + j) as f64 * seed).cos()
-        });
-        (&raw + &raw.t()).mapv(|value| 0.5 * value)
-    }
-
-    fn axis_tensor(psi: usize, axis: usize) -> Array2<f64> {
-        symmetric(20.0 + 3.0 * psi as f64 + 1.7 * axis as f64)
-    }
-
-    #[derive(Clone)]
-    struct ContractionJeffreysFamily;
-
-    impl CustomFamily for ContractionJeffreysFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            assert_states_finite(block_states, "contraction-Jeffreys family evaluate");
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: Vec::new(),
-            })
-        }
-
-        fn joint_jeffreys_term_required(&self) -> bool {
-            true
-        }
-
-        fn joint_jeffreys_information_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert_states_finite(block_states, "contraction-Jeffreys information");
-            assert_specs_consistent(specs, "contraction-Jeffreys information");
-            // The smallest eigenvalue sits inside the absolute conditioning-gate
-            // band, so both explicit-psi Jeffreys terms are active.
-            Ok(Some(array![
-                [30.0, 1.0, 0.2],
-                [1.0, 12.0, 0.1],
-                [0.2, 0.1, 0.5]
-            ]))
-        }
-
-        fn joint_jeffreys_information_directional_derivative_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            direction: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert_states_finite(block_states, "contraction-Jeffreys information drift");
-            assert_specs_consistent(specs, "contraction-Jeffreys information drift");
-            assert_eq!(direction.len(), P);
-            let mut derivative = Array2::<f64>::zeros((P, P));
-            for (axis, &weight) in direction.iter().enumerate() {
-                derivative.scaled_add(weight, &symmetric(1.0 + axis as f64));
-            }
-            Ok(Some(derivative))
-        }
-    }
-
     struct ContractionJeffreysPsi {
         answers_contractions: bool,
         derivative_calls: Arc<AtomicUsize>,
@@ -2963,7 +2013,7 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
                 (0..PSI)
                     .map(|psi| {
                         let mut terms = ExactNewtonJointPsiTerms::zeros(P);
-                        terms.hessian_psi = symmetric(7.0 + 2.0 * psi as f64);
+                        terms.hessian_psi = seeded_symmetric(7.0 + 2.0 * psi as f64);
                         terms
                     })
                     .collect(),
@@ -2992,7 +2042,7 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
             self.derivative_calls.fetch_add(1, Ordering::Relaxed);
             let mut derivative = Array2::<f64>::zeros((P, P));
             for (axis, &weight) in direction.iter().enumerate() {
-                derivative.scaled_add(weight, &axis_tensor(psi_index, axis));
+                derivative.scaled_add(weight, &mixed_axis_tensor(psi_index, axis));
             }
             Ok(Some(DriftDerivResult::Dense(derivative)))
         }
@@ -3025,10 +2075,10 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
                 (0..PSI)
                     .map(|psi| {
                         let kernel_contractions = Array2::from_shape_fn((P, P), |(a, b)| {
-                            frobenius(&axis_tensor(psi, a), &kernels[b])
+                            frobenius(&mixed_axis_tensor(psi, a), &kernels[b])
                         });
                         let mixed_contractions = Array1::from_shape_fn(P, |a| {
-                            frobenius(&axis_tensor(psi, a), &mixed_weights[psi])
+                            frobenius(&mixed_axis_tensor(psi, a), &mixed_weights[psi])
                         });
                         (kernel_contractions, mixed_contractions)
                     })
@@ -3040,12 +2090,7 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
     let build = |answers_contractions: bool| {
         let derivative_calls = Arc::new(AtomicUsize::new(0));
         let contraction_calls = Arc::new(AtomicUsize::new(0));
-        let spec = ParameterBlockSpec {
-            name: "contraction-jeffreys".to_string(),
-            design: DesignMatrix::from(array![[1.0, 0.5, -0.25]]),
-            offset: array![0.0],
-            ..ParameterBlockSpec::defaults()
-        };
+        let spec = spec_from_dense("contraction-jeffreys", array![[1.0, 0.5, -0.25]]);
         let beta = array![0.2, -0.1, 0.3];
         let state = ParameterBlockState {
             eta: array![0.075],
@@ -3058,20 +2103,17 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
             derivative_calls: Arc::clone(&derivative_calls),
             contraction_calls: Arc::clone(&contraction_calls),
         };
-        let coords = build_psi_hyper_coords(
-            &ContractionJeffreysFamily,
+        let coords = psi_coordinates(
+            &soft_information_family(None),
             &[state],
             &[spec],
-            &layout,
-            &beta,
-            &[],
-            &[0],
-            None,
+            layout,
+            Arc::new(workspace),
+            JeffreysPsiWorkspace::Likelihood,
             false,
-            Some(Arc::new(workspace)),
-            &JeffreysPsiWorkspace::Likelihood,
         )
-        .expect("explicit-psi Jeffreys coordinates");
+        .expect("explicit-psi Jeffreys coordinates")
+        .coords;
         (
             coords,
             derivative_calls.load(Ordering::Relaxed),
@@ -3130,7 +2172,7 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
             .as_ref()
             .expect("contracted dense drift");
         let explicit_scale = max_abs(
-            &mut (reference_drift - &symmetric(7.0 + 2.0 * psi as f64))
+            &mut (reference_drift - &seeded_symmetric(7.0 + 2.0 * psi as f64))
                 .iter()
                 .copied(),
         );
@@ -3156,25 +2198,12 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
     const P: usize = 3;
     const PSI: usize = 2;
 
-    fn symmetric(seed: f64) -> Array2<f64> {
-        let raw = Array2::from_shape_fn((P, P), |(i, j)| {
-            (seed + 0.37 * i as f64 - 0.19 * j as f64).sin()
-                + 0.5 * ((i + j) as f64 * seed).cos()
-        });
-        (&raw + &raw.t()).mapv(|value| 0.5 * value)
-    }
-    fn information() -> Array2<f64> {
-        array![[30.0, 1.0, 0.2], [1.0, 12.0, 0.1], [0.2, 0.1, 0.5]]
-    }
-    // Full-data `∂_ψH_info`, `∂_ψ∂_ψH_info` and `∂_ψ D_βH_info[e_a]`.
+    // Full-data `∂_ψH_info` and `∂_ψ∂_ψH_info`.
     fn first(psi: usize) -> Array2<f64> {
-        symmetric(7.0 + 2.0 * psi as f64)
+        seeded_symmetric(7.0 + 2.0 * psi as f64)
     }
     fn second(psi_i: usize, psi_j: usize) -> Array2<f64> {
-        symmetric(40.0 + (psi_i + psi_j) as f64).mapv(|value| 0.5 * value)
-    }
-    fn axis_tensor(psi: usize, axis: usize) -> Array2<f64> {
-        symmetric(20.0 + 3.0 * psi as f64 + 1.7 * axis as f64)
+        seeded_symmetric(40.0 + (psi_i + psi_j) as f64).mapv(|value| 0.5 * value)
     }
 
     /// The same ψ calculus on every row (`subsampled == false`) or a reweighted subsample
@@ -3183,14 +2212,15 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
         subsampled: bool,
     }
 
-    impl RowPsi {
-        fn reweight(&self, full: Array2<f64>, seed: f64) -> Array2<f64> {
-            if self.subsampled {
-                full.mapv(|value| 0.6 * value) + symmetric(seed).mapv(|value| 0.3 * value)
-            } else {
-                full
-            }
+    fn reweight(subsampled: bool, full: Array2<f64>, seed: f64) -> Array2<f64> {
+        if subsampled {
+            full.mapv(|value| 0.6 * value) + seeded_symmetric(seed).mapv(|value| 0.3 * value)
+        } else {
+            full
         }
+    }
+    fn pair_curvature(subsampled: bool, psi_i: usize, psi_j: usize) -> Array2<f64> {
+        reweight(subsampled, second(psi_i, psi_j), 70.0 + (psi_i + psi_j) as f64)
     }
 
     impl ExactNewtonJointPsiWorkspace for RowPsi {
@@ -3199,7 +2229,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
                 (0..PSI)
                     .map(|psi| {
                         let mut terms = ExactNewtonJointPsiTerms::zeros(P);
-                        terms.hessian_psi = self.reweight(first(psi), 50.0 + psi as f64);
+                        terms.hessian_psi = reweight(self.subsampled, first(psi), 50.0 + psi as f64);
                         if self.subsampled {
                             terms.objective_psi = 1.25 + psi as f64;
                             terms.score_psi = array![0.1, -0.2, 0.3].mapv(|v| v * (psi + 1) as f64);
@@ -3219,7 +2249,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
             Ok(Some(ExactNewtonJointPsiSecondOrderTerms {
                 objective_psi_psi: if self.subsampled { 0.7 } else { 0.0 },
                 score_psi_psi: Array1::zeros(P),
-                hessian_psi_psi: self.reweight(second(psi_i, psi_j), 70.0 + (psi_i + psi_j) as f64),
+                hessian_psi_psi: pair_curvature(self.subsampled, psi_i, psi_j),
                 hessian_psi_psi_operator: None,
             }))
         }
@@ -3234,89 +2264,45 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
             for (axis, &weight) in direction.iter().enumerate() {
                 derivative.scaled_add(
                     weight,
-                    &self.reweight(axis_tensor(psi_index, axis), 90.0 + axis as f64),
+                    &reweight(
+                        self.subsampled,
+                        mixed_axis_tensor(psi_index, axis),
+                        90.0 + axis as f64,
+                    ),
                 );
             }
             Ok(Some(DriftDerivResult::Dense(derivative)))
         }
-    }
 
-    #[derive(Clone)]
-    struct FullDataJeffreysFamily;
-
-    impl CustomFamily for FullDataJeffreysFamily {
-        fn evaluate(
+        fn second_order_hessian_directional_derivative_all_beta_axes(
             &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            assert_states_finite(block_states, "full-data Jeffreys family evaluate");
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: Vec::new(),
-            })
-        }
-
-        fn joint_jeffreys_term_required(&self) -> bool {
-            true
-        }
-
-        fn joint_jeffreys_information_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert_states_finite(block_states, "full-data Jeffreys information");
-            assert_specs_consistent(specs, "full-data Jeffreys information");
-            Ok(Some(information()))
-        }
-
-        fn joint_jeffreys_information_directional_derivative_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            direction: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert_states_finite(block_states, "full-data Jeffreys information drift");
-            assert_specs_consistent(specs, "full-data Jeffreys information drift");
-            let mut derivative = Array2::<f64>::zeros((P, P));
-            for (axis, &weight) in direction.iter().enumerate() {
-                derivative.scaled_add(weight, &symmetric(1.0 + axis as f64));
-            }
-            Ok(Some(derivative))
-        }
-
-        fn exact_newton_joint_psi_workspace(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            hyper_layout: &CustomFamilyHyperLayout,
-        ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-            assert_states_finite(block_states, "full-data Jeffreys psi workspace");
-            assert_specs_consistent(specs, "full-data Jeffreys psi workspace");
-            assert_eq!(hyper_layout.len(), PSI);
-            Ok(Some(Arc::new(RowPsi { subsampled: false })))
+            psi_i: usize,
+            psi_j: usize,
+        ) -> Result<Option<Vec<Array2<f64>>>, String> {
+            Ok(Some(
+                (0..P)
+                    .map(|axis| {
+                        let full = seeded_symmetric(60.0 + (psi_i + psi_j) as f64 + 1.3 * axis as f64);
+                        reweight(self.subsampled, full, 80.0 + axis as f64)
+                    })
+                    .collect(),
+            ))
         }
     }
 
-    let family = FullDataJeffreysFamily;
-    let spec = ParameterBlockSpec {
-        name: "full-data-jeffreys".to_string(),
-        design: DesignMatrix::from(array![[1.0, 0.5, -0.25]]),
-        offset: array![0.0],
-        ..ParameterBlockSpec::defaults()
-    };
+    let full_data: Arc<dyn ExactNewtonJointPsiWorkspace> = Arc::new(RowPsi { subsampled: false });
+    let family = soft_information_family(Some(Arc::clone(&full_data)));
+    let information = &family.information;
+    let spec = spec_from_dense("full-data-jeffreys", array![[1.0, 0.5, -0.25]]);
     let specs = vec![spec];
     let beta = array![0.2, -0.1, 0.3];
     let states = vec![ParameterBlockState {
         eta: array![0.075],
         beta: beta.clone(),
     }];
-    let layout = Arc::new(
-        CustomFamilyHyperLayout::new(vec![Vec::new()], vec![0, 1], array![0.0, 0.0])
-            .expect("two explicit family axes"),
-    );
+    let layout = CustomFamilyHyperLayout::new(vec![Vec::new()], vec![0, 1], array![0.0, 0.0])
+        .expect("two explicit family axes");
     let subsampled: Arc<dyn ExactNewtonJointPsiWorkspace> = Arc::new(RowPsi { subsampled: true });
-    let full_data: Arc<dyn ExactNewtonJointPsiWorkspace> = Arc::new(RowPsi { subsampled: false });
 
     // The evaluation routes Φ to the full-data rows exactly when the likelihood is subsampled.
     let full_options = BlockwiseFitOptions::default();
@@ -3338,35 +2324,34 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
         .expect("Jeffreys psi workspace route")
     };
     assert!(matches!(route(&full_options), JeffreysPsiWorkspace::Likelihood));
-    let routed = route(&subsample_options);
-    assert!(matches!(routed, JeffreysPsiWorkspace::FullData(Some(_))));
+    assert!(matches!(
+        route(&subsample_options),
+        JeffreysPsiWorkspace::FullData(Some(_))
+    ));
 
-    let coords_with = |likelihood: &Arc<dyn ExactNewtonJointPsiWorkspace>,
-                       jeffreys: &JeffreysPsiWorkspace| {
-        build_psi_hyper_coords(
+    let bundle_with = |likelihood: &Arc<dyn ExactNewtonJointPsiWorkspace>,
+                       jeffreys_rows: JeffreysPsiWorkspace| {
+        let bundle = psi_coordinates(
             &family,
             &states,
             &specs,
-            &layout,
-            &beta,
-            &[],
-            &[0],
-            None,
-            false,
-            Some(Arc::clone(likelihood)),
-            jeffreys,
+            layout.clone(),
+            Arc::clone(likelihood),
+            jeffreys_rows,
+            true,
         )
-        .expect("explicit-psi Jeffreys coordinates")
+        .expect("explicit-psi Jeffreys coordinates");
+        (bundle.coords, bundle.ext_ext_fn.expect("psi pairs"))
     };
-    let candidate = coords_with(&subsampled, &routed);
-    let reference = coords_with(&full_data, &JeffreysPsiWorkspace::Likelihood);
-    let pre_fix = coords_with(&subsampled, &JeffreysPsiWorkspace::Likelihood);
+    let (candidate, candidate_pairs) = bundle_with(&subsampled, route(&subsample_options));
+    let (reference, reference_pairs) = bundle_with(&full_data, JeffreysPsiWorkspace::Likelihood);
+    let (pre_fix, _) = bundle_with(&subsampled, JeffreysPsiWorkspace::Likelihood);
     let likelihood_terms = subsampled
         .first_order_terms_all()
         .expect("subsampled terms")
         .expect("subsampled terms present");
 
-    let z = build_joint_jeffreys_subspace(&family, &specs, &block_param_ranges(&specs))
+    let z = build_joint_jeffreys_subspace(&family, information.nrows())
         .expect("Jeffreys span")
         .expect("Jeffreys span present");
     let phi = |h: &Array2<f64>| {
@@ -3385,8 +2370,8 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
             "psi axis {psi}: Jeffreys value derivative {jeffreys_value} against full-data {}",
             reference[psi].a
         );
-        let fd = -(phi(&(information() + first(psi).mapv(|v| v * step)))
-            - phi(&(information() - first(psi).mapv(|v| v * step))))
+        let fd = -(phi(&(information + &first(psi).mapv(|v| v * step)))
+            - phi(&(information - &first(psi).mapv(|v| v * step))))
             / (2.0 * step);
         assert!(
             (reference[psi].a - fd).abs() <= 1e-6 * fd.abs().max(1.0),
@@ -3422,30 +2407,9 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
         );
     }
 
-    // ψψ: the pair value carries the subsampled likelihood `V_ij` and the full-data `−∂²Φ`.
-    let pairs_with = |likelihood: &Arc<dyn ExactNewtonJointPsiWorkspace>,
-                      jeffreys: JeffreysPsiWorkspace| {
-        build_psi_pair_callbacks(
-            &family,
-            &states,
-            &specs,
-            Arc::clone(&layout),
-            &beta,
-            &[],
-            &[0],
-            None,
-            Some(Arc::clone(likelihood)),
-            jeffreys,
-            Some((z.clone(), information())),
-            None,
-        )
-        .expect("psi pair callbacks")
-        .0
-    };
-    let candidate_pairs = pairs_with(&subsampled, routed.clone());
-    let reference_pairs = pairs_with(&full_data, JeffreysPsiWorkspace::Likelihood);
+    // ψψ: the pair carries the subsampled likelihood `V_ij` and the full-data motion of `Φ`.
     let information_at = |psi: [f64; PSI]| {
-        let mut h = information();
+        let mut h = information.clone();
         for k in 0..PSI {
             h.scaled_add(psi[k], &first(k));
             for l in 0..PSI {
@@ -3456,8 +2420,28 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
     };
     for psi_i in 0..PSI {
         for psi_j in 0..PSI {
-            let candidate_a = candidate_pairs(psi_i, psi_j).expect("candidate pair").a - 0.7;
-            let reference_a = reference_pairs(psi_i, psi_j).expect("reference pair").a;
+            let candidate = candidate_pairs(psi_i, psi_j).expect("candidate pair");
+            let reference = reference_pairs(psi_i, psi_j).expect("reference pair");
+            let jeffreys_curvature = |pair: &HyperCoordPair, subsampled: bool| {
+                &pair.b_mat - &pair_curvature(subsampled, psi_i, psi_j)
+            };
+            let curvature = jeffreys_curvature(&reference, false);
+            assert!(max_abs(&curvature) > 1e-8, "psi pair ({psi_i}, {psi_j}): no Jeffreys motion");
+            assert!(
+                max_abs(&(&jeffreys_curvature(&candidate, true) - &curvature))
+                    <= 1e-10 * max_abs(&curvature),
+                "psi pair ({psi_i}, {psi_j}): Jeffreys curvature differs from the full-data one"
+            );
+            let score_scale = reference.g.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+            assert!(score_scale > 1e-8, "psi pair ({psi_i}, {psi_j}): no Jeffreys score");
+            assert!(
+                (&candidate.g - &reference.g)
+                    .iter()
+                    .all(|gap| gap.abs() <= 1e-10 * score_scale),
+                "psi pair ({psi_i}, {psi_j}): Jeffreys score differs from the full-data one"
+            );
+            let candidate_a = candidate.a - 0.7;
+            let reference_a = reference.a;
             assert!(
                 (candidate_a - reference_a).abs() <= 1e-12 * reference_a.abs().max(1.0),
                 "psi pair ({psi_i}, {psi_j}): Jeffreys value {candidate_a} against full-data \
@@ -3481,22 +2465,6 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
 
 #[test]
 pub(crate) fn psi_drift_deriv_workspace_preserves_block_local_operator() {
-    #[derive(Clone)]
-    struct ZeroFamily;
-
-    impl CustomFamily for ZeroFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            assert_states_finite(block_states, "zero family evaluate");
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: vec![],
-            })
-        }
-    }
-
     struct BlockLocalPsiWorkspace;
 
     impl ExactNewtonJointPsiWorkspace for BlockLocalPsiWorkspace {
@@ -3530,16 +2498,17 @@ pub(crate) fn psi_drift_deriv_workspace_preserves_block_local_operator() {
         }
     }
 
-    let callback = build_psi_drift_deriv_callback(
-        &ZeroFamily,
+    let callback = psi_coordinates(
+        &WorkspaceOnlyFamily,
         &[],
         &[],
-        Arc::new(test_design_hyper_layout(vec![])),
-        false,
-        Some(Arc::new(BlockLocalPsiWorkspace)),
-        None,
+        test_design_hyper_layout(vec![]),
+        Arc::new(BlockLocalPsiWorkspace),
+        JeffreysPsiWorkspace::Likelihood,
+        true,
     )
-    .expect("non-Gaussian psi drift callback should be available")
+    .expect("psi coordinates")
+    .drift_fn
     .expect("workspace-owned drift derivative callback must be installed");
 
     let result = callback(0, &array![1.0, 2.0, 3.0])
@@ -3610,13 +2579,12 @@ pub(crate) fn contracted_psi_hook_declines_partial_axis_coverage_before_pair_tab
         }
     }
 
-    let specs = vec![ParameterBlockSpec {
-        name: "partial".to_string(),
-        design: DesignMatrix::from(Array2::ones((1, 1))),
-        offset: Array1::zeros(1),
-        ..ParameterBlockSpec::defaults()
+    let specs = vec![spec_from_dense("partial", Array2::ones((1, 1)))];
+    let states = [ParameterBlockState {
+        beta: array![0.0],
+        eta: array![0.0],
     }];
-    let hyper_layout = Arc::new(test_design_hyper_layout(vec![vec![
+    let hyper_layout = test_design_hyper_layout(vec![vec![
         CustomFamilyBlockPsiDerivative::new(
             None,
             Array2::zeros((1, 1)),
@@ -3635,20 +2603,18 @@ pub(crate) fn contracted_psi_hook_declines_partial_axis_coverage_before_pair_tab
             None,
             None,
         ),
-    ]]));
-    let hook = build_contracted_psi_hook(
+    ]]);
+    let hook = psi_coordinates(
+        &WorkspaceOnlyFamily,
+        &states,
         &specs,
         hyper_layout,
-        &array![0.0],
-        &[],
-        &[0],
-        None,
-        Some(Arc::new(PartialContractedPsiWorkspace)),
+        Arc::new(PartialContractedPsiWorkspace),
         JeffreysPsiWorkspace::Likelihood,
-        None,
-        None,
+        true,
     )
-    .expect("partial contracted psi hook probe should not error");
+    .expect("partial contracted psi hook probe should not error")
+    .contracted_psi_fn;
 
     assert!(
         hook.is_none(),
@@ -3697,13 +2663,12 @@ pub(crate) fn contracted_psi_hook_rejects_wrong_score_width_before_installing_op
         }
     }
 
-    let specs = vec![ParameterBlockSpec {
-        name: "wrong-score-width".to_string(),
-        design: DesignMatrix::from(Array2::ones((1, 1))),
-        offset: Array1::zeros(1),
-        ..ParameterBlockSpec::defaults()
+    let specs = vec![spec_from_dense("wrong-score-width", Array2::ones((1, 1)))];
+    let states = [ParameterBlockState {
+        beta: array![0.0],
+        eta: array![0.0],
     }];
-    let hyper_layout = Arc::new(test_design_hyper_layout(vec![vec![
+    let hyper_layout = test_design_hyper_layout(vec![vec![
         CustomFamilyBlockPsiDerivative::new(
             None,
             Array2::zeros((1, 1)),
@@ -3713,19 +2678,16 @@ pub(crate) fn contracted_psi_hook_rejects_wrong_score_width_before_installing_op
             None,
             None,
         ),
-    ]]));
+    ]]);
 
-    let err = match build_contracted_psi_hook(
+    let err = match psi_coordinates(
+        &WorkspaceOnlyFamily,
+        &states,
         &specs,
         hyper_layout,
-        &array![0.0],
-        &[],
-        &[0],
-        None,
-        Some(Arc::new(WrongScoreWidthPsiWorkspace)),
+        Arc::new(WrongScoreWidthPsiWorkspace),
         JeffreysPsiWorkspace::Likelihood,
-        None,
-        None,
+        true,
     ) {
         Ok(_) => panic!("wrong contracted score width must be rejected before hook install"),
         Err(err) => err,
@@ -3747,14 +2709,7 @@ pub(crate) fn custom_family_outer_derivatives_respects_missing_second_order_capa
             &self,
             block_states: &[ParameterBlockState],
         ) -> Result<FamilyEvaluation, String> {
-            let n = block_states[0].eta.len();
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                    working_response: Array1::zeros(n),
-                    working_weights: Array1::ones(n),
-                }],
-            })
+            Ok(flat_evaluation(block_states))
         }
 
         fn exact_outer_derivative_order(
@@ -3769,12 +2724,9 @@ pub(crate) fn custom_family_outer_derivatives_respects_missing_second_order_capa
     }
 
     let specs = vec![ParameterBlockSpec {
-        name: "x".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
         initial_log_lambdas: array![0.0],
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("x", array![[1.0]])
     }];
     let (gradient, hessian) = custom_family_outer_derivatives(
         &OneBlockFirstOrderOnlyFamily,
@@ -3848,17 +2800,10 @@ impl CustomFamily for DefaultDiagonalExactHookFamily {
 
 pub(crate) fn default_diagonal_exact_hook_spec() -> ParameterBlockSpec {
     ParameterBlockSpec {
-        name: "default_exact".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0, 0.5],
-            [0.0, 1.0],
-            [2.0, -1.0]
-        ])),
-        offset: Array1::zeros(3),
         penalties: vec![PenaltyMatrix::Dense(Array2::eye(2))],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.2, -0.1]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("default_exact", array![[1.0, 0.5], [0.0, 1.0], [2.0, -1.0]])
     }
 }
 
@@ -3918,101 +2863,12 @@ pub(crate) fn default_custom_family_exact_hessian_hooks_assemble_diagonal_workin
     assert_eq!(d2h, expected_d2h);
 }
 
-#[derive(Clone)]
-struct OwnedTerminalWorkingSetFamily {
-    uncoupled: bool,
-}
-
-impl CustomFamily for OwnedTerminalWorkingSetFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        Err(format!(
-            "terminal Hessian materialization must not re-evaluate the family, but evaluate() \
-             was called with {} block states",
-            block_states.len()
-        ))
-    }
-
-    fn likelihood_blocks_uncoupled(&self) -> bool {
-        self.uncoupled
-    }
-}
-
-#[test]
-fn owned_uncoupled_terminal_working_sets_materialize_exact_joint_hessian() {
-    let dense_spec = default_diagonal_exact_hook_spec();
-    let exact_spec = ParameterBlockSpec {
-        name: "owned_exact".to_string(),
-        design: DesignMatrix::from(array![[1.0], [1.0], [1.0]]),
-        offset: Array1::zeros(3),
-        initial_beta: Some(array![0.0]),
-        ..ParameterBlockSpec::defaults()
-    };
-    let specs = vec![dense_spec.clone(), exact_spec];
-    let states = vec![
-        ParameterBlockState {
-            beta: array![0.2, -0.1],
-            eta: Array1::zeros(3),
-        },
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: Array1::zeros(3),
-        },
-    ];
-    let weights = array![2.0, 0.5, 3.0];
-    let working_sets = vec![
-        BlockWorkingSet::Diagonal {
-            working_response: Array1::zeros(3),
-            working_weights: weights.clone(),
-        },
-        BlockWorkingSet::ExactNewton {
-            gradient: array![0.0],
-            hessian: SymmetricMatrix::Dense(array![[7.0]]),
-        },
-    ];
-    let family = OwnedTerminalWorkingSetFamily { uncoupled: true };
-    let hessian = materialize_owned_terminal_unpenalized_hessian(
-        &family,
-        &specs,
-        &states,
-        None,
-        Some(&working_sets),
-        "owned terminal test",
-    )
-    .expect("uncoupled terminal working sets are an exact curvature authority");
-    let dense_expected = dense_spec
-        .design
-        .xt_diag_x_signed_op(FiniteSignedWeightsView::try_from_array(&weights).unwrap())
-        .unwrap();
-    let mut expected = Array2::<f64>::zeros((3, 3));
-    expected.slice_mut(s![0..2, 0..2]).assign(&dense_expected);
-    expected[[2, 2]] = 7.0;
-    assert_eq!(hessian, expected);
-
-    let coupled = OwnedTerminalWorkingSetFamily { uncoupled: false };
-    let error = materialize_owned_terminal_unpenalized_hessian(
-        &coupled,
-        &specs,
-        &states,
-        None,
-        Some(&working_sets),
-        "owned terminal test",
-    )
-    .expect_err("coupled likelihoods must retain their joint workspace");
-    assert!(
-        error.to_string().contains("coupled 2-block likelihood"),
-        "{error}"
-    );
-}
-
 #[test]
 pub(crate) fn default_custom_family_exact_hessian_hooks_drive_profiled_outer_hessian() {
     let mut spec = default_diagonal_exact_hook_spec();
     spec.initial_beta = Some(Array1::zeros(2));
     let specs = [spec];
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        use_outer_hessian: true,
-        compute_covariance: false,
         inner_max_cycles: 1,
         ..BlockwiseFitOptions::default()
     };
@@ -4061,15 +2917,13 @@ pub(crate) fn default_custom_family_exact_hessian_hooks_drive_profiled_outer_hes
 
 #[test]
 pub(crate) fn nonconverged_inner_refuses_profile_derivatives() {
-    let spec = default_diagonal_exact_hook_spec();
+    // One Newton step cannot reach the mode of a quartic.
+    let family = declared_dense_quartic_family(false, JointHessianSourcePreference::Dense);
     let hyper_layout = test_design_hyper_layout(vec![vec![]]);
     let result = evaluate_custom_family_joint_hyper(
-        &DefaultDiagonalExactHookFamily,
-        &[spec],
+        &family,
+        &declared_dense_quartic_specs(),
         &BlockwiseFitOptions {
-            use_remlobjective: true,
-            use_outer_hessian: true,
-            compute_covariance: false,
             inner_max_cycles: 1,
             ..BlockwiseFitOptions::default()
         },
@@ -4091,110 +2945,19 @@ pub(crate) fn nonconverged_inner_refuses_profile_derivatives() {
 }
 
 #[test]
-pub(crate) fn custom_family_outer_derivatives_exposes_surrogate_second_order_geometry() {
-    // RidgedQuadraticReml is the default objective; its analytic outer
-    // Hessian is routed to ARC, which handles indefinite Hessians via
-    // cubic regularization. The previous behavior forced these families
-    // onto BFGS+BfgsApprox and caused benchmark hangs at iter 0.
-    #[derive(Clone)]
-    struct SurrogateFamily;
-
-    impl CustomFamily for SurrogateFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            let n = block_states[0].eta.len();
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                    working_response: Array1::zeros(n),
-                    working_weights: Array1::ones(n),
-                }],
-            })
-        }
-    }
-
-    let specs = vec![ParameterBlockSpec {
-        name: "x".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        initial_log_lambdas: array![0.0],
-        ..ParameterBlockSpec::defaults()
-    }];
-    let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        use_outer_hessian: true,
-        ..BlockwiseFitOptions::default()
-    };
-    let (gradient, hessian) = custom_family_outer_derivatives(&SurrogateFamily, &specs, &options);
-    assert_eq!(gradient, gam_problem::Derivative::Analytic);
-    assert_eq!(hessian, gam_problem::DeclaredHessianForm::Either);
-}
-
-#[test]
-pub(crate) fn custom_family_outer_derivatives_keeps_strict_second_order_geometry() {
-    #[derive(Clone)]
-    struct StrictFamily;
-
-    impl CustomFamily for StrictFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            let n = block_states[0].eta.len();
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                    working_response: Array1::zeros(n),
-                    working_weights: Array1::ones(n),
-                }],
-            })
-        }
-
-        fn exact_newton_outerobjective(&self) -> ExactNewtonOuterObjective {
-            ExactNewtonOuterObjective::StrictPseudoLaplace
-        }
-    }
-
-    let specs = vec![ParameterBlockSpec {
-        name: "x".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        initial_log_lambdas: array![0.0],
-        ..ParameterBlockSpec::defaults()
-    }];
-    let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        use_outer_hessian: true,
-        ..BlockwiseFitOptions::default()
-    };
-    let (gradient, hessian) = custom_family_outer_derivatives(&StrictFamily, &specs, &options);
-    assert_eq!(gradient, gam_problem::Derivative::Analytic);
-    assert_eq!(hessian, gam_problem::DeclaredHessianForm::Either);
-}
-
-#[test]
 fn an_uncertified_fixed_lambda_fit_records_its_cycle_budget_2943() {
     // gam#2943: the refusal records the budget the inner solve ran against where
     // the refusal is built, so the boundary that ends a fit can report cycles of
     // budget without a handle on the options.
     let spec = ParameterBlockSpec {
-        name: "quartic".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.0]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("quartic", array![[1.0]])
     };
     let options = BlockwiseFitOptions {
         inner_max_cycles: 1,
         inner_tol: 1e-11,
-        use_remlobjective: false,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let refusal = match fit_custom_family_fixed_log_lambdas(
@@ -4205,7 +2968,6 @@ fn an_uncertified_fixed_lambda_fit_records_its_cycle_budget_2943() {
         },
         &[spec],
         &options,
-        None,
     ) {
         Err(refusal) => refusal,
         Ok(_) => panic!("one Newton cycle from beta = 0 cannot certify the quartic's mode"),
@@ -4236,7 +2998,7 @@ fn a_later_refusal_or_reset_keeps_the_search_inner_refusal_2943() {
     // gam#2943: `last_error` is the last evaluation's refusal, which a finite trial
     // clears and any later refusal replaces. The search's most recent uncertified
     // inner solve is kept apart, so the fit boundary can still name it.
-    let mut outer = crate::warm_start::CustomOuterState::new_with_cold_signal(
+    let mut outer = CustomOuterState::new_with_cold_signal(
         None,
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
         Arc::new(AtomicUsize::new(0)),
@@ -4284,7 +3046,7 @@ struct OneBlockQuarticExactFamily {
 impl CustomFamily for OneBlockQuarticExactFamily {
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
         // h(β) = 1 + curvature·β² genuinely depends on β; the default
-        // (false for RidgedQuadraticReml) would short-circuit the joint
+        // (false) would short-circuit the joint
         // d²H aggregator to zeros and drop the per-block override below
         // before it ever reaches the outer Hessian's drift contribution.
         true
@@ -4298,10 +3060,7 @@ impl CustomFamily for OneBlockQuarticExactFamily {
         let hessian = 1.0 + self.curvature * beta * beta;
         Ok(FamilyEvaluation {
             log_likelihood,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![gradient],
-                hessian: SymmetricMatrix::Dense(array![[hessian]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(array![gradient], array![[hessian]])],
         })
     }
 
@@ -4339,19 +3098,13 @@ impl CustomFamily for OneBlockQuarticExactFamily {
 #[test]
 pub(crate) fn generic_single_block_fallback_includes_nonzero_d2h_drift() {
     let spec = ParameterBlockSpec {
-        name: "quartic".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.75]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("quartic", array![[1.0]])
     };
     let options = BlockwiseFitOptions {
         inner_tol: 1e-11,
-        use_remlobjective: true,
-        use_outer_hessian: true,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let penalty_counts = vec![1];
@@ -4420,19 +3173,11 @@ fn cached_mode_is_corrected_when_the_requested_accuracy_tightens_979() {
         second_scale: 1.0,
     };
     let specs = vec![ParameterBlockSpec {
-        name: "quartic cache accuracy".into(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.75]),
-        ..ParameterBlockSpec::defaults()
+        ..penalized_coefficient("quartic cache accuracy")
     }];
     let loose_options = BlockwiseFitOptions {
         inner_tol: 1e-2,
-        use_remlobjective: false,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let rho = array![0.0];
@@ -4454,19 +3199,14 @@ fn cached_mode_is_corrected_when_the_requested_accuracy_tightens_979() {
     assert!(tight.converged);
     assert!(residual(&tight) < 1e-10, "residual={}", residual(&tight));
     let tight_warm = constrained_warm_start_from_inner(&rho, &tight);
-    let reused = inner_blockwise_fit(&family, &specs, &[rho], &loose_options, Some(&tight_warm))
-        .expect("a tighter mode remains reusable for a looser request");
-    assert_eq!(reused.block_states[0].beta, tight.block_states[0].beta);
-    assert_eq!(reused.solved_inner_tol, tight_options.inner_tol);
+    let restarted = inner_blockwise_fit(&family, &specs, &[rho], &tight_options, Some(&tight_warm))
+        .expect("a solve started at its own mode");
+    assert_eq!(restarted.cycles, 0, "the first cycle certifies the mode it starts at");
+    assert_eq!(restarted.block_states[0].beta, tight.block_states[0].beta);
 }
 
 pub(crate) fn jeffreys_seam_spec(p: usize) -> ParameterBlockSpec {
-    ParameterBlockSpec {
-        name: "jeffreys-seam".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::eye(p))),
-        offset: Array1::zeros(p),
-        ..ParameterBlockSpec::defaults()
-    }
+    spec_from_dense("jeffreys-seam", Array2::eye(p))
 }
 
 pub(crate) fn jeffreys_seam_state(beta: Array1<f64>) -> ParameterBlockState {
@@ -4483,18 +3223,7 @@ struct OuterJeffreysModeCountingFamily {
 
 impl CustomFamily for OuterJeffreysModeCountingFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n = block_states
-            .first()
-            .ok_or_else(|| "missing block 0".to_string())?
-            .eta
-            .len();
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                working_response: Array1::zeros(n),
-                working_weights: Array1::ones(n),
-            }],
-        })
+        Ok(flat_evaluation(block_states))
     }
 
     fn joint_jeffreys_term_required(&self) -> bool {
@@ -4506,8 +3235,7 @@ impl CustomFamily for OuterJeffreysModeCountingFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_states_finite(block_states, "outer-Jeffreys information");
-        assert_specs_consistent(specs, "outer-Jeffreys information");
+        assert_hook_inputs(block_states, specs, "outer-Jeffreys information");
         self.information_calls.fetch_add(1, Ordering::Relaxed);
         // Below the absolute conditioning threshold, so the exact gate is active.
         Ok(Some(array![[0.5]]))
@@ -4518,8 +3246,7 @@ impl CustomFamily for OuterJeffreysModeCountingFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        assert_states_finite(block_states, "outer-Jeffreys all-axes drift");
-        assert_specs_consistent(specs, "outer-Jeffreys all-axes drift");
+        assert_hook_inputs(block_states, specs, "outer-Jeffreys all-axes drift");
         self.axis_batch_calls.fetch_add(1, Ordering::Relaxed);
         Ok(Some(vec![array![[0.0]]]))
     }
@@ -4530,8 +3257,7 @@ impl CustomFamily for OuterJeffreysModeCountingFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_states_finite(block_states, "outer-Jeffreys contracted trace Hessian");
-        assert_specs_consistent(specs, "outer-Jeffreys contracted trace Hessian");
+        assert_hook_inputs(block_states, specs, "outer-Jeffreys contracted trace Hessian");
         assert!(
             weight.iter().all(|value| value.is_finite()),
             "outer-Jeffreys contracted trace Hessian: trace weight must be finite"
@@ -4553,78 +3279,20 @@ fn outer_jeffreys_geometry_is_derivative_order_invariant() {
     };
     let specs = vec![jeffreys_seam_spec(1)];
     let states = vec![jeffreys_seam_state(array![0.0])];
-    let ranges = block_param_ranges(&specs);
 
-    let (_, _, completion) = custom_family_outer_jeffreys_hphi(&family, &states, &specs, &ranges)
+    OuterJeffreys::at(&family, &states, &specs)
         .expect("Jeffreys term")
         .expect("active Jeffreys term");
-    assert!(completion.is_some());
     assert_eq!(
-        information_calls.load(Ordering::Relaxed),
-        1,
-        "H_Phi and its second-order completion share one materialized information",
+        (
+            information_calls.load(Ordering::Relaxed),
+            axis_batch_calls.load(Ordering::Relaxed),
+            completion_calls.load(Ordering::Relaxed),
+        ),
+        (1, 1, 1),
+        "the value, H_Phi, its completion and their drifts share one information and one sweep \
+         of its coefficient axes",
     );
-    assert_eq!(axis_batch_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(completion_calls.load(Ordering::Relaxed), 1);
-
-    let drift = custom_family_outer_jeffreys_hphi_drift_batched(&family, &states, &specs, &ranges)
-        .expect("Jeffreys drift construction");
-    assert!(
-        drift.is_some(),
-        "active Jeffreys geometry must expose one lazy drift independent of derivative order",
-    );
-    assert_eq!(
-        information_calls.load(Ordering::Relaxed),
-        2,
-        "lazy drift construction must materialize the information matrix exactly once",
-    );
-    assert_eq!(
-        axis_batch_calls.load(Ordering::Relaxed),
-        1,
-        "drift axes stay lazy until the derivative provider consumes the closure",
-    );
-}
-
-#[test]
-fn beta_cache_identity_is_bitwise_exact() {
-    let key = array![0.0, 1.25, -3.0];
-    assert!(beta_cache_keys_match_bitwise(&key, &key.clone()));
-    assert!(
-        !beta_cache_keys_match_bitwise(&key, &array![-0.0, 1.25, -3.0]),
-        "numeric equality is insufficient for an authoritative derivative cache key",
-    );
-    assert!(!beta_cache_keys_match_bitwise(&key, &array![0.0, 1.25]));
-}
-
-#[test]
-fn blockwise_logdet_reuses_cached_jeffreys_hphi_without_rebuilding_axes() {
-    let information_calls = Arc::new(AtomicUsize::new(0));
-    let axis_batch_calls = Arc::new(AtomicUsize::new(0));
-    let completion_calls = Arc::new(AtomicUsize::new(0));
-    let family = OuterJeffreysModeCountingFamily {
-        information_calls: Arc::clone(&information_calls),
-        axis_batch_calls: Arc::clone(&axis_batch_calls),
-        completion_calls: Arc::clone(&completion_calls),
-    };
-    let specs = vec![jeffreys_seam_spec(1)];
-    let mut states = vec![jeffreys_seam_state(array![0.0])];
-    let cached_hphi = array![[0.25]];
-    let (logdet_h, _) = blockwise_logdet_terms_with_workspace(
-        &family,
-        &specs,
-        &mut states,
-        &[Array1::zeros(0)],
-        &BlockwiseFitOptions::default(),
-        None,
-        Some(&cached_hphi),
-        None,
-    )
-    .expect("cached Jeffreys H_phi should feed the terminal logdet");
-
-    assert!((logdet_h - 1.25_f64.ln()).abs() < 1e-12);
-    assert_eq!(information_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(axis_batch_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(completion_calls.load(Ordering::Relaxed), 0);
 }
 
 /// Observed-default family for the gam#1020 seam contract: implements only
@@ -4635,18 +3303,7 @@ pub(crate) struct ObservedJeffreysSeamFamily;
 
 impl CustomFamily for ObservedJeffreysSeamFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n = block_states
-            .first()
-            .ok_or_else(|| "missing block 0".to_string())?
-            .eta
-            .len();
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                working_response: Array1::zeros(n),
-                working_weights: Array1::ones(n),
-            }],
-        })
+        Ok(flat_evaluation(block_states))
     }
 
     fn exact_newton_joint_hessian_with_specs(
@@ -4757,6 +3414,24 @@ pub(crate) fn joint_jeffreys_information_defaults_delegate_to_observed_hessian()
     assert!(family.joint_jeffreys_information_matches_observed_hessian());
 }
 
+/// The completion at one information matrix, over the full span and under a settled gate.
+fn completion_of<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    states: &[ParameterBlockState],
+    specs: &[ParameterBlockSpec],
+    information: &Array2<f64>,
+) -> Array2<f64> {
+    let basis = Array2::<f64>::eye(information.nrows());
+    let plan = gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare(
+        information.view(),
+        basis.view(),
+    )
+    .expect("the information's spectrum");
+    assert!(plan.is_active() && !plan.hessian_motion_active());
+    jeffreys_completion_on_plan(family, states, specs, information, &basis, &plan, None)
+        .expect("completion")
+}
+
 /// gam#1020: family supplying the contracted trace Hessian. The pairwise
 /// second-directional path returns wildly different values so the test
 /// detects which path the completion dispatched to.
@@ -4767,18 +3442,7 @@ pub(crate) struct ContractedJeffreysSeamFamily {
 
 impl CustomFamily for ContractedJeffreysSeamFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n = block_states
-            .first()
-            .ok_or_else(|| "missing block 0".to_string())?
-            .eta
-            .len();
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                working_response: Array1::zeros(n),
-                working_weights: Array1::ones(n),
-            }],
-        })
+        Ok(flat_evaluation(block_states))
     }
 
     fn joint_jeffreys_information_second_directional_derivative_with_specs(
@@ -4824,16 +3488,7 @@ pub(crate) fn jeffreys_second_order_completion_prefers_contracted_hook() {
     // λ_min = 1e-4 is far below the absolute conditioning gate, so the
     // gate weight is exactly 1 and the completion is −½ · contracted.
     let h_joint = array![[1.0e-4, 0.0], [0.0, 1.0]];
-    let z_joint = Array2::<f64>::eye(2);
-    let completion = custom_family_joint_jeffreys_second_order_completion(
-        &family,
-        &states,
-        &specs,
-        &h_joint,
-        &z_joint,
-    )
-    .expect("completion")
-    .expect("completion present");
+    let completion = completion_of(&family, &states, &specs, &h_joint);
     let expected = -3.5 * Array2::<f64>::eye(2);
     for i in 0..2 {
         for j in 0..2 {
@@ -4847,15 +3502,7 @@ pub(crate) fn jeffreys_second_order_completion_prefers_contracted_hook() {
     }
 
     let half_family = ContractedJeffreysSeamFamily { strength: 0.5 };
-    let half_completion = custom_family_joint_jeffreys_second_order_completion(
-        &half_family,
-        &states,
-        &specs,
-        &h_joint,
-        &z_joint,
-    )
-    .expect("half-strength completion")
-    .expect("half-strength completion present");
+    let half_completion = completion_of(&half_family, &states, &specs, &h_joint);
     assert_eq!(
         half_completion,
         0.5 * &completion,
@@ -4877,33 +3524,13 @@ impl CustomFamily for PairwiseJeffreysSeamFamily {
         false
     }
 
-    // Without this the family never opts into the Jeffreys term, so
-    // `joint_jeffreys_term_strength()` returns 0.0 (its default is
-    // `if joint_jeffreys_term_required() { 1.0 } else { 0.0 }`) and
-    // `custom_family_joint_jeffreys_second_order_completion` multiplies the
-    // assembled completion by zero on the way out. The test then compared
-    // `0 x pairwise` = -0.0 against the UNSCALED direct pairwise route
-    // (-10001.5 on the diagonal) and additionally demanded the completion be
-    // nonzero -- two assertions that no family with strength 0 can satisfy.
-    // Every other Jeffreys fixture in this file overrides this; this one was
-    // the omission.
+    // The completion is scaled by the term's strength, which is zero without this.
     fn joint_jeffreys_term_required(&self) -> bool {
         true
     }
 
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n = block_states
-            .first()
-            .ok_or_else(|| "missing block 0".to_string())?
-            .eta
-            .len();
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                working_response: Array1::zeros(n),
-                working_weights: Array1::ones(n),
-            }],
-        })
+        Ok(flat_evaluation(block_states))
     }
 
     fn joint_jeffreys_information_second_directional_derivative_with_specs(
@@ -4927,15 +3554,7 @@ pub(crate) fn jeffreys_second_order_completion_exact_pairwise_when_hook_absent()
     let h_joint = array![[1.0e-4, 0.0], [0.0, 1.0]];
     let z_joint = Array2::<f64>::eye(2);
 
-    let completion = custom_family_joint_jeffreys_second_order_completion(
-        &family,
-        &states,
-        &specs,
-        &h_joint,
-        &z_joint,
-    )
-    .expect("completion")
-    .expect("completion present");
+    let completion = completion_of(&family, &states, &specs, &h_joint);
     let direct =
         gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_second_order_completion(
             h_joint.view(),
@@ -5018,18 +3637,7 @@ impl CustomFamily for ObservedHessianJeffreysSeamFamily {
     }
 
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n = block_states
-            .first()
-            .ok_or_else(|| "missing block 0".to_string())?
-            .eta
-            .len();
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                working_response: Array1::zeros(n),
-                working_weights: Array1::ones(n),
-            }],
-        })
+        Ok(flat_evaluation(block_states))
     }
 
     fn joint_jeffreys_information_second_directional_derivative_with_specs(
@@ -5060,15 +3668,7 @@ pub(crate) fn jeffreys_second_order_completion_exact_contracts_span_directions_2
     let h_joint = array![[1.0e-4, 0.0], [0.0, 1.0]];
     let z_joint = Array2::<f64>::eye(2);
 
-    let completion = custom_family_joint_jeffreys_second_order_completion(
-        &family,
-        &states,
-        &specs,
-        &h_joint,
-        &z_joint,
-    )
-    .expect("completion")
-    .expect("completion present");
+    let completion = completion_of(&family, &states, &specs, &h_joint);
     let pairwise =
         gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_second_order_completion(
             h_joint.view(),
@@ -5090,60 +3690,27 @@ pub(crate) fn jeffreys_second_order_completion_exact_contracts_span_directions_2
     );
 }
 
+/// The outer Hessian has one row per smoothing coordinate, so neither the rows nor the columns
+/// of the inner problem decide whether it is declared.
 #[test]
-pub(crate) fn custom_family_outer_derivatives_keeps_second_order_for_large_inner_problem() {
-    // Inner (n, p) scale does not block the analytic outer Hessian: the
-    // outer Hessian assembled by `compute_outer_hessian` is shape
-    // (K+ext_dim)×(K+ext_dim) where K = total penalties. For large inner
-    // problems with modest K (the common case: n=50000, p=50, K=2) the
-    // outer Hessian is tiny and must remain available so ARC can drive
-    // the outer iteration. Prior versions of this test enforced an
-    // inner-size cutoff that disabled the Hessian for exactly the
-    // benchmark sizes (medium: n=50000,p=50; pathological: n=50000,p=80)
-    // that were hanging 45-minute GH jobs on BFGS+BfgsApprox Strong Wolfe
-    // failures at iter 0.
-    #[derive(Clone)]
-    struct StrictFamily;
-
-    impl CustomFamily for StrictFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            let n = block_states[0].eta.len();
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                    working_response: Array1::zeros(n),
-                    working_weights: Array1::ones(n),
-                }],
-            })
-        }
-
-        fn exact_newton_outerobjective(&self) -> ExactNewtonOuterObjective {
-            ExactNewtonOuterObjective::StrictPseudoLaplace
-        }
+fn the_outer_hessian_is_declared_at_every_inner_size() {
+    for (rows, columns) in [(1, 1), (20_100, 50)] {
+        let spec = ParameterBlockSpec {
+            penalties: vec![PenaltyMatrix::Dense(Array2::eye(columns))],
+            initial_log_lambdas: array![0.0],
+            ..spec_from_dense("x", Array2::zeros((rows, columns)))
+        };
+        let declared = custom_family_outer_derivatives(
+            &OneBlockIdentityFamily,
+            &[spec],
+            &BlockwiseFitOptions::default(),
+        );
+        assert_eq!(
+            declared,
+            (gam_problem::Derivative::Analytic, gam_problem::DeclaredHessianForm::Either),
+            "{rows} rows, {columns} columns"
+        );
     }
-
-    let specs = vec![ParameterBlockSpec {
-        name: "x".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::<f64>::zeros((20_100, 50)),
-        )),
-        offset: Array1::zeros(20_100),
-        penalties: vec![PenaltyMatrix::Dense(Array2::<f64>::eye(50))],
-        initial_log_lambdas: array![0.0],
-        ..ParameterBlockSpec::defaults()
-    }];
-    let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        use_outer_hessian: true,
-        ..BlockwiseFitOptions::default()
-    };
-
-    let (gradient, hessian) = custom_family_outer_derivatives(&StrictFamily, &specs, &options);
-    assert_eq!(gradient, gam_problem::Derivative::Analytic);
-    assert_eq!(hessian, gam_problem::DeclaredHessianForm::Either);
 }
 
 impl CustomFamily for OneBlockIdentityFamily {
@@ -5164,17 +3731,11 @@ impl CustomFamily for OneBlockIdentityFamily {
 #[test]
 pub(crate) fn fit_custom_family_rejects_invalid_blockspec_before_output_channel_probe() {
     let spec = ParameterBlockSpec {
-        name: "bad_penalty".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0],
-            [2.0],
-        ])),
-        offset: Array1::zeros(2),
         penalties: vec![PenaltyMatrix::Dense(Array2::<f64>::eye(2))],
         nullspace_dims: vec![0],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.0]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("bad_penalty", array![[1.0], [2.0]])
     };
 
     let err = fit_custom_family(
@@ -5222,19 +3783,6 @@ impl CustomFamily for OneBlockGaussianFamily {
         assert_states_finite(block_states, "Gaussian diagonal weight drift");
         Ok(Some(Array1::zeros(d_eta.len())))
     }
-
-    fn diagonalworking_weights_second_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_eta_u: &Array1<f64>,
-        d_eta_v: &Array1<f64>,
-    ) -> Result<Option<Array1<f64>>, String> {
-        assert_eq!(block_idx, 0);
-        assert_states_finite(block_states, "Gaussian diagonal weight second drift");
-        assert_direction_finite(d_eta_v, "Gaussian diagonal weight second drift");
-        Ok(Some(Array1::zeros(d_eta_u.len())))
-    }
 }
 
 /// One coefficient under `β ≥ lower`, whose likelihood `2 ln x − x` with
@@ -5267,10 +3815,10 @@ impl CustomFamily for OneBlockBarrierDomainFamily {
         }
         Ok(FamilyEvaluation {
             log_likelihood: 2.0 * x.ln() - x,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![2.0 / x - 1.0],
-                hessian: SymmetricMatrix::Dense(array![[2.0 / (x * x)]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(
+                array![2.0 / x - 1.0],
+                array![[2.0 / (x * x)]],
+            )],
         })
     }
 
@@ -5297,35 +3845,8 @@ impl CustomFamily for OneBlockBarrierDomainFamily {
         if block_idx != 0 {
             return Ok(None);
         }
-        let a = array![[1.0]];
-        let b = array![self.lower];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, array![[1.0]], array![self.lower])
     }
-}
-
-/// The active block numbers its rows through every constrained block, the order in which the
-/// constrained Laplace term stacks them. A row taken for another block's would move with it.
-#[test]
-fn active_rows_are_numbered_through_every_constrained_block() {
-    let block = |a: Array2<f64>| {
-        let b = Array1::zeros(a.nrows());
-        Some(ConstraintSet::Dense(LinearInequalityConstraints { a, b }))
-    };
-    let constraints =
-        [block(array![[1.0], [2.0]]), None, block(array![[3.0, 0.0], [0.0, 4.0], [5.0, 6.0]])];
-    let active = assemble_active_constraint_block(
-        &constraints,
-        &[None, None, Some(vec![2])],
-        &[(0, 1), (1, 3), (3, 5)],
-        5,
-    )
-    .expect("one active row");
-    assert_eq!(active.sources, Some(vec![4]));
-    assert_eq!(active.a, array![[0.0, 0.0, 0.0, 5.0, 6.0]]);
 }
 
 /// #2714: a warm seed solved under another evaluation's constraints must not get
@@ -5341,23 +3862,17 @@ fn infeasible_warm_seed_is_seated_inside_this_evaluations_constraints_2714() {
     let lower = 1.5;
     let cold_start = lower + 1.0;
     let spec = || ParameterBlockSpec {
-        name: "barrier domain".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         initial_beta: Some(array![cold_start]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("barrier domain", array![[1.0]])
     };
     let options = BlockwiseFitOptions {
         inner_tol: 1e-10,
-        use_remlobjective: false,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let seed_at = |beta: f64| ConstrainedWarmStart {
         rho: Array1::zeros(0),
         block_beta: vec![array![beta]],
-        active_sets: vec![None],
-        cached_inner: None,
+        agreement: None,
     };
 
     // A seed three units outside the set: the solve must start inside it and
@@ -5446,10 +3961,7 @@ impl CustomFamily for OneBlockConstrainedExactFamily {
         let ll = -0.5 * (beta - self.target) * (beta - self.target);
         Ok(FamilyEvaluation {
             log_likelihood: ll,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![g],
-                hessian: SymmetricMatrix::Dense(array![[1.0]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(array![g], array![[1.0]])],
         })
     }
 
@@ -5462,13 +3974,7 @@ impl CustomFamily for OneBlockConstrainedExactFamily {
         if block_idx != 0 {
             return Ok(None);
         }
-        let a = array![[1.0]];
-        let b = array![self.lower];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, array![[1.0]], array![self.lower])
     }
 }
 
@@ -5479,21 +3985,16 @@ pub(crate) fn fixed_constrained_fit_reports_truncated_mean_and_retains_boundary_
         lower: 0.0,
     };
     let specs = vec![ParameterBlockSpec {
-        name: "lower_bounded_quadratic".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         initial_beta: Some(array![0.0]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("lower_bounded_quadratic", array![[1.0]])
     }];
     let fit = fit_custom_family_fixed_log_lambdas(
         &family,
         &specs,
         &BlockwiseFitOptions {
-            use_remlobjective: false,
             compute_covariance: true,
             ..BlockwiseFitOptions::default()
         },
-        None,
     )
     .expect("certified lower-truncated quadratic fit");
     let constrained = fit
@@ -5584,17 +4085,13 @@ fn no_smoothing_constrained_fit_reports_log_likelihood_at_published_mean_2921() 
         lower: 0.0,
     };
     let specs = vec![ParameterBlockSpec {
-        name: "lower_bounded_quadratic".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         initial_beta: Some(array![0.0]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("lower_bounded_quadratic", array![[1.0]])
     }];
     let fit = fit_custom_family(
         &family,
         &specs,
         &BlockwiseFitOptions {
-            use_remlobjective: false,
             compute_covariance: true,
             ..BlockwiseFitOptions::default()
         },
@@ -5627,10 +4124,7 @@ impl CustomFamily for TwoCoefConstrainedExactFamily {
         let ll = -0.5 * resid.dot(&resid);
         Ok(FamilyEvaluation {
             log_likelihood: ll,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: resid.clone(),
-                hessian: SymmetricMatrix::Dense(Array2::eye(2)),
-            }],
+            blockworking_sets: vec![exact_newton_block(resid.clone(), Array2::eye(2))],
         })
     }
 
@@ -5643,13 +4137,7 @@ impl CustomFamily for TwoCoefConstrainedExactFamily {
         if block_idx != 0 {
             return Ok(None);
         }
-        let a = Array2::eye(2);
-        let b = Array1::zeros(2);
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, Array2::eye(2), Array1::zeros(2))
     }
 }
 
@@ -5664,10 +4152,7 @@ impl CustomFamily for OneBlockConstrainedNaNHessianFamily {
         assert_states_finite(block_states, "NaN-Hessian family evaluate");
         Ok(FamilyEvaluation {
             log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![0.0],
-                hessian: SymmetricMatrix::Dense(array![[f64::NAN]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(array![0.0], array![[f64::NAN]])],
         })
     }
 
@@ -5680,47 +4165,7 @@ impl CustomFamily for OneBlockConstrainedNaNHessianFamily {
         if block_idx != 0 {
             return Ok(None);
         }
-        let a = array![[1.0]];
-        let b = array![0.0];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct OneBlockConstrainedIndefiniteHessianFamily;
-
-impl CustomFamily for OneBlockConstrainedIndefiniteHessianFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        assert_states_finite(block_states, "indefinite-Hessian family evaluate");
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![-1.0],
-                hessian: SymmetricMatrix::Dense(array![[-1.0]]),
-            }],
-        })
-    }
-
-    fn block_linear_constraints(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        block_spec: &ParameterBlockSpec,
-    ) -> Result<Option<ConstraintSet>, String> {
-        if block_idx != 0 {
-            return Ok(None);
-        }
-        let a = array![[1.0]];
-        let b = array![1.0];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, array![[1.0]], array![0.0])
     }
 }
 
@@ -5732,10 +4177,7 @@ impl CustomFamily for PreferJointExactFamily {
         assert_states_finite(block_states, "prefer-joint family evaluate");
         Ok(FamilyEvaluation {
             log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: array![0.0],
-                hessian: SymmetricMatrix::Dense(array![[2.0]]),
-            }],
+            blockworking_sets: vec![exact_newton_block(array![0.0], array![[2.0]])],
         })
     }
 
@@ -5789,14 +4231,8 @@ impl CustomFamily for TwoBlockJointConstrainedFamily {
                 + beta0
                 + beta1,
             blockworking_sets: vec![
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![g0],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![g1],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
+                exact_newton_block(array![g0], array![[1.0]]),
+                exact_newton_block(array![g1], array![[1.0]]),
             ],
         })
     }
@@ -5828,13 +4264,7 @@ impl CustomFamily for TwoBlockJointConstrainedFamily {
         if block_idx >= 2 {
             return Ok(None);
         }
-        let a = array![[1.0]];
-        let b = array![0.0];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, array![[1.0]], array![0.0])
     }
 }
 
@@ -5854,14 +4284,8 @@ impl CustomFamily for TwoBlockJointActiveFaceFamily {
         Ok(FamilyEvaluation {
             log_likelihood: -0.5 * resid.dot(&h_resid),
             blockworking_sets: vec![
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![h_resid[0]],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![h_resid[1]],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
+                exact_newton_block(array![h_resid[0]], array![[1.0]]),
+                exact_newton_block(array![h_resid[1]], array![[1.0]]),
             ],
         })
     }
@@ -5897,13 +4321,7 @@ impl CustomFamily for TwoBlockJointActiveFaceFamily {
         if block_idx >= 2 {
             return Ok(None);
         }
-        let a = array![[1.0]];
-        let b = array![0.0];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, array![[1.0]], array![0.0])
     }
 }
 
@@ -5917,14 +4335,8 @@ impl CustomFamily for TwoBlockPersistentGradientFamily {
         Ok(FamilyEvaluation {
             log_likelihood: beta0 + beta1,
             blockworking_sets: vec![
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![1.0],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![1.0],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
+                exact_newton_block(array![1.0], array![[1.0]]),
+                exact_newton_block(array![1.0], array![[1.0]]),
             ],
         })
     }
@@ -6012,14 +4424,14 @@ impl CustomFamily for TwoBlockInexactNewtonModelFamily {
         Ok(FamilyEvaluation {
             log_likelihood: -0.5 * (e[0] * ce[0] + e[1] * ce[1]),
             blockworking_sets: vec![
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![-self.score_sign * ce[0]],
-                    hessian: SymmetricMatrix::Dense(array![[self.model_scale * c[0][0]]]),
-                },
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![-self.score_sign * ce[1]],
-                    hessian: SymmetricMatrix::Dense(array![[self.model_scale * c[1][1]]]),
-                },
+                exact_newton_block(
+                    array![-self.score_sign * ce[0]],
+                    array![[self.model_scale * c[0][0]]],
+                ),
+                exact_newton_block(
+                    array![-self.score_sign * ce[1]],
+                    array![[self.model_scale * c[1][1]]],
+                ),
             ],
         })
     }
@@ -6062,13 +4474,7 @@ impl CustomFamily for TwoBlockInexactNewtonModelFamily {
         if block_idx != 1 {
             return Ok(None);
         }
-        let a = array![[1.0]];
-        let b = array![bound];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, array![[1.0]], array![bound])
     }
 }
 
@@ -6096,18 +4502,13 @@ fn a_count_capped_inner_solve_never_publishes_a_certificate_above_its_target_262
             score_sign: 1.0,
         };
         let spec = |name: &str, beta: f64| ParameterBlockSpec {
-            name: name.to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-            offset: array![0.0],
             initial_beta: Some(array![beta]),
-            ..ParameterBlockSpec::defaults()
+            ..spec_from_dense(name, array![[1.0]])
         };
         let specs = [spec("first", start[0]), spec("second", start[1])];
         let options = BlockwiseFitOptions {
             inner_max_cycles: 12,
             inner_tol: 1e-6,
-            use_remlobjective: false,
-            compute_covariance: false,
             ..BlockwiseFitOptions::default()
         };
         let result = inner_blockwise_fit(
@@ -6154,18 +4555,13 @@ fn a_decrement_at_the_step_floor_never_certifies_a_mode_above_its_target_2627() 
         score_sign: 1.0,
     };
     let spec = |name: &str, beta: f64| ParameterBlockSpec {
-        name: name.to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         initial_beta: Some(array![beta]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense(name, array![[1.0]])
     };
     let specs = [spec("first", 0.41), spec("second", -0.29)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 6,
         inner_tol: 1e-6,
-        use_remlobjective: false,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let result = inner_blockwise_fit(
@@ -6206,18 +4602,13 @@ fn a_head_never_settles_above_its_residual_target_at_decrement_resolution_2627()
             score_sign: 1.0,
         };
         let spec = |name: &str, beta: f64| ParameterBlockSpec {
-            name: name.to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-            offset: array![0.0],
             initial_beta: Some(array![beta]),
-            ..ParameterBlockSpec::defaults()
+            ..spec_from_dense(name, array![[1.0]])
         };
         let specs = [spec("first", 0.41), spec("second", -0.29)];
         let options = BlockwiseFitOptions {
             inner_max_cycles: 6,
             inner_tol: 1e-6,
-            use_remlobjective: false,
-            compute_covariance: false,
             ..BlockwiseFitOptions::default()
         };
         let result = inner_blockwise_fit(
@@ -6270,18 +4661,13 @@ fn a_revoked_settlement_is_never_re_marked_without_a_step_2627() {
             score_sign: 1.0,
         };
         let spec = |name: &str, beta: f64| ParameterBlockSpec {
-            name: name.to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-            offset: array![0.0],
             initial_beta: Some(array![beta]),
-            ..ParameterBlockSpec::defaults()
+            ..spec_from_dense(name, array![[1.0]])
         };
         let specs = [spec("first", start[0]), spec("second", start[1])];
         let options = BlockwiseFitOptions {
             inner_max_cycles: 40,
             inner_tol: 1e-6,
-            use_remlobjective: false,
-            compute_covariance: false,
             ..BlockwiseFitOptions::default()
         };
         let result = inner_blockwise_fit(
@@ -6333,18 +4719,13 @@ fn a_correction_the_line_search_rejects_is_refused_not_certified_at_an_unchanged
         score_sign: -1.0,
     };
     let spec = |name: &str, beta: f64| ParameterBlockSpec {
-        name: name.to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         initial_beta: Some(array![beta]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense(name, array![[1.0]])
     };
     let specs = [spec("first", 0.4 + 5e-7), spec("second", -0.3)];
     let options = BlockwiseFitOptions {
         inner_max_cycles: 30,
         inner_tol: 1e-6,
-        use_remlobjective: false,
-        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let outcome = inner_blockwise_fit(
@@ -6394,18 +4775,13 @@ fn a_mode_marked_without_a_step_is_settled_on_its_own_residual_2627() {
             score_sign: 1.0,
         };
         let spec = |name: &str, beta: f64| ParameterBlockSpec {
-            name: name.to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-            offset: array![0.0],
             initial_beta: Some(array![beta]),
-            ..ParameterBlockSpec::defaults()
+            ..spec_from_dense(name, array![[1.0]])
         };
         let specs = [spec("first", 0.4), spec("second", -0.3)];
         let options = BlockwiseFitOptions {
             inner_max_cycles: 40,
             inner_tol: 1e-6,
-            use_remlobjective: false,
-            compute_covariance: false,
             ..BlockwiseFitOptions::default()
         };
         let result = inner_blockwise_fit(
@@ -6518,14 +4894,8 @@ impl CustomFamily for OneStepReturnedSaddleFamily {
         Ok(FamilyEvaluation {
             log_likelihood: -negative_log_likelihood,
             blockworking_sets: vec![
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![score_x],
-                    hessian: SymmetricMatrix::Dense(array![[hessian[(0, 0)]]]),
-                },
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![score_y],
-                    hessian: SymmetricMatrix::Dense(array![[hessian[(1, 1)]]]),
-                },
+                exact_newton_block(array![score_x], array![[hessian[(0, 0)]]]),
+                exact_newton_block(array![score_y], array![[hessian[(1, 1)]]]),
             ],
         })
     }
@@ -6600,13 +4970,7 @@ impl CustomFamily for OneStepReturnedSaddleFamily {
         if block_idx != 1 {
             return Ok(None);
         }
-        let a = array![[1.0]];
-        let b = array![bound];
-        assert_block_face(block_states, block_idx, block_spec, &a, &b);
-        Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-            a,
-            b,
-        })))
+        block_face(block_states, block_idx, block_spec, array![[1.0]], array![bound])
     }
 }
 
@@ -6614,11 +4978,8 @@ pub(crate) fn one_step_returned_saddle_specs() -> Vec<ParameterBlockSpec> {
     ["x", "y"]
         .into_iter()
         .map(|name| ParameterBlockSpec {
-            name: name.to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-            offset: array![0.0],
             initial_beta: Some(array![0.0]),
-            ..ParameterBlockSpec::defaults()
+            ..spec_from_dense(name, array![[1.0]])
         })
         .collect()
 }
@@ -6664,215 +5025,6 @@ pub(crate) fn one_step_returned_saddle_specs_with_outer_coordinate() -> Vec<Para
 }
 
 #[test]
-pub(crate) fn fresh_exact_mode_curvature_certificate_detects_returned_strict_saddle() {
-    let family = OneStepReturnedSaddleFamily::new(0.125);
-    let specs = one_step_returned_saddle_specs();
-    let options = BlockwiseFitOptions::default();
-    let ranges = block_param_ranges(&specs);
-    let s_lambdas = vec![Array2::zeros((1, 1)), Array2::zeros((1, 1))];
-    let at_start = vec![
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: array![0.0],
-        },
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: array![0.0],
-        },
-    ];
-    let start_certificate = exact_joint_mode_curvature_certificate(
-        &family,
-        &at_start,
-        &specs,
-        &options,
-        &ranges,
-        &s_lambdas,
-        None,
-        2,
-        None,
-        &[],
-    )
-    .expect("positive-curvature start should be certifiable");
-    assert!(start_certificate.workspace.is_some());
-    assert!(!start_certificate.has_resolvable_negative_curvature());
-
-    let at_returned_beta = vec![
-        ParameterBlockState {
-            beta: array![family.target],
-            eta: array![family.target],
-        },
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: array![0.0],
-        },
-    ];
-    let returned_certificate = exact_joint_mode_curvature_certificate(
-        &family,
-        &at_returned_beta,
-        &specs,
-        &options,
-        &ranges,
-        &s_lambdas,
-        None,
-        2,
-        None,
-        &[],
-    )
-    .expect("returned strict saddle should produce an honest certificate");
-    assert!(returned_certificate.workspace.is_some());
-    assert!(returned_certificate.has_resolvable_negative_curvature());
-    assert_eq!(returned_certificate.minimum_whitened_eigenvalue, -1.0);
-}
-
-/// gam#2695 item 4: a tight row that carries a ZERO KKT multiplier bounds the mode to a
-/// half-space, so nulling it hides a saddle the mode can descend into.
-///
-/// The fixture is the planted returned saddle above: at `β = (target, 0)` the joint Hessian is
-/// `diag(1, −1)` and the gradient is exactly zero, so the point is first-order stationary with a
-/// strict descent direction along `y`. Add the row `y ≥ 0`. It is tight there, and because the
-/// gradient is zero it carries no multiplier: it touches the mode without blocking it, and the
-/// critical cone is the half-space `{d : d_y ≥ 0}`, which contains the descent direction.
-///
-/// Both calls below hand the certificate the SAME tight row, so the only thing that differs is
-/// which rule chooses the face:
-/// * forcing the row onto the face reproduces the rule this replaces — null every tight row — and
-///   certifies, because the reduced tangent is the `x` axis alone. That is the positive control:
-///   the old rule really does certify this saddle, so the new one is not asserting a property
-///   every rule has;
-/// * leaving the choice to the multipliers keeps the row out of the face, and the certificate
-///   reports the exact planted curvature `−1`.
-#[test]
-pub(crate) fn a_zero_multiplier_tight_row_does_not_hide_a_returned_saddle_2695() {
-    let family = OneStepReturnedSaddleFamily::new(0.125);
-    let specs = one_step_returned_saddle_specs();
-    let options = BlockwiseFitOptions::default();
-    let ranges = block_param_ranges(&specs);
-    let s_lambdas = vec![Array2::zeros((1, 1)), Array2::zeros((1, 1))];
-    let at_returned_beta = vec![
-        ParameterBlockState {
-            beta: array![family.target],
-            eta: array![family.target],
-        },
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: array![0.0],
-        },
-    ];
-    // `y ≥ 0` over the joint coefficients `[x, y]`, tight at the returned point.
-    let tight_face = ActiveLinearConstraintBlock {
-        a: array![[0.0, 1.0]],
-        sources: None,
-    };
-    let on_every_tight_row = exact_joint_mode_curvature_certificate(
-        &family,
-        &at_returned_beta,
-        &specs,
-        &options,
-        &ranges,
-        &s_lambdas,
-        None,
-        2,
-        Some(&tight_face),
-        &[0],
-    )
-    .expect("the tight-face certificate is formed");
-    assert!(
-        !on_every_tight_row.has_resolvable_negative_curvature(),
-        "the rule this replaces certifies the planted saddle: lambda_min={:.6e}, floor={:.6e}",
-        on_every_tight_row.minimum_whitened_eigenvalue,
-        on_every_tight_row.numerical_floor,
-    );
-    let on_the_positive_multiplier_face = exact_joint_mode_curvature_certificate(
-        &family,
-        &at_returned_beta,
-        &specs,
-        &options,
-        &ranges,
-        &s_lambdas,
-        None,
-        2,
-        Some(&tight_face),
-        &[],
-    )
-    .expect("the positive-multiplier certificate is formed");
-    assert_eq!(
-        on_the_positive_multiplier_face.certified_face_positions,
-        Some(Vec::new()),
-        "a zero-multiplier row is not on the certified face",
-    );
-    assert!(
-        on_the_positive_multiplier_face.has_resolvable_negative_curvature(),
-        "the saddle the half-space admits is reported: lambda_min={:.6e}, floor={:.6e}",
-        on_the_positive_multiplier_face.minimum_whitened_eigenvalue,
-        on_the_positive_multiplier_face.numerical_floor,
-    );
-    assert_eq!(
-        on_the_positive_multiplier_face.minimum_whitened_eigenvalue, -1.0,
-        "the planted curvature is reported exactly, not a projection of it",
-    );
-}
-
-/// gam#2695 item 4, the other side: a tight row that DOES carry a positive multiplier stays on
-/// the certified face, so curvature normal to it is not counted against the mode.
-///
-/// The row here is `x ≥ target + 0.05`, evaluated at `x = target + 0.05` so that it is tight AND
-/// carries the gradient. The fixture's score is `∂ℓ/∂x = −(x − target)`, so the objective's own
-/// gradient is `∇E = (x − target, 0) = (0.05, 0)`: it points along the row's normal with a
-/// positive coefficient, and that coefficient IS the KKT multiplier. The row is therefore kept and
-/// the `x` direction nulled. The remaining tangent is `y`, whose curvature there is
-/// `shape = −1 + 2·0.05²/target² = −0.68` at `target = 0.125`, so the certificate must still report a
-/// saddle — read from the tangent, not from the nulled normal. The point of the pair is that the
-/// face is chosen by the multiplier, not by the verdict it produces.
-#[test]
-pub(crate) fn a_positive_multiplier_tight_row_stays_on_the_certified_face_2695() {
-    let family = OneStepReturnedSaddleFamily::new(0.125);
-    let specs = one_step_returned_saddle_specs();
-    let options = BlockwiseFitOptions::default();
-    let ranges = block_param_ranges(&specs);
-    let s_lambdas = vec![Array2::zeros((1, 1)), Array2::zeros((1, 1))];
-    let displaced_x = family.target + 0.05;
-    let off_the_target = vec![
-        ParameterBlockState {
-            beta: array![displaced_x],
-            eta: array![displaced_x],
-        },
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: array![0.0],
-        },
-    ];
-    // `x ≥ target + 0.05`, tight at this point, and carrying the whole gradient.
-    let tight_face = ActiveLinearConstraintBlock {
-        a: array![[1.0, 0.0]],
-        sources: None,
-    };
-    let certificate = exact_joint_mode_curvature_certificate(
-        &family,
-        &off_the_target,
-        &specs,
-        &options,
-        &ranges,
-        &s_lambdas,
-        None,
-        2,
-        Some(&tight_face),
-        &[],
-    )
-    .expect("the positive-multiplier certificate is formed");
-    assert_eq!(
-        certificate.certified_face_positions,
-        Some(vec![0]),
-        "a row carrying the gradient is on the certified face",
-    );
-    assert!(
-        certificate.has_resolvable_negative_curvature(),
-        "the remaining tangent's own curvature is reported: lambda_min={:.6e}, floor={:.6e}",
-        certificate.minimum_whitened_eigenvalue,
-        certificate.numerical_floor,
-    );
-}
-
-#[test]
 pub(crate) fn joint_newton_rejects_one_step_stationary_strict_saddle_at_returned_beta() {
     let family = OneStepReturnedSaddleFamily::new(0.125);
     let specs = one_step_returned_saddle_specs();
@@ -6882,31 +5034,216 @@ pub(crate) fn joint_newton_rejects_one_step_stationary_strict_saddle_at_returned
         &[Array1::zeros(0), Array1::zeros(0)],
         &BlockwiseFitOptions {
             inner_max_cycles: 1,
-            use_remlobjective: false,
             ..BlockwiseFitOptions::default()
         },
         None,
-    );
-    let error = result.expect_err(
-        "a one-step Newton solve must not return a stationary strict saddle as a coefficient mode",
-    );
+    )
+    .expect("a capped solve reports the point it stopped at");
+    assert_refused_as_saddle(&family, &result);
+}
+
+/// `¼(x² − 1)²` from its saddle at zero, where every trial farther than `1e-9` is refused until
+/// one near step is accepted. The radius those refusals leave is too small for an escape to show
+/// in the objective, and it says nothing about the point reached, which is no mode.
+#[test]
+pub(crate) fn a_radius_left_by_refusals_does_not_certify_a_saddle() {
+    #[derive(Clone)]
+    struct DoubleWell {
+        near_step_taken: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl CustomFamily for DoubleWell {
+        fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+            let x = states[0].beta[0];
+            if x.abs() > 1.0e-9 && !self.near_step_taken.load(Ordering::Relaxed) {
+                return Err("too far from the start".to_string());
+            }
+            if x != 0.0 {
+                self.near_step_taken.store(true, Ordering::Relaxed);
+            }
+            Ok(FamilyEvaluation {
+                log_likelihood: -0.25 * (x * x - 1.0).powi(2),
+                blockworking_sets: vec![exact_newton_block(
+                    array![x - x.powi(3)],
+                    array![[3.0 * x * x - 1.0]],
+                )],
+            })
+        }
+    }
+
+    let result = inner_blockwise_fit(
+        &DoubleWell { near_step_taken: Arc::default() },
+        &[spec_from_dense("x", array![[1.0]])],
+        &[Array1::zeros(0)],
+        &BlockwiseFitOptions::default(),
+        None,
+    )
+    .expect("the solve returns the point it stopped at");
+    let x = result.block_states[0].beta[0];
+    assert!(result.converged, "x={x}: {:?}", result.terminal_convergence_state);
+    assert!((x.abs() - 1.0).abs() <= 1.0e-4, "the solve ended at x={x}");
+}
+
+/// `F' = −gap − x²/2 + x³/(6a)` had a mode at 0 until the gap opened, and has its only one near
+/// `3a`. From -1 the residual first contracts toward the vanished mode for a dozen cycles, then
+/// the walk crosses negative curvature up to `2a` and arrives in the basin of the mode with a
+/// residual far above the first ones. That is no stall: the mode is a few Newton steps away.
+#[test]
+fn a_walk_past_a_vanished_mode_reaches_the_other_one_4592() {
+    #[derive(Clone)]
+    struct VanishedMode {
+        gap: f64,
+        a: f64,
+    }
+
+    impl CustomFamily for VanishedMode {
+        fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+            let Self { gap, a } = *self;
+            let x = states[0].beta[0];
+            Ok(FamilyEvaluation {
+                log_likelihood: gap * x + x.powi(3) / 6.0 - x.powi(4) / (24.0 * a),
+                blockworking_sets: vec![exact_newton_block(
+                    array![gap + x * x / 2.0 - x.powi(3) / (6.0 * a)],
+                    array![[x * x / (2.0 * a) - x]],
+                )],
+            })
+        }
+
+        fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+            true
+        }
+    }
+
+    for (gap, a) in [(1.0e-6, 10.0), (1.0e-8, 10.0), (1.0e-6, 100.0), (1.0e-8, 100.0)] {
+        let result = inner_blockwise_fit(
+            &VanishedMode { gap, a },
+            &[ParameterBlockSpec {
+                initial_beta: Some(array![-1.0]),
+                ..spec_from_dense("x", array![[1.0]])
+            }],
+            &[Array1::zeros(0)],
+            &BlockwiseFitOptions::default(),
+            None,
+        )
+        .expect("the solve returns the point it stopped at");
+        let x = result.block_states[0].beta[0];
+        assert!(
+            result.converged,
+            "gap {gap:e}, a {a}: stopped at x={x}: {:?}",
+            result.terminal_convergence_state
+        );
+        assert!((x - 3.0 * a).abs() <= 1.0e-5 * a, "gap {gap:e}, a {a}: the mode is at x={x}");
+        assert!(result.cycles > 16, "the walk must outlast one window of the rate");
+    }
+}
+
+/// The solve stopped on the fixture's saddle `(target, 0)`, says so, and does not
+/// call it a mode.
+fn assert_refused_as_saddle(family: &OneStepReturnedSaddleFamily, result: &BlockwiseInnerResult) {
+    assert!(!result.converged, "a strict saddle is not a coefficient mode");
     assert!(
-        error
-            .to_string()
-            .contains("fresh exact returned-mode curvature"),
-        "unexpected returned-mode rejection: {error}",
+        matches!(
+            result.terminal_convergence_state,
+            Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
+                resolvable_negative_curvature: true,
+                ..
+            })
+        ),
+        "the refusal must name the negative curvature: {:?}",
+        result.terminal_convergence_state,
+    );
+    let (x, y) = family
+        .coordinates(&result.block_states)
+        .expect("both coordinates are retained");
+    assert!((x - family.target).abs() <= 1.0e-12, "x={x}");
+    assert_eq!(y, 0.0, "no escape is applied past the budget");
+}
+
+/// A constrained solve that takes one Newton step visits two coefficient
+/// vectors, so it builds two workspaces. The mode certificate reads the
+/// returned mode's Hessian from the workspace the accepted step already built.
+#[test]
+pub(crate) fn constrained_mode_certificate_reuses_the_returned_modes_workspace() {
+    #[derive(Clone)]
+    struct BoundedQuadratic {
+        workspace_builds: Arc<AtomicUsize>,
+    }
+
+    const TARGET: [f64; 2] = [0.5, -0.25];
+
+    impl CustomFamily for BoundedQuadratic {
+        fn evaluate(
+            &self,
+            block_states: &[ParameterBlockState],
+        ) -> Result<FamilyEvaluation, String> {
+            let score = Array1::from(TARGET.to_vec()) - &block_states[0].beta;
+            Ok(FamilyEvaluation {
+                log_likelihood: -0.5 * score.dot(&score),
+                blockworking_sets: vec![exact_newton_block(score, Array2::eye(2))],
+            })
+        }
+
+        fn exact_newton_joint_hessian_workspace(
+            &self,
+            states: &[ParameterBlockState],
+            specs: &[ParameterBlockSpec],
+        ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
+            assert_joint_dim(states, 2, "bounded-quadratic workspace construction");
+            assert_specs_consistent(specs, "bounded-quadratic workspace construction");
+            self.workspace_builds.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(Arc::new(ReturnedModeSaddleWorkspace {
+                hessian: Array2::eye(2),
+            })))
+        }
+
+        fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
+            assert_specs_consistent(specs, "bounded-quadratic coefficient HVP availability");
+            true
+        }
+
+        fn block_linear_constraints(
+            &self,
+            block_states: &[ParameterBlockState],
+            block_idx: usize,
+            block_spec: &ParameterBlockSpec,
+        ) -> Result<Option<ConstraintSet>, String> {
+            block_face(block_states, block_idx, block_spec, array![[1.0, 0.0]], array![-10.0])
+        }
+    }
+
+    let family = BoundedQuadratic {
+        workspace_builds: Arc::new(AtomicUsize::new(0)),
+    };
+    let spec = ParameterBlockSpec {
+        initial_beta: Some(Array1::zeros(2)),
+        ..spec_from_dense("bounded", Array2::eye(2))
+    };
+    let mode = inner_blockwise_fit(
+        &family,
+        &[spec],
+        &[Array1::zeros(0)],
+        &BlockwiseFitOptions::default(),
+        None,
+    )
+    .expect("a bounded quadratic has a coefficient mode");
+    assert!(mode.converged);
+    assert_eq!(mode.cycles, 1, "a quadratic is solved by its first Newton step");
+    for (beta, target) in mode.block_states[0].beta.iter().zip(TARGET) {
+        // The constrained QP carries a 1e-10 diagonal ridge.
+        assert!((beta - target).abs() <= 1.0e-9, "beta={beta} target={target}");
+    }
+    assert_eq!(
+        family.workspace_builds.load(Ordering::Relaxed),
+        2,
+        "one workspace per visited coefficient vector: the start and the returned mode",
     );
 }
 
 #[test]
-pub(crate) fn joint_newton_recovers_from_returned_strict_saddle_with_remaining_cycle() {
+pub(crate) fn joint_newton_recovers_from_returned_strict_saddle_with_remaining_cycles() {
     let family = OneStepReturnedSaddleFamily::new(0.125);
     let specs = one_step_returned_saddle_specs();
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 2,
-        use_remlobjective: false,
-        ..BlockwiseFitOptions::default()
-    };
+    let options = BlockwiseFitOptions::default();
     let result = inner_blockwise_fit(
         &family,
         &specs,
@@ -6914,10 +5251,10 @@ pub(crate) fn joint_newton_recovers_from_returned_strict_saddle_with_remaining_c
         &options,
         None,
     )
-    .expect("fresh negative curvature should drive the existing hard-case escape");
+    .expect("negative curvature at a stationary point gives an escape step");
 
     assert!(result.converged);
-    assert_eq!(result.cycles, 2);
+    assert!(result.cycles > 1, "the first step lands on the saddle");
     let (x, y) = family
         .coordinates(&result.block_states)
         .expect("recovered mode should retain both coordinates");
@@ -6926,30 +5263,11 @@ pub(crate) fn joint_newton_recovers_from_returned_strict_saddle_with_remaining_c
         (y.abs() - std::f64::consts::FRAC_1_SQRT_2).abs() <= 1.0e-8,
         "y={y}",
     );
-
-    let certificate = exact_joint_mode_curvature_certificate(
-        &family,
-        &result.block_states,
-        &specs,
-        &options,
-        &block_param_ranges(&specs),
-        &result.s_lambdas,
-        None,
-        2,
-        None,
-        &[],
-    )
-    .expect("recovered local minimum should have certifiable exact curvature");
-    assert!(!certificate.has_resolvable_negative_curvature());
 }
 
-/// #2627: past the cycle budget the settlement head settles and never steps.
-///
-/// With an inactive lower bound on `y`, the one-step saddle's tentative
-/// convergence settles through the constrained head, whose face certificate
-/// finds the saddle and proposes an escape. No cycle remains to resume from that
-/// escape, so the solve must refuse as the post-loop certificate refuses, not
-/// apply the escape and return a non-converged point.
+/// #2627: past the cycle budget the solve certifies and never steps. With an
+/// inactive lower bound on `y` the constrained certificate finds the saddle, and no
+/// cycle remains to escape it.
 #[test]
 fn a_capped_constrained_saddle_is_refused_not_escaped_past_the_budget_2627() {
     let family = OneStepReturnedSaddleFamily::with_lower_bound_on_y(0.125, -10.0);
@@ -6960,19 +5278,12 @@ fn a_capped_constrained_saddle_is_refused_not_escaped_past_the_budget_2627() {
         &[Array1::zeros(0), Array1::zeros(0)],
         &BlockwiseFitOptions {
             inner_max_cycles: 1,
-            use_remlobjective: false,
             ..BlockwiseFitOptions::default()
         },
         None,
-    );
-    let error = result
-        .expect_err("a capped constrained solve must not escape a returned saddle past its budget");
-    assert!(
-        error
-            .to_string()
-            .contains("fresh exact returned-mode curvature"),
-        "unexpected capped constrained refusal: {error}",
-    );
+    )
+    .expect("a capped solve reports the point it stopped at");
+    assert_refused_as_saddle(&family, &result);
 }
 
 pub(crate) fn certified_test_outer(
@@ -7022,21 +5333,8 @@ pub(crate) fn certified_test_outer(
 
 #[test]
 pub(crate) fn owned_mode_outer_finalizer_rejects_certified_objective_mismatch() {
-    let specs = vec![ParameterBlockSpec {
-        name: "certified_fixed_rho".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..ParameterBlockSpec::defaults()
-    }];
-    let options = BlockwiseFitOptions {
-        use_remlobjective: false,
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
+    let specs = vec![penalized_coefficient("certified_fixed_rho")];
+    let options = BlockwiseFitOptions::default();
     let selected_theta = array![0.0];
     let hyper_layout = test_design_hyper_layout(vec![vec![]]);
     let owned = evaluate_custom_family_joint_hyper_owned(
@@ -7082,19 +5380,9 @@ pub(crate) fn owned_mode_outer_finalizer_rejects_certified_objective_mismatch() 
 /// `E[u + (u − ½)²]`, is `41/4 − 8·exp(−½)/I` by parts, with `I = ∫₀¹ √w·exp(−w/2) dw`.
 #[test]
 pub(crate) fn owned_mode_certified_fit_mints_the_smoothing_correction_2677() {
-    let specs = vec![ParameterBlockSpec {
-        name: "owned_mode_correction".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..ParameterBlockSpec::defaults()
-    }];
+    let specs = vec![penalized_coefficient("owned_mode_correction")];
     let family = OneBlockGaussianFamily { y: array![1.0] };
     let options = BlockwiseFitOptions {
-        use_remlobjective: false,
         compute_covariance: true,
         ..BlockwiseFitOptions::default()
     };
@@ -7168,21 +5456,8 @@ pub(crate) fn owned_mode_certified_fit_mints_the_smoothing_correction_2677() {
 
 #[test]
 pub(crate) fn terminal_mode_binding_rejects_gradient_substitution() {
-    let specs = vec![ParameterBlockSpec {
-        name: "terminal_gradient_identity".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..ParameterBlockSpec::defaults()
-    }];
-    let options = BlockwiseFitOptions {
-        use_remlobjective: false,
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
+    let specs = vec![penalized_coefficient("terminal_gradient_identity")];
+    let options = BlockwiseFitOptions::default();
     let theta = array![0.0];
     let hyper_layout = test_design_hyper_layout(vec![vec![]]);
     let owned = evaluate_custom_family_joint_hyper_owned(
@@ -7198,11 +5473,7 @@ pub(crate) fn terminal_mode_binding_rejects_gradient_substitution() {
     let objective = owned.result.objective;
     let certified_outer = certified_test_outer(theta.clone(), objective);
     let substituted = CustomFamilyTerminalMode {
-        theta,
-        objective,
-        // The certified fixture owns an exact zero terminal gradient. Keeping
-        // theta/objective/mode identical while substituting only this vector
-        // must still fail closed.
+        // The certified gradient is exactly zero, and everything else is the certified mode's.
         gradient: array![1.0],
         mode: owned.mode,
     };
@@ -7223,9 +5494,6 @@ pub(crate) fn terminal_mode_binding_rejects_gradient_substitution() {
 pub(crate) fn labeled_terminal_mode_keeps_one_outer_rho_for_two_physical_penalties() {
     let shared = "shared_precision";
     let specs = vec![ParameterBlockSpec {
-        name: "tied_terminal_rho".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![
             PenaltyMatrix::Dense(array![[1.0]]).with_precision_label(shared),
             PenaltyMatrix::Dense(array![[2.0]]).with_precision_label(shared),
@@ -7233,16 +5501,10 @@ pub(crate) fn labeled_terminal_mode_keeps_one_outer_rho_for_two_physical_penalti
         nullspace_dims: vec![0, 0],
         initial_log_lambdas: array![0.25, 0.25],
         initial_beta: Some(array![0.0]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("tied_terminal_rho", array![[1.0]])
     }];
-    let options = BlockwiseFitOptions {
-        use_remlobjective: false,
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
-    let penalty_counts = validate_blockspecs(&specs).expect("valid tied penalties");
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("valid tied layout");
+    let options = BlockwiseFitOptions::default();
+    let layout = label_layout(&specs);
     assert_eq!(layout.initial_rho, array![0.25]);
     let theta = array![-0.375];
     let eval = outerobjectivegradienthessian_labeled(
@@ -7256,8 +5518,8 @@ pub(crate) fn labeled_terminal_mode_keeps_one_outer_rho_for_two_physical_penalti
         EvalMode::ValueAndGradient,
     )
     .expect("tied labeled outer evaluation");
-    let physical = split_labeled_log_lambdas(&theta, &layout).expect("physical expansion");
-    assert_eq!(physical, vec![array![-0.375, -0.375]]);
+    let physical = expand_labeled_log_lambdas(&theta, &layout).expect("physical expansion");
+    assert_eq!(physical, array![-0.375, -0.375]);
     assert_eq!(
         eval.warm_start.rho, theta,
         "pullback must restore the semantic labeled coordinate on the warm cache",
@@ -7267,24 +5529,6 @@ pub(crate) fn labeled_terminal_mode_keeps_one_outer_rho_for_two_physical_penalti
         persistent.rho, theta,
         "persistent custom-family warm starts are keyed by outer/labeled rho, not physical slots",
     );
-
-    let objective = eval.objective;
-    let gradient = eval.gradient.clone();
-    let mode = CustomFamilyOwnedMode {
-        objective,
-        rho: theta.clone(),
-        hyper_values: Array1::zeros(0),
-        inner: eval.inner,
-        psi_scores: None,
-    };
-    let mut state = CustomOuterState::new(None);
-    state.install_terminal_mode(&theta, objective, &gradient, mode);
-    let terminal = state
-        .terminal_mode
-        .take()
-        .expect("the non-Clone mode must move exactly once into terminal ownership");
-    assert_eq!(terminal.mode.rho, theta);
-    assert_eq!(terminal.theta.len(), 1);
 }
 
 /// #2668 row 30: only an accepted outer iterate seeds the search. A trial the
@@ -7298,30 +5542,9 @@ pub(crate) fn rejected_outer_trial_never_displaces_the_incumbent_mode_2668() {
     let family = OneBlockGaussianFamily {
         y: array![0.3, -1.1, 0.8, 2.0, -0.4, 1.5],
     };
-    let specs = vec![ParameterBlockSpec {
-        name: "incumbent_seed".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0, -1.0],
-            [1.0, -0.6],
-            [1.0, -0.2],
-            [1.0, 0.2],
-            [1.0, 0.6],
-            [1.0, 1.0],
-        ])),
-        offset: Array1::zeros(6),
-        penalties: vec![PenaltyMatrix::Dense(Array2::<f64>::eye(2))],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(Array1::zeros(2)),
-        ..ParameterBlockSpec::defaults()
-    }];
-    let options = BlockwiseFitOptions {
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
-    let penalty_counts = validate_blockspecs(&specs).expect("valid incumbent-seed spec");
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("valid incumbent-seed layout");
+    let specs = vec![penalized_line("incumbent_seed")];
+    let options = BlockwiseFitOptions::default();
+    let layout = label_layout(&specs);
     let accepted_steps = Arc::new(AtomicUsize::new(0));
     let mut state = CustomOuterState::new_with_cold_signal(
         None,
@@ -7424,10 +5647,7 @@ pub(crate) fn owned_joint_penalty_geometry_uses_terminal_workspace_without_famil
             let beta = &block_states[0].beta;
             Ok(FamilyEvaluation {
                 log_likelihood: -0.5 * beta.dot(beta),
-                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                    gradient: -beta,
-                    hessian: SymmetricMatrix::Dense(Array2::eye(2)),
-                }],
+                blockworking_sets: vec![exact_newton_block(-beta, Array2::eye(2))],
             })
         }
 
@@ -7453,11 +5673,8 @@ pub(crate) fn owned_joint_penalty_geometry_uses_terminal_workspace_without_famil
         evaluations: Arc::new(AtomicUsize::new(0)),
     };
     let specs = vec![ParameterBlockSpec {
-        name: "joint_terminal_geometry".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::eye(2))),
-        offset: Array1::zeros(2),
         initial_beta: Some(array![0.25, -0.5]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("joint_terminal_geometry", Array2::eye(2))
     }];
     let joint_spec = gam_problem::JointPenaltySpec {
         label: Some("joint_precision".to_string()),
@@ -7470,7 +5687,6 @@ pub(crate) fn owned_joint_penalty_geometry_uses_terminal_workspace_without_famil
         .expect("valid joint-penalty layout");
     let theta = array![std::f64::consts::LN_2];
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         compute_covariance: true,
         ..BlockwiseFitOptions::default()
     };
@@ -7485,26 +5701,7 @@ pub(crate) fn owned_joint_penalty_geometry_uses_terminal_workspace_without_famil
         EvalMode::ValueAndGradient,
     )
     .expect("joint-penalty terminal evaluation");
-    let workspace = evaluated
-        .inner
-        .joint_workspace
-        .as_ref()
-        .expect("terminal mode must retain returned-beta Hessian workspace");
     let evaluations_before_assembly = family.evaluations.load(Ordering::Relaxed);
-    let source = exact_newton_joint_hessian_source_from_workspace(
-        workspace,
-        2,
-        MaterializationIntent::LogdetFactorization,
-        "joint-penalty terminal test Hessian",
-    )
-    .expect("terminal Hessian source")
-    .expect("terminal Hessian source must be present");
-    let hessian = materialize_joint_hessian_source(
-        &source,
-        2,
-        "joint-penalty terminal test Hessian materialization",
-    )
-    .expect("terminal Hessian materialization");
     let bundle = gam_problem::JointPenaltyBundle::from_validated_geometry(
         Arc::clone(&layout.joint_specs),
         Arc::clone(&layout.joint_roots),
@@ -7516,18 +5713,8 @@ pub(crate) fn owned_joint_penalty_geometry_uses_terminal_workspace_without_famil
         joint_penalties: Some(Arc::new(bundle)),
         ..options.clone()
     };
-    let per_block = split_labeled_log_lambdas(&theta, &layout).expect("empty block rho layout");
-    let posterior = compute_joint_posterior(
-        &family,
-        &specs,
-        &evaluated.inner.block_states,
-        &per_block,
-        &assembly_options,
-        Some(&hessian),
-        evaluated.inner.terminal_working_sets.as_deref(),
-        evaluated.inner.joint_workspace.as_ref(),
-        evaluated.inner.terminal_likelihood_score.as_ref(),
-    )
+    let posterior =
+        compute_joint_posterior(&family, &specs, &evaluated.inner, &assembly_options)
     .expect("joint terminal posterior");
     let covariance = posterior
         .covariance_conditional
@@ -7576,10 +5763,7 @@ pub(crate) fn owned_mode_finalizer_preserves_prior_and_active_jeffreys_without_r
             let beta = block_states[0].beta[0];
             Ok(FamilyEvaluation {
                 log_likelihood: -0.25 * beta * beta,
-                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                    gradient: array![-0.5 * beta],
-                    hessian: SymmetricMatrix::Dense(array![[0.5]]),
-                }],
+                blockworking_sets: vec![exact_newton_block(array![-0.5 * beta], array![[0.5]])],
             })
         }
 
@@ -7617,25 +5801,10 @@ pub(crate) fn owned_mode_finalizer_preserves_prior_and_active_jeffreys_without_r
     let family = ActiveJeffreysQuadraticFamily {
         evaluations: Arc::new(AtomicUsize::new(0)),
     };
-    let specs = vec![ParameterBlockSpec {
-        name: "active_jeffreys".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..ParameterBlockSpec::defaults()
-    }];
-    let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
+    let specs = vec![penalized_coefficient("active_jeffreys")];
+    let options = BlockwiseFitOptions::default();
     let rho = array![0.0];
-    let penalty_counts = validate_blockspecs(&specs).expect("valid test block");
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("valid labeled layout");
+    let layout = label_layout(&specs);
     let flat = outerobjectivegradienthessian_labeled(
         &family,
         &specs,
@@ -7676,29 +5845,15 @@ pub(crate) fn owned_mode_finalizer_preserves_prior_and_active_jeffreys_without_r
         beta: beta.clone(),
         eta: specs[0].design.apply(&beta),
     }];
-    let (phi, _, _) =
-        custom_family_outer_jeffreys_hphi(&family, &states, &specs, &block_param_ranges(&specs))
-            .expect("Jeffreys profile probe")
-            .expect("absolute curvature below one must arm the Jeffreys profile");
+    let phi = OuterJeffreys::at(&family, &states, &specs)
+        .expect("Jeffreys profile probe")
+        .expect("absolute curvature below one must arm the Jeffreys profile")
+        .value;
     assert_ne!(phi.to_bits(), 0.0_f64.to_bits());
     let evaluations_before_finalization = family.evaluations.load(Ordering::Relaxed);
 
     let objective = profiled.objective;
-    let inner_recomposition = inner_penalized_objective(
-        &profiled.inner,
-        include_exact_newton_logdet_h(&family, &options),
-        include_exact_newton_logdet_s(&family, &options),
-        "prior-bearing terminal test mode",
-    )
-    .expect("owned-inner objective probe");
-    assert_ne!(
-        inner_recomposition.to_bits(),
-        flat.objective.to_bits(),
-        "active evaluator-side Jeffreys/Firth augmentation must not be recoverable by reconstructing from inner summary fields",
-    );
     let terminal = CustomFamilyTerminalMode {
-        theta: rho.clone(),
-        objective,
         gradient: profiled.gradient,
         mode: CustomFamilyOwnedMode {
             objective,
@@ -7731,49 +5886,25 @@ pub(crate) fn owned_mode_finalizer_preserves_prior_and_active_jeffreys_without_r
 
 #[test]
 pub(crate) fn failed_terminal_probe_clears_stale_owned_mode() {
-    let specs = vec![ParameterBlockSpec {
-        name: "failed_terminal_probe".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..ParameterBlockSpec::defaults()
-    }];
-    let theta = array![0.0];
-    let hyper_layout = test_design_hyper_layout(vec![vec![]]);
-    let evaluated = evaluate_custom_family_joint_hyper_owned(
-        &OneBlockIdentityFamily,
-        &specs,
-        &BlockwiseFitOptions {
-            use_remlobjective: false,
-            compute_covariance: false,
-            ..BlockwiseFitOptions::default()
-        },
-        &theta,
-        &hyper_layout,
-        None,
-        EvalMode::ValueOnly,
-    )
-    .expect("stale terminal mode fixture");
-    let objective = evaluated.result.objective;
-    let mode = CustomFamilyOwnedMode {
-        objective,
-        rho: theta.clone(),
-        hyper_values: Array1::zeros(0),
-        inner: evaluated.mode.inner,
-        psi_scores: None,
+    let specs = vec![penalized_coefficient("failed_terminal_probe")];
+    let options = BlockwiseFitOptions::default();
+    let layout = label_layout(&specs);
+    let criterion = crate::outer_search::OuterCriterion {
+        specs: &specs,
+        options: &options,
+        layout: &layout,
+        rho_prior: &gam_problem::RhoPrior::Flat,
+        canonical_start: None,
+        hessian_declared: false,
     };
+    let order = gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient;
     let mut state = CustomOuterState::new(None);
-    state.install_terminal_mode(&theta, objective, &array![0.0], mode);
+    criterion
+        .evaluate(&OneBlockIdentityFamily, &mut state, &array![0.0], order)
+        .expect("the criterion is priced at the start");
     assert!(state.terminal_mode.is_some());
-
-    // This is the transaction boundary used immediately before every
-    // derivative-bearing outer probe. A subsequent Err/infeasible return does
-    // not reinstall anything, so the previous successful basin cannot leak
-    // into certified assembly.
-    state.begin_terminal_evaluation();
+    let failed = criterion.evaluate(&OneBlockIdentityFamily, &mut state, &array![f64::NAN], order);
+    assert!(failed.is_err() || failed.is_ok_and(|eval| !eval.cost.is_finite()));
     assert!(
         state.terminal_mode.is_none(),
         "a failed derivative probe must leave no stale terminal mode",
@@ -7784,14 +5915,7 @@ pub(crate) fn failed_terminal_probe_clears_stale_owned_mode() {
 pub(crate) fn returned_mode_finalizer_preserves_owned_mode_without_family_replay() {
     let family = OneStepReturnedSaddleFamily::new(0.125);
     let specs = one_step_returned_saddle_specs_with_outer_coordinate();
-    // The cycle cap is deliberately NOT pinned to 2 here. Two cycles is the
-    // budget the saddle-escape tests measure -- it is exactly what the escape
-    // costs on the unpenalized geometry -- and it is a statement about the
-    // escape, not about this boundary. What this test needs from the inner solve
-    // is only that the mode it hands the finalizer is converged, so it uses the
-    // production budget.
     let options = BlockwiseFitOptions {
-        use_remlobjective: false,
         compute_covariance: true,
         ..BlockwiseFitOptions::default()
     };
@@ -7871,83 +5995,40 @@ pub(crate) fn returned_mode_finalizer_preserves_owned_mode_without_family_replay
 }
 
 #[test]
-pub(crate) fn returned_mode_finalizer_rejects_different_certified_theta() {
+pub(crate) fn returned_mode_finalizer_rejects_another_certificate() {
     let family = OneStepReturnedSaddleFamily::new(0.125);
     let specs = one_step_returned_saddle_specs();
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 2,
-        use_remlobjective: false,
-        compute_covariance: true,
-        ..BlockwiseFitOptions::default()
+    let options = BlockwiseFitOptions { compute_covariance: true, ..Default::default() };
+    let refusal = |theta: Array1<f64>, certified_theta: Array1<f64>, objective_shift: f64| {
+        let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
+            &family,
+            &specs,
+            &options,
+            &Array1::zeros(0),
+            Arc::new(test_design_hyper_layout(vec![Vec::new(); specs.len()])),
+            &[None],
+            EvalMode::ValueOnly,
+        )
+        .expect("the bounded hard case should select a mode");
+        let certified_outer =
+            certified_test_outer(certified_theta, selection.result.objective + objective_shift);
+        fit_custom_family_fixed_log_lambdas_from_mode_selection(
+            &family,
+            &specs,
+            &options,
+            selection,
+            &theta,
+            &certified_outer,
+        )
+        .expect_err("another optimum's certificate cannot mint the fit")
+        .to_string()
     };
-    let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
-        &family,
-        &specs,
-        &options,
-        &Array1::zeros(0),
-        Arc::new(test_design_hyper_layout(
-            (0..specs.len()).map(|_| Vec::new()).collect(),
-        )),
-        &[None],
-        EvalMode::ValueOnly,
-    )
-    .expect("the bounded hard case should select a mode");
-    let objective = selection.result.objective;
-    let certified_outer = certified_test_outer(array![2.0], objective);
-    let error = fit_custom_family_fixed_log_lambdas_from_mode_selection(
-        &family,
-        &specs,
-        &options,
-        selection,
-        &array![1.0],
-        &certified_outer,
-    )
-    .expect_err("a certificate at a different full theta cannot mint the fit");
+    let theta = refusal(array![1.0], array![2.0], 0.0);
+    assert!(theta.contains("full hyperparameter vector"), "unexpected error: {theta}");
+    let objective = refusal(array![0.0], array![0.0], 1.0);
     assert!(
-        error.to_string().contains("full hyperparameter vector"),
-        "unexpected error: {error}",
-    );
-}
-
-#[test]
-pub(crate) fn returned_mode_finalizer_rejects_different_certified_objective() {
-    let family = OneStepReturnedSaddleFamily::new(0.125);
-    let specs = one_step_returned_saddle_specs();
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 2,
-        use_remlobjective: false,
-        compute_covariance: true,
-        ..BlockwiseFitOptions::default()
-    };
-    let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
-        &family,
-        &specs,
-        &options,
-        &Array1::zeros(0),
-        Arc::new(test_design_hyper_layout(
-            (0..specs.len()).map(|_| Vec::new()).collect(),
-        )),
-        &[None],
-        EvalMode::ValueOnly,
-    )
-    .expect("the bounded hard case should select a mode");
-    let selected_theta = Array1::zeros(1);
-    let certified_outer =
-        certified_test_outer(selected_theta.clone(), selection.result.objective + 1.0);
-    let error = fit_custom_family_fixed_log_lambdas_from_mode_selection(
-        &family,
-        &specs,
-        &options,
-        selection,
-        &selected_theta,
-        &certified_outer,
-    )
-    .expect_err("a different certified objective cannot mint the selected-mode fit");
-    assert!(
-        error
-            .to_string()
-            .contains("does not belong to the certified outer optimum"),
-        "unexpected error: {error}",
+        objective.contains("does not belong to the certified outer optimum"),
+        "unexpected error: {objective}",
     );
 }
 
@@ -7961,14 +6042,14 @@ mod joint_hessian_drift_fd_979;
 
 mod residual_summand_floor_2976;
 mod walk_endpoint_mode_2627;
-mod warm_start_retention_2996;
+
+mod completion_psi_partials_2945;
 
 // ── `D_β H_Φ`: the Jeffreys curvature's own β-drift (#2765) ─────────────────
 //
 // The outer criterion folds `H_Φ` into `½ log|H + S_λ + H_Φ|`, so its analytic
 // gradient carries `½ tr[(·)⁻¹ D_β H_Φ[v_k]]` beside the likelihood drift
-// `D_β H[v_k]`. That term is built by
-// `custom_family_outer_jeffreys_hphi_drift_batched`, and nothing differenced it
+// `D_β H[v_k]`. That term is built by `JeffreysCalculus`, and nothing differenced it
 // against the object it claims to differentiate: the shipped coverage is
 // laziness/call-count and per-direction-vs-batched agreement, both of which a
 // consistently wrong drift passes. This gate closes that, in the same shape as
@@ -8039,8 +6120,7 @@ impl JeffreysThirdInformationDerivative for BetaDependentJeffreysInformationFami
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        assert_states_finite(block_states, "beta-dependent Jeffreys third drift");
-        assert_specs_consistent(specs, "beta-dependent Jeffreys third drift");
+        assert_hook_inputs(block_states, specs, "beta-dependent Jeffreys third drift");
         assert!(
             d_beta_u_flat
                 .iter()
@@ -8055,14 +6135,7 @@ impl JeffreysThirdInformationDerivative for BetaDependentJeffreysInformationFami
 
 impl CustomFamily for BetaDependentJeffreysInformationFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n = block_states[0].eta.len();
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![BlockWorkingSet::Diagonal {
-                working_response: Array1::zeros(n),
-                working_weights: Array1::ones(n),
-            }],
-        })
+        Ok(flat_evaluation(block_states))
     }
 
     fn joint_jeffreys_term_required(&self) -> bool {
@@ -8107,8 +6180,7 @@ impl CustomFamily for BetaDependentJeffreysInformationFamily {
         specs: &[ParameterBlockSpec],
         d_beta_u_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        assert_states_finite(block_states, "beta-dependent Jeffreys second drift");
-        assert_specs_consistent(specs, "beta-dependent Jeffreys second drift");
+        assert_hook_inputs(block_states, specs, "beta-dependent Jeffreys second drift");
         // `H` is quadratic in beta, so its SECOND directional derivative is
         // constant in beta -- which is a statement about this fixture, not a
         // licence to ignore the state: the assertion above is what says the
@@ -8123,8 +6195,7 @@ impl CustomFamily for BetaDependentJeffreysInformationFamily {
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_states_finite(block_states, "beta-dependent Jeffreys mixed drift");
-        assert_specs_consistent(specs, "beta-dependent Jeffreys mixed drift");
+        assert_hook_inputs(block_states, specs, "beta-dependent Jeffreys mixed drift");
         let [axis0, axis1] = Self::information_second_axes(d_beta_u_flat);
         Ok(Some(&axis0 * d_beta_v_flat[0] + &axis1 * d_beta_v_flat[1]))
     }
@@ -8175,12 +6246,13 @@ fn the_jeffreys_value_refuses_a_point_whose_information_is_unavailable_2765() {
 
     let family = RefusingJeffreysInformationFamily;
     let specs = vec![jeffreys_seam_spec(2)];
-    let ranges = block_param_ranges(&specs);
     let z_joint = Array2::<f64>::eye(2);
 
     let feasible = vec![jeffreys_seam_state(array![0.7, -0.4])];
-    let value = custom_family_joint_jeffreys_value(&family, &feasible, &specs, &ranges, &z_joint)
-        .expect("a feasible point has a Jeffreys value");
+    let value = JeffreysInformation::at(&family, &feasible, &specs, &z_joint)
+        .expect("a feasible point has a Jeffreys value")
+        .expect("the family states its information")
+        .value();
     assert!(
         value.phi.is_finite() && value.phi != 0.0,
         "phi={}",
@@ -8189,8 +6261,9 @@ fn the_jeffreys_value_refuses_a_point_whose_information_is_unavailable_2765() {
     assert!(value.roundoff > 0.0, "roundoff={}", value.roundoff);
 
     let infeasible = vec![jeffreys_seam_state(array![-0.7, -0.4])];
-    let error = custom_family_joint_jeffreys_value(&family, &infeasible, &specs, &ranges, &z_joint)
-        .expect_err("an unavailable information is a refusal of the point, not Φ = 0");
+    let error = JeffreysInformation::at(&family, &infeasible, &specs, &z_joint)
+        .err()
+        .expect("an unavailable information is a refusal of the point, not Φ = 0");
     assert!(
         error
             .to_string()
@@ -8199,34 +6272,40 @@ fn the_jeffreys_value_refuses_a_point_whose_information_is_unavailable_2765() {
     );
 }
 
+fn active_jeffreys_calculus<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    states: &[ParameterBlockState],
+    specs: &[ParameterBlockSpec],
+) -> Arc<JeffreysCalculus<F>> {
+    OuterJeffreys::at(family, states, specs)
+        .expect("Jeffreys term")
+        .expect("an active Jeffreys term")
+        .calculus
+}
+
 /// `D_β H_Φ[δ]` must match a Richardson-certified central difference of the
 /// `H_Φ` the same helper pair produces.
 #[test]
 fn outer_jeffreys_hphi_drift_matches_a_central_difference_of_hphi_2765() {
     let family = BetaDependentJeffreysInformationFamily;
     let specs = vec![jeffreys_seam_spec(2)];
-    let ranges = block_param_ranges(&specs);
     let beta = array![0.7, -0.4];
     let direction = array![0.35, 0.22];
 
     let hphi_at = |t: f64| -> Array2<f64> {
         let states = vec![jeffreys_seam_state(&beta + &(&direction * t))];
         // The drift is `D_β H_Φ`; the mode-response completion does not enter it.
-        let (_, hphi, _) = custom_family_outer_jeffreys_hphi(&family, &states, &specs, &ranges)
+        OuterJeffreys::at(&family, &states, &specs)
             .expect("Jeffreys term")
-            .expect("the small information keeps the conditioning gate active");
-        hphi
+            .expect("the small information keeps the conditioning gate active")
+            .curvature
     };
 
     let states = vec![jeffreys_seam_state(beta.clone())];
-    let drift = custom_family_outer_jeffreys_hphi_drift_batched(&family, &states, &specs, &ranges)
-        .expect("Jeffreys drift construction")
-        .expect("an active Jeffreys geometry exposes a drift");
-    let analytic = drift
-        .criterion_first(std::slice::from_ref(&direction))
+    let analytic = active_jeffreys_calculus(&family, &states, &specs)
+        .first(std::slice::from_ref(&direction), false)
         .expect("drift evaluation")
         .pop()
-        .flatten()
         .expect("the drift is defined along this direction");
 
     let h = 1e-3;
@@ -8269,11 +6348,8 @@ fn outer_jeffreys_hphi_drift_matches_a_central_difference_of_hphi_2765() {
 fn batched_mixed_jeffreys_drift_matches_each_pair_alone_979() {
     let family = BetaDependentJeffreysInformationFamily;
     let specs = vec![jeffreys_seam_spec(2)];
-    let ranges = block_param_ranges(&specs);
     let states = vec![jeffreys_seam_state(array![0.7, -0.4])];
-    let drift = custom_family_outer_jeffreys_hphi_drift_batched(&family, &states, &specs, &ranges)
-        .expect("Jeffreys drift construction")
-        .expect("an active Jeffreys geometry exposes a drift");
+    let calculus = active_jeffreys_calculus(&family, &states, &specs);
     let responses = [array![0.35, 0.22], array![-0.18, 0.41], array![0.05, -0.3]];
     let mut pairs = Vec::new();
     for left in 0..responses.len() {
@@ -8281,10 +6357,11 @@ fn batched_mixed_jeffreys_drift_matches_each_pair_alone_979() {
             pairs.push((responses[left].clone(), responses[right].clone()));
         }
     }
-    let together = (drift.second)(&pairs).expect("batched mixed drift");
+    let together = calculus.second(&pairs, false).expect("batched mixed drift");
     assert_eq!(together.len(), pairs.len());
     for (pair, batched) in pairs.iter().zip(&together) {
-        let alone = (drift.second)(std::slice::from_ref(pair))
+        let alone = calculus
+            .second(std::slice::from_ref(pair), false)
             .expect("single-pair mixed drift")
             .pop()
             .expect("one pair yields one drift");
@@ -8309,22 +6386,21 @@ fn batched_mixed_jeffreys_drift_matches_each_pair_alone_979() {
 fn completion_drift_along_repeated_responses_matches_a_fresh_drift_979() {
     let family = BetaDependentJeffreysInformationFamily;
     let specs = vec![jeffreys_seam_spec(2)];
-    let ranges = block_param_ranges(&specs);
     let states = vec![jeffreys_seam_state(array![0.7, -0.4])];
-    let build = || {
-        custom_family_outer_jeffreys_hphi_drift_batched(&family, &states, &specs, &ranges)
-            .expect("Jeffreys drift construction")
-            .expect("an active Jeffreys geometry exposes a drift")
-    };
+    let build = || active_jeffreys_calculus(&family, &states, &specs);
     let kept = build();
     let responses = [array![0.35, 0.22], array![-0.18, 0.41], array![0.05, -0.3]];
     for repeat in 0..2 {
         for left in 0..responses.len() {
             for right in 0..responses.len() {
-                let u = -&responses[right];
+                let along = Direction::Beta(&responses[right]);
                 let v = &responses[left];
-                let along_kept = (kept.completion_beta)(&u, v).expect("completion along kept responses");
-                let fresh = (build().completion_beta)(&u, v).expect("completion from a fresh drift");
+                let along_kept = kept
+                    .completion_action(along, v)
+                    .expect("completion along kept responses");
+                let fresh = build()
+                    .completion_action(along, v)
+                    .expect("completion from a fresh drift");
                 assert!(
                     along_kept.iter().any(|value| *value != 0.0),
                     "pair ({left},{right}): the fixture must exercise a nonzero completion"
@@ -8395,8 +6471,7 @@ impl JeffreysThirdInformationDerivative for GateBandCompletionFamily {
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        assert_states_finite(block_states, "gate-band completion third drift");
-        assert_specs_consistent(specs, "gate-band completion third drift");
+        assert_hook_inputs(block_states, specs, "gate-band completion third drift");
         assert!(
             d_beta_u_flat.iter().chain(d_beta_v_flat.iter()).all(|value| value.is_finite()),
             "gate-band completion third drift: directions must be finite"
@@ -8414,8 +6489,7 @@ impl JeffreysCompletionOuterDerivatives for GateBandCompletionFamily {
         weight: &Array2<f64>,
         d_beta_u_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_states_finite(block_states, "gate-band completion directional contracted trace");
-        assert_specs_consistent(specs, "gate-band completion directional contracted trace");
+        assert_hook_inputs(block_states, specs, "gate-band completion directional contracted trace");
         assert!(
             weight.iter().chain(d_beta_u_flat.iter()).all(|value| value.is_finite()),
             "gate-band completion directional contracted trace: inputs must be finite"
@@ -8431,8 +6505,7 @@ impl JeffreysCompletionOuterDerivatives for GateBandCompletionFamily {
         d_beta_u_flat: &Array1<f64>,
         d_beta_w_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_states_finite(block_states, "gate-band completion second contracted trace");
-        assert_specs_consistent(specs, "gate-band completion second contracted trace");
+        assert_hook_inputs(block_states, specs, "gate-band completion second contracted trace");
         assert!(
             weight
                 .iter()
@@ -8487,8 +6560,7 @@ impl CustomFamily for GateBandCompletionFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_states_finite(block_states, "gate-band completion contracted trace");
-        assert_specs_consistent(specs, "gate-band completion contracted trace");
+        assert_hook_inputs(block_states, specs, "gate-band completion contracted trace");
         // `⟨W, H''[e_a, e_b]⟩ = Σ_r 2·x_ra·x_rb·(x_rᵀ W x_r)`.
         let design = Self::design();
         let mut out = Array2::<f64>::zeros((2, 2));
@@ -8526,12 +6598,7 @@ pub(crate) fn completion_priced_outer_hessian_matches_central_differences_with_g
     let mut spec = default_diagonal_exact_hook_spec();
     spec.initial_beta = Some(Array1::zeros(2));
     let specs = [spec];
-    let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        use_outer_hessian: true,
-        compute_covariance: false,
-        ..BlockwiseFitOptions::default()
-    };
+    let options = BlockwiseFitOptions::default();
     let hyper_layout = test_design_hyper_layout(vec![vec![]]);
     let family = GateBandCompletionFamily;
     let evaluate = |rho: f64, mode: EvalMode| {
@@ -8651,13 +6718,10 @@ pub(crate) fn fold_third_derivative_prices_a_moving_curvature_drift_2765() {
         second_scale: 1.0,
     };
     let specs = [ParameterBlockSpec {
-        name: "quartic".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.75]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("quartic", array![[1.0]])
     }];
     let states_at = |t: f64| {
         let beta = array![0.75 + t];
@@ -8683,17 +6747,7 @@ pub(crate) fn fold_third_derivative_prices_a_moving_curvature_drift_2765() {
 
     let states = states_at(0.0);
     let synced = Arc::new(states.clone());
-    let dh =
-        crate::joint_newton::exact_newton_dh_closure(&family, Arc::clone(&synced), &specs, 1, false, 1.0, None);
-    let d2h =
-        crate::joint_newton::exact_newton_d2h_closure(&family, Arc::clone(&synced), &specs, 1, false, 1.0, None);
-    let provider = crate::inner_blockwise_fit::BorrowedJointDerivProvider {
-        compute_dh: &dh,
-        compute_dh_many: None,
-        compute_d2h: &d2h,
-        compute_d2h_many: None,
-        stationarity_motion: None,
-    };
+    let provider = joint_curvature_drifts(&family, &synced, &specs, 1, None);
     let (third, completion) =
         gam_solve::estimate::reml::reml_outer_engine::inner_mode_third_derivative(&provider, &array![1.0])
             .expect("t3 along the curvature's direction");
@@ -8709,13 +6763,105 @@ pub(crate) fn fold_third_derivative_prices_a_moving_curvature_drift_2765() {
     );
 }
 
+/// [`GateBandCompletionFamily`] with its contracted-trace completion and no declared third
+/// information derivative.
+#[derive(Clone)]
+struct GateBandWithoutThirdDerivativeFamily;
+
+impl JeffreysCompletionOuterDerivatives for GateBandWithoutThirdDerivativeFamily {
+    fn contracted_trace_hessian_directional(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        weight: &Array2<f64>,
+        d_beta_u_flat: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        GateBandCompletionFamily.contracted_trace_hessian_directional(
+            block_states,
+            specs,
+            weight,
+            d_beta_u_flat,
+        )
+    }
+
+    fn contracted_trace_hessian_second_directional(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        weight: &Array2<f64>,
+        d_beta_u_flat: &Array1<f64>,
+        d_beta_w_flat: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        GateBandCompletionFamily.contracted_trace_hessian_second_directional(
+            block_states,
+            specs,
+            weight,
+            d_beta_u_flat,
+            d_beta_w_flat,
+        )
+    }
+}
+
+impl CustomFamily for GateBandWithoutThirdDerivativeFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        GateBandCompletionFamily.evaluate(block_states)
+    }
+
+    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+        true
+    }
+
+    fn diagonalworking_weights_directional_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        block_idx: usize,
+        d_eta: &Array1<f64>,
+    ) -> Result<Option<Array1<f64>>, String> {
+        GateBandCompletionFamily.diagonalworking_weights_directional_derivative(
+            block_states,
+            block_idx,
+            d_eta,
+        )
+    }
+
+    fn exact_newton_joint_hessiansecond_directional_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        u: &Array1<f64>,
+        v: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        GateBandCompletionFamily
+            .exact_newton_joint_hessiansecond_directional_derivative(block_states, u, v)
+    }
+
+    fn joint_jeffreys_term_required(&self) -> bool {
+        true
+    }
+
+    fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        weight: &Array2<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        GateBandCompletionFamily
+            .joint_jeffreys_information_contracted_trace_hessian_with_specs(block_states, specs, weight)
+    }
+
+    fn jeffreys_completion_outer_derivatives(
+        &self,
+    ) -> Option<&dyn JeffreysCompletionOuterDerivatives> {
+        Some(self)
+    }
+}
+
 /// gam#2765 / gam#979: the fold record's `t₃` on a live, moving Jeffreys completion. The
 /// `GateBandCompletionFamily` mode sits at `β = 0`, where nothing moves along `v`, so the pin searches
 /// coefficient states for one where the conditioning gate is armed and moving and `vᵀ M(β + t·v) v`,
 /// `M = H + H_Φ + completion`, is resolved by its central difference along the softest eigenvector.
 /// There the production third derivative through the Jeffreys-aware provider matches the difference
 /// with the completion priced in the log-determinant drift, and with it carried by the
-/// right-hand-side correction. A provider that declares the completion's derivatives not supplied
+/// right-hand-side correction. The same family without a declared third information derivative
 /// records `NotSupplied` and misses the difference by more than its bar: the positive control that
 /// the right-hand-side term is seen. The penalty does not move with `β`, so it drops out.
 #[test]
@@ -8725,7 +6871,6 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
     spec.initial_beta = Some(Array1::zeros(2));
     let specs = [spec];
     let family = GateBandCompletionFamily;
-    let ranges = block_param_ranges(&specs);
     let states_at = |beta: &Array1<f64>| {
         let eta = specs[0].design.apply(beta);
         vec![ParameterBlockState {
@@ -8737,9 +6882,8 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
         let information = family
             .exact_newton_joint_hessian_with_specs(states, &specs)
             .ok()??;
-        let (_, hphi, completion) =
-            custom_family_outer_jeffreys_hphi(&family, states, &specs, &ranges).ok()??;
-        Some(&information + &hphi + &completion?)
+        let jeffreys = OuterJeffreys::at(&family, states, &specs).ok()??;
+        Some(&information + &jeffreys.curvature + &jeffreys.completion)
     };
     let candidates = [
         array![0.4, -0.3],
@@ -8779,36 +6923,24 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
     let states = states_at(&beta);
     let total = 2;
     let synced = Arc::new(states.clone());
-    let dh =
-        crate::joint_newton::exact_newton_dh_closure(&family, Arc::clone(&synced), &specs, total, false, 1.0, None);
-    let d2h =
-        crate::joint_newton::exact_newton_d2h_closure(&family, Arc::clone(&synced), &specs, total, false, 1.0, None);
-    for arm in ["priced in the drift", "carried by the right-hand side", "not supplied"] {
-        let mut drift =
-            custom_family_outer_jeffreys_hphi_drift_batched(&family, &states, &specs, &ranges)
-                .expect("Jeffreys drift construction")
-                .expect("an active Jeffreys geometry exposes a drift");
-        assert!(
-            drift.completion_first.is_some() && drift.completion_derivatives_supplied,
-            "the family exposes the completion's drifts and derivatives"
-        );
-        drift.completion_present = true;
-        if arm != "priced in the drift" {
-            drift.completion_first = None;
-            drift.completion_second = None;
-        }
-        if arm == "not supplied" {
-            drift.completion_derivatives_supplied = false;
-        }
-        let base = crate::inner_blockwise_fit::BorrowedJointDerivProvider {
-            compute_dh: &dh,
-            compute_dh_many: None,
-            compute_d2h: &d2h,
-            compute_d2h_many: None,
-            stationarity_motion: None,
+    let supplied = active_jeffreys_calculus(&family, &states, &specs);
+    let declined = active_jeffreys_calculus(&GateBandWithoutThirdDerivativeFamily, &states, &specs);
+    let arms: [(&str, Arc<dyn JeffreysDrifts>, bool); 3] = [
+        ("priced in the drift", supplied.clone(), true),
+        ("carried by the right-hand side", supplied, false),
+        ("not supplied", declined, false),
+    ];
+    for (arm, drifts, completion_priced) in arms {
+        let base = joint_curvature_drifts(&family, &synced, &specs, total, None);
+        let provider = JeffreysAwareJointDerivatives {
+            inner: Box::new(base),
+            jeffreys: CriterionJeffreysDrifts {
+                drifts,
+                completion_priced,
+                scale: 1.0,
+            },
+            p: total,
         };
-        let provider =
-            crate::joint_derivatives::JeffreysHphiAwareJointDerivatives::new(Box::new(base), drift, total);
         let (third, completion) =
             inner_mode_third_derivative(&provider, &direction).expect("t3 along the softest direction");
         eprintln!(
@@ -8830,143 +6962,4 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
             );
         }
     }
-}
-
-/// gam#2765: the drift builder reads whether a completion's motion can be priced from the family's
-/// declaration. `GateBandCompletionFamily` declares its third information derivative, so its drift
-/// marks the completion's derivatives supplied. The same family without that declaration keeps its
-/// contracted-trace completion and is marked not supplied, which the fold record reports as
-/// `NotSupplied` instead of asking for derivatives that do not exist.
-#[test]
-pub(crate) fn a_completion_without_declared_derivatives_is_marked_not_supplied_2765() {
-    #[derive(Clone)]
-    struct GateBandWithoutThirdDerivativeFamily;
-
-    impl JeffreysCompletionOuterDerivatives for GateBandWithoutThirdDerivativeFamily {
-        fn contracted_trace_hessian_directional(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            weight: &Array2<f64>,
-            d_beta_u_flat: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            GateBandCompletionFamily.contracted_trace_hessian_directional(
-                block_states,
-                specs,
-                weight,
-                d_beta_u_flat,
-            )
-        }
-
-        fn contracted_trace_hessian_second_directional(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            weight: &Array2<f64>,
-            d_beta_u_flat: &Array1<f64>,
-            d_beta_w_flat: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            GateBandCompletionFamily.contracted_trace_hessian_second_directional(
-                block_states,
-                specs,
-                weight,
-                d_beta_u_flat,
-                d_beta_w_flat,
-            )
-        }
-    }
-
-    impl CustomFamily for GateBandWithoutThirdDerivativeFamily {
-        fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-            GateBandCompletionFamily.evaluate(block_states)
-        }
-
-        fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
-            true
-        }
-
-        fn diagonalworking_weights_directional_derivative(
-            &self,
-            block_states: &[ParameterBlockState],
-            block_idx: usize,
-            d_eta: &Array1<f64>,
-        ) -> Result<Option<Array1<f64>>, String> {
-            GateBandCompletionFamily.diagonalworking_weights_directional_derivative(
-                block_states,
-                block_idx,
-                d_eta,
-            )
-        }
-
-        fn exact_newton_joint_hessiansecond_directional_derivative(
-            &self,
-            block_states: &[ParameterBlockState],
-            u: &Array1<f64>,
-            v: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            GateBandCompletionFamily
-                .exact_newton_joint_hessiansecond_directional_derivative(block_states, u, v)
-        }
-
-        fn joint_jeffreys_term_required(&self) -> bool {
-            true
-        }
-
-        fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            weight: &Array2<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            GateBandCompletionFamily
-                .joint_jeffreys_information_contracted_trace_hessian_with_specs(block_states, specs, weight)
-        }
-
-        fn jeffreys_completion_outer_derivatives(
-            &self,
-        ) -> Option<&dyn JeffreysCompletionOuterDerivatives> {
-            Some(self)
-        }
-    }
-
-    let mut spec = default_diagonal_exact_hook_spec();
-    spec.initial_beta = Some(Array1::zeros(2));
-    let specs = [spec];
-    let ranges = block_param_ranges(&specs);
-    let states = [Array1::zeros(2), array![0.4, -0.3], array![0.8, 0.5]]
-        .into_iter()
-        .map(|beta| {
-            let eta = specs[0].design.apply(&beta);
-            vec![ParameterBlockState { beta, eta }]
-        })
-        .find(|states| {
-            custom_family_outer_jeffreys_hphi_drift_batched(
-                &GateBandCompletionFamily,
-                states,
-                &specs,
-                &ranges,
-            )
-            .is_ok_and(|drift| drift.is_some())
-        })
-        .expect("a searched state arms the Jeffreys term");
-    let declared =
-        custom_family_outer_jeffreys_hphi_drift_batched(&GateBandCompletionFamily, &states, &specs, &ranges)
-            .expect("Jeffreys drift construction")
-            .expect("the searched state arms the Jeffreys term");
-    assert!(
-        declared.completion_derivatives_supplied,
-        "a family declaring its third information derivative supplies the completion's derivatives"
-    );
-    let undeclared = custom_family_outer_jeffreys_hphi_drift_batched(
-        &GateBandWithoutThirdDerivativeFamily,
-        &states,
-        &specs,
-        &ranges,
-    )
-    .expect("Jeffreys drift construction")
-    .expect("the same state arms the Jeffreys term");
-    assert!(
-        undeclared.completion_first.is_some() && !undeclared.completion_derivatives_supplied,
-        "a completion without a declared third information derivative is marked not supplied"
-    );
 }

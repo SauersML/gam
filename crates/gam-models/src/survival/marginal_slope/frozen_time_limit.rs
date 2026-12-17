@@ -664,11 +664,10 @@ fn unpenalized_constant_column(spec: &ParameterBlockSpec, s_lambda: &Array2<f64>
 ///
 /// `blocks` are the fit's block specifications, `states` the point's coefficient
 /// states and `s_lambdas` each block's `S_λ` at the point's smoothing
-/// parameters; `fit_log_likelihood` and `fit_penalty` are the point's own `ℓ`
-/// and `½·βᵀS_λβ`, so the objective compared is the one its solve minimised.
-/// The per-block penalties must reproduce `fit_penalty` within the rounding
-/// envelope of two independently assembled values, since the slope-hinge limit
-/// keeps the marginal block's share of it.
+/// parameters; `fit_log_likelihood` and `block_penalties` are the point's own `ℓ`
+/// and each block's `½·βᵀS_λβ` as its solve formed them, so the objective compared
+/// is the one it minimised. The slope-hinge limit keeps the marginal block's share,
+/// so a penalty on all blocks together (`None`) leaves the limits underived.
 pub(crate) fn frozen_time_identification(
     family: &SurvivalMarginalSlopeFamily,
     geometry: &FrozenTimeGeometry,
@@ -676,7 +675,7 @@ pub(crate) fn frozen_time_identification(
     states: &[ParameterBlockState],
     s_lambdas: &[Array2<f64>],
     fit_log_likelihood: f64,
-    fit_penalty: f64,
+    block_penalties: Option<&[f64]>,
 ) -> Result<FrozenTimeIdentification, String> {
     let not_derived = |configuration: &'static str| -> Result<FrozenTimeIdentification, String> {
         Ok(FrozenTimeIdentification::Undetermined(
@@ -686,24 +685,17 @@ pub(crate) fn frozen_time_identification(
     if let Err(configuration) = frozen_time_scope(family).and(geometry.design_scope) {
         return not_derived(configuration);
     }
-    if blocks.len() != 3 || states.len() != 3 || s_lambdas.len() != 3 {
+    let Some(block_penalties) = block_penalties else {
+        return not_derived("a penalty that is not the sum of its block penalties");
+    };
+    if [blocks.len(), states.len(), s_lambdas.len(), block_penalties.len()] != [3; 4] {
         return not_derived("a block layout other than time, marginal and slope");
     }
-    let mut block_penalties = [0.0; 3];
-    for (at, (state, s_lambda)) in states.iter().zip(s_lambdas.iter()).enumerate() {
-        let p = state.beta.len();
-        if s_lambda.dim() != (p, p) {
-            return not_derived("a block whose S_lambda does not match its coefficients");
-        }
-        block_penalties[at] = 0.5 * state.beta.dot(&s_lambda.dot(&state.beta));
+    let widths = states.iter().map(|state| (state.beta.len(), state.beta.len()));
+    if !widths.eq(s_lambdas.iter().map(|s_lambda| s_lambda.dim())) {
+        return not_derived("a block whose S_lambda does not match its coefficients");
     }
-    let penalty_sum: f64 = block_penalties.iter().sum();
-    if (penalty_sum - fit_penalty).abs()
-        > gam_solve::rho_optimizer::outer_value_agreement_bound(penalty_sum, fit_penalty)
-    {
-        return not_derived("a penalty that is not the sum of its block penalties");
-    }
-    let fit_objective = -fit_log_likelihood + fit_penalty;
+    let fit_objective = -fit_log_likelihood + block_penalties.iter().sum::<f64>();
     let mut limits = Vec::new();
     let law = family.latent_law.as_deref();
     let marginal_intercept = unpenalized_constant_column(&blocks[1], &s_lambdas[1]).is_some();
@@ -1052,7 +1044,7 @@ mod tests {
             &at,
             &s_lambdas(),
             log_likelihood,
-            penalty(&at),
+            Some(&penalties(&at)),
         )
         .expect("the certificate evaluates");
         assert!(
@@ -1178,10 +1170,10 @@ mod tests {
         ]
     }
 
-    /// `½·Σ_b λ_b·β_bᵀS_bβ_b` for [`blocks`], written out.
-    fn penalty(states: &[ParameterBlockState]) -> f64 {
-        0.5 * states[0].beta.dot(&states[0].beta)
-            + 0.5 * 0.2_f64.exp() * states[1].beta[1] * states[1].beta[1]
+    /// Each block's `½·λ_b·β_bᵀS_bβ_b` for [`blocks`], written out.
+    fn penalties(states: &[ParameterBlockState]) -> [f64; 3] {
+        let time = 0.5 * states[0].beta.dot(&states[0].beta);
+        [time, 0.5 * 0.2_f64.exp() * states[1].beta[1] * states[1].beta[1], 0.0]
     }
 
     #[test]
@@ -1198,7 +1190,7 @@ mod tests {
             &at,
             &s_lambdas(),
             log_likelihood,
-            penalty(&at),
+            Some(&penalties(&at)),
         )
         .expect("the certificate evaluates");
         let FrozenTimeIdentification::NotIdentified { fit_objective, limit } = verdict else {
@@ -1221,11 +1213,21 @@ mod tests {
         let at = states(&family, shape_over(1e3), ndarray::array![0.3, -0.2], 1e3);
         let log_likelihood = family.log_likelihood_only(&at).expect("evaluate");
         let refusal = family
-            .coefficient_mode_refusal(&specs, &at, log_likelihood, penalty(&at), &s_lambdas())
+            .coefficient_mode_refusal(
+                &specs,
+                &at,
+                log_likelihood,
+                Some(&penalties(&at)),
+                &s_lambdas(),
+            )
             .expect("the hook evaluates")
             .expect("a mode on the frozen path must be refused");
         let CoefficientModeRefusal::NotIdentified { reason } = refusal;
         assert!(reason.contains("frozen-time limit"), "{reason}");
+        // A penalty on all blocks together leaves the limits underived.
+        let joint =
+            family.coefficient_mode_refusal(&specs, &at, log_likelihood, None, &s_lambdas());
+        assert!(joint.expect("the hook evaluates").is_none());
     }
 
     #[test]
@@ -1242,7 +1244,7 @@ mod tests {
             &at,
             &s_lambdas(),
             1e6,
-            penalty(&at),
+            Some(&penalties(&at)),
         )
             .expect("the certificate evaluates");
         assert!(
@@ -1268,7 +1270,7 @@ mod tests {
             &at,
             &s_lambdas(),
             0.0,
-            penalty(&at),
+            Some(&penalties(&at)),
         )
             .expect("the certificate evaluates");
         assert_eq!(

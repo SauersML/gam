@@ -35,8 +35,7 @@ use crate::latent_anchor::{
 /// `Arc::new`). Together with the joint-Hessian build this O(n·cells) rebuild is
 /// the bulk of biobank-fit wall-clock.
 ///
-/// Like the custom-family `AssembledOperatorCache` one layer up, it is a
-/// module-level `OnceLock<Mutex<..>>` with FIFO capacity 2, here keyed by a
+/// It is a module-level `OnceLock<Mutex<..>>` with FIFO capacity 2, here keyed by a
 /// content fingerprint over EXACTLY the build inputs. Reuse is gated on exact
 /// byte-equality of that fingerprint, so a hit returns an `Arc` to a cache that
 /// is bit-identical to a fresh rebuild — identical row contexts, cell moments,

@@ -3,7 +3,7 @@
 //! (#2765 / #2767, the `#979`/`#1040` lane).
 //!
 //! The family publishes three objects per outer ψ coordinate, and the generic
-//! outer-REML hyper assembly (`build_psi_hyper_coords`) consumes all three:
+//! outer-REML hyper assembly (`PsiCalculus`) consumes all three:
 //!
 //! ```text
 //!   objective_psi = ∂_ψ  ℓ̄ |_β
@@ -435,7 +435,7 @@ fn hyper_layout(axis: PsiAxis) -> CustomFamilyHyperLayout {
 ///
 /// * the ψ terms accumulate the row program's `(nll, ∂nll/∂π, ∂²nll/∂π²)`
 ///   tower (`rigid_row_order2` returns the row NEGATIVE log-likelihood), and
-///   `build_psi_hyper_coords` folds its `objective_psi` into `a` beside
+///   `PsiCalculus` folds its `objective_psi` into `a` beside
 ///   `+½ βᵀS_ψβ` — so `a` is `∂_ψ(NLL + penalty)`, the criterion's own sign;
 /// * `exact_newton_joint_gradient_evaluation` publishes the opposite one:
 ///   `log_likelihood = −Σ nll` and `gradient = −row_kernel_gradient = +∇_β ℓ`;

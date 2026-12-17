@@ -69,8 +69,7 @@ pub struct PenaltyLogdetDerivs {
 ///    traced against the GLM IFT correction `D_β H[v] = X' diag(c ⊙ X v) X`
 ///    (which leaks onto `null(S)` via the intercept column) without error.
 ///
-/// 2. **Range(Sλ) Schur block (#752, `joint_penalty_subspace_trace_parts`
-///    in custom_family.rs):** `u_s` spans `range(Sλ)` and `h_proj_inverse =
+/// 2. **Range(Sλ) Schur block (#752):** `u_s` spans `range(Sλ)` and `h_proj_inverse =
 ///    U_Sᵀ (H+Sλ)⁺ U_S`. For penalty-supported `A` (`A = ∂Sλ/∂ρ`), the
 ///    identity `U_S U_Sᵀ A U_S U_Sᵀ = A` gives `tr(K · A) = tr((H+Sλ)⁺ A) =
 ///    d log|H+Sλ|₊/dρ` — exact for the ρ family. It is **not** exact for
@@ -527,8 +526,7 @@ impl ProjectedKktResidual {
                 // Since #901 the kernel's `U_S` is the ORTHONORMAL eigenbasis of
                 // the full LAML Hessian `M = H + Sλ (+ H_Φ)` over its identifiable
                 // range (`|σ| > positive_eigenvalue_threshold`), the SAME kept-set
-                // that defines the cost's pseudo-logdet `½ log|M|₊`
-                // (`joint_penalty_subspace_trace_parts`). The dropped component
+                // that defines the cost's pseudo-logdet `½ log|M|₊`. The dropped component
                 // `r_A − r_R = (I − U_S U_Sᵀ) r_A` therefore lives in `ker(M)` —
                 // the genuine gauge of the cost surface — and is ANNIHILATED by the
                 // kernel: `K (r_A − r_R) = U_S H_proj⁻¹ (U_Sᵀ(I − U_S U_Sᵀ) r_A) = 0`

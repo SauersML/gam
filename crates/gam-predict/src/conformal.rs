@@ -220,6 +220,11 @@ impl ConformalCalibrator {
         let mut lower = Array1::<f64>::zeros(mean.len());
         let mut upper = Array1::<f64>::zeros(mean.len());
         for i in 0..mean.len() {
+            // A row without a posterior mean has no band about it.
+            if mean[i].is_nan() {
+                (lower[i], upper[i]) = (f64::NAN, f64::NAN);
+                continue;
+            }
             let s_eff = effective_scale(scale[i], i, "conformal prediction scale")?;
             let half = self.q_hat * s_eff;
             let inside = |value: f64| support.map_or(value, |(low, high)| value.clamp(low, high));

@@ -11,16 +11,15 @@ mod n_block_realization_refusal_2953_tests {
     use super::design_assembly_constraint_tests::two_block_exact_joint_hyper_setup;
     use gam_terms::basis::{MaternBasisSpec, MaternNu};
 
-    #[test]
-    fn a_trial_the_realizer_refuses_stays_a_refusal_through_the_n_block_cache_2953() {
+    /// Two blocks of one anisotropic ν = 5/2 Matérn each, which carry per-axis log-κ
+    /// coordinates, and the search box of those.
+    fn two_blocks() -> (Array2<f64>, [TermCollectionSpec; 2], ExactJointHyperSetup) {
         let n = 20usize;
         let mut data = Array2::<f64>::zeros((n, 2));
         for i in 0..n {
             data[[i, 0]] = i as f64 / (n as f64 - 1.0);
             data[[i, 1]] = (0.19 * i as f64).sin();
         }
-        // The two-block cache fixture's anisotropic ν = 5/2 Matérn: each block
-        // carries per-axis log-κ coordinates the cache realizes.
         let spec = |name: &str| TermCollectionSpec {
             level: Default::default(),
             linear_terms: vec![],
@@ -44,8 +43,76 @@ mod n_block_realization_refusal_2953_tests {
                 shape: ShapeConstraint::None.into(),
             }],
         };
-        let (meanspec, noisespec) = (spec("mean"), spec("noise"));
-        let joint_setup = two_block_exact_joint_hyper_setup(data.view(), &meanspec, &noisespec);
+        let specs = [spec("mean"), spec("noise")];
+        let joint_setup = two_block_exact_joint_hyper_setup(data.view(), &specs[0], &specs[1]);
+        (data, specs, joint_setup)
+    }
+
+    /// A walk whose starts agreed solves only its own mode at a new point (gam#3173). The point
+    /// it ends on is such a one, so the fit has to be built from a mode solved again there. The
+    /// evaluator here follows at every new point and checks where the walk was reset since it
+    /// evaluated the point; a mode handed back to it stays what it was.
+    #[test]
+    fn a_mode_the_walk_only_followed_is_checked_at_the_certified_point_3173() {
+        use std::sync::atomic::Ordering;
+        let (data, specs, joint_setup) = two_blocks();
+        let theta0 = joint_setup.theta0();
+        let target = &theta0 + &((joint_setup.upper() - &theta0) * 0.1);
+        let terms = specs.each_ref().map(spatial_length_scale_term_indices);
+        let signals = crate::exact_mode_branch::OuterWalkSignals::default();
+        let seen = std::cell::RefCell::new(Vec::<(Array1<f64>, usize)>::new());
+        let solved = optimize_spatial_length_scale_exact_joint_typed(
+            data.view(),
+            &specs,
+            &terms,
+            &SpatialLengthScaleOptimizationOptions {
+                rel_tol: 1e-6,
+                ..SpatialLengthScaleOptimizationOptions::default()
+            },
+            &joint_setup,
+            true,
+            true,
+            Some(signals.clone()),
+            gam_problem::custom_family::OuterDerivativePolicy {
+                capability: gam_problem::ExactOuterDerivativeOrder::Second,
+            },
+            |_, _, _, provenance| match provenance {
+                SpatialFitProvenance::Certified { mode, .. } => Ok(mode),
+                SpatialFitProvenance::NoOuterOptimization => panic!("the length scales are searched"),
+            },
+            |theta, _, _, eval_mode, owned: Option<bool>| {
+                let resets = signals.walk_resets.load(Ordering::Relaxed);
+                let mut seen = seen.borrow_mut();
+                let followed = owned.unwrap_or_else(|| {
+                    !seen.iter().any(|(at, before)| at == theta && *before < resets)
+                });
+                seen.push((theta.clone(), resets));
+                signals.mode_was_followed.store(followed, Ordering::Relaxed);
+                let step = theta - &target;
+                Ok(ExactJointEvaluation {
+                    objective: 0.5 * step.dot(&step),
+                    hessian: match eval_mode {
+                        gam_problem::EvalMode::ValueGradientHessian => {
+                            gam_problem::HessianValue::Dense(Array2::eye(theta.len()))
+                        }
+                        gam_problem::EvalMode::ValueOnly
+                        | gam_problem::EvalMode::ValueAndGradient => {
+                            gam_problem::HessianValue::Unavailable
+                        }
+                    },
+                    gradient: step,
+                    mode: followed,
+                })
+            },
+            |_: &Array1<f64>| Ok(gam_solve::rho_optimizer::SeedOutcome::NoSlot),
+        )
+        .unwrap_or_else(|error| panic!("the quadratic has a minimum: {error:?}"));
+        assert!(!solved.fit, "the fit is built from a mode the walk only followed");
+    }
+
+    #[test]
+    fn a_trial_the_realizer_refuses_stays_a_refusal_through_the_n_block_cache_2953() {
+        let (data, [meanspec, noisespec], joint_setup) = two_blocks();
         let block = |spec: &TermCollectionSpec| {
             let design = build_term_collection_design(data.view(), spec).expect("block design");
             let frozen = freeze_term_collection_from_design(spec, &design).expect("frozen block");

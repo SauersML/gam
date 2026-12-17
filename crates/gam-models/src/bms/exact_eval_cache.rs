@@ -146,8 +146,7 @@ pub(super) fn decide_row_primary_hessian_cache(
 /// How many exact-evaluation caches one outer search holds at once (#2996):
 /// the two its own store retains, the one it builds on a miss, and the one the
 /// terminal inner mode's joint workspace keeps after the store evicts it. No
-/// warm start keeps a workspace (`CachedInnerMode` carries arrays only), so
-/// nothing else owns a cache.
+/// warm start keeps a workspace, so nothing else owns a cache.
 pub(super) const BMS_SEARCH_LIVE_EXACT_CACHES: u64 =
     super::cell_moment_assembly::SharedExactCacheStore::CAPACITY as u64 + 2;
 

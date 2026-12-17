@@ -898,7 +898,6 @@ fn survival_location_scale_outer_link_shape_gradient_matches_finite_difference_s
     }
     let rho = array![0.0, 0.0, 0.0];
     let options = crate::custom_family::BlockwiseFitOptions {
-        use_remlobjective: true,
         compute_covariance: false,
         ..crate::custom_family::BlockwiseFitOptions::default()
     };

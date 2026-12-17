@@ -3,17 +3,20 @@ use ndarray::Array1;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// The two outer-walk events a coefficient-mode branch reads from its driver.
+/// What a coefficient-mode branch and its driver tell each other about the outer walk.
 ///
 /// `accepted_steps` is advanced by the optimizer's accept observer on every outer
 /// step it accepts, through `OuterProblem::with_stuck_stall_cold_reeval_signal`
 /// (#2613, #2668). `walk_resets` is advanced by the objective's reset, which the
-/// driver fires before each seed's walk and before terminal certification. It is
-/// `pub` because the `pub` spatial exact-joint drivers take it as a parameter.
+/// driver fires before each seed's walk and before terminal certification.
+/// `mode_was_followed` is the branch's answer: whether the latest evaluation solved its
+/// mode from the incumbent alone (gam#3173). It is `pub` because the `pub` spatial
+/// exact-joint drivers take it as a parameter.
 #[derive(Clone, Default)]
 pub struct OuterWalkSignals {
     pub(crate) accepted_steps: Arc<AtomicUsize>,
     pub(crate) walk_resets: Arc<AtomicUsize>,
+    pub(crate) mode_was_followed: Arc<AtomicBool>,
 }
 
 impl OuterWalkSignals {
@@ -34,11 +37,19 @@ impl OuterWalkSignals {
     }
 
     /// The objective's reset callback: it advances `walk_resets` so the branch
-    /// anchors the next walk's starting iterate at once, and drops no memo.
-    pub(crate) fn reset_counter<S>(&self) -> impl FnMut(&mut S) + use<S> {
-        let walk_resets = Arc::clone(&self.walk_resets);
-        move |_: &mut S| {
-            walk_resets.fetch_add(1, Ordering::Relaxed);
+    /// anchors the next walk's starting iterate at once. The driver keeps the mode it
+    /// holds, unless the walk only followed that mode: `forget_mode` then drops it, so
+    /// the terminal evaluation solves every start at the certified point.
+    pub(crate) fn on_reset<S, F: FnMut(&mut S)>(
+        &self,
+        mut forget_mode: F,
+    ) -> impl FnMut(&mut S) + use<S, F> {
+        let signals = self.clone();
+        move |state: &mut S| {
+            signals.walk_resets.fetch_add(1, Ordering::Relaxed);
+            if signals.mode_was_followed.load(Ordering::Relaxed) {
+                forget_mode(state);
+            }
         }
     }
 }
@@ -90,8 +101,7 @@ impl OuterWalkSignals {
 /// The anchor is the evaluation's INCUMBENT start, not its only one. A driver
 /// that publishes through `evaluate_custom_family_joint_hyper_best_mode_shared`
 /// has that start completed there with the fit's fixed start, and the certified
-/// mode with the lowest penalized objective `f` is published (gam#3173,
-/// `joint_mode_starts` in gam-custom-family). Without that completion the anchor
+/// mode with the lowest penalized objective `f` is published (gam#3173). Without that completion the anchor
 /// alone names the basin: an outer walk that follows a mode into its saddle-node
 /// fold prices `½log σ → −∞` at a `θ` that no longer moves, with no lower mode to
 /// hand over to, and the search does not terminate (gam#3173, gam#3209,
@@ -115,6 +125,10 @@ pub(crate) struct ExactCoefficientModeBranch {
     walk_resets_adopted: usize,
     /// Whether the current walk's starting iterate has anchored.
     walk_started: bool,
+    /// Whether the current walk has accepted a step. Until then every evaluation solves from
+    /// every start (gam#3173): the certificate moves its point after the last reset, and the
+    /// fit is built from the mode found there.
+    walk_has_stepped: bool,
     /// The latest converged derivative-bearing evaluation since the last accepted
     /// step, held until the optimizer reports that step accepted.
     pending_iterate: Option<(Vec<u64>, CustomFamilyWarmStart)>,
@@ -136,6 +150,7 @@ impl ExactCoefficientModeBranch {
             accepted_steps_adopted,
             walk_resets_adopted,
             walk_started: false,
+            walk_has_stepped: false,
             pending_iterate: None,
         }
     }
@@ -157,6 +172,7 @@ impl ExactCoefficientModeBranch {
         let accepted = self.signals.accepted_steps.load(Ordering::Relaxed);
         if accepted != self.accepted_steps_adopted {
             self.accepted_steps_adopted = accepted;
+            self.walk_has_stepped = true;
             if let Some((key, warm_start)) = self.pending_iterate.take() {
                 self.anchor_iterate(key, warm_start);
             }
@@ -165,6 +181,7 @@ impl ExactCoefficientModeBranch {
         if resets != self.walk_resets_adopted {
             self.walk_resets_adopted = resets;
             self.walk_started = false;
+            self.walk_has_stepped = false;
             self.pending_iterate = None;
         }
     }
@@ -201,7 +218,8 @@ impl ExactCoefficientModeBranch {
             .map(|(_, warm)| warm)
             .or(self.anchor.as_ref())
             .filter(|warm| warm.compatible_with_rho(rho))
-            .cloned();
+            .cloned()
+            .map(|warm| if self.walk_has_stepped { warm } else { warm.without_agreement() });
         (first_iterate_evaluation, vec![warm])
     }
 
@@ -235,6 +253,9 @@ impl ExactCoefficientModeBranch {
             return;
         }
         self.adopt_walk_events();
+        self.signals
+            .mode_was_followed
+            .store(warm_start.was_followed(), Ordering::Relaxed);
         if !matches!(eval_mode, EvalMode::ValueOnly) {
             let key = theta_bits(theta);
             if self.walk_started {

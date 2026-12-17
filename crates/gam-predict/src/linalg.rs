@@ -3,6 +3,7 @@ use gam_models::survival::location_scale::factorize_psd_covariance;
 use gam_problem::EstimationError;
 use gam_runtime::resource::{RayonSafeOnce, prediction_chunk_rows};
 use gam_solve::constrained_posterior::ConstrainedPosteriorCorrection;
+use gam_solve::model_types::UnifiedFitResult;
 use ndarray::{Array1, Array2, Zip, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::array::from_fn;
@@ -12,6 +13,8 @@ use std::ops::Range;
 /// The posterior covariance `V` of a fit's coefficients.
 pub struct PredictionCovarianceBackend<'a> {
     operator: Operator<'a>,
+    /// What the posterior's nearest normal adds to the covariance of `operator`.
+    change: Option<&'a Array2<f64>>,
     /// `R` with `R·Rᵀ = V`, built at the first row that needs it and kept, because it costs `p³`.
     /// The eigendecomposition behind it runs on the threads that predict the rows.
     root: RayonSafeOnce<Result<Array2<f64>, String>>,
@@ -53,7 +56,17 @@ impl<'a> PredictionCovarianceBackend<'a> {
     fn of(operator: Operator<'a>) -> Self {
         Self {
             operator,
+            change: None,
             root: RayonSafeOnce::new(),
+        }
+    }
+
+    /// The covariance of the normal nearest to the posterior of `fit`, `self` being one that the fit
+    /// published.
+    pub(crate) fn nearest_normal(self, fit: &'a UnifiedFitResult) -> Self {
+        Self {
+            change: fit.covariance_change(),
+            ..self
         }
     }
 
@@ -237,6 +250,14 @@ impl<'a> PredictionCovarianceBackend<'a> {
                 self.nrows()
             ));
         }
+        let applied = self.apply_published(rhs)?;
+        Ok(match self.change {
+            Some(change) => applied + change.dot(rhs),
+            None => applied,
+        })
+    }
+
+    fn apply_published(&self, rhs: &Array2<f64>) -> Result<Array2<f64>, String> {
         match &self.operator {
             Operator::Dense(covariance) => Ok(covariance.dot(rhs)),
             Operator::Factorized {

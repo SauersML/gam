@@ -1069,20 +1069,8 @@ impl CustomFamily for EventHistoryFamily {
         true
     }
 
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        true
-    }
-
     fn inner_coefficient_objective_is_globally_convex(&self) -> bool {
         false
-    }
-
-    /// The marginal likelihood is not log-concave in the loadings: at zero
-    /// loading the profile can be locally convex (a saddle of the negative
-    /// log-likelihood), so the joint Newton needs the self-vanishing
-    /// Levenberg–Marquardt damping the sibling latent families use.
-    fn levenberg_on_ill_conditioning(&self) -> bool {
-        true
     }
 
     fn output_channel_assignment(&self, specs: &[ParameterBlockSpec]) -> Option<Vec<usize>> {
@@ -1530,8 +1518,7 @@ pub(crate) fn latent_block_spec(
         initial_beta: Some(initial_beta),
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     })
 }
 
@@ -1548,8 +1535,7 @@ fn noise_block_spec(n_obs: usize, measured: usize, start: Option<&Array1<f64>>) 
         initial_beta: Some(start.cloned().unwrap_or_else(|| Array1::zeros(measured))),
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     })
 }
 
@@ -1565,8 +1551,7 @@ pub(crate) fn mark_block_spec(name: &str, design: &TermCollectionDesign) -> Para
         initial_beta: None,
         gauge_priority: 150,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 

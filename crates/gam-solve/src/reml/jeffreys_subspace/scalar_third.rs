@@ -94,20 +94,10 @@ impl JeffreysHphiDriftBase {
             +g[3]*l[2]+g[4]*l[1]+g[5]*l[0]+g[6]*u0)
     }
 
-    /// ∂_beta ∂_u ∂_v Phi, including explicit motion of every information
-    /// derivative, the conditioning gate, and the relative spectral floor.
-    pub fn explicit_score_pair(&self, u: &Array2<f64>, v: &Array2<f64>, uv: &Array2<f64>,
-        axes_u: &[Array2<f64>], axes_v: &[Array2<f64>], axes_uv: &[Array2<f64>]) -> Result<Array1<f64>,String> {
-        if [u,v,uv].iter().any(|x| x.dim() != (self.p,self.p)) {
-            return Err("Jeffreys third scalar information dimension mismatch".into());
-        }
-        let rotate = |h: &Array2<f64>| symmetric_basis_contraction(h.view(),self.ambient_eigenbasis.view());
-        let (e,f,ef) = (rotate(u),rotate(v),rotate(uv));
-        let (au,av,auv) = (self.rotate_axis_rows(axes_u)?,self.rotate_axis_rows(axes_v)?,self.rotate_axis_rows(axes_uv)?);
-        // Every matrix below is already in the prepared eigenbasis. Reuse
-        // that spectrum exactly: decomposing its diagonal again costs cubic
-        // work and needlessly chooses a second basis for repeated eigenvalues.
-        let plan = JointJeffreysPlan {
+    /// The plan of the information in its own eigenbasis. Decomposing the diagonal again would
+    /// cost cubic work and choose a second basis for repeated eigenvalues.
+    fn plan_in_eigenbasis(&self) -> JointJeffreysPlan {
+        JointJeffreysPlan {
             z_j: Array2::eye(self.m),
             reduced_dim: self.m,
             evals: self.evals.clone(),
@@ -121,19 +111,64 @@ impl JeffreysHphiDriftBase {
             idx_max: self.idx_max,
             information_rounding_band: self.information_rounding_band,
             assembly_band: self.assembly_band,
-        };
-        let zero = Array2::zeros((self.m,self.m));
-        let (we,wf,wef,w0) = (plan.explicit_param_mixed_trace_weights(&e)?,plan.explicit_param_mixed_trace_weights(&f)?,
-            plan.explicit_param_mixed_trace_weights(&ef)?,plan.explicit_param_mixed_trace_weights(&zero)?);
-        let row = |rows: &Array2<f64>, i| Array2::from_shape_fn((self.m,self.m), |(j,k)| rows[[i,j*self.m+k]]);
-        let mut out = Array1::<f64>::zeros(self.p);
-        for i in 0..self.p {
-            let a = row(&self.a_rows,i);
-            out[i] = self.scalar_third(&e,&f,&a)? + wef.contract(&a,&zero)?
-                + we.contract(&row(&av,i),&zero)? + wf.contract(&row(&au,i),&zero)?
-                + w0.contract(&zero,&row(&auv,i))?;
         }
-        if out.iter().any(|v| !v.is_finite()) { return Err("Jeffreys third scalar derivative is nonfinite".into()); }
-        Ok(out)
+    }
+
+    fn rotated(&self, information: &Array2<f64>) -> Result<Array2<f64>, String> {
+        if information.dim() != (self.p, self.p) {
+            return Err("Jeffreys explicit score information dimension mismatch".into());
+        }
+        Ok(symmetric_basis_contraction(information.view(), self.ambient_eigenbasis.view()))
+    }
+
+    fn axis(&self, rows: &Array2<f64>, axis: usize) -> Array2<f64> {
+        Array2::from_shape_fn((self.m, self.m), |(j, k)| rows[[axis, j * self.m + k]])
+    }
+
+    /// `∂_u ∇_βΦ` at fixed β, from `∂_u I` and `{∂_u D I[e_a]}`. Without the axes it is the part
+    /// `∂_u I` alone gives, for a caller that contracts the axes itself.
+    pub fn explicit_score(
+        &self,
+        u: &Array2<f64>,
+        axes_u: Option<&JeffreysRotatedAxes>,
+    ) -> Result<Array1<f64>, String> {
+        let weights = self
+            .plan_in_eigenbasis()
+            .explicit_param_mixed_trace_weights(&self.rotated(u)?)?;
+        let zero = Array2::zeros((self.m, self.m));
+        (0..self.p)
+            .map(|i| match axes_u {
+                Some(axes) => weights.contract(&self.axis(&self.a_rows, i), &self.axis(&axes.rows, i)),
+                None => weights.contract(&self.axis(&self.a_rows, i), &zero),
+            })
+            .collect()
+    }
+
+    /// `∂_u ∂_v ∇_βΦ` at fixed β, from the information's derivatives along `u`, `v` and both,
+    /// and their coefficient-axis derivatives.
+    pub fn explicit_score_pair(
+        &self,
+        u: &Array2<f64>,
+        v: &Array2<f64>,
+        uv: &Array2<f64>,
+        axes_u: &JeffreysRotatedAxes,
+        axes_v: &JeffreysRotatedAxes,
+        axes_uv: &JeffreysRotatedAxes,
+    ) -> Result<Array1<f64>, String> {
+        let (e, f, ef) = (self.rotated(u)?, self.rotated(v)?, self.rotated(uv)?);
+        let plan = self.plan_in_eigenbasis();
+        let zero = Array2::zeros((self.m, self.m));
+        let along_u = plan.explicit_param_mixed_trace_weights(&e)?;
+        let along_v = plan.explicit_param_mixed_trace_weights(&f)?;
+        let along_uv = plan.explicit_param_mixed_trace_weights(&ef)?;
+        (0..self.p)
+            .map(|i| {
+                let a = self.axis(&self.a_rows, i);
+                Ok(self.scalar_third(&e, &f, &a)?
+                    + along_uv.contract(&a, &self.axis(&axes_uv.rows, i))?
+                    + along_u.contract(&self.axis(&axes_v.rows, i), &zero)?
+                    + along_v.contract(&self.axis(&axes_u.rows, i), &zero)?)
+            })
+            .collect()
     }
 }

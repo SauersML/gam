@@ -2,7 +2,7 @@ use gam_custom_family::{
     BlockwiseFitOptions, CustomFamily, CustomFamilyHyperLayout, FamilyEvaluation,
     evaluate_custom_family_joint_hyper,
 };
-use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
+use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::{BlockWorkingSet, EvalMode, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix};
 use ndarray::{Array1, Array2, array};
 
@@ -53,17 +53,13 @@ fn laml_value_and_gradient_use_the_same_nonlinear_mode() {
     // A coarse coefficient solve introduces first-order error through log(H).
     let family = JointQuartic;
     let spec = ParameterBlockSpec {
-        name: "quartic".to_owned(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
         penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![1.4]),
-        ..ParameterBlockSpec::defaults()
+        ..gam_problem::test_support::spec_from_dense("quartic", array![[1.0]])
     };
     let options = BlockwiseFitOptions {
         inner_tol: 1e-2,
-        use_remlobjective: true,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };

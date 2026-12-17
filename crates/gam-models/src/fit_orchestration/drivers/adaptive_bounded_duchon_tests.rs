@@ -1231,6 +1231,7 @@ mod adaptive_bounded_duchon_tests {
                 "the bounded column's D²H must not be the declared zero: {}",
                 analytic[[0, 0]]
             );
+            assert!(family.exact_newton_joint_hessian_beta_dependent());
             for i in 0..analytic.nrows() {
                 for j in 0..analytic.ncols() {
                     assert!(

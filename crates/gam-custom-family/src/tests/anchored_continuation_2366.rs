@@ -4,19 +4,18 @@
 //! nonconvex its `argmin` is a set, so `V` is a function of ρ only once a
 //! selection rule fixes which element is meant. `anchored_continuation_seed`
 //! supplies that rule: `θ̂(ρ)` is the endpoint of the continuation from the
-//! effective-df-floor anchor, where the term sits on its penalty nullspace and
-//! the mode is unique.
+//! most smoothed point, where the term sits on its penalty nullspace and the
+//! mode is unique.
 //!
 //! These tests are built on a fixture whose two modes are known in closed form,
 //! and — critically — they include a CONTROL that proves the fixture actually
 //! discriminates. A seed-invariance assertion on a unimodal problem would pass
 //! no matter what the code did.
 use super::*;
-use crate::fit::{
-    AnchoredContinuationRefusal, ContinuationRefinement, anchored_continuation_seed,
-    coefficient_objective_homotopy_seed, continuation_refinement_decision,
+use crate::anchored_continuation::{
+    AnchoredContinuationRefusal, ContinuationSeed, MAX_REFINEMENTS, SweptEndpoint,
+    anchored_continuation_seed, coefficient_objective_homotopy_seed, settle_on_one_mode,
 };
-use crate::penalty_labels::penalty_label_layout_with_joint;
 use crate::test_support::outerobjectivegradienthessian_labeled;
 
 /// A one-coefficient family with two known, unequal modes.
@@ -52,6 +51,10 @@ struct TiltedDoubleWellFamily {
     /// wants: the seed tries the objective homotopy BEFORE the anchored continuation.
     homotopy_builds: Option<Arc<AtomicUsize>>,
     homotopy_zero_builds: Option<Arc<AtomicUsize>>,
+    /// Whether the family publishes `d⁴w/dβ⁴`, which the outer Hessian needs.
+    publishes_second_curvature_derivative: bool,
+    /// Whether the family declares an outer Hessian.
+    declares_outer_hessian: bool,
 }
 
 /// The convexifier a homotopy member blends the double well into, so the zero
@@ -68,6 +71,8 @@ impl TiltedDoubleWellFamily {
             homotopy_progress: None,
             homotopy_builds: None,
             homotopy_zero_builds: None,
+            publishes_second_curvature_derivative: true,
+            declares_outer_hessian: true,
         }
     }
 
@@ -106,16 +111,14 @@ impl CustomFamily for TiltedDoubleWellFamily {
         if let Some((quartic, convex)) = self.homotopy_weights() {
             return Ok(FamilyEvaluation {
                 log_likelihood: -(quartic * well * well + self.tilt * beta + convex * beta * beta),
-                blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                    gradient: array![
+                blockworking_sets: vec![exact_newton_block(
+                    array![
                         -(quartic * (4.0 * beta * beta * beta - 4.0 * beta)
                             + self.tilt
                             + 2.0 * convex * beta)
                     ],
-                    hessian: SymmetricMatrix::Dense(array![[
-                        quartic * (12.0 * beta * beta - 4.0) + 2.0 * convex
-                    ]]),
-                }],
+                    array![[quartic * (12.0 * beta * beta - 4.0) + 2.0 * convex]],
+                )],
             });
         }
         Ok(FamilyEvaluation {
@@ -179,6 +182,23 @@ impl CustomFamily for TiltedDoubleWellFamily {
         Ok(Some(array![[24.0 * beta * step]]))
     }
 
+    fn exact_newton_joint_hessiansecond_directional_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        u: &Array1<f64>,
+        v: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        Self::beta(block_states)?;
+        let quartic = self.homotopy_weights().map_or(1.0, |(quartic, _)| quartic);
+        Ok(self
+            .publishes_second_curvature_derivative
+            .then(|| array![[quartic * 24.0 * u[0] * v[0]]]))
+    }
+
+    fn outer_hyper_hessian_dense_available(&self, specs: &[ParameterBlockSpec]) -> bool {
+        self.declares_outer_hessian && !specs.is_empty()
+    }
+
     fn exact_newton_outer_curvature(
         &self,
         block_states: &[ParameterBlockState],
@@ -204,322 +224,89 @@ impl CustomFamily for TiltedDoubleWellFamily {
 
 const TILT: f64 = 0.3;
 
-/// A continuation path with a SCRIPTED endpoint sequence.
-///
-/// The ladder's stopping rule is a property of the sequence of endpoints, not of
-/// any one comparison, so the fixtures below drive the whole ladder rather than
-/// a single decision. Scripting the criterion values is what lets the #2612
-/// shape — an agreement that a further refinement leaves — be asserted without
-/// a nonconvex fixture that takes minutes to produce it.
-struct ScriptedContinuationPath {
-    /// Criterion value returned for the sweep at `2^k` steps, index `k`. The
-    /// last entry repeats for any deeper refinement.
-    criterion_by_refinement: Vec<f64>,
-    sweeps: std::cell::RefCell<Vec<usize>>,
-    /// The depth this witness declares, or `None` to be priced by the production
-    /// corrector budget (gam#2612).
-    refinement_budget: Option<usize>,
-}
-
-impl ScriptedContinuationPath {
-    /// A scripted path priced by the production corrector budget, for the fixtures that
-    /// assert what that budget buys.
-    fn new(criterion_by_refinement: Vec<f64>) -> Self {
-        Self {
-            criterion_by_refinement,
-            sweeps: std::cell::RefCell::new(Vec::new()),
-            refinement_budget: None,
-        }
-    }
-
-    /// A scripted path refined through its WHOLE script: one rung per entry, so
-    /// `len - 1` refinements (gam#2612).
-    ///
-    /// A script is a witness, not a fit. It runs no correctors — [`Self::sweep`] returns a
-    /// canned criterion value — so the corrector budget does not price it, and a script
-    /// written to show a shape needs exactly the rungs that shape takes. `ecfd2c33ee`
-    /// obtained this by passing `outer_max_iter = 100` to the then-parameterized budget,
-    /// which is `floor(log2 100) - 1 = 5`, the depth its six-rung trail needs; the depth is
-    /// now taken from the script itself so it cannot drift from it.
-    fn walking_its_whole_script(criterion_by_refinement: Vec<f64>) -> Self {
-        let refinement_budget = Some(criterion_by_refinement.len().saturating_sub(1));
-        Self {
-            criterion_by_refinement,
-            sweeps: std::cell::RefCell::new(Vec::new()),
-            refinement_budget,
-        }
-    }
-
-    fn criterion_for(&self, steps: usize) -> f64 {
-        let index = steps.trailing_zeros() as usize;
-        let last = self.criterion_by_refinement.len() - 1;
-        self.criterion_by_refinement[index.min(last)]
-    }
-}
-
-impl crate::fit::RefinedContinuationPath for ScriptedContinuationPath {
-    fn sweep(
-        &self,
-        steps: usize,
-    ) -> Result<crate::fit::SweptEndpoint, AnchoredContinuationRefusal> {
-        self.sweeps.borrow_mut().push(steps);
-        let criterion = self.criterion_for(steps);
-        Ok(crate::fit::SweptEndpoint {
+/// Refine a path whose sweep at `2^k` steps ends at the criterion value `script[k]`, or fails
+/// for the cause given there. Also returns the step counts it was swept with.
+fn follow_script(
+    script: &[Result<f64, CustomFamilyError>],
+    max_refinements: usize,
+) -> (Result<ContinuationSeed, AnchoredContinuationRefusal>, Vec<usize>) {
+    // The criterion is resolved to `1/(2n) = 1e-6`.
+    let observations = 500_000;
+    let mut sweeps = Vec::new();
+    let seed = settle_on_one_mode(observations, max_refinements, |steps| {
+        sweeps.push(steps);
+        let criterion = script[steps.trailing_zeros() as usize].clone().map_err(|cause| {
+            AnchoredContinuationRefusal::WaypointFailed { steps, waypoint: steps, cause }
+        })?;
+        Ok(SweptEndpoint {
             warm_start: crate::assembly::ConstrainedWarmStart {
                 rho: array![0.0],
-                // The endpoint's state stands in for the mode; it tracks the
-                // criterion so the state discrepancy and the criterion
-                // agreement move together, as they do on a real path.
                 block_beta: vec![array![criterion]],
-                active_sets: vec![None],
-                cached_inner: None,
+                agreement: None,
             },
-            criterion_value: criterion,
+            predictors: vec![criterion],
+            criterion,
         })
-    }
-
-    fn resolves_steps(&self, refined_steps: usize) -> bool {
-        1.0 / refined_steps as f64 > f64::EPSILON
-    }
-
-    fn endpoint_discrepancy(
-        &self,
-        steps: usize,
-        coarser: &crate::assembly::ConstrainedWarmStart,
-        finer: &crate::assembly::ConstrainedWarmStart,
-    ) -> Result<f64, AnchoredContinuationRefusal> {
-        // The scripted endpoints carry the criterion in their own state, so the
-        // discrepancy is a function of the two endpoints alone. `steps` is
-        // still the rung the ladder is asking about, and the ladder refines
-        // only by doubling — asserting that here is what keeps this stand-in
-        // honest about the contract it stands in for, rather than discarding
-        // the one input it does not otherwise read.
-        assert!(
-            steps.is_power_of_two(),
-            "the refinement ladder asked for an endpoint discrepancy at {steps} steps, which is \
-             not a doubling of the anchored sweep"
-        );
-        Ok((coarser.block_beta[0][0] - finer.block_beta[0][0]).abs())
-    }
-
-    fn label(&self) -> &'static str {
-        "scripted"
-    }
-
-    fn refinement_budget(&self) -> usize {
-        self.refinement_budget
-            .unwrap_or_else(crate::fit::continuation_refinement_budget)
-    }
-
-    fn observation_count(&self) -> usize {
-        SCRIPTED_OBSERVATIONS
-    }
+    });
+    (seed, sweeps)
 }
 
-/// The observation count the scripted criterion is summed over. The ladder is
-/// judged in the criterion's own units against `τ_stat = 1/(2n)`, so this sets
-/// the resolution the fixtures below are written against: `1e-6`.
-const SCRIPTED_OBSERVATIONS: usize = 500_000;
-
-/// #2661's guarantee, asserted as the property it actually is: **the refinement
-/// loop terminates in bounded work**, whatever the sequence does.
-///
-/// The original form of this test asserted a per-refinement contraction ratio,
-/// which #2612 measured cannot read this ladder at all — the endpoint sequence
-/// is mode-valued, so its discrepancies alternate between `O(1)` and the
-/// corrector's floor and never exhibit a rate. The requirement #2661 stated
-/// ("each round doubles the number of full corrector solves, so accepting
-/// arbitrarily slow progress makes the loop operationally unbounded") is
-/// preserved exactly, and is now bounded as the resource it is.
+/// Each refinement doubles the solves, so a path that creeps toward its limit must end within
+/// its budget (#2661).
 #[test]
-fn arbitrarily_slow_progress_still_terminates_in_bounded_work_2661() {
-    // A criterion that creeps toward its limit by a factor 0.999 per refinement:
-    // strictly improving, never agreeing to `τ_stat = 1e-6`.
-    let script: Vec<f64> = (0..40).map(|k| 1.0 + 0.999_f64.powi(k)).collect();
-    let path = ScriptedContinuationPath::new(script);
-    let options = double_well_options();
-    let budget = crate::fit::continuation_refinement_budget();
-    let refusal = match crate::fit::certify_refined_continuation(&path, &options, false) {
-        Ok(certified) => panic!(
-            "a creeping criterion must terminate with a typed refusal, not a certificate at \
-             {} steps",
-            certified.certificate.steps
-        ),
-        Err(refusal) => refusal,
-    };
-    match refusal {
-        AnchoredContinuationRefusal::RefinementBudgetExhausted {
-            refinements,
-            max_refinements,
-            ..
-        } => {
-            assert_eq!(max_refinements, budget);
-            assert_eq!(refinements, budget);
+fn a_creeping_path_ends_within_its_budget_2661() {
+    let script: Vec<_> = (0..40).map(|k| Ok(1.0 + 0.999_f64.powi(k))).collect();
+    let (seed, sweeps) = follow_script(&script, MAX_REFINEMENTS);
+    match seed.map(|seed| seed.steps) {
+        Err(AnchoredContinuationRefusal::NotSettled { trail, .. }) => {
+            assert_eq!(trail.len(), MAX_REFINEMENTS);
         }
-        other => panic!("a creeping criterion produced the wrong typed refusal: {other:?}"),
+        other => panic!("a creeping criterion gave {other:?}"),
     }
-    // The bound is on WORK, so the work is what is asserted: the ladder ran the
-    // budgeted number of refinements and not one sweep more.
-    assert_eq!(
-        *path.sweeps.borrow(),
-        (0..=budget).map(|k| 1usize << k).collect::<Vec<_>>(),
-        "the ladder must run exactly the sweeps its budget allows"
-    );
+    assert_eq!(sweeps, (0..=MAX_REFINEMENTS).map(|k| 1 << k).collect::<Vec<usize>>());
 }
 
-/// The bound is the seed ladder's own declared corrector budget, and the outer
-/// search's stop cannot move it (#4566).
+/// The measured path of #2612: 2 and 4 steps agree on a mode that 8 steps leave, and from
+/// there on the endpoint stays. The early agreement must neither certify nor refuse.
 #[test]
-fn the_refinement_budget_is_the_seed_ladders_corrector_budget_2661() {
-    let budget = crate::fit::continuation_refinement_budget();
-    let correctors = (1usize << (budget + 1)) - 1;
-    assert!(
-        correctors <= crate::fit::CONTINUATION_SEED_CORRECTOR_BUDGET,
-        "a ladder through D={budget} refinements runs {correctors} correctors, which must fit \
-         in the declared seed budget {}",
-        crate::fit::CONTINUATION_SEED_CORRECTOR_BUDGET
-    );
-    assert!(
-        ((1usize << (budget + 2)) - 1) > crate::fit::CONTINUATION_SEED_CORRECTOR_BUDGET,
-        "D={budget} must be the LARGEST depth the declared seed budget affords, otherwise the \
-         ladder is refusing paths the budget can pay for"
-    );
-    assert!(
-        budget >= crate::fit::REQUIRED_CONSECUTIVE_AGREEMENTS + 1,
-        "a budget below the fewest refinements that can produce a verdict is a disablement, \
-         not a budget: D={budget}"
-    );
-
-    // The decoupling itself is the signature: the budget reads no outer count,
-    // so no outer stop -- bounded or unbounded -- can move the ladder's depth.
-    // Read through the retired expression `floor(log2(outer_max_iter)) - 1`, the
-    // shipped unbounded outer search would give D = 62, a ladder of 2^63
-    // correctors, which is the operationally unbounded loop #2661 closed. The
-    // two brackets above are the whole verdict: D is the largest depth the
-    // declared corrector budget pays for, whatever that budget is set to.
+fn an_agreement_that_a_refinement_leaves_does_not_settle_the_path_2612() {
+    let script = [10.607, 11.387, 11.387, 10.594, 10.594, 10.594].map(Ok);
+    let (seed, sweeps) = follow_script(&script, script.len() - 1);
+    let seed = seed.expect("the path settles after its last change of branch");
+    assert_eq!(seed.steps, 32);
+    assert_eq!(seed.warm_start.block_beta[0][0], 10.594);
+    assert_eq!(sweeps, [1, 2, 4, 8, 16, 32]);
 }
 
-/// The #2612 shape, from the direction the penguins fixture cannot be run in
-/// under a second: **an agreement that a further refinement LEAVES must not be
-/// certified, and must not be refused either.**
-///
-/// Scripted from the measured stride-4 trail — two coarse sweeps landing on one
-/// mode, the next refinement landing on another, then a plateau — so the assert
-/// is on the exact sequence that used to produce
-/// `endpoint discrepancy violates the dyadic contraction premise:
-///  1.713372e0 / 3.328619e-5`.
+/// The first sweep jumps from the start to the target, and finer ones may follow the mode that
+/// it lost. An agreement across a lost mode counts for nothing, and an error that no shorter
+/// step repairs ends the walk.
 #[test]
-fn a_plateau_a_later_refinement_leaves_is_neither_certified_nor_refused_2612() {
-    // steps 1, 2, 4 : one mode        (an agreement at 2->4)
-    // steps 8, 16, 32: another mode   (disagreement at 8, then agreements)
-    let script = vec![10.607, 11.387, 11.387, 10.594, 10.594, 10.594];
-    let path = ScriptedContinuationPath::walking_its_whole_script(script);
-    let options = double_well_options();
-    let certified = crate::fit::certify_refined_continuation(&path, &options, false).expect(
-        "a ladder that changes branch and then settles must certify, not refuse: the coarse \
-         pair's agreement was never a discretization error, so it cannot be a contraction \
-         baseline",
-    );
-    // Certification must NOT have happened at the coarse plateau (4 steps): the
-    // whole point is that a further refinement left it.
-    assert_eq!(
-        certified.certificate.steps, 32,
-        "the ladder certified at the plateau a later refinement left"
-    );
-    assert!(
-        certified.certificate.consecutive_agreements >= 2,
-        "certification must rest on more than one refinement agreeing"
-    );
-    assert!(
-        certified.certificate.criterion_agreement <= certified.certificate.criterion_resolution,
-        "the certificate's own claim must hold: {:.3e} <= {:.3e}",
-        certified.certificate.criterion_agreement,
-        certified.certificate.criterion_resolution,
-    );
-    // And the state discrepancy at that point is NOT what certified it — on this
-    // script it is exactly zero, but on the real fixture it sits at `5.4e-5`
-    // against an `inner_tol` of `1e-5`, which is why it cannot be the verdict.
-    assert_eq!(
-        *path.sweeps.borrow(),
-        vec![1, 2, 4, 8, 16, 32],
-        "the ladder must have refined past the coarse plateau"
-    );
-}
+fn a_sweep_that_loses_the_mode_is_refined_2366() {
+    let lost = || Err(CustomFamilyError::trial_point("the mode was lost"));
+    let (seed, sweeps) =
+        follow_script(&[lost(), Ok(1.0), Ok(1.0), lost(), Ok(1.0), Ok(1.0), Ok(1.0)], 6);
+    assert_eq!(seed.expect("two agreements in a row follow").steps, 64);
+    assert_eq!(sweeps, [1, 2, 4, 8, 16, 32, 64]);
 
-/// One agreement is not a certificate. Pinned separately so a future change that
-/// drops [`REQUIRED_CONSECUTIVE_AGREEMENTS`] to one has to argue with the
-/// measured counterexample rather than with a comment.
-#[test]
-fn a_single_agreement_does_not_certify_2612() {
-    let path = ScriptedContinuationPath::walking_its_whole_script(vec![
-        10.607, 11.387, 11.387, 10.594, 10.594, 10.594,
-    ]);
-    let options = double_well_options();
-    let certified = crate::fit::certify_refined_continuation(&path, &options, false)
-        .expect("this script settles");
-    assert!(
-        certified.certificate.steps > 4,
-        "a single agreement (2 -> 4) certified, which the measured stride-4 trail shows is \
-         wrong: the 8-step sweep leaves that mode"
-    );
-}
+    let script: Vec<_> = (0..=MAX_REFINEMENTS).map(|_| lost()).collect();
+    let (seed, sweeps) = follow_script(&script, MAX_REFINEMENTS);
+    let refusal = seed.err().expect("no sweep reached the target").to_string();
+    assert!(refusal.contains("waypoint 16 of 16 failed"), "{refusal}");
+    assert_eq!(sweeps.len(), MAX_REFINEMENTS + 1);
 
-/// The decision function is still the place the certificate is minted, so its
-/// contract is pinned directly too.
-#[test]
-fn the_decision_certifies_only_on_enough_consecutive_agreements_2612() {
-    let refine = continuation_refinement_decision(
-        crate::fit::ContinuationRefinementReading {
-            steps: 4,
-            discrepancy: 1e-9,
-            previous_discrepancy: Some(1.0),
-            criterion_agreement: 1e-12,
-            consecutive_agreements: 1,
-        },
-        1e-12,
-        1e-6,
-    )
-    .expect("a valid reading");
-    assert_eq!(
-        refine,
-        ContinuationRefinement::Refine,
-        "one agreement, however tight, is not a limit"
-    );
-    let certified = continuation_refinement_decision(
-        crate::fit::ContinuationRefinementReading {
-            steps: 8,
-            discrepancy: 1e-9,
-            previous_discrepancy: Some(1e-9),
-            criterion_agreement: 1e-12,
-            consecutive_agreements: 2,
-        },
-        1e-12,
-        1e-6,
-    )
-    .expect("a valid reading");
-    match certified {
-        ContinuationRefinement::Certified(certificate) => {
-            assert_eq!(certificate.steps, 8);
-            assert_eq!(certificate.consecutive_agreements, 2);
-            // The ratio is reported, and it is 1.0 here — a sequence that has
-            // stalled at the corrector's floor, which the old rule would have
-            // refused outright.
-            assert_eq!(certificate.observed_contraction_factor, Some(1.0));
-        }
-        other => panic!("two consecutive agreements did not certify: {other:?}"),
-    }
+    let structural = Err(CustomFamilyError::UnsupportedConfiguration {
+        reason: "the family has no such member".to_string(),
+    });
+    let (seed, sweeps) = follow_script(&[lost(), structural, Ok(1.0), Ok(1.0), Ok(1.0)], 4);
+    assert!(seed.is_err());
+    assert_eq!(sweeps, [1, 2]);
 }
 
 fn double_well_spec(initial_beta: f64) -> ParameterBlockSpec {
     ParameterBlockSpec {
-        name: "well".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
-        offset: array![0.0],
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: array![0.0],
         initial_beta: Some(array![initial_beta]),
-        ..ParameterBlockSpec::defaults()
+        ..penalized_coefficient("well")
     }
 }
 
@@ -530,15 +317,9 @@ fn double_well_options() -> BlockwiseFitOptions {
         outer_max_iter: 50,
         outer_tol: 1e-8,
         rho_lower_bound: Some(-10.0),
-        ridge_floor: 1e-8,
-        use_remlobjective: true,
-        compute_covariance: false,
         use_outer_hessian: false,
-        early_exit_threshold: None,
-        outer_score_subsample: None,
         auto_outer_subsample: false,
-        warm_start: None,
-        joint_penalties: None,
+        ..BlockwiseFitOptions::default()
     }
 }
 
@@ -577,12 +358,9 @@ fn a_joint_penalty_takes_part_in_the_solve_of_a_single_block() {
     assert!((inner.penalty_value - expected).abs() < 1e-9, "{} against {expected}", inner.penalty_value);
 }
 
-/// The continuation corrector and the ordinary inner solve must return the
-/// identical coefficient mode, while the corrector constructs zero of the two
-/// determinant artifacts. Feeding that owned mode to the endpoint evaluator
-/// must then recover the bit-identical complete criterion. This pins both sides
-/// of the typed product boundary: the omitted work is genuinely absent, and no
-/// scalar or certificate fact is lost at the endpoint that consumes it.
+/// A coefficient solve assembles no determinant curvature, and the criterion at the mode it
+/// returns assembles it once: a continuation waypoint, which only needs the mode, pays for
+/// nothing else.
 #[test]
 fn continuation_corrector_builds_only_the_coefficient_product_2714() {
     let outer_curvature_calls = Arc::new(AtomicUsize::new(0));
@@ -596,92 +374,24 @@ fn continuation_corrector_builds_only_the_coefficient_product_2714() {
     let penalty_counts = vec![1];
     let per_block = split_log_lambdas(&rho, &penalty_counts).expect("one penalty block");
 
-    let laplace_ready = inner_blockwise_fit(&family, &specs, &per_block, &options, None)
-        .expect("ordinary coefficient solve");
-    assert_eq!(
-        outer_curvature_calls.swap(0, Ordering::Relaxed),
-        1,
-        "the ordinary inner product must construct its determinant curvature once"
-    );
-    let coefficient_mode =
-        inner_blockwise_coefficient_mode(&family, &specs, &per_block, &options, None)
-            .expect("continuation coefficient corrector");
-    assert_eq!(
-        outer_curvature_calls.load(Ordering::Relaxed),
-        0,
-        "a continuation corrector must not enter determinant curvature assembly"
-    );
-    assert!(laplace_ready.converged && coefficient_mode.converged);
-    assert!(laplace_ready.block_logdet_h.is_some());
-    assert!(laplace_ready.block_logdet_s.is_some());
-    assert_eq!(coefficient_mode.block_logdet_h, None);
-    assert_eq!(coefficient_mode.block_logdet_s, None);
-    assert_eq!(
-        laplace_ready.block_states[0].beta[0].to_bits(),
-        coefficient_mode.block_states[0].beta[0].to_bits(),
-        "changing the requested product must not change the corrected mode"
-    );
-    assert_eq!(
-        laplace_ready.log_likelihood.to_bits(),
-        coefficient_mode.log_likelihood.to_bits()
-    );
-    assert_eq!(
-        laplace_ready.penalty_value.to_bits(),
-        coefficient_mode.penalty_value.to_bits()
-    );
-    assert_eq!(
-        laplace_ready
-            .kkt_residual
-            .as_ref()
-            .map(ProjectedKktResidual::inf_norm),
-        coefficient_mode
-            .kkt_residual
-            .as_ref()
-            .map(ProjectedKktResidual::inf_norm),
-        "the coefficient product must retain the same KKT certificate"
-    );
-
-    let expected = evaluate_custom_family_hyper_from_coefficient_mode(
+    let mode = inner_blockwise_fit(&family, &specs, &per_block, &options, None)
+        .expect("coefficient solve");
+    assert!(mode.converged);
+    assert_eq!(outer_curvature_calls.load(Ordering::Relaxed), 0);
+    let beta = mode.block_states[0].beta[0];
+    let evaluation = evaluate_custom_family_hyper_from_coefficient_mode(
         &family,
         &specs,
         &options,
         &penalty_counts,
         &rho,
         gam_problem::RhoPrior::Flat,
-        laplace_ready,
+        mode,
         EvalMode::ValueOnly,
     )
-    .expect("endpoint criterion from ordinary mode");
-    assert_eq!(
-        outer_curvature_calls.swap(0, Ordering::Relaxed),
-        1,
-        "one endpoint mode must produce one complete criterion"
-    );
-    let actual = evaluate_custom_family_hyper_from_coefficient_mode(
-        &family,
-        &specs,
-        &options,
-        &penalty_counts,
-        &rho,
-        gam_problem::RhoPrior::Flat,
-        coefficient_mode,
-        EvalMode::ValueOnly,
-    )
-    .expect("endpoint criterion from continuation-owned mode");
-    assert_eq!(
-        outer_curvature_calls.load(Ordering::Relaxed),
-        1,
-        "the owned continuation mode must be scored once without a second coefficient solve"
-    );
-    assert_eq!(
-        expected.objective.to_bits(),
-        actual.objective.to_bits(),
-        "endpoint evaluation must restore the complete criterion without re-solving beta"
-    );
-    assert_eq!(
-        expected.warm_start.block_beta[0][0].to_bits(),
-        actual.warm_start.block_beta[0][0].to_bits()
-    );
+    .expect("criterion at the owned mode");
+    assert_eq!(outer_curvature_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(evaluation.warm_start.block_beta[0][0].to_bits(), beta.to_bits());
 }
 
 /// Solve the inner problem at `rho` exactly the way the outer search does, from
@@ -693,9 +403,7 @@ fn cold_direct_mode(
     rho: f64,
 ) -> f64 {
     let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
+    let layout = label_layout(specs);
     let eval = outerobjectivegradienthessian_labeled(
         family,
         specs,
@@ -720,9 +428,7 @@ fn continuation_mode(
     rho: f64,
 ) -> f64 {
     let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
+    let layout = label_layout(specs);
     let (_, anchor) = resolvability_rho_domain(specs, &layout, 1, options.rho_lower_bound)
         .expect("the resolvability domain of a single penalized term");
     let certified = anchored_continuation_seed(
@@ -736,8 +442,9 @@ fn continuation_mode(
     )
     .expect("the continuation from the maximally-smoothed anchor must reach the target rho");
     assert!(
-        certified.certificate.endpoint_discrepancy <= certified.certificate.inner_tolerance,
-        "a returned continuation seed must carry its endpoint-invariance certificate"
+        certified.endpoint_discrepancy <= options.inner_tol,
+        "the last two sweeps end {} apart",
+        certified.endpoint_discrepancy
     );
     certified.warm_start.block_beta[0][0]
 }
@@ -854,6 +561,41 @@ fn a_custom_family_fit_publishes_its_likelihood_curvature() {
     assert!(curvature[[0, 0]] < 0.0, "the double well's data curvature is negative at its mode");
 }
 
+/// Without the second derivative of its curvature a family has no outer Hessian. One that declares
+/// the Hessian all the same is refused with the name of what is missing, and one that does not is
+/// searched on its gradient. At this optimum the Hessian without that term is 3.50 and the complete
+/// one 6.77, so Newton steps on it would shrink the error by 0.93 each.
+#[test]
+fn a_missing_second_curvature_derivative_is_named() {
+    let fit = |publishes_second_curvature_derivative, declares_outer_hessian| {
+        let family = TiltedDoubleWellFamily {
+            publishes_second_curvature_derivative,
+            declares_outer_hessian,
+            ..TiltedDoubleWellFamily::new(TILT)
+        };
+        let options = BlockwiseFitOptions { use_outer_hessian: true, ..double_well_options() };
+        // One row resolves the criterion to 1/2, and the search then stops where its curvature is
+        // negative. A thousand rows resolve its minimum.
+        let rows = gam_problem::test_support::spec_from_dense("rows", Array2::ones((1000, 1)));
+        let spec = ParameterBlockSpec {
+            design: rows.design,
+            offset: rows.offset,
+            ..double_well_spec(2.0)
+        };
+        fit_custom_family(&family, &[spec], &options)
+    };
+    let complete = fit(true, true).expect("the complete Hessian certifies the minimum");
+    let certificate = complete.artifacts.criterion_certificate.as_ref();
+    assert_eq!(certificate.expect("a searched fit is certified").hessian_psd(), Some(true));
+    let refused = fit(false, true).expect_err("a declared Hessian needs all its terms");
+    assert!(
+        refused.to_string().contains("exact_newton_joint_hessiansecond_directional_derivative"),
+        "{refused}"
+    );
+    let on_gradient = fit(false, false).expect("the gradient alone finds the minimum");
+    assert!((on_gradient.log_lambdas[0] - 1.62403028).abs() < 1.0e-5, "{}", on_gradient.log_lambdas);
+}
+
 /// The end-to-end property: a whole production fit is a function of the model
 /// and the data, not of the coefficients the caller happened to pass in.
 ///
@@ -951,56 +693,8 @@ fn anchored_continuation_selects_the_anchor_branch_2366() {
     );
 }
 
-/// gam#2928: the ladder keeps the anchor's corrected mode for its later sweeps,
-/// and the kept mode answers only the anchor it was solved at. A different
-/// anchor, one rounding step away, a different width, or a zero of the other
-/// sign, is solved rather than read.
-#[test]
-fn the_kept_anchor_mode_answers_only_its_own_anchor_2928() {
-    let anchor = array![8.0, 3.5];
-    let kept = crate::fit::AnchorWaypointMode::new(
-        &anchor,
-        crate::assembly::ConstrainedWarmStart {
-            rho: anchor.clone(),
-            block_beta: vec![array![-0.25]],
-            active_sets: vec![None],
-            cached_inner: None,
-        },
-    );
-    let read = kept.at(&anchor).expect("the anchor it was solved at");
-    assert_eq!(read.block_beta[0][0].to_bits(), (-0.25_f64).to_bits());
-    for other in [
-        array![8.0, f64::from_bits(3.5_f64.to_bits() + 1)],
-        array![8.0],
-        array![8.0, 3.5, 0.0],
-        array![8.0, -3.5],
-    ] {
-        assert!(
-            kept.at(&other).is_none(),
-            "anchor {other} read the mode kept for {anchor}"
-        );
-    }
-    assert!(
-        crate::fit::AnchorWaypointMode::new(&array![0.0], kept.at(&anchor).expect("kept").clone())
-            .at(&array![-0.0])
-            .is_none(),
-        "a zero of the other sign is a different anchor"
-    );
-}
-
-/// gam#2661/#2928: the objective-homotopy ladder solves its ZERO member ONCE, not once
-/// per refinement.
-///
-/// `2c68304d2c` established this for the sibling anchored ladder: every sweep's step 0
-/// corrects the same problem from the same cold start, so each refinement repeated one
-/// deterministic computation. The homotopy ladder's step 0 has the identical property —
-/// the member at progress `0.0`, at the same `ρ`, with no predecessor to carry, since
-/// step 0 is where the carry begins — and did not have the fix.
-///
-/// Counting member CONSTRUCTIONS counts zero-member solves exactly: a sweep builds the
-/// member immediately before correcting it, and a sweep that reads the kept mode builds
-/// nothing. One construction belongs to the seed's own availability gate, so the ladder's
-/// zero-member solves are `zero − 1`.
+/// Every sweep starts at the mode of the homotopy's zero member, so that member is built and
+/// solved once per path and not once per refinement (gam#2661, gam#2928).
 #[test]
 fn the_homotopy_ladder_solves_its_zero_member_once_2661() {
     let builds = Arc::new(AtomicUsize::new(0));
@@ -1008,9 +702,7 @@ fn the_homotopy_ladder_solves_its_zero_member_once_2661() {
     let family = TiltedDoubleWellFamily::with_homotopy(TILT, &builds, &zero_builds);
     let specs = vec![double_well_spec(-2.0)];
     let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
+    let layout = label_layout(&specs);
 
     let seed = coefficient_objective_homotopy_seed(
         &family,
@@ -1021,38 +713,29 @@ fn the_homotopy_ladder_solves_its_zero_member_once_2661() {
         &array![-2.0],
     );
     let verdict = match &seed {
-        Ok(Some(certified)) => format!("certified at {} steps", certified.certificate.steps),
+        Ok(Some(certified)) => format!("certified at {} steps", certified.steps),
         Ok(None) => "no homotopy offered".to_string(),
         Err(refusal) => format!("declined: {refusal}"),
     };
     let total = builds.load(Ordering::Relaxed);
     let zero = zero_builds.load(Ordering::Relaxed);
 
-    // CONTROL, and it does not read the ladder's verdict — the count below must
-    // discriminate whether the ladder certifies or spends its budget. A sweep at `s`
-    // steps builds members at progress `1/s … (s−1)/s`, since the target waypoint uses
-    // the family itself, plus the zero member on whichever sweep solves it. So sweeps at
-    // 1, 2 and 4 steps build `1 (gate) + 1 (zero) + 0 + 1 + 3 = 6`, while two sweeps
-    // build 3. More than four constructions therefore proves at least three sweeps ran,
-    // and an unfixed ladder would have solved the zero member once in each of them.
+    // Sweeps in 1, 2 and 4 steps build 0, 1 and 3 members besides the zero member, so more
+    // than two constructions prove that at least three sweeps ran.
     assert!(
-        total > 4,
-        "the ladder must run more than two sweeps or this test cannot discriminate \
-         (member constructions: {total}, {verdict})"
+        total > 2,
+        "too few sweeps to tell (member constructions: {total}, {verdict})"
     );
     assert_eq!(
-        zero, 2,
-        "the zero member must be built twice — once by the seed's availability gate and \
-         once by the ladder's single solve — but was built {zero} times across {total} \
-         member constructions ({verdict})"
+        zero, 1,
+        "the zero member was built {zero} times across {total} member constructions ({verdict})"
     );
 }
 
 /// gam#2661: the rule that selected a fit's coefficient mode is recorded on the
 /// fit, so a caller reads it rather than a log line. A certified anchored
 /// continuation records itself. A nonconvex fit with no smoothing parameter has
-/// no anchor, so it records that the caller's seed selected its mode. A declined
-/// continuation records its refusal, which `require_rule_selected` names.
+/// no anchor, so it records that the caller's seed selected its mode.
 #[test]
 fn the_fit_records_which_rule_selected_its_mode_2661() {
     use gam_solve::model_types::CoefficientModeSelection;
@@ -1091,21 +774,6 @@ fn the_fit_records_which_rule_selected_its_mode_2661() {
             .is_err()
     );
 
-    let refusal = AnchoredContinuationRefusal::EmptySweep { steps: 1 };
-    let declined = crate::fit::declined_continuation_selection(&refusal);
-    assert_eq!(
-        declined,
-        CoefficientModeSelection::SeedSelected {
-            reason: refusal.to_string()
-        }
-    );
-    let refused = declined
-        .require_rule_selected("declined")
-        .expect_err("a seed-selected mode is refused");
-    assert!(
-        refused.contains(&refusal.to_string()),
-        "the refusal is named: {refused}"
-    );
     assert!(
         CoefficientModeSelection::NotRecorded
             .require_rule_selected("old payload")
@@ -1156,91 +824,6 @@ fn is_deep_mode_2973(rho: f64, beta: f64) -> bool {
         .is_some_and(|(index, _)| index == 0)
 }
 
-/// #2973: the Newton-region contraction test is Kantorovich's `h ≤ ½` read through Deuflhard's
-/// computational estimate `[h₀] = 2Θ`. `Θ = ¼` is the last contraction it admits, with root
-/// radius `2‖Δ⁰‖`; a stationary predictor is `Θ = 0` with radius `‖Δ⁰‖ = 0`; a non-finite
-/// correction measures nothing.
-#[test]
-fn the_newton_region_test_is_kantorovich_h_at_most_one_half_2973() {
-    let at_bound = NewtonRegionContraction {
-        first_correction: 1.0,
-        second_correction: 0.25,
-        first_resolution: 0.0,
-        second_resolution: 0.0,
-    };
-    assert!(at_bound.in_newton_region(), "Θ = ¼ is h = ½, inside the Newton region");
-    assert_eq!(at_bound.root_radius(), Some(2.0), "at h = ½ the root radius is 2‖Δ⁰‖");
-    let past = NewtonRegionContraction {
-        first_correction: 1.0,
-        second_correction: 0.25 + f64::EPSILON,
-        first_resolution: 0.0,
-        second_resolution: 0.0,
-    };
-    assert!(!past.in_newton_region(), "Θ above ¼ is outside the Newton region");
-    assert_eq!(past.root_radius(), None);
-    let stationary = NewtonRegionContraction {
-        first_correction: 0.0,
-        second_correction: 0.0,
-        first_resolution: 0.0,
-        second_resolution: 0.0,
-    };
-    assert_eq!(stationary.contraction_factor(), Some(0.0));
-    assert_eq!(stationary.root_radius(), Some(0.0));
-    let unmeasured = NewtonRegionContraction {
-        first_correction: 1.0,
-        second_correction: f64::NAN,
-        first_resolution: 0.0,
-        second_resolution: 0.0,
-    };
-    assert_eq!(unmeasured.contraction_factor(), None, "a non-finite correction measures nothing");
-    assert!(!unmeasured.in_newton_region());
-}
-
-/// #2973: `Θ` is read only where both corrections are resolved.
-///
-/// A correction at or below its resolution is zero on the arithmetic, so the iterate it starts
-/// from is at its root: `Θ = 0`, whatever the ratio of the two rounding errors. The root radius is
-/// widened by both resolutions. A resolved pair is judged by its ratio as before, and a
-/// non-finite resolution measures nothing.
-#[test]
-fn a_correction_within_its_resolution_is_converged_2973() {
-    // The slope-surface refusal: both corrections under a resolution of 7.1e-9.
-    let rounding = NewtonRegionContraction {
-        first_correction: 9.2e-11,
-        second_correction: 8.2e-11,
-        first_resolution: 7.1e-9,
-        second_resolution: 7.1e-9,
-    };
-    assert_eq!(rounding.contraction_factor(), Some(0.0));
-    assert!(rounding.in_newton_region());
-    assert_eq!(rounding.root_radius(), Some(9.2e-11 + 7.1e-9 + 7.1e-9));
-    // A resolved Newton correction whose simplified correction is rounding: Newton converged in
-    // one step.
-    let converged_in_one = NewtonRegionContraction {
-        first_correction: 1.0,
-        second_correction: 0.5,
-        first_resolution: 1.0e-9,
-        second_resolution: 0.6,
-    };
-    assert_eq!(converged_in_one.contraction_factor(), Some(0.0));
-    // The same pair with both corrections resolved does not contract.
-    let resolved = NewtonRegionContraction {
-        first_correction: 1.0,
-        second_correction: 0.5,
-        first_resolution: 1.0e-9,
-        second_resolution: 0.1,
-    };
-    assert_eq!(resolved.contraction_factor(), Some(0.5));
-    assert!(!resolved.in_newton_region());
-    let unresolvable = NewtonRegionContraction {
-        first_correction: 1.0,
-        second_correction: 0.5,
-        first_resolution: f64::INFINITY,
-        second_resolution: 0.1,
-    };
-    assert_eq!(unresolvable.contraction_factor(), None);
-}
-
 /// A two-coefficient quadratic `ℓ(β) = −½w‖β − c‖²` under the rank-one penalty `λ·vvᵀ`,
 /// `v = (1, −3)`, whose mode is closed-form: `β̂ = c − λ(vᵀc) / (w + λ‖v‖²)·v`.
 ///
@@ -1262,10 +845,10 @@ impl CustomFamily for RoundedQuadraticFamily {
         let residual = &self.center - beta;
         Ok(FamilyEvaluation {
             log_likelihood: -0.5 * self.curvature * residual.dot(&residual),
-            blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient: &residual * self.curvature,
-                hessian: SymmetricMatrix::Dense(Array2::eye(2) * self.curvature),
-            }],
+            blockworking_sets: vec![exact_newton_block(
+                &residual * self.curvature,
+                Array2::eye(2) * self.curvature,
+            )],
         })
     }
 
@@ -1287,539 +870,161 @@ impl CustomFamily for RoundedQuadraticFamily {
 /// direction is declared.
 fn rounded_quadratic_spec() -> ParameterBlockSpec {
     ParameterBlockSpec {
-        name: "rounded".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::eye(2))),
-        offset: Array1::zeros(2),
         penalties: vec![PenaltyMatrix::Dense(array![[1.0, -3.0], [-3.0, 9.0]])],
         nullspace_dims: vec![1],
         initial_log_lambdas: array![0.0],
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("rounded", Array2::eye(2))
     }
 }
 
-/// #2973: a predictor at its root to rounding is in the Newton region.
-///
-/// The predictor is the closed-form mode at `λ = 1e9`. Its Newton correction and the simplified
-/// correction after it are both rounding of the penalty product, so their ratio is a ratio of
-/// rounding errors, which the test used to read as a contraction and refuse as a fold. Each lies
-/// within its resolution, so the predictor is converged: `Θ = 0`, and the root radius covers both
-/// corrections.
-#[test]
-fn a_predictor_at_its_root_to_rounding_is_in_the_newton_region_2973() {
-    let specs = [rounded_quadratic_spec()];
-    let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
-    let rho = 1.0e9_f64.ln();
-    let lambda = rho.exp();
-    let v = array![1.0, -3.0];
-    for k in 0..8 {
-        let center = array![1.0 + 0.37 * k as f64, -0.5 + 0.21 * k as f64];
-        let mode = &center - &(&v * (lambda * v.dot(&center) / (1.0 + lambda * v.dot(&v))));
-        let predictor = crate::assembly::ConstrainedWarmStart {
-            rho: array![rho],
-            block_beta: vec![mode],
-            active_sets: vec![None],
-            cached_inner: None,
-        };
-        let family = RoundedQuadraticFamily {
-            center,
-            curvature: 1.0,
-        };
-        let test =
-            newton_region_contraction(&family, &specs, &options, &layout, &array![rho], &predictor)
-                .expect("the Newton-region test runs at the closed-form mode");
-        let contraction = test.contraction;
-        eprintln!("[2973 rounded mode] center {k}: {contraction:?}");
-        assert!(
-            contraction.first_correction <= contraction.first_resolution,
-            "the closed-form mode's Newton correction is rounding: {contraction:?}"
-        );
-        assert!(
-            contraction.in_newton_region(),
-            "a predictor at its root to rounding is in the Newton region: {contraction:?}"
-        );
-        assert!(
-            contraction.root_radius().is_some_and(
-                |radius| radius >= contraction.first_correction + contraction.first_resolution
-            ),
-            "the root radius covers the rounding it was measured through: {contraction:?}"
-        );
-    }
-}
-
-/// #2973: a mode at its root to rounding certifies, and its branch continues.
+/// #2973: a mode at its root to rounding certifies.
 ///
 /// At `λ = 1e9` the rounded quadratic's stationarity residual at its mode is the rounding of the
-/// penalty product, far above the `inner_tol`-scaled target, and the line search takes steps of
-/// the same rounding. The certificate's target is never below the residual's own rounding band,
-/// as on the joint path (#2812), and a residual inside that band makes the cycle's step rounding
-/// too, so the inner solve certifies the mode, and the continuation from it to `λ = 2e9`
-/// publishes a mode that is again at its root to rounding. Without the band the solve reported
-/// the mode unconverged and every corrector of the continuation refused, which is how the
-/// event-history slope surface's continuations ended as folds.
+/// penalty product, far above the `inner_tol`-scaled target. The certificate's target is never
+/// below that rounding, so the solve certifies, there and from there at `λ = 2e9`.
 #[test]
-fn a_mode_at_its_root_to_rounding_certifies_and_continues_2973() {
+fn a_mode_at_its_root_to_rounding_certifies_2973() {
     let family = RoundedQuadraticFamily {
         center: array![1.3, -0.4],
         curvature: 1.0,
     };
     let specs = [rounded_quadratic_spec()];
-    let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
-    let from = 1.0e9_f64.ln();
-    let start = outerobjectivegradienthessian_labeled(
-        &family,
-        &specs,
-        &options,
-        &layout,
-        &array![from],
-        None,
-        &gam_problem::RhoPrior::Flat,
-        EvalMode::ValueAndGradient,
-    )
-    .expect("the evaluation at λ = 1e9");
-    assert!(
-        start.inner_converged,
-        "the mode at its root to rounding certifies"
-    );
-    let to = 2.0e9_f64.ln();
-    let continuation = match continue_branch(
-        &family,
-        &specs,
-        &options,
-        &layout,
-        &start.warm_start,
-        &array![to],
-    ) {
-        Ok(continuation) => continuation,
-        Err(refusal) => panic!("the quadratic's single branch continues to λ = 2e9: {refusal}"),
-    };
-    assert!(
-        continuation.inner.converged,
-        "the continued mode certifies"
-    );
-    let at_target = newton_region_contraction(
-        &family,
-        &specs,
-        &options,
-        &layout,
-        &array![to],
-        &constrained_warm_start_from_inner(&array![to], &continuation.inner),
-    )
-    .expect("the Newton-region test runs at the continued mode");
-    assert!(
-        at_target.contraction.first_correction <= at_target.contraction.first_resolution,
-        "the continued mode is at its root to rounding: {:?}",
-        at_target.contraction
-    );
-}
-
-/// #2973 pin 1: the shallow branch is followed to its fold, and the continuation declines past
-/// it.
-///
-/// From the shallow mode at ρ = 0.5, continuation to ρ = 0.9 and 0.97 publishes the closed
-/// form's shallow minimum. ρ = 1.2 lies past the fold at `ρ_fold = ln(4 − 3c^{2/3}) ≈ 0.97666`,
-/// where the shallow well no longer exists, so the continuation refuses as `FoldReached`, with
-/// its last certified point between the start and the fold. The warm-start-only rule published
-/// the deep mode at ρ = 1.2 instead (census 1334963: β = −0.5528 from β = 0.4775).
-#[test]
-fn the_shallow_branch_is_followed_to_its_fold_and_declines_past_it_2973() {
-    let family = TiltedDoubleWellFamily::new(TILT);
-    let specs = [double_well_spec(2.0)];
-    let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
-    let rho_fold = (4.0 - 3.0 * TILT.powf(2.0 / 3.0)).ln();
-    let start = outerobjectivegradienthessian_labeled(
-        &family,
-        &specs,
-        &options,
-        &layout,
-        &array![0.5],
-        None,
-        &gam_problem::RhoPrior::Flat,
-        EvalMode::ValueAndGradient,
-    )
-    .expect("the derivative-bearing evaluation at the shallow start");
-    assert!(start.inner_converged, "the shallow start converges");
-    let start_beta = start.warm_start.block_beta[0][0];
-    assert!(
-        is_shallow_mode_2973(0.5, start_beta),
-        "a seed at +2 starts in the shallow well; got {start_beta}"
-    );
-    for target in [0.9, 0.97] {
-        match continue_branch(
+    let layout = label_layout(&specs);
+    let mut mode: Option<crate::assembly::ConstrainedWarmStart> = None;
+    for lambda in [1.0e9_f64, 2.0e9] {
+        let evaluation = outerobjectivegradienthessian_labeled(
             &family,
             &specs,
-            &options,
+            &double_well_options(),
             &layout,
-            &start.warm_start,
-            &array![target],
-        ) {
-            Ok(continuation) => {
-                let beta = continuation.inner.block_states[0].beta[0];
-                assert!(
-                    continuation.inner.converged,
-                    "the continued evaluation at rho={target} converges"
-                );
-                assert!(
-                    is_shallow_mode_2973(target, beta),
-                    "the shallow branch exists at rho={target}, so the continuation publishes it; \
-                     got beta={beta} after {} sub-step attempts",
-                    continuation.attempts
-                );
-            }
-            Err(refusal) => panic!(
-                "the shallow branch exists at rho={target}, so the continuation must reach it: \
-                 {refusal}"
-            ),
-        }
-    }
-    // The Newton-region test at the IFT predictor for `to`, from the certified shallow mode at
-    // `from`: the mode's coefficient, the predictor, and the two corrections.
-    let predicted_step = |from: f64, to: f64| {
-        let mode = match continue_branch(
-            &family,
-            &specs,
-            &options,
-            &layout,
-            &start.warm_start,
-            &array![from],
-        ) {
-            Ok(continuation) => {
-                constrained_warm_start_from_inner(&array![from], &continuation.inner)
-            }
-            Err(refusal) => panic!("the shallow branch exists at rho={from}: {refusal}"),
-        };
-        // The closed-form IFT tangent of the tilted double well: stationarity is
-        // 4β³ − 4β + c + λβ = 0, so dβ/dρ = −λβ / (12β² − 4 + λ).
-        let beta = mode.block_beta[0][0];
-        let lambda = from.exp();
-        let tangent = -lambda * beta / (12.0 * beta * beta - 4.0 + lambda);
-        let predictor_beta = beta + (to - from) * tangent;
-        let predictor = crate::assembly::ConstrainedWarmStart {
-            rho: array![to],
-            block_beta: vec![array![predictor_beta]],
-            active_sets: mode.active_sets.clone(),
-            cached_inner: None,
-        };
-        let test = newton_region_contraction(
-            &family,
-            &specs,
-            &options,
-            &layout,
-            &array![to],
-            &predictor,
+            &array![lambda.ln()],
+            mode.as_ref(),
+            &gam_problem::RhoPrior::Flat,
+            EvalMode::ValueAndGradient,
         )
-        .expect("the Newton-region test runs at the predictor");
-        let theta = test
-            .contraction
-            .contraction_factor()
-            .map_or_else(|| "unmeasured".to_string(), |theta| format!("{theta:.6e}"));
-        eprintln!(
-            "[2973 predicted step] rho {from} -> {to} from beta={:.6e}: predictor beta={predictor_beta:.6e}, \
-             Newton correction {:.6e}, simplified correction {:.6e}, contraction {theta}",
-            mode.block_beta[0][0],
-            test.contraction.first_correction,
-            test.contraction.second_correction,
-        );
-        (test.contraction, theta)
+        .expect("the evaluation at a large strength");
+        assert!(evaluation.inner_converged, "no certificate at λ = {lambda:.0e}");
+        mode = Some(evaluation.warm_start);
+    }
+}
+
+/// A direction held at a place moves the mode as its quadratic `½τ(dᵀβ − c)²` says. The criterion
+/// gets no strength for it, with a penalty across the blocks beside it and without.
+#[test]
+fn a_held_direction_moves_the_mode_and_adds_no_strength() {
+    let family = RoundedQuadraticFamily { center: array![1.3, -0.4], curvature: 1.0 };
+    let specs = [rounded_quadratic_spec()];
+    let direction = array![0.6, 0.8];
+    let (strength, place) = (50.0, 2.0);
+    let held = gam_problem::HeldDirection { direction: direction.clone(), strength, place };
+    let bundle = gam_problem::JointPenaltyBundle::new(Arc::new(Vec::new()), Vec::new(), 2)
+        .and_then(|bundle| bundle.holding(held))
+        .expect("a held direction");
+    let options =
+        BlockwiseFitOptions { joint_penalties: Some(Arc::new(bundle)), ..double_well_options() };
+    let across = gam_problem::JointPenaltySpec {
+        label: None,
+        matrix: array![[1.0, 0.0], [0.0, 0.0]],
+        initial_log_lambda: 0.0,
+        nullspace_dim: 1,
+        group: None,
     };
-    // Gate 1336821's failing step: from the certified shallow mode at 0.85 the tangent predicts
-    // past the fold at 1.2. The Newton correction jumps the barrier (to β ≈ −1.96), and the
-    // simplified correction, with the curvature of the predictor, does not contract.
-    let (fold_step, fold_theta) = predicted_step(0.85, 1.2);
-    assert!(
-        !fold_step.in_newton_region(),
-        "the predictor past the fold is outside the Newton region of any root the corrector \
-         reaches; contraction {fold_theta}"
-    );
-    // A step the frozen curvature must refuse and a re-read curvature would admit: from 0.8 the
-    // tangent predicts at 1.37, the Newton correction lands in the deep basin, and in the closed
-    // form the simplified correction contracts by 2.6 while a second Newton step at the deep
-    // point would read 0.185.
-    let (jump_step, jump_theta) = predicted_step(0.8, 1.37);
-    assert!(
-        !jump_step.in_newton_region(),
-        "a first correction that jumps the barrier is outside the Newton region with the \
-         curvature frozen at the predictor; contraction {jump_theta}"
-    );
-    match continue_branch(
-        &family,
-        &specs,
-        &options,
-        &layout,
-        &start.warm_start,
-        &array![1.2],
-    ) {
-        Ok(continuation) => panic!(
-            "past the fold at rho={rho_fold} the shallow branch does not exist, so the \
-             continuation must decline; it published beta={}",
-            continuation.inner.block_states[0].beta[0]
-        ),
-        Err(refusal) => {
-            eprintln!("[2973 fold] {refusal}");
-            let BranchContinuationRefusal::FoldReached {
-                last_certified_rho, ..
-            } = &refusal
-            else {
-                panic!("the continuation must decline at the fold, not with: {refusal}");
+    for joint in [Vec::new(), vec![across]] {
+        let layout = crate::penalty_labels::penalty_label_layout_with_joint(
+            &specs,
+            vec![1],
+            joint.clone(),
+        )
+        .expect("a valid layout");
+        let evaluate = |rho: &Array1<f64>| {
+            outerobjectivegradienthessian_labeled(
+                &family,
+                &specs,
+                &options,
+                &layout,
+                rho,
+                None,
+                &gam_problem::RhoPrior::Flat,
+                EvalMode::ValueAndGradient,
+            )
+            .expect("an evaluation with a held direction")
+        };
+        let rho = Array1::from_iter([0.3, -0.5].into_iter().take(1 + joint.len()));
+        let evaluation = evaluate(&rho);
+
+        let mut curvature =
+            Array2::<f64>::eye(2) + array![[1.0, -3.0], [-3.0, 9.0]] * rho[0].exp();
+        for (spec, rho) in joint.iter().zip(rho.iter().skip(1)) {
+            curvature.scaled_add(rho.exp(), &spec.matrix);
+        }
+        for ((row, column), value) in curvature.indexed_iter_mut() {
+            *value += strength * direction[row] * direction[column];
+        }
+        let pull = &family.center + &(&direction * (strength * place));
+        let determinant =
+            curvature[[0, 0]] * curvature[[1, 1]] - curvature[[0, 1]] * curvature[[1, 0]];
+        let mode = [
+            (curvature[[1, 1]] * pull[0] - curvature[[0, 1]] * pull[1]) / determinant,
+            (curvature[[0, 0]] * pull[1] - curvature[[1, 0]] * pull[0]) / determinant,
+        ];
+        for (found, exact) in evaluation.warm_start.block_beta[0].iter().zip(mode) {
+            assert!((found - exact).abs() < 1e-8, "coefficient {found}, exactly {exact}");
+        }
+
+        assert_eq!(evaluation.gradient.len(), rho.len());
+        for (index, &slope) in evaluation.gradient.iter().enumerate() {
+            let value = |step: f64| {
+                let mut moved = rho.clone();
+                moved[index] += step;
+                evaluate(&moved).objective
             };
-            // The branch is followed to its fold, to the arithmetic's resolution: the last certified
-            // point is the closed-form fold in f64 (measured 0.9766625503626531 for both; the next
-            // sub-step past it reads λ_min = −5.8e-9 and is refused as indefinite), and never past
-            // it.
+            let difference = (value(1e-4) - value(-1e-4)) / 2e-4;
             assert!(
-                last_certified_rho[0] > 0.5 && last_certified_rho[0] <= rho_fold,
-                "the last certified point lies on the shallow branch between the start and the \
-                 fold at {rho_fold}; got {}",
-                last_certified_rho[0]
-            );
-            // Not abandoned short of the fold either.
-            assert!(
-                rho_fold - last_certified_rho[0] < 1e-3,
-                "the continuation stops {} short of the fold at {rho_fold}",
-                rho_fold - last_certified_rho[0]
+                (slope - difference).abs() < 1e-6,
+                "slope {slope} against the difference {difference} along strength {index}"
             );
         }
     }
 }
 
-/// #2973: a continuation predicts along the IFT tangent of the certified mode, formed from the
-/// curvature that mode's own solve ended on. On the tilted double well the stationarity condition
-/// is `4β³ − 4β + c + λβ = 0`, so `dβ̂/dρ = −λβ̂ / (12β̂² − 4 + λ)`, and the predictor from the deep
-/// mode at ρ = 0 to ρ = 0.3 must be `β̂ + 0.3·dβ̂/dρ` to rounding. A predictor that dropped the
-/// tangent, flipped its sign, or read it per λ instead of per ρ fails here.
-#[test]
-fn the_ift_predictor_is_the_closed_form_tangent_2973() {
-    let family = TiltedDoubleWellFamily::new(TILT);
-    let specs = [double_well_spec(-2.0)];
-    let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
-    let certified = outerobjectivegradienthessian_labeled(
-        &family,
-        &specs,
-        &options,
-        &layout,
-        &array![0.0],
-        None,
-        &gam_problem::RhoPrior::Flat,
-        EvalMode::ValueOnly,
-    )
-    .expect("the deep mode at rho=0")
-    .warm_start;
-    let beta = certified.block_beta[0][0];
-    assert!(
-        is_deep_mode_2973(0.0, beta),
-        "a seed at -2 certifies the deep mode; got {beta}"
-    );
-    let curvature = certified
-        .cached_inner
-        .as_ref()
-        .and_then(|cached| cached.terminal_working_sets.as_deref())
-        .and_then(|sets| sets.first())
-        .expect("the certified mode files its terminal exact-Newton working set");
-    let predictor = single_block_ift_predictor(
-        &family,
-        &specs,
-        &[array![0.0]],
-        &[array![0.3]],
-        &options,
-        &certified.block_beta,
-        curvature,
-        None,
-    )
-    .expect("the IFT predictor forms at a certified mode")[0][0];
-    let lambda = 0.0_f64.exp();
-    let expected = beta + 0.3 * (-lambda * beta / (12.0 * beta * beta - 4.0 + lambda));
-    assert!(
-        (predictor - expected).abs() <= 1e-12 * (1.0 + beta.abs()),
-        "the IFT predictor {predictor} is not the closed-form tangent predictor {expected}"
-    );
-}
-
-/// #2973: the IFT predictor moves along the tangent of the penalty the solve minimizes.
+/// #2973, #3173: every θ of a walk has one published mode, whatever the walk did before.
 ///
-/// The rounded quadratic's stored penalty here is `vvᵀ + ε·nnᵀ` with `n = (3, 1)` its declared
-/// null direction and `ε = 1e-12` the formation error on it. The solve reads the structural root,
-/// which the declared nullity caps at rank one (#2954), so its penalty is `½λ(vᵀβ)²` and its
-/// tangent `dβ̂/dρ = −λ(vᵀβ̂)/(w + λ‖v‖²)·v` has no component along `n`. The predictor from
-/// `λ = 1e9` to `2e9` must be `β̂ + ln 2·dβ̂/dρ` to rounding. A predictor that formed `S_λ` and
-/// `S_k β̂` from the stored matrix moved `β̂` by `−ln 2·λε(nᵀβ̂)/(w + λε‖n‖²)·n`, a coefficient of
-/// 2.4e-3 at this fixture's centre, off the branch the solve publishes.
+/// From a shallow incumbent the walk goes past the shallow well's fold at
+/// `ρ_fold = ln(4 − 3c^{2/3}) ≈ 0.97666` and back, and every trial is accepted. When only the
+/// incumbent was solved, 0.9 and 0.5 had the shallow mode on the way out and the deep one on the
+/// way back. The fit's fixed start in the deep well gives all of them the deep, lower one.
 #[test]
-fn the_ift_predictor_moves_along_the_solves_own_penalty_2973() {
-    let v = array![1.0, -3.0];
-    let n = array![3.0, 1.0];
-    let formation_error = 1.0e-12;
-    let mut spec = rounded_quadratic_spec();
-    let stored = {
-        let range = v.view().insert_axis(ndarray::Axis(1));
-        let null = n.view().insert_axis(ndarray::Axis(1));
-        range.dot(&range.t()) + null.dot(&null.t()) * formation_error
-    };
-    spec.penalties = vec![PenaltyMatrix::Dense(stored)];
-    let specs = [spec];
-    let options = double_well_options();
-    let curvature = 1.0;
-    let center = array![1.3, -0.4];
-    let family = RoundedQuadraticFamily {
-        center: center.clone(),
-        curvature,
-    };
-    let from = 1.0e9_f64.ln();
-    let to = 2.0e9_f64.ln();
-    let lambda = from.exp();
-    let mode = &center - &(&v * (lambda * v.dot(&center) / (curvature + lambda * v.dot(&v))));
-    let working_set = BlockWorkingSet::ExactNewton {
-        gradient: (&center - &mode) * curvature,
-        hessian: SymmetricMatrix::Dense(Array2::eye(2) * curvature),
-    };
-    let predictor = single_block_ift_predictor(
-        &family,
-        &specs,
-        &[array![from]],
-        &[array![to]],
-        &options,
-        std::slice::from_ref(&mode),
-        &working_set,
-        None,
-    )
-    .expect("the IFT predictor forms at the closed-form mode")
-    .remove(0);
-    let tangent = &v * (-lambda * v.dot(&mode) / (curvature + lambda * v.dot(&v)));
-    let expected = &mode + &(&tangent * (to - from));
-    let miss = (&predictor - &expected)
-        .mapv(f64::abs)
-        .fold(0.0_f64, |a, &b| a.max(b));
-    assert!(
-        miss <= 1e-12 * (1.0 + mode.dot(&mode).sqrt()),
-        "the IFT predictor {predictor} is not the tangent predictor {expected} of the solve's \
-         penalty (miss {miss:.3e})"
-    );
-}
-
-/// #2973 pin 2: a walk that tries to cross the fold publishes one branch per θ.
-///
-/// Census 1334963's scripted walk: `CustomOuterState` driven as the fit's closures drive it, from
-/// a shallow starting incumbent through ρ = 0.5, 0.9, 1.2, 0.9, 0.5, every evaluated trial
-/// accepted, now through the rule the closures apply, [`evaluate_on_branch`]. The trial at 1.2
-/// is refused, a rejected trial that records nothing, so every θ the walk visits publishes the
-/// shallow branch. Under the warm-start-only rule the 1.2 trial published the deep mode, was
-/// accepted, and the return visits to 0.9 and 0.5 published the deep mode too.
-#[test]
-fn a_walk_that_tries_to_cross_the_fold_publishes_one_branch_per_theta_2973() {
+fn a_walk_across_a_fold_publishes_one_mode_per_theta_2973() {
     let family = TiltedDoubleWellFamily::new(TILT);
     let specs = [double_well_spec(2.0)];
     let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
+    let layout = label_layout(&specs);
     let accepted = Arc::new(AtomicUsize::new(0));
     let mut state = CustomOuterState::new_with_cold_signal(
         None,
         Arc::new(AtomicBool::new(false)),
         Arc::clone(&accepted),
-    );
-    let mut published: Vec<(f64, f64)> = Vec::new();
-    let mut refused: Vec<f64> = Vec::new();
+    )
+    .with_fixed_starts(vec![Some(deep_well_seed_3173())]);
     for theta in [0.5, 0.9, 1.2, 0.9, 0.5] {
         state.adopt_accepted_steps();
         let point = array![theta];
-        let result = evaluate_on_branch(
+        let eval = evaluate_labeled_lowest_mode(
             &family,
             &specs,
             &options,
             &layout,
             &point,
-            ModeStarts {
-                incumbent: state.warm_start_for(&point),
-                walk: None,
-                fixed: &[],
-            },
+            &state.mode_starts_for(&point),
+            0,
             &gam_problem::RhoPrior::Flat,
             EvalMode::ValueAndGradient,
-        );
-        match result {
-            Ok(eval) => {
-                assert!(eval.inner_converged, "the evaluation at rho={theta} converges");
-                published.push((theta, eval.warm_start.block_beta[0][0]));
-                state.record_first_order_mode(eval.warm_start.clone());
-                accepted.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(error) => {
-                assert!(
-                    error.is_trial_point_infeasible(),
-                    "a branch that ends is a rejected trial, not a fit failure: {error}"
-                );
-                refused.push(theta);
-            }
-        }
-    }
-    assert_eq!(
-        refused,
-        vec![1.2],
-        "only the trial past the fold is refused; published {published:?}"
-    );
-    for (theta, beta) in &published {
-        assert!(
-            is_shallow_mode_2973(*theta, *beta),
-            "every evaluation of the walk publishes its shallow branch; rho={theta} gave \
-             beta={beta} (published {published:?})"
-        );
-    }
-}
-
-/// #2973 pin 3, the negative control: the deep branch has no fold, so its continuation certifies
-/// from ρ = −6 to ρ = 18. Census 1288798's leading-order fold radius τ* predicted folds on this
-/// branch 0.13–0.3 away near ρ ≈ 1.6; the contraction test measures the corrector instead.
-#[test]
-fn the_deep_branch_continues_across_every_rho_2973() {
-    let family = TiltedDoubleWellFamily::new(TILT);
-    let specs = [double_well_spec(-2.0)];
-    let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
-    let start = outerobjectivegradienthessian_labeled(
-        &family,
-        &specs,
-        &options,
-        &layout,
-        &array![-6.0],
-        None,
-        &gam_problem::RhoPrior::Flat,
-        EvalMode::ValueAndGradient,
-    )
-    .expect("the derivative-bearing evaluation at the deep start");
-    assert!(start.inner_converged, "the deep start converges");
-    assert!(
-        is_deep_mode_2973(-6.0, start.warm_start.block_beta[0][0]),
-        "a seed at -2 starts in the deep well"
-    );
-    match continue_branch(
-        &family,
-        &specs,
-        &options,
-        &layout,
-        &start.warm_start,
-        &array![18.0],
-    ) {
-        Ok(continuation) => {
-            let beta = continuation.inner.block_states[0].beta[0];
-            assert!(
-                is_deep_mode_2973(18.0, beta),
-                "the deep branch continues to rho=18; got beta={beta}"
-            );
-        }
-        Err(refusal) => panic!("the deep branch has no fold, so it must continue: {refusal}"),
+        )
+        .expect("the deep well has a mode at every rho");
+        let beta = eval.warm_start.block_beta[0][0];
+        assert!(is_deep_mode_2973(theta, beta), "rho={theta} published beta={beta}");
+        state.record_first_order_mode(eval.warm_start);
+        accepted.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1834,8 +1039,7 @@ fn deep_well_seed_3173() -> crate::assembly::ConstrainedWarmStart {
     crate::assembly::ConstrainedWarmStart {
         rho: array![0.0],
         block_beta: vec![array![-2.0]],
-        active_sets: vec![None],
-        cached_inner: None,
+        agreement: None,
     }
 }
 
@@ -1851,81 +1055,63 @@ fn penalized_3173(value: f64) -> PenalizedObjective {
     }
 }
 
-/// #3173: the selection's index is the lowest penalized objective among the certified starts,
-/// taken in order. A later start replaces the current choice only when it is below by more than
-/// the comparison rounds by, so an exact tie and a tie within rounding both keep the earlier start
-/// (the incumbent, listed first).
+/// #3173: a mode replaces the held one only when it is below it by more than comparing the two
+/// rounds by, so an exact tie and a tie within rounding both keep the earlier start.
 #[test]
-fn the_lowest_penalized_start_wins_and_a_tie_keeps_the_earlier_3173() {
-    let at = |values: &[Option<f64>]| {
-        let penalized: Vec<Option<PenalizedObjective>> = values
-            .iter()
-            .map(|value| value.map(penalized_3173))
-            .collect();
-        lowest_penalized_index(&penalized)
-    };
-    assert_eq!(at(&[Some(2.0), None, Some(1.0)]), Some(2));
-    assert_eq!(at(&[Some(1.0), Some(0.5)]), Some(1));
-    assert_eq!(
-        at(&[Some(1.0), Some(1.0)]),
-        Some(0),
-        "an exact tie keeps the earlier start"
-    );
+fn a_tie_within_rounding_keeps_the_earlier_start_3173() {
+    let held = penalized_3173(1.0);
+    assert!(penalized_3173(0.5).resolvably_below(&held));
+    assert!(!penalized_3173(1.0).resolvably_below(&held));
     // One ulp below 1 lies inside `γ₂·(|a| + |b|) ≈ 4.4e-16`, the comparison's rounding.
-    assert_eq!(
-        at(&[Some(1.0), Some(1.0 - f64::EPSILON / 2.0)]),
-        Some(0),
-        "a difference within the comparison's rounding keeps the earlier start"
-    );
-    assert_eq!(at(&[None, None]), None);
+    assert!(!penalized_3173(1.0 - f64::EPSILON / 2.0).resolvably_below(&held));
 }
 
 /// #3173: an evaluation publishes the certified mode with the lowest penalized objective among
 /// its starts.
 ///
 /// At ρ = 0.5 both wells are minima, and the closed form orders them: the deep minimum's `f` is
-/// below the shallow one's. From the shallow incumbent alone the evaluation publishes the shallow
-/// mode, as the warm start chose it. With the deep well among the fit's fixed starts it publishes
-/// the deep mode, and it publishes the deep mode from the deep incumbent too, at one criterion
+/// below the shallow one's. With the deep well among the fit's fixed starts the deep mode is
+/// published, from the shallow incumbent and from the deep one, at one criterion
 /// value to its own roundoff, so `V(0.5)` does not depend on which mode the walk carried there.
 #[test]
 fn the_published_mode_is_the_lowest_penalized_mode_among_the_starts_3173() {
     let family = TiltedDoubleWellFamily::new(TILT);
     let specs = [double_well_spec(2.0)];
     let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
+    let layout = label_layout(&specs);
     let rho = array![0.5];
-    let evaluate = |starts: ModeStarts<'_>| {
-        evaluate_on_branch(
+    let deep = deep_well_seed_3173();
+    let evaluate = |incumbent: &crate::assembly::ConstrainedWarmStart| {
+        evaluate_labeled_lowest_mode(
             &family,
             &specs,
             &options,
             &layout,
             &rho,
-            starts,
+            &[Some(incumbent), Some(&deep)],
+            0,
             &gam_problem::RhoPrior::Flat,
             EvalMode::ValueAndGradient,
         )
         .expect("an evaluation at rho=0.5 certifies a mode")
     };
-    let shallow = evaluate(ModeStarts {
-        incumbent: None,
-        walk: None,
-        fixed: &[],
-    });
+    let shallow = outerobjectivegradienthessian_labeled(
+        &family,
+        &specs,
+        &options,
+        &layout,
+        &rho,
+        None,
+        &gam_problem::RhoPrior::Flat,
+        EvalMode::ValueAndGradient,
+    )
+    .expect("the evaluation from the caller's seed");
     let shallow_beta = shallow.warm_start.block_beta[0][0];
     assert!(
         is_shallow_mode_2973(0.5, shallow_beta),
         "the caller's seed at +2 reaches the shallow well; got {shallow_beta}"
     );
-    let fixed = [Some(deep_well_seed_3173())];
-    let from_shallow = evaluate(ModeStarts {
-        incumbent: Some(&shallow.warm_start),
-        walk: None,
-        fixed: &fixed,
-    });
+    let from_shallow = evaluate(&shallow.warm_start);
     let published = from_shallow.warm_start.block_beta[0][0];
     assert!(
         is_deep_mode_2973(0.5, published),
@@ -1936,11 +1122,7 @@ fn the_published_mode_is_the_lowest_penalized_mode_among_the_starts_3173() {
             < double_well_penalized_objective_3173(0.5, shallow_beta),
         "the closed form orders the deep minimum below the shallow one"
     );
-    let from_deep = evaluate(ModeStarts {
-        incumbent: Some(&from_shallow.warm_start),
-        walk: None,
-        fixed: &fixed,
-    });
+    let from_deep = evaluate(&from_shallow.warm_start);
     assert!(
         is_deep_mode_2973(0.5, from_deep.warm_start.block_beta[0][0]),
         "from the deep incumbent the deep mode is published too"
@@ -1958,138 +1140,223 @@ fn the_published_mode_is_the_lowest_penalized_mode_among_the_starts_3173() {
     );
 }
 
-/// #3173: a branch that ends at its fold hands over to the lowest-f certified rival.
-///
-/// Past the shallow well's fold at `ρ_fold = ln(4 − 3c^{2/3}) ≈ 0.97666` only the deep minimum
-/// exists. From the shallow incumbent at ρ = 0.5 alone, the evaluation at ρ = 1.2 is refused, the
-/// #2973 fold refusal. With the deep well among the fit's fixed starts, the shallow branch ends at
-/// its fold and the deep minimum is published instead.
+/// The published mode is the lower one. The search hears of the incumbent's where that holds more
+/// mass, and of nothing where the published one does. The likelier incumbent is made by adding to
+/// the deep mode's price, since the tilt alone gives the deep well both. At ρ = 0.5 the shallow
+/// mode is near its fold (its correction's share is 1.46, against 0.40 at ρ = −1), and there its
+/// Laplace value is no measure of its mass.
 #[test]
-fn a_branch_that_ends_at_its_fold_hands_over_to_the_lowest_rival_3173() {
+fn a_likelier_incumbent_is_named_beside_the_published_mode() {
+    use gam_solve::estimate::outer_eval_capture::{
+        begin_certificate_parts_capture, take_certificate_evidence,
+    };
     let family = TiltedDoubleWellFamily::new(TILT);
     let specs = [double_well_spec(2.0)];
     let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
-    let start = outerobjectivegradienthessian_labeled(
-        &family,
-        &specs,
-        &options,
-        &layout,
-        &array![0.5],
-        None,
-        &gam_problem::RhoPrior::Flat,
-        EvalMode::ValueAndGradient,
-    )
-    .expect("the derivative-bearing evaluation at the shallow start");
-    assert!(
-        is_shallow_mode_2973(0.5, start.warm_start.block_beta[0][0]),
-        "a seed at +2 starts in the shallow well"
-    );
-    let evaluate = |fixed: &[Option<crate::assembly::ConstrainedWarmStart>]| {
-        evaluate_on_branch(
+    let layout = label_layout(&specs);
+    let deep = deep_well_seed_3173();
+    type Starts<'a> = [Option<&'a crate::assembly::ConstrainedWarmStart>; 2];
+    let evaluate = |rho: f64, starts: Starts<'_>, added: f64| {
+        let rho = array![rho];
+        begin_certificate_parts_capture();
+        let published = evaluate_lowest_mode(
             &family,
             &specs,
-            &options,
-            &layout,
-            &array![1.2],
-            ModeStarts {
-                incumbent: Some(&start.warm_start),
-                walk: None,
-                fixed,
-            },
-            &gam_problem::RhoPrior::Flat,
+            &rho,
+            &starts,
+            0,
             EvalMode::ValueAndGradient,
+            |start| {
+                correct_labeled_mode(&family, &specs, &options, &layout, &rho, start)
+                    .map(|(inner, _)| inner)
+            },
+            |inner, eval_mode| {
+                let mut priced = outerobjective_from_coefficient_mode_labeled(
+                    &family,
+                    &specs,
+                    &options,
+                    &layout,
+                    &rho,
+                    &gam_problem::RhoPrior::Flat,
+                    inner,
+                    eval_mode,
+                )?;
+                if priced.warm_start.block_beta[0][0] < 0.0 {
+                    priced.objective += added;
+                }
+                Ok(priced)
+            },
         )
+        .expect("a mode");
+        (published.evaluation, take_certificate_evidence())
     };
-    match evaluate(&[]) {
-        Ok(eval) => panic!(
-            "with no rival the shallow branch's fold refuses the trial; it published beta={}",
-            eval.warm_start.block_beta[0][0]
-        ),
-        Err(refusal) => assert!(
-            refusal.is_trial_point_infeasible(),
-            "a branch that ends with no rival is a rejected trial: {refusal}"
-        ),
-    }
-    let handed = evaluate(&[Some(deep_well_seed_3173())])
-        .expect("the deep well's mode certifies past the shallow fold");
-    let beta = handed.warm_start.block_beta[0][0];
-    assert!(
-        is_deep_mode_2973(1.2, beta),
-        "past the fold the lowest certified rival, the deep minimum, is published; got {beta}"
-    );
-}
+    let (published, evidence) = evaluate(-1.0, [None, Some(&deep)], 5.0);
+    let beta = published.warm_start.block_beta[0][0];
+    assert!(is_deep_mode_2973(-1.0, beta), "the lower mode is published; got {beta}");
+    let named = evidence.likelier_optimum.expect("the shallow incumbent holds more mass");
+    assert_eq!(named.priced.criterion.to_bits(), published.objective.to_bits());
+    assert_eq!(named.priced.penalized_objective, published.inner.objective.value);
+    assert!(named.priced.penalized_objective < named.likelier.penalized_objective);
+    assert!(named.likelier.criterion < named.priced.criterion);
+    assert!(named.likelier.predictors[0][0] > 0.0 && named.priced.predictors[0][1] < 0.0);
+    let text = named.to_string();
+    assert!(text.contains("two solutions at the same smoothing strengths"), "{text}");
 
-/// #3173: an outer evaluation's starts are the incumbent's and the fit's fixed starts, except at
-/// a θ where the rule already published a mode (here a value probe's): the fixed starts would
-/// reproduce that selection there, so they are left out, and only there.
-#[test]
-fn the_fixed_starts_are_left_out_only_where_the_rule_already_published_3173() {
-    let mut state =
-        CustomOuterState::new(None).with_fixed_starts(vec![Some(deep_well_seed_3173())]);
-    let theta = array![0.5];
-    assert_eq!(state.mode_starts_for(&theta).fixed.len(), 1);
-    let seed = crate::warm_start::SeedIdentity::of(state.seed_for(&theta));
-    let published = crate::assembly::ConstrainedWarmStart {
-        rho: theta.clone(),
-        ..deep_well_seed_3173()
-    };
-    state.record_value_probe(&theta, seed, published);
-    assert!(
-        state.mode_starts_for(&theta).fixed.is_empty(),
-        "the value probe's published mode at this θ was selected against the same fixed starts"
-    );
+    let (alone, alone_evidence) = evaluate(-1.0, [Some(&deep), None], 5.0);
+    assert_eq!(alone.objective.to_bits(), published.objective.to_bits());
+    assert_eq!(alone_evidence.likelier_optimum, None, "the published mode is the incumbent's own");
+    assert!(!evidence.parts.is_empty());
     assert_eq!(
-        state.mode_starts_for(&array![0.6]).fixed.len(),
-        1,
-        "at any other θ the fixed starts are solved again"
+        format!("{:?}", evidence.parts),
+        format!("{:?}", alone_evidence.parts),
+        "the published mode's evidence stays"
     );
+    let named_at = |rho, added| evaluate(rho, [None, Some(&deep)], added).1.likelier_optimum;
+    assert_eq!(named_at(-1.0, 0.0), None, "the deep well has both");
+    assert_eq!(named_at(0.5, 5.0), None, "the shallow mode is near its fold");
 }
 
-/// #2349: after the cold switch the canonical seed leads and the walk's own mode stays among the
-/// starts.
-///
-/// The canonical seed is in the shallow well and the walk in the deep one. At ρ = 0.5 both are
-/// minima, and the lower one is the walk's. At ρ = 3 the wells are one, so the two starts tie.
+/// Where every start certifies one mode, the search follows it from the accepted iterate alone and
+/// solves the other start again after 1, 2, 4, … steps, and at a followed mode's own θ. The
+/// double well has one minimum while `e^ρ > 4`, and two at ρ = 0.5.
 #[test]
-fn a_cold_evaluation_keeps_the_walk_s_mode_and_gives_ties_to_the_canonical_seed_2349() {
+fn a_search_follows_the_mode_its_starts_agree_on_3173() {
     let family = TiltedDoubleWellFamily::new(TILT);
     let specs = [double_well_spec(2.0)];
     let options = double_well_options();
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("single-penalty label layout");
+    let layout = label_layout(&specs);
+    let solves = std::cell::Cell::new(0);
+    let incumbent_refuses = std::cell::Cell::new(false);
+    let step = |mode: &mut crate::assembly::ConstrainedWarmStart, rho: f64| {
+        solves.set(0);
+        let rho = array![rho];
+        *mode = evaluate_lowest_mode(
+            &family,
+            &specs,
+            &rho,
+            &[Some(&*mode), None],
+            0,
+            EvalMode::ValueAndGradient,
+            |start| {
+                solves.set(solves.get() + 1);
+                if start.is_some() && incumbent_refuses.get() {
+                    return Err(CustomFamilyError::trial_point("the incumbent's solve"));
+                }
+                correct_labeled_mode(&family, &specs, &options, &layout, &rho, start)
+                    .map(|(inner, _)| inner)
+            },
+            |inner, eval_mode| {
+                outerobjective_from_coefficient_mode_labeled(
+                    &family,
+                    &specs,
+                    &options,
+                    &layout,
+                    &rho,
+                    &gam_problem::RhoPrior::Flat,
+                    inner,
+                    eval_mode,
+                )
+            },
+        )
+        .expect("a mode")
+        .evaluation
+        .warm_start;
+        solves.get()
+    };
+    let mut mode = deep_well_seed_3173();
+    let counts = [3.0, 2.9, 2.8, 2.7, 2.6, 2.5, 2.4].map(|rho| step(&mut mode, rho));
+    assert_eq!(counts, [2, 1, 2, 1, 1, 2, 1], "the checks come after 1 and 2 followed steps");
+    assert!(mode.was_followed());
+    assert_eq!(step(&mut mode, 2.4), 2, "a followed mode is checked at its own θ");
+    assert!(!mode.was_followed());
+    // A search that evaluates each point twice checks at every step. The stretch then grows with
+    // the steps made and not with the number of checks.
+    for k in 1..=70 {
+        let rho = 2.4 - 1e-3 * f64::from(k);
+        assert_eq!([step(&mut mode, rho), step(&mut mode, rho)], [1, 2]);
+    }
+    assert_eq!(mode.agreement, Some(StartAgreement { followed: 0, span: 4 + 1 + 70 }));
+
+    incumbent_refuses.set(true);
+    assert_eq!(step(&mut mode, 2.3), 2, "a refused solve brings the other start back");
+    assert_eq!(mode.agreement, None);
+    incumbent_refuses.set(false);
+    assert_eq!(step(&mut mode, 2.2), 2);
+
+    mode.agreement = Some(StartAgreement { followed: 1, span: 1 });
+    for rho in [0.5, 0.45] {
+        assert_eq!(step(&mut mode, rho), 2, "the starts part, so none is left out again");
+        assert!(is_deep_mode_2973(rho, mode.block_beta[0][0]));
+        assert_eq!(mode.agreement, None);
+    }
+}
+
+/// #3173: after a reset no evaluation follows one mode before the walk has accepted a step. The
+/// last points of a fit are the certificate's own, and they come after the last reset.
+#[test]
+fn nothing_is_followed_before_the_walk_has_accepted_a_step_3173() {
+    let family = TiltedDoubleWellFamily::new(TILT);
+    let specs = [double_well_spec(2.0)];
+    let options = double_well_options();
+    let layout = label_layout(&specs);
+    let criterion = crate::outer_search::OuterCriterion {
+        specs: &specs,
+        options: &options,
+        layout: &layout,
+        rho_prior: &gam_problem::RhoPrior::Flat,
+        canonical_start: None,
+        hessian_declared: true,
+    };
+    let accepted_steps = Arc::new(AtomicUsize::new(0));
+    let accept_step = || accepted_steps.fetch_add(1, Ordering::Relaxed);
+    let mut state =
+        CustomOuterState::new_with_cold_signal(None, Arc::default(), Arc::clone(&accepted_steps))
+            .with_fixed_starts(vec![Some(deep_well_seed_3173())]);
+    // Whether a trial followed the incumbent. A walk's starting iterate is no trial.
+    let trial_follows = |state: &mut CustomOuterState, rho: f64| {
+        let order = gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient;
+        criterion
+            .evaluate(&family, state, &array![rho], order)
+            .expect("the double well has one minimum here");
+        state.pending_first_order_mode.as_ref().map(|mode| mode.was_followed())
+    };
+    assert_eq!(trial_follows(&mut state, 3.0), None);
+    assert_eq!(trial_follows(&mut state, 2.9), Some(false), "no step is accepted yet");
+    accept_step();
+    assert_eq!(trial_follows(&mut state, 2.8), Some(true), "the starts agreed at the last step");
+    accept_step();
+    state.reset();
+    assert_eq!(trial_follows(&mut state, 2.8), None);
+    assert_eq!(trial_follows(&mut state, 2.79), Some(false), "a step of the certificate");
+}
+
+/// #2349: once the search has left a stall that its history of modes caused, the canonical start
+/// leads and the walk's own mode stays among the starts.
+///
+/// The canonical start is in the shallow well and the walk in the deep one. At ρ = 0.5 both are
+/// minima, and the lower one is the walk's. At ρ = 3 the wells are one, so the two starts tie.
+#[test]
+fn a_cold_evaluation_keeps_the_walk_s_mode_and_gives_ties_to_the_canonical_start_2349() {
+    let family = TiltedDoubleWellFamily::new(TILT);
+    let specs = [double_well_spec(2.0)];
+    let options = double_well_options();
+    let layout = label_layout(&specs);
     let shallow = crate::assembly::ConstrainedWarmStart {
         block_beta: vec![array![2.0]],
         ..deep_well_seed_3173()
     };
+    let criterion = crate::outer_search::OuterCriterion {
+        specs: &specs,
+        options: &options,
+        layout: &layout,
+        rho_prior: &gam_problem::RhoPrior::Flat,
+        canonical_start: Some(&shallow),
+        hessian_declared: true,
+    };
     let evaluate = |state: &mut CustomOuterState, rho: f64| {
-        let theta = array![rho];
-        let cold = state.take_force_cold();
-        state.adopt_accepted_steps();
-        let starts = if cold {
-            state.cold_mode_starts_for(&theta, Some(&shallow))
-        } else {
-            state.mode_starts_for(&theta)
-        };
-        let eval = evaluate_on_branch(
-            &family,
-            &specs,
-            &options,
-            &layout,
-            &theta,
-            starts,
-            &gam_problem::RhoPrior::Flat,
-            EvalMode::ValueAndGradient,
-        )
-        .expect("a mode");
-        if cold {
-            state.record_cold_mode(&theta, eval.warm_start.clone());
-        }
-        state.record_first_order_mode(eval.warm_start.clone());
-        (eval.objective, eval.warm_start.block_beta[0][0])
+        let order = gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient;
+        let eval = criterion.evaluate(&family, state, &array![rho], order).expect("a mode");
+        (eval.cost.to_bits(), eval.gradient[0].to_bits(), eval.inner_beta_hint.expect("a mode")[0])
     };
     // A walk that `steps` lead through the deep well before the switch.
     let walk = |steps: &[f64]| {
@@ -2098,8 +1365,7 @@ fn a_cold_evaluation_keeps_the_walk_s_mode_and_gives_ties_to_the_canonical_seed_
             Some(deep_well_seed_3173()),
             Arc::clone(&cold),
             Arc::clone(&accepted),
-        )
-        .with_fixed_starts(vec![Some(shallow.clone())]);
+        );
         for &rho in steps {
             evaluate(&mut state, rho);
             accepted.fetch_add(1, Ordering::Relaxed);
@@ -2110,27 +1376,48 @@ fn a_cold_evaluation_keeps_the_walk_s_mode_and_gives_ties_to_the_canonical_seed_
 
     let (mut state, accepted) = walk(&[0.4, 0.45]);
     let trial = evaluate(&mut state, 0.5);
-    assert!(is_deep_mode_2973(0.5, trial.1), "the walk's mode is the lower one: {trial:?}");
-    let filed = |state: &CustomOuterState, rho: f64| {
-        state.cold_mode_starts_for(&array![rho], Some(&shallow)).fixed.is_empty()
-    };
-    assert!(filed(&state, 0.5), "the filed mode is served where nothing has moved");
-    accepted.fetch_add(1, Ordering::Relaxed);
-    state.adopt_accepted_steps();
-    assert!(filed(&state, 0.5), "and where the walk has accepted that mode");
-    assert!(!filed(&state, 0.48));
+    assert!(is_deep_mode_2973(0.5, trial.2), "the walk's mode is the lower one: {trial:?}");
+    assert_eq!(state.last_incumbent_mode_excess, None, "the walk's own start led there");
 
-    // The certificate reads the same value after a reset, with another point priced in between.
+    // The certificate reads the same bits after a reset, with another point priced in between.
+    accepted.fetch_add(1, Ordering::Relaxed);
     evaluate(&mut state, 0.48);
     state.reset();
-    let certified = evaluate(&mut state, 0.5);
-    let bound = gam_solve::rho_optimizer::outer_value_agreement_bound(trial.0, certified.0);
-    assert!((trial.0 - certified.0).abs() <= bound, "{trial:?} against {certified:?}");
+    assert_eq!(evaluate(&mut state, 0.5), trial);
 
     // Where the starts tie, the walk leaves no trace.
     let ties = [&[0.4, 0.45][..], &[2.0], &[3.1, 3.05]].map(|steps| evaluate(&mut walk(steps).0, 3.0));
     let canonical = evaluate(&mut CustomOuterState::new(Some(shallow.clone())), 3.0);
     assert_eq!(ties, [canonical; 3]);
+}
+
+/// #3173: an outer evaluation's starts are the incumbent's and the fit's fixed starts, except at
+/// a θ where the rule already published a mode (here the incumbent's): the fixed starts would
+/// reproduce that selection there, so they are left out, and only there.
+#[test]
+fn the_fixed_starts_are_left_out_only_where_the_rule_already_published_3173() {
+    let mut state =
+        CustomOuterState::new(None).with_fixed_starts(vec![Some(deep_well_seed_3173())]);
+    let theta = array![0.5];
+    assert_eq!(state.mode_starts_for(&theta).len(), 2);
+    state.record_first_order_mode(crate::assembly::ConstrainedWarmStart {
+        rho: theta.clone(),
+        ..deep_well_seed_3173()
+    });
+    assert_eq!(
+        state.mode_starts_for(&theta).len(),
+        1,
+        "the incumbent's mode at this θ was selected against the same fixed starts"
+    );
+    if let Some(incumbent) = state.warm_cache.as_mut() {
+        incumbent.agreement = Some(StartAgreement { followed: 1, span: 2 });
+    }
+    assert_eq!(state.mode_starts_for(&theta).len(), 2, "a followed mode was not");
+    assert_eq!(
+        state.mode_starts_for(&array![0.6]).len(),
+        2,
+        "at any other θ the fixed starts are solved again"
+    );
 }
 
 /// The same tilted double well, over a family that declares its inner objective globally convex.
@@ -2186,8 +1473,7 @@ fn shallow_well_incumbent_3173() -> CustomFamilyWarmStart {
         inner: crate::assembly::ConstrainedWarmStart {
             rho: array![0.4],
             block_beta: vec![array![2.0]],
-            active_sets: vec![None],
-            cached_inner: None,
+            agreement: None,
         },
     }
 }
@@ -2224,7 +1510,7 @@ fn an_exact_joint_evaluation_completes_its_starts_with_the_fits_fixed_start_3173
     )
     .expect("an evaluation at rho=0.5 certifies a mode");
     assert_eq!(
-        completed.screened_objectives.len(),
+        completed.rejected_candidates.len(),
         2,
         "the driver's one start is completed with the fit's fixed start"
     );
@@ -2250,7 +1536,7 @@ fn an_exact_joint_evaluation_completes_its_starts_with_the_fits_fixed_start_3173
     )
     .expect("a family that certifies one mode still certifies the start it was handed");
     assert_eq!(
-        one_start.screened_objectives.len(),
+        one_start.rejected_candidates.len(),
         1,
         "a family whose inner objective has one mode is solved from one start"
     );
@@ -2280,7 +1566,7 @@ fn an_exact_joint_evaluation_completes_its_starts_with_the_fits_fixed_start_3173
     )
     .expect("an evaluation that already carries the fixed start certifies a mode");
     assert_eq!(
-        already_carried.screened_objectives.len(),
+        already_carried.rejected_candidates.len(),
         2,
         "the fit's fixed start is taken once"
     );
@@ -2333,7 +1619,7 @@ fn the_start_past_the_saddle_is_spent_from_the_published_mode_3173() {
     )
     .expect("an evaluation at rho=0.5 certifies a mode");
     assert_eq!(
-        selection.screened_objectives.len(),
+        selection.rejected_candidates.len(),
         3,
         "the two starts, and the probe past the published shallow mode's saddle"
     );
@@ -2361,9 +1647,7 @@ fn the_start_past_the_saddle_is_spent_from_the_published_mode_3173() {
 /// `f(β, γ; ρ) = (β² − 1)² + cβ + ½(γ − 1)² + ½e^{ρ₀}β² + ½e^{ρ₁}γ²`.
 ///
 /// Its modes in `β` are the double well's at `ρ₀`, and `γ̂ = 1/(1 + e^{ρ₁})` whichever well `β`
-/// sits in. Two blocks put the family's solve outside the single-block continuation
-/// ([`single_block_newton_region_probe_applies`]), so no branch is followed to its fold on the
-/// cf-inner route and the published mode's own fold record is the only way out of its basin.
+/// sits in, so a start past the double well's saddle has to be split across the blocks.
 #[derive(Clone)]
 struct DecoupledTwoBlockDoubleWellFamily;
 
@@ -2386,14 +1670,11 @@ impl CustomFamily for DecoupledTwoBlockDoubleWellFamily {
         Ok(FamilyEvaluation {
             log_likelihood: -(well * well + TILT * beta + 0.5 * (gamma - 1.0) * (gamma - 1.0)),
             blockworking_sets: vec![
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![-(4.0 * beta * beta * beta - 4.0 * beta + TILT)],
-                    hessian: SymmetricMatrix::Dense(array![[12.0 * beta * beta - 4.0]]),
-                },
-                BlockWorkingSet::ExactNewton {
-                    gradient: array![-(gamma - 1.0)],
-                    hessian: SymmetricMatrix::Dense(array![[1.0]]),
-                },
+                exact_newton_block(
+                    array![-(4.0 * beta * beta * beta - 4.0 * beta + TILT)],
+                    array![[12.0 * beta * beta - 4.0]],
+                ),
+                exact_newton_block(array![-(gamma - 1.0)], array![[1.0]]),
             ],
         })
     }
@@ -2435,9 +1716,8 @@ fn decoupled_quadratic_spec() -> ParameterBlockSpec {
     }
 }
 
-/// #3173 on the cf-inner route: where no continuation follows the family's solve to its fold,
-/// the published mode's own fold record spends one start past its saddle, and the crossing is
-/// published where its `f` is lower.
+/// #3173: the published mode's own fold record spends one start past its saddle, and the mode
+/// found there is published where its `f` is lower.
 ///
 /// Both arms solve from the caller's seed in the shallow well and nothing else, so without the
 /// probe the shallow mode is published at every ρ where it exists. At ρ₀ = 0.5 its closed-form
@@ -2446,35 +1726,23 @@ fn decoupled_quadratic_spec() -> ParameterBlockSpec {
 /// share is below one: no probe is spent and the shallow mode is published although the deep one
 /// is lower, so it is the share, not the existence of a lower basin, that spends the solve. The
 /// quadratic block's ρ₁ = 2 keeps its curvature `1 + e²` above the shallow mode's at both points,
-/// so the softest direction the fold record grades is the double well's. The single-block double
-/// well is the covered arm: there the continuation owns the fold, and
-/// `the_published_mode_is_the_lowest_penalized_mode_among_the_starts_3173` publishes the shallow
-/// mode from the same seed at ρ = 0.5.
+/// so the softest direction the fold record grades is the double well's.
 #[test]
-fn an_uncontinued_published_mode_is_probed_past_its_saddle_3173() {
+fn a_published_mode_near_its_fold_is_probed_past_its_saddle_3173() {
     let family = DecoupledTwoBlockDoubleWellFamily;
     let specs = [double_well_spec(2.0), decoupled_quadratic_spec()];
     let options = double_well_options();
-    assert!(
-        !single_block_newton_region_probe_applies(&family, &specs, &options),
-        "two blocks lie outside the continuation, which is the regime this test is about"
-    );
-    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
-    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
-        .expect("two-penalty label layout");
+    let layout = label_layout(&specs);
     let quadratic_rho: f64 = 2.0;
     let evaluate = |well_rho: f64| {
-        evaluate_on_branch(
+        evaluate_labeled_lowest_mode(
             &family,
             &specs,
             &options,
             &layout,
             &array![well_rho, quadratic_rho],
-            ModeStarts {
-                incumbent: None,
-                walk: None,
-                fixed: &[],
-            },
+            &[None],
+            0,
             &gam_problem::RhoPrior::Flat,
             EvalMode::ValueAndGradient,
         )
@@ -2528,4 +1796,93 @@ fn an_uncontinued_published_mode_is_probed_past_its_saddle_3173() {
         kept.incumbent_mode_excess, None,
         "a mode published without a selection names no excess"
     );
+}
+
+/// `f(β; ρ) = −Σᵢ aᵢ·exp(−½((β − cᵢ)/w)²) + ½e^ρβ²`: three wells, each deeper than the one to
+/// its right.
+#[derive(Clone)]
+struct ThreeWellFamily;
+
+impl ThreeWellFamily {
+    /// The derivative of `−ℓ` of an order up to three.
+    fn derivative(block_states: &[ParameterBlockState], order: usize) -> f64 {
+        const WIDTH: f64 = 0.7;
+        let beta = block_states[0].beta[0];
+        [(1.0, 2.0), (1.4, 0.0), (4.0, -2.0)]
+            .into_iter()
+            .map(|(depth, center): (f64, f64)| {
+                let u = (beta - center) / WIDTH;
+                let hermite = [1.0, -u, u * u - 1.0, 3.0 * u - u * u * u][order];
+                -depth * (-0.5 * u * u).exp() * hermite / WIDTH.powi(order as i32)
+            })
+            .sum()
+    }
+}
+
+impl CustomFamily for ThreeWellFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        Ok(FamilyEvaluation {
+            log_likelihood: -Self::derivative(block_states, 0),
+            blockworking_sets: vec![exact_newton_block(
+                array![-Self::derivative(block_states, 1)],
+                array![[Self::derivative(block_states, 2)]],
+            )],
+        })
+    }
+
+    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+        true
+    }
+
+    fn exact_newton_joint_hessian(
+        &self,
+        block_states: &[ParameterBlockState],
+    ) -> Result<Option<Array2<f64>>, String> {
+        Ok(Some(array![[Self::derivative(block_states, 2)]]))
+    }
+
+    fn exact_newton_joint_hessian_directional_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        direction: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        Ok(Some(array![[Self::derivative(block_states, 3) * direction[0]]]))
+    }
+}
+
+/// #3173: at `λ = 0.2` the right and the middle well both sit near their folds, with shares of
+/// 10.6 and 2.4, and the left one does not. From the right well one crossing reaches the middle
+/// mode, whose own fold asks for the next. Stopping after the first would publish the middle mode
+/// here and the left one when the search returns to this θ from the middle mode.
+#[test]
+fn crossings_repeat_until_the_published_mode_is_its_own_answer_3173() {
+    let options = double_well_options();
+    let evaluate = |start: f64| {
+        evaluate_custom_family_joint_hyper_best_mode_shared(
+            &ThreeWellFamily,
+            &[double_well_spec(start)],
+            &options,
+            &array![0.2_f64.ln()],
+            Arc::new(test_design_hyper_layout(vec![Vec::new()])),
+            &[],
+            EvalMode::ValueOnly,
+        )
+        .expect("an evaluation certifies a mode")
+    };
+    let mode_of = |selection: &CustomFamilyJointHyperModeSelection| {
+        selection.result.warm_start.block_beta_view(0).expect("one coefficient")[0]
+    };
+    let crossed = evaluate(2.0);
+    assert_eq!(
+        crossed.rejected_candidates.len(),
+        3,
+        "the right well's mode, the middle one past its saddle, and the left one past that"
+    );
+    assert_eq!(crossed.selected_candidate, 2);
+    let published = mode_of(&crossed);
+    assert!((published + 1.93757).abs() < 1e-4, "the left well's mode; got {published}");
+    let again = evaluate(published);
+    assert_eq!(again.selected_candidate, 0, "the published mode is its own answer");
+    assert!((mode_of(&again) - published).abs() < 1e-8);
+    assert!((again.result.objective - crossed.result.objective).abs() < 1e-10);
 }

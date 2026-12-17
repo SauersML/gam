@@ -242,7 +242,7 @@ impl<'a> SurvivalPass<'a> {
             point_covariance: Some(InferenceCovarianceMode::Conditional),
             uncertainty_covariance,
             point_note: point_covariance_note(saved_fit_result(self.model)?),
-            interval_method: None,
+            ..Prediction::default()
         })
     }
 

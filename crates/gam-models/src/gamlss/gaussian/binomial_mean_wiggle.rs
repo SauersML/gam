@@ -657,7 +657,7 @@ mod learned_link_tests {
     }
 
     /// The two blocks' COEFFICIENT COORDINATES, as this family answers for them
-    /// (gam#2748), at the state a fit asks them for:
+    /// (gam#2748), at the blocks' seeded coefficients:
     /// warm start or zeros, at RAW block width.
     ///
     /// The warp coordinate is structural and the mean coordinate is not, and

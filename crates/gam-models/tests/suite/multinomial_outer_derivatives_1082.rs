@@ -47,7 +47,6 @@ fn quasi_separated_family(armed: bool) -> MultinomialFamily {
 fn laplace_options() -> BlockwiseFitOptions {
     BlockwiseFitOptions {
         inner_tol: 1e-10,
-        use_remlobjective: true,
         use_outer_hessian: true,
         compute_covariance: false,
         ..BlockwiseFitOptions::default()

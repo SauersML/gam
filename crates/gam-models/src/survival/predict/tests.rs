@@ -1658,8 +1658,9 @@ fn text_record(values: &[f64]) -> csv::StringRecord {
 
 /// The slope offset and the score of a marginal-slope model are given on the axis of the score as
 /// recorded, and the fit reads the score standardized. The likelihood rows and the prediction both
-/// read `b = w·β + b₀ + sd·offset` and `η = √(1 + b²)·q + b·(z − m)/sd`. The rows took the offset
-/// without its factor, so leave-one-out scored a different model from the fitted one.
+/// read `b = w·β + b₀ + sd·offset` and `η = a + b·(z − m)/sd`, where `a` makes the survival averaged
+/// over the score's estimated law `Φ(−q)`. The rows took the offset without its factor, so
+/// leave-one-out scored a different model from the fitted one.
 #[test]
 fn marginal_slope_rows_and_predictions_read_the_fitted_index() {
     let mut rng = Lcg3038(0x3477);
@@ -1689,11 +1690,10 @@ fn marginal_slope_rows_and_predictions_read_the_fitted_index() {
             ..Default::default()
         },
     );
-    assert!(
-        matches!(model.latent_measure, Some(LatentMeasureKind::StandardNormal))
-            && model.latent_z_conditional_calibration.is_none(),
-        "the fixture's score is standard normal and unrelated to x"
-    );
+    let Some(LatentMeasureKind::GlobalEmpirical { grid: law }) = &model.latent_measure else {
+        panic!("the law of a score that is not standard is estimated: {:?}", model.latent_measure);
+    };
+    assert!(model.latent_z_conditional_calibration.is_none(), "the score is unrelated to x");
     let data = Array2::from_shape_fn((records.len(), 5), |(row, column)| {
         records[row][column].parse::<f64>().expect("a number")
     });
@@ -1729,9 +1729,19 @@ fn marginal_slope_rows_and_predictions_read_the_fitted_index() {
         let want = scale.sd * offset[row] + baseline;
         assert!((rows.slope_offset[row] - want).abs() <= 1e-12 * (1.0 + want.abs()), "row {row}");
         let (q, b) = (level[row], slope[row]);
-        let index = (1.0 + b * b).sqrt() * q + b * (data[[row, 3]] - scale.mean) / scale.sd;
+        // Newton's method from the intercept under a normal law.
+        let mut intercept = (1.0 + b * b).sqrt() * q;
+        for _ in 0..20 {
+            let (mut mass, mut density) = (0.0, 0.0);
+            for (node, weight) in law.nodes.iter().zip(&law.weights) {
+                mass += weight * normal_cdf(intercept + b * node);
+                density += weight * normal_pdf(intercept + b * node);
+            }
+            intercept += (normal_cdf(q) - mass) / density;
+        }
+        let index = intercept + b * (data[[row, 3]] - scale.mean) / scale.sd;
         assert!(
-            (predicted[row] - index).abs() <= 1e-10 * (1.0 + index.abs()),
+            (predicted[row] - index).abs() <= 1e-8 * (1.0 + index.abs()),
             "row {row}: predicted index {} against {index}",
             predicted[row]
         );

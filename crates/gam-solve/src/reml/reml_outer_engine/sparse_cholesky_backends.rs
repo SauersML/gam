@@ -1213,8 +1213,8 @@ struct FixedPenaltyLogdetGeometry {
     /// numerical scale before QR; it does not alter the represented penalty.
     component_scales: Vec<f64>,
     rank: usize,
-    /// Exact unit pseudo-logdet when this geometry contains one component.
-    singleton_unit_logdet: Option<f64>,
+    /// The unit pseudo-logdet and its rounding error when this geometry contains one component.
+    singleton_unit_logdet: Option<(f64, f64)>,
 }
 
 impl FixedPenaltyLogdetGeometry {
@@ -1292,13 +1292,13 @@ impl FixedPenaltyLogdetGeometry {
                     }
                 }
             }
-            component_scales.push(
-                active
-                    .iter()
-                    .map(|&index| eigenvalues[index])
-                    .fold(0.0_f64, f64::max),
-            );
-            component_unit_logdets.push(unit_logdet);
+            // Every eigenvalue moves by at most `p·ε·σ_max`.
+            let largest = active.iter().map(|&index| eigenvalues[index]).fold(0.0_f64, f64::max);
+            component_scales.push(largest);
+            let unit_error = p as f64
+                * f64::EPSILON
+                * active.iter().map(|&index| largest / eigenvalues[index]).sum::<f64>();
+            component_unit_logdets.push((unit_logdet, unit_error));
             ambient_roots.push(root);
         }
 
@@ -1395,12 +1395,11 @@ impl FixedPenaltyLogdetGeometry {
         // rather than a roundoff-sized approximation to zero.
         if component_count == 1
             && ridge == 0.0
-            && let Some(unit_logdet) = self.singleton_unit_logdet
+            && let Some((unit_logdet, unit_error)) = self.singleton_unit_logdet
         {
             return Ok((
                 unit_logdet + (self.rank as f64) * lambdas[0].ln(),
-                // `λ` moves every value by the same number, so the unit penalty's error stays.
-                gam_linalg::roundoff::accumulation_growth(self.rank) * unit_logdet.abs(),
+                unit_error + gam_linalg::roundoff::accumulation_growth(self.rank) * unit_logdet.abs(),
                 Array1::from_elem(1, self.rank as f64),
                 Array2::zeros((1, 1)),
             ));
@@ -1480,8 +1479,18 @@ impl FixedPenaltyLogdetGeometry {
         }
 
         // The QR moves column `j` by at most `γ·‖a_j‖`, and `log|S|` by `2·tr(A⁺ΔA)`. Row `j` of
-        // `A⁺ = R⁻¹Qᵀ` is as long as that row of `R⁻¹`.
-        let logdet_error = 2.0
+        // `A⁺ = R⁻¹Qᵀ` is as long as that row of `R⁻¹`. Each root carries its own eigensystem's
+        // error too.
+        let w_factor = &inverse_upper / common_scale.sqrt();
+        let from_roots: f64 = lambdas
+            .iter()
+            .zip(&self.reduced_roots)
+            .filter(|(_, root)| root.nrows() > 0)
+            .map(|(&lambda, root)| {
+                super::super::penalty_logdet::own_root_error(root.view(), lambda, &w_factor, 0..self.rank)
+            })
+            .sum();
+        let logdet_error = from_roots + 2.0
             * gam_linalg::roundoff::accumulation_growth(stacked.len())
             * stacked
                 .columns()

@@ -553,6 +553,7 @@ fn root_scale_hessian_operator_inner(
         vectors_t.ok_or_else(|| "root SVD omitted requested right vectors".to_string())?;
     let rows_error = rows_logdet_error(&data_root, &singular, &vectors_t);
     Ok(DenseSpectralOperator::from_eigenpairs(
+        h_assembled,
         singular.mapv(|sigma| sigma * sigma),
         vectors_t.t().to_owned(),
         PseudoLogdetMode::PositiveDefinite,

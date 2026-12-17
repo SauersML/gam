@@ -11,7 +11,7 @@ use ndarray::array;
 struct Fixture {
     specs: Vec<ParameterBlockSpec>,
     per_block: Vec<Array1<f64>>,
-    outer_of: Vec<Option<usize>>,
+    strength_of: Vec<Option<usize>>,
     rho: Array1<f64>,
     gram: Array2<f64>,
     response: Array1<f64>,
@@ -71,16 +71,15 @@ impl Fixture {
         };
         let outer = OuterOptimum {
             specs: &self.specs,
-            per_block_log_lambdas: &self.per_block,
-            joint_penalties: None,
-            outer_of: &self.outer_of,
+            penalties: &BlockPenaltyRoots::new(&self.specs, &self.per_block, None)?,
+            strength_of: &self.strength_of,
             rho: &self.rho,
             psi_scores,
             hessian,
             gradient: &Array1::zeros(0),
             excluded: &self.excluded,
         };
-        smoothing_corrected(geometry, reported, Some(likelihood), &outer)
+        smoothing_corrected(geometry, reported, likelihood, &outer)
     }
 
     fn averaged(&self, precision: &Array2<f64>, hessian: &Array2<f64>) -> SmoothingCorrected {
@@ -105,7 +104,7 @@ fn without_an_average_the_correction_is_first_order_in_every_coordinate_2677() {
     let mut fixture = Fixture {
         specs: vec![block(vec![array![[2.0, 0.0], [0.0, 1.0]]])],
         per_block: vec![array![3.0_f64.ln()]],
-        outer_of: vec![Some(0)],
+        strength_of: vec![Some(0)],
         rho: array![3.0_f64.ln()],
         gram: Array2::zeros((2, 2)),
         response: precision.dot(&array![1.0, -1.0]),
@@ -169,7 +168,7 @@ fn a_strength_at_its_limit_leaves_what_the_data_still_allow() {
     let fixture = Fixture {
         specs: vec![block(vec![array![[1.0]]])],
         per_block: vec![array![rho]],
-        outer_of: vec![Some(0)],
+        strength_of: vec![Some(0)],
         rho: array![rho],
         gram: array![[gram]],
         response: array![response],
@@ -196,7 +195,7 @@ fn an_average_that_misses_its_precision_is_refused() {
     let mut fixture = Fixture {
         specs: vec![block(vec![array![[1.0]]])],
         per_block: vec![array![rho]],
-        outer_of: vec![Some(0)],
+        strength_of: vec![Some(0)],
         rho: array![rho],
         gram: array![[4.0]],
         response: array![2e18],
@@ -220,7 +219,7 @@ fn penalties_tied_to_one_strength_are_averaged_as_one() {
     let single = Fixture {
         specs: vec![block(vec![Array2::eye(2)])],
         per_block: vec![array![rho]],
-        outer_of: vec![Some(0)],
+        strength_of: vec![Some(0)],
         rho: array![rho],
         gram,
         response: array![3.0, -2.0],
@@ -230,7 +229,7 @@ fn penalties_tied_to_one_strength_are_averaged_as_one() {
     let mut tied = Fixture {
         specs: vec![block(vec![array![[1.0]]]), block(vec![array![[1.0]]])],
         per_block: vec![array![rho], array![rho]],
-        outer_of: vec![Some(0), Some(0)],
+        strength_of: vec![Some(0), Some(0)],
         ..single
     };
     let two = tied.averaged(&precision, &array![[2.0]]);
@@ -239,7 +238,7 @@ fn penalties_tied_to_one_strength_are_averaged_as_one() {
     let whole = one.correction.clone();
     close(&first_order(two), &first_order(one), 1e-13);
 
-    tied.outer_of = vec![Some(0), Some(1)];
+    tied.strength_of = vec![Some(0), Some(1)];
     tied.rho = array![rho, rho];
     let apart = tied.averaged(&precision, &array![[2.0, 0.0], [0.0, 2.0]]);
     assert!((apart.correction[[0, 1]] - whole[[0, 1]]).abs() > 1e-6);
@@ -254,7 +253,7 @@ fn a_fixed_strength_is_held_while_the_other_is_averaged() {
     let fixture = Fixture {
         specs: vec![block(vec![array![[1.0]], array![[1.0]]])],
         per_block: vec![array![fixed, rho]],
-        outer_of: vec![None, Some(0)],
+        strength_of: vec![None, Some(0)],
         rho: array![rho],
         gram: array![[gram]],
         response: array![response],
@@ -280,7 +279,7 @@ fn overlapping_penalties_of_one_strength_are_their_sum() {
     let whole = Fixture {
         specs: vec![block(vec![sum])],
         per_block: vec![array![rho]],
-        outer_of: vec![Some(0)],
+        strength_of: vec![Some(0)],
         rho: array![rho],
         gram,
         response: array![3.0, -2.0],
@@ -290,7 +289,7 @@ fn overlapping_penalties_of_one_strength_are_their_sum() {
     let parts = Fixture {
         specs: vec![block(vec![one, other])],
         per_block: vec![array![rho, rho]],
-        outer_of: vec![Some(0), Some(0)],
+        strength_of: vec![Some(0), Some(0)],
         ..whole
     };
     close(&parts.averaged(&precision, &array![[2.0]]).correction, &expected, 1e-12);
@@ -310,26 +309,25 @@ impl CustomFamily for Ridge {
     }
 }
 
-/// The likelihood's quadratic at a free mode comes from the mode's own stationarity.
+/// The likelihood's quadratic is the same from its minimum under the ridge, `½`, and from a point
+/// beside it, where the gradient `(4 + 2)·β − 3` is not zero.
 #[test]
-fn the_likelihood_at_a_free_mode_is_its_own_quadratic() {
-    let states = [ParameterBlockState { beta: array![0.5], eta: array![0.0] }];
-    let likelihood = compute_joint_posterior(
-        &Ridge,
-        &[block(vec![array![[1.0]]])],
-        &states,
-        &[array![2.0_f64.ln()]],
-        &BlockwiseFitOptions { compute_covariance: true, ..BlockwiseFitOptions::default() },
-        Some(&array![[4.0]]),
-        None,
-        None,
-        None,
-    )
-    .expect("a proper posterior")
-    .likelihood
-    .expect("beside the covariance");
-    assert_eq!(likelihood.gram, array![[4.0]]);
-    assert!((likelihood.response[0] - 3.0).abs() <= 1e-15, "{}", likelihood.response[0]);
+fn the_likelihood_is_the_same_quadratic_from_every_point() {
+    for beta in [0.5, 0.25] {
+        let likelihood = required_covariance_tests::posterior_at(
+            &Ridge,
+            &[block(vec![array![[1.0]]])],
+            &[ParameterBlockState { beta: array![beta], eta: array![0.0] }],
+            &[array![2.0_f64.ln()]],
+            &array![[4.0]],
+            array![6.0 * beta - 3.0],
+            true,
+        )
+        .expect("a proper posterior")
+        .likelihood;
+        assert_eq!(likelihood.gram, array![[4.0]]);
+        assert!((likelihood.response[0] - 3.0).abs() <= 1e-15, "{}", likelihood.response[0]);
+    }
 }
 
 /// A fit with this precision and centre whose first coefficient can't be negative: its mode, its
@@ -372,7 +370,7 @@ fn a_strength_is_averaged_over_only_out_of_reach_of_the_constraints() {
         let fixture = Fixture {
             specs: vec![block(vec![array![[1.0]]])],
             per_block: vec![array![rho]],
-            outer_of: vec![Some(0)],
+            strength_of: vec![Some(0)],
             rho: array![rho],
             gram: array![[gram]],
             response: array![response],
@@ -418,7 +416,7 @@ fn a_free_strength_beside_a_constraint_keeps_its_average() {
             let fixture = Fixture {
                 specs: vec![block(vec![array![[1.0]]]), block(vec![array![[1.0]]])],
                 per_block: vec![array![rho[0]], array![rho[1]]],
-                outer_of: vec![Some(0), Some(1)],
+                strength_of: vec![Some(0), Some(1)],
                 rho: rho.clone(),
                 gram,
                 response,
@@ -470,16 +468,15 @@ fn constrained(center: f64) -> (Array2<f64>, SmoothingCorrected) {
     let psi_scores = array![[1.0]];
     let outer = OuterOptimum {
         specs: &[],
-        per_block_log_lambdas: &[],
-        joint_penalties: None,
-        outer_of: &[],
+        penalties: &BlockPenaltyRoots::default(),
+        strength_of: &[],
         rho: &Array1::zeros(0),
         psi_scores: Some(&psi_scores),
         hessian: &array![[2.0]],
         gradient: &Array1::zeros(0),
         excluded: &[],
     };
-    let corrected = smoothing_corrected(&geometry, &reported, Some(likelihood), &outer)
+    let corrected = smoothing_corrected(&geometry, &reported, likelihood, &outer)
         .expect("well formed")
         .expect("a proper posterior is corrected");
     (reported, corrected)

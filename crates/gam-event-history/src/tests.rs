@@ -2684,7 +2684,7 @@ fn the_fixed_lambda_inner_solve_converges_with_and_without_shared_risk() {
             latent_block_spec(nodes.total_nodes, 1, 1, &start, family.rate_band()).expect("latent spec"),
         ];
         gam_custom_family::fit_custom_family_fixed_log_lambdas(
-            &family, &specs, &BlockwiseFitOptions::default(), None,
+            &family, &specs, &BlockwiseFitOptions::default(),
         )
         .unwrap_or_else(|error| panic!("loading {loading}: the inner solve did not converge: {error}"));
     }

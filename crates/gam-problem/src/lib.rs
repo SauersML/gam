@@ -95,7 +95,7 @@ pub use custom_family_error::{
     CustomFamilyError,
     DescendingRayExit,
     InnerConvergenceTerminalState,
-    ConstrainedFixedPointCondition, JointNewtonTerminalReason, RayRestoration,
+    JointNewtonTerminalReason, RayRestoration,
     TerminalInnerModeEvidence,
     relative_stationarity,
 };
@@ -115,7 +115,7 @@ pub use estimation_error::{
 pub use estimation_error::FitStationarityEvidence;
 pub use failure_category::FailureCategory;
 pub use error_category::ErrorCategory;
-pub use family_options::{ExactNewtonOuterObjective, ExactOuterDerivativeOrder};
+pub use family_options::ExactOuterDerivativeOrder;
 pub use finite_validation::{
     bail_if_cached_beta_non_finite,
     ensure_finite_scalar,
@@ -169,7 +169,6 @@ pub use psi_design_contract::{
     CustomFamilyPsiDerivativeOperator,
     JointHessianSourcePreference,
     MaterializablePsiDerivativeOperator,
-    MaterializationIntent,
     SharedCustomFamilyHyperLayout,
 };
 pub use psi_terms::{
@@ -736,25 +735,6 @@ impl HyperCoordDrift {
         Self {
             dense,
             block_local: None,
-            operator,
-        }
-    }
-
-    pub fn from_block_local_and_operator(
-        local: Array2<f64>,
-        start: usize,
-        end: usize,
-        total_dim: usize,
-        operator: Option<Arc<dyn HyperOperator>>,
-    ) -> Self {
-        Self {
-            dense: None,
-            block_local: Some(BlockLocalDrift {
-                local,
-                start,
-                end,
-                total_dim,
-            }),
             operator,
         }
     }

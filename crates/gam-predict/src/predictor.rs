@@ -15,7 +15,7 @@ use gam_problem::gauge::Gauge;
 use gam_problem::{EstimationError, LikelihoodSpec, ResponseFamily};
 use gam_runtime::resource::prediction_chunk_rows;
 use gam_solve::constrained_posterior::ConstrainedProjectionLaw;
-use gam_solve::model_types::UnifiedFitResult;
+use gam_solve::model_types::{PosteriorCenter, UnifiedFitResult};
 use gam_solve::quadrature::{GhqValue, QuadratureContext, normal_expectation_2d_projected_result};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -313,7 +313,8 @@ pub struct CredibleBand {
 pub struct PosteriorPrediction {
     pub eta: Array1<f64>,
     pub mean_plugin: Array1<f64>,
-    /// `E[μ]` under the conditional posterior, whatever bands are asked for.
+    /// `E[μ]` under the conditional posterior, whatever bands are asked for. Not a number, like
+    /// every band of the row, where the row is wider than [`PosteriorCenter::widest_predicted`].
     pub mean: Array1<f64>,
     pub score_derivative: Option<ScoreDerivative>,
     /// `None` for a point that integrates no covariance.
@@ -330,6 +331,8 @@ pub struct Posterior<'a> {
     law: ResolvedFamilyStrategy,
     /// The centre of the coefficient posterior less the published coefficients.
     shift: Option<&'a Array1<f64>>,
+    /// The largest standard deviation of a linear predictor that is given a mean.
+    widest: f64,
     /// The point's covariance first and the bands' last, one entry when they are the same. In a
     /// constrained fit each has the inequality-truncated law of the active coefficients beside it.
     covariances: Vec<(PredictionCovarianceBackend<'a>, Option<ConstrainedProjectionLaw<'a>>)>,
@@ -355,6 +358,11 @@ pub fn with_posterior<T>(
     let label = format!("{} prediction", spec.name());
     let integrates = spec.has_curved_mean();
     let shift = fit.posterior_shift()?;
+    let widest = if shift.is_some() {
+        PosteriorCenter::widest_predicted(spec)
+    } else {
+        f64::INFINITY
+    };
     let conditional = InferenceCovarianceMode::Conditional;
     let constrained = fit
         .geometry
@@ -404,6 +412,7 @@ pub fn with_posterior<T>(
         fit,
         law,
         shift,
+        widest,
         covariances,
         integrates,
         bands,
@@ -458,19 +467,48 @@ impl Posterior<'_> {
             }),
         })
         .collect();
-        let (mean, score_derivative) = match posteriors.first() {
+        // A row that is too wide has no mean. It passes the averages as if it were certain, and is
+        // blanked behind them.
+        let unknown: Vec<usize> = posteriors.first().map_or_else(Vec::new, |posterior| {
+            let spread = posterior.standard_error.iter().enumerate();
+            spread.filter(|&(_, &spread)| spread > self.widest).map(|(row, _)| row).collect()
+        });
+        let mut set_aside = Vec::new();
+        for posterior in &mut posteriors {
+            let spread = &mut posterior.standard_error;
+            set_aside = unknown.iter().map(|&row| std::mem::take(&mut spread[row])).collect();
+        }
+        let (mut mean, score_derivative) = match posteriors.first() {
             Some(posterior) if self.integrates => {
                 self.predictor.posterior_mean(posterior)?
             }
             _ => (mean_plugin.clone(), None),
         };
-        let (credible, observation) = match (&self.bands, posteriors.pop()) {
+        let (mut credible, mut observation) = match (&self.bands, posteriors.pop()) {
             (Some(bands), Some(posterior)) => {
                 let (credible, observation) = self.bands(bands, posterior, terms)?;
                 (Some(credible), observation)
             }
             _ => (None, None),
         };
+        for (&row, spread) in unknown.iter().zip(set_aside) {
+            mean[row] = f64::NAN;
+            if let Some(band) = &mut credible {
+                band.eta_standard_error[row] = spread;
+                for values in [
+                    &mut band.eta_lower,
+                    &mut band.eta_upper,
+                    &mut band.standard_error,
+                    &mut band.lower,
+                    &mut band.upper,
+                ] {
+                    values[row] = f64::NAN;
+                }
+            }
+            if let Some(band) = &mut observation {
+                (band.lower[row], band.upper[row]) = (f64::NAN, f64::NAN);
+            }
+        }
         Ok(PosteriorPrediction {
             mean_plugin,
             mean,

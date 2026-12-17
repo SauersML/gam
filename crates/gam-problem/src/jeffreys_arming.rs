@@ -3,10 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::custom_family_error::{
-    ConstrainedFixedPointCondition, CustomFamilyError, InnerConvergenceTerminalState,
-    JointNewtonTerminalReason,
+    CustomFamilyError, InnerConvergenceTerminalState, JointNewtonTerminalReason,
 };
-use crate::diagnostics::KktRefusalDiagnosis;
 
 /// Why a custom-family fit armed its Jeffreys/Firth prior (#979, Jeffreys ruling (b)).
 ///
@@ -48,7 +46,7 @@ pub enum JeffreysArmingEvidence {
     /// The penalized Hessian has a numerical null space at the terminal iterate.
     /// `nullity` is the constrained fixed-point certificate's count, or `None`
     /// when the KKT refusal report diagnosed the rank deficiency without a count.
-    NullPenalizedHessian { nullity: Option<usize> },
+    NullPenalizedHessian { nullity: usize },
     /// The inner state went non-finite. Each flag says whether that decision
     /// value was still finite when the divergence guard fired.
     DivergentInnerState {
@@ -148,12 +146,9 @@ impl JeffreysArmingEvidence {
             Self::UnpenalizedStalledRay { .. } => {
                 "the likelihood kept improving along a direction no penalty opposes".to_string()
             }
-            Self::NullPenalizedHessian { nullity: Some(nullity) } => format!(
+            Self::NullPenalizedHessian { nullity } => format!(
                 "the penalized information is singular at the fitted mode (nullity {nullity})"
             ),
-            Self::NullPenalizedHessian { nullity: None } => {
-                "the penalized information is singular at the fitted mode".to_string()
-            }
             Self::DivergentInnerState { .. } => {
                 "the coefficients diverged without the Jeffreys prior".to_string()
             }
@@ -300,14 +295,9 @@ impl CustomFamilyError {
                 likelihood_slope: *likelihood_slope,
                 penalty_slope: *penalty_slope,
             }),
-            JointNewtonTerminalReason::ConstrainedFixedPointDeclined {
-                condition: ConstrainedFixedPointCondition::HpenNullity { nullity },
-            } => Some(JeffreysArmingEvidence::NullPenalizedHessian {
-                nullity: Some(*nullity),
-            }),
-            JointNewtonTerminalReason::KktCertificateRefused {
-                diagnosis: KktRefusalDiagnosis::RankDeficientHPen,
-            } => Some(JeffreysArmingEvidence::NullPenalizedHessian { nullity: None }),
+            JointNewtonTerminalReason::NullPenalizedHessian { nullity, .. } => {
+                Some(JeffreysArmingEvidence::NullPenalizedHessian { nullity: *nullity })
+            }
             JointNewtonTerminalReason::NonFiniteInnerState {
                 residual,
                 objective,
@@ -321,26 +311,10 @@ impl CustomFamilyError {
             // non-finite curvature entry, say the solve did not finish. They do
             // not say the objective has no finite stationary point.
             JointNewtonTerminalReason::CycleBudget
-            | JointNewtonTerminalReason::FullyRejectedExactFixedPoint { .. }
             | JointNewtonTerminalReason::FullyRejectedAtTrustRegionFloor { .. }
             | JointNewtonTerminalReason::SlowGeometricRate { .. }
             | JointNewtonTerminalReason::ResidualNotContracting { .. }
-            | JointNewtonTerminalReason::ConstrainedFixedPointDeclined {
-                condition:
-                    ConstrainedFixedPointCondition::ObjectiveAboveFloor { .. }
-                    | ConstrainedFixedPointCondition::ModelInexact { .. }
-                    | ConstrainedFixedPointCondition::StepAboveTolerance { .. }
-                    | ConstrainedFixedPointCondition::HpenNullityUnavailable,
-            }
-            | JointNewtonTerminalReason::NonFiniteCurvature { .. }
-            | JointNewtonTerminalReason::KktCertificateRefused {
-                diagnosis:
-                    KktRefusalDiagnosis::PhantomMultiplierWithWellConditionedH
-                    | KktRefusalDiagnosis::ActiveSetIncomplete
-                    | KktRefusalDiagnosis::AliasingDetectedAtFit,
-            }
-            | JointNewtonTerminalReason::ResidualStall { .. }
-            | JointNewtonTerminalReason::FlatResidualStall { .. } => None,
+            | JointNewtonTerminalReason::NonFiniteCurvature { .. } => None,
         };
         evidence.or_else(|| {
             resolvable_negative_curvature.then_some(JeffreysArmingEvidence::StrictSaddle {
@@ -349,16 +323,16 @@ impl CustomFamilyError {
         })
     }
 
-    /// Replace the direction of the descending ray this refusal carries with
-    /// `lift(direction)`, reading a whole-search refusal through its last
-    /// objective refusal. A refusal that carries no ray is unchanged.
+    /// Restate the descending ray this refusal carries, in both refusals of a whole
+    /// search (#2943). A refusal that carries no ray is unchanged.
     ///
-    /// The inner solve raises its ray in reduced coordinates. The fit calls this
-    /// where the refusal leaves it, with the identifiability gauge's linear
-    /// lift, so arming evidence reads the direction in raw joint order (#979).
-    pub fn map_descending_ray_direction(&mut self, lift: &dyn Fn(&[f64]) -> std::sync::Arc<[f64]>) {
-        // Both refusals a whole-search refusal carries are lifted, so they read in
-        // one coordinate order (#2943).
+    /// The inner solve states its ray in its own coordinates: reduced coefficients,
+    /// and one strength per penalty. Whoever passes the refusal on restates it in
+    /// those of the reader (#979).
+    pub fn restate_descending_ray(
+        &mut self,
+        restate: &dyn Fn(&mut crate::custom_family_error::RayRestoration),
+    ) {
         if let Self::OuterSmoothingFailed {
             last_refusal,
             search_inner_refusal,
@@ -366,7 +340,7 @@ impl CustomFamilyError {
         } = self
         {
             for refusal in [last_refusal, search_inner_refusal].into_iter().flatten() {
-                refusal.map_descending_ray_direction(lift);
+                refusal.restate_descending_ray(restate);
             }
         }
         if let Self::InnerSolveNotConverged {
@@ -379,7 +353,7 @@ impl CustomFamilyError {
             ..
         } = self
         {
-            ray.direction = lift(&ray.direction);
+            restate(ray);
         }
     }
 }
@@ -437,8 +411,7 @@ mod tests {
                 cycles: 9,
                 ray: RayRestoration {
                     block: 1,
-                    rho_first: 2,
-                    rho_count: 1,
+                    rho_indices: vec![2],
                     log_strength_ratio: 0.75,
                     likelihood_slope: -3.0,
                     penalty_slope: 1.4,
@@ -451,8 +424,10 @@ mod tests {
         let evidence = stalled.jeffreys_arming_evidence();
         assert!(evidence.is_some(), "the fixture must carry arming evidence");
         let nullity = joint_newton_refusal(
-            JointNewtonTerminalReason::ConstrainedFixedPointDeclined {
-                condition: ConstrainedFixedPointCondition::HpenNullity { nullity: 2 },
+            JointNewtonTerminalReason::NullPenalizedHessian {
+                residual: 1.0e-1,
+                residual_tol: 1.0e-6,
+                nullity: 2,
             },
             false,
         );
@@ -514,8 +489,7 @@ mod tests {
     fn jeffreys_arming_evidence_reads_each_certified_refusal_979() {
         let ray = RayRestoration {
             block: 1,
-            rho_first: 2,
-            rho_count: 1,
+            rho_indices: vec![2],
             log_strength_ratio: 0.75,
             likelihood_slope: -3.0,
             penalty_slope: 1.4,
@@ -588,26 +562,17 @@ mod tests {
         );
 
         let nullity = joint_newton_refusal(
-            JointNewtonTerminalReason::ConstrainedFixedPointDeclined {
-                condition: ConstrainedFixedPointCondition::HpenNullity { nullity: 2 },
+            JointNewtonTerminalReason::NullPenalizedHessian {
+                residual: 1.0e-1,
+                residual_tol: 1.0e-6,
+                nullity: 2,
             },
             false,
         );
         assert_eq!(
             nullity.jeffreys_arming_evidence(),
-            Some(JeffreysArmingEvidence::NullPenalizedHessian { nullity: Some(2) })
+            Some(JeffreysArmingEvidence::NullPenalizedHessian { nullity: 2 })
         );
-        let rank_deficient = joint_newton_refusal(
-            JointNewtonTerminalReason::KktCertificateRefused {
-                diagnosis: KktRefusalDiagnosis::RankDeficientHPen,
-            },
-            false,
-        );
-        assert_eq!(
-            rank_deficient.jeffreys_arming_evidence(),
-            Some(JeffreysArmingEvidence::NullPenalizedHessian { nullity: None })
-        );
-
         let divergent = joint_newton_refusal(
             JointNewtonTerminalReason::NonFiniteInnerState {
                 residual: f64::NAN,
@@ -650,8 +615,8 @@ mod tests {
 
         // The fit lifts the ray's direction where the refusal leaves it, through the
         // last refusal of a whole search, and a refusal without a ray is unchanged.
-        let double = |direction: &[f64]| -> std::sync::Arc<[f64]> {
-            direction.iter().map(|value| 2.0 * value).collect()
+        let double = |ray: &mut RayRestoration| {
+            ray.direction = ray.direction.iter().map(|value| 2.0 * value).collect();
         };
         let mut lifted = search(Some(joint_newton_refusal(
             JointNewtonTerminalReason::StalledOnDescendingRay {
@@ -660,8 +625,7 @@ mod tests {
                 cycles: 9,
                 ray: RayRestoration {
                     block: 1,
-                    rho_first: 2,
-                    rho_count: 1,
+                    rho_indices: vec![2],
                     log_strength_ratio: 0.75,
                     likelihood_slope: -3.0,
                     penalty_slope: 1.4,
@@ -671,7 +635,7 @@ mod tests {
             },
             false,
         )));
-        lifted.map_descending_ray_direction(&double);
+        lifted.restate_descending_ray(&double);
         assert_eq!(
             lifted.jeffreys_arming_evidence(),
             Some(JeffreysArmingEvidence::DescendingRay {
@@ -683,7 +647,7 @@ mod tests {
             })
         );
         let mut budget_only = joint_newton_refusal(JointNewtonTerminalReason::CycleBudget, false);
-        budget_only.map_descending_ray_direction(&double);
+        budget_only.restate_descending_ray(&double);
         assert_eq!(budget_only.jeffreys_arming_evidence(), None);
 
         // Negative controls: an unfinished solve is not evidence, whichever exit
@@ -698,13 +662,6 @@ mod tests {
             false,
         );
         assert_eq!(not_contracting.jeffreys_arming_evidence(), None);
-        let active_set = joint_newton_refusal(
-            JointNewtonTerminalReason::KktCertificateRefused {
-                diagnosis: KktRefusalDiagnosis::ActiveSetIncomplete,
-            },
-            false,
-        );
-        assert_eq!(active_set.jeffreys_arming_evidence(), None);
         let budget = joint_newton_refusal(JointNewtonTerminalReason::CycleBudget, false);
         assert_eq!(budget.jeffreys_arming_evidence(), None);
         assert_eq!(

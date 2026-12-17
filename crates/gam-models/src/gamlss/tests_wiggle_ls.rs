@@ -452,19 +452,10 @@ pub(crate) fn selected_wiggle_function_penalties_keep_order_one() {
     assert_eq!(selected.block.nullspace_dims, vec![0, 2]);
 }
 
-/// The batched outer-gradient override on `BinomialLocationScaleFamily`
-/// must produce a gradient that agrees with the central finite
-/// difference of the same family's outer cost. This is the strongest
-/// available correctness property: it does not depend on whether the
-/// generic per-coordinate path is reachable in this build, only on the
-/// scale-invariant identity `g_k = (V(ρ + h e_k) − V(ρ − h e_k)) / (2h)`
-/// at converged β̂. Because the unified evaluator already routes
-/// `ValueAndGradient` calls through the batched override (custom_family.rs
-/// at the `batched_outer_gradient_terms` call site), this also pins the
-/// wiring: any future regression that detaches the override from the
-/// dispatcher will trip the FD check via stale (zero) gradients.
+/// The outer gradient of a binomial location-scale fit is the central difference of its cost,
+/// each side at its own converged mode.
 #[test]
-pub(crate) fn binomial_location_scale_batched_gradient_matches_finite_difference() {
+pub(crate) fn binomial_location_scale_outer_gradient_matches_finite_difference() {
     use crate::custom_family::BlockwiseFitOptions;
 
     // 7-row, two-block intercept-only problem with a unit-Identity
@@ -486,8 +477,6 @@ pub(crate) fn binomial_location_scale_batched_gradient_matches_finite_difference
     let specs = vec![base.threshold_spec, base.log_sigma_spec];
     let rho = array![0.05, -0.15];
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
-        ridge_floor: 1e-10,
         outer_max_iter: 1,
         ..BlockwiseFitOptions::default()
     };
@@ -533,8 +522,8 @@ pub(crate) fn binomial_location_scale_batched_gradient_matches_finite_difference
             let rel_err = abs_err / gfd.abs().max(g0[k].abs()).max(1e-12);
             assert!(
                 rel_err < 1e-3 || abs_err < 1e-6,
-                "batched gradient mismatch at coord {k}: \
-                     batched={:.6e}, fd={:.6e}, abs_err={:.3e}, rel_err={:.3e}",
+                "gradient mismatch at coord {k}: \
+                     gradient={:.6e}, fd={:.6e}, abs_err={:.3e}, rel_err={:.3e}",
                 g0[k],
                 gfd,
                 abs_err,
@@ -594,8 +583,7 @@ pub(crate) fn binomial_mean_wiggle_operator_fixture() -> (
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "wiggle".to_string(),
@@ -607,8 +595,7 @@ pub(crate) fn binomial_mean_wiggle_operator_fixture() -> (
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ];
     (family, states, specs, x_eta)
@@ -1317,8 +1304,7 @@ pub(crate) fn binomial_mean_wiggle_planner_keeps_second_order_at_large_n() {
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "wiggle".to_string(),
@@ -1332,8 +1318,7 @@ pub(crate) fn binomial_mean_wiggle_planner_keeps_second_order_at_large_n() {
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ];
     assert!(family.inner_coefficient_hessian_hvp_available(&specs));
@@ -1609,8 +1594,7 @@ fn nb_location_scale_inner_solve_converges_on_heteroscedastic_counts() {
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let specs = vec![
         mk_spec("mean", mean_x, mean_offset),
@@ -1623,7 +1607,7 @@ fn nb_location_scale_inner_solve_converges_on_heteroscedastic_counts() {
     // when the inner solve fails to converge — the non-convergence the profile
     // objective escalates to the fatal abort. Before the fix this returns
     // `Err(Optimization{ "...inner solve did not converge..." })`.
-    let result = fit_custom_family_fixed_log_lambdas(&family, &specs, &options, None);
+    let result = fit_custom_family_fixed_log_lambdas(&family, &specs, &options);
     let fit = result.unwrap_or_else(|e| {
         panic!(
             "NB location-scale inner solve must converge on heteroscedastic count data \

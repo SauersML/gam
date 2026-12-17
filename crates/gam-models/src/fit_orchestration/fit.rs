@@ -1495,6 +1495,13 @@ pub(crate) fn fit_gaussian_location_scale_model(
     // the remap below publishes.
     let raw_y = request.spec.y.clone();
     let prior_weights = request.spec.weights.clone();
+    // A bound on a coefficient of the mean is in the response's units.
+    let raw_mean_terms = request.spec.meanspec.linear_terms.clone();
+    for term in &mut request.spec.meanspec.linear_terms {
+        for bound in [&mut term.coefficient_min, &mut term.coefficient_max].into_iter().flatten() {
+            *bound /= response_scale;
+        }
+    }
     if response_scale != 1.0 {
         request.spec.y.mapv_inplace(|v| v / response_scale);
         // The mean (identity-link) offset rides in the same units as y.
@@ -1521,6 +1528,16 @@ pub(crate) fn fit_gaussian_location_scale_model(
             result.fit.noise_design.intercept_range.len(),
             if noise_has_intercept { "nowhere" } else { "twice" },
         )));
+    }
+
+    for term in &mut result.fit.meanspec_resolved.linear_terms {
+        if let Some(raw) = raw_mean_terms.iter().find(|raw| raw.name == term.name) {
+            term.coefficient_min = raw.coefficient_min;
+            term.coefficient_max = raw.coefficient_max;
+        }
+    }
+    if let Some(rows) = result.fit.mean_design.linear_constraints.as_mut() {
+        rows.b *= response_scale;
     }
 
     // The raw-unit remap rewrites a fitted result the engine assembled, so its
@@ -3168,8 +3185,7 @@ fn fit_cause_specific_hazards(
                 own_output: cause,
                 n_family_outputs: cause_count,
             })),
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         });
     }
 

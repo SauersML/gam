@@ -316,41 +316,12 @@ pub trait MaterializablePsiDerivativeOperator: CustomFamilyPsiDerivativeOperator
     fn materialize_first(&self, axis: usize) -> Result<Array2<f64>, BasisError>;
 }
 
+/// The form in which a workspace hands the inner solve its joint Hessian.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JointHessianSourcePreference {
+    /// The assembled matrix, whose spectrum the trust-region step reads.
     Dense,
+    /// Products `H · v` and the diagonal. Conjugate gradients try the step within the cost of
+    /// the dense build, which is made only when they have not converged by then.
     Operator,
-}
-
-/// What the consumer is going to *do* with the joint Hessian. This is the
-/// intent half of #738's capability-vs-representation split: the call site
-/// states what it needs, and the workspace picks the cheapest representation
-/// that serves that need (rather than a single per-workspace preference being
-/// applied uniformly regardless of how the result is consumed).
-///
-/// The distinction matters because the same workspace serves several
-/// consumers with opposite ideal representations:
-/// - the inner Newton/PCG solve only ever applies `H · v`, so a matrix-free
-///   HVP (`Operator`) is ideal and a dense build is pure waste;
-/// - the REML logdet term factorizes `H + S_λ` (Cholesky / eigendecomposition),
-///   so it must hold a dense matrix anyway — handing it an `Operator` only
-///   forces an immediate column-basis (or `dense_forced`) re-materialization,
-///   so a workspace with a structural direct-dense build should answer `Dense`
-///   here and skip the operator wrapper entirely.
-///
-/// Workspaces refine their representation choice per intent via
-/// `ExactNewtonJointHessianWorkspace::hessian_source_preference_for_intent`;
-/// the default keeps the legacy single-preference behaviour so existing
-/// workspaces are unchanged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MaterializationIntent {
-    /// Inner Newton / PCG solve — only applies `H · v`. Matrix-free is ideal.
-    InnerSolve,
-    /// REML/LAML logdet term — factorizes `H + S_λ`, needs a dense matrix.
-    LogdetFactorization,
-    /// Outer-Hessian / EFS evaluation — builds the joint hyper terms; today
-    /// these route through the same source as the gradient path.
-    OuterEvaluation,
-    /// Outer-gradient / IFT term assembly.
-    OuterGradient,
 }

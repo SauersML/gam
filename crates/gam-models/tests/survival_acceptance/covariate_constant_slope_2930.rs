@@ -14,10 +14,9 @@ use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
 use gam_solve::estimate::outer_eval_capture::{
     OuterSeedOrder, OuterSeedProbe, observe_next_outer_seed,
 };
-use gam_custom_family::{CompletionCurvatureAblation, set_completion_curvature_ablation};
 use gam_solve::model_types::{CurvatureAdmissibility, CurvatureEvidence};
 use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
-use ndarray::{Array1, Array2};
+use ndarray::Array1;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -433,21 +432,12 @@ fn gradient_central_difference(
 
 /// Grade the analytic gradient against central differences of the value-only criterion, and every
 /// column of the analytic outer Hessian against central differences of the analytic gradient.
-/// The outer Hessian at one point with one second-order completion term omitted: a positive control
-/// the finite-difference gate must reject.
-#[derive(Debug)]
-struct AblatedHessian {
-    point: &'static str,
-    term: CompletionCurvatureAblation,
-    hessian: Array2<f64>,
-}
-
 fn grade_point(
     probe: &mut dyn OuterSeedProbe,
     point: &'static str,
     theta: &Array1<f64>,
     rows: usize,
-) -> Result<(Vec<CoordinateGrade>, Vec<HessianColumnGrade>, Vec<AblatedHessian>), String> {
+) -> Result<(Vec<CoordinateGrade>, Vec<HessianColumnGrade>), String> {
     let evaluation = probe
         .evaluate(theta, OuterSeedOrder::ValueAndGradient)
         .map_err(|error| format!("{point}: gradient evaluation: {error}"))?;
@@ -501,20 +491,7 @@ fn grade_point(
             band: column_band,
         });
     }
-    let mut ablated = Vec::with_capacity(2);
-    for term in [CompletionCurvatureAblation::PsiPair, CompletionCurvatureAblation::BetaPsi] {
-        set_completion_curvature_ablation(Some(term));
-        let outcome = probe.evaluate(theta, OuterSeedOrder::ValueGradientHessian);
-        set_completion_curvature_ablation(None);
-        let hessian = outcome
-            .map_err(|error| format!("{point}: curvature evaluation without {term:?}: {error}"))?
-            .hessian
-            .ok_or_else(|| {
-                format!("{point}: the curvature evaluation without {term:?} published no outer Hessian")
-            })?;
-        ablated.push(AblatedHessian { point, term, hessian });
-    }
-    Ok((grades, columns, ablated))
+    Ok((grades, columns))
 }
 
 /// Print a point's grades as the probe measures them, so the derivative evidence survives a fit
@@ -578,6 +555,10 @@ fn column_resolved(grade: &HessianColumnGrade) -> bool {
 /// curvature, is the derivative of that gradient. Graded at the lent seed and at an interior point
 /// off it. The planted baseline lies inside the chart, so the fit must certify its optimum on a
 /// measured positive-semidefinite outer Hessian.
+///
+/// On this fixture the completion's second ψ partial and its mixed ψ-β partial stay below the
+/// bands (gam#4592). `the_outer_hessian_needs_both_psi_partials_of_the_completion_2945` in
+/// gam-custom-family grades those two.
 #[test]
 fn covariate_constant_slope_derivatives_differentiate_the_value_criterion_2930() {
     super::initialize_cpu_fitting();
@@ -588,7 +569,7 @@ fn covariate_constant_slope_derivatives_differentiate_the_value_criterion_2930()
     let rows = 800;
     let data = minimal_dataset(rows, 0x2930_0000_0001);
     let config = constant_slope_config();
-    type Grades = (Vec<CoordinateGrade>, Vec<HessianColumnGrade>, Vec<AblatedHessian>, usize, usize);
+    type Grades = (Vec<CoordinateGrade>, Vec<HessianColumnGrade>, usize, usize);
     let captured: Arc<Mutex<Option<Result<Grades, String>>>> = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&captured);
     observe_next_outer_seed(
@@ -602,16 +583,13 @@ fn covariate_constant_slope_derivatives_differentiate_the_value_criterion_2930()
                     });
                     let mut grades = Vec::new();
                     let mut columns = Vec::new();
-                    let mut ablated = Vec::new();
                     for (point, theta) in [("seed", layout.seed.clone()), ("interior", interior)] {
-                        let (point_grades, point_columns, point_ablated) =
-                            grade_point(probe, point, &theta, rows)?;
+                        let (point_grades, point_columns) = grade_point(probe, point, &theta, rows)?;
                         report_grades(&point_grades, &point_columns, layout.rho_dim);
                         grades.extend(point_grades);
                         columns.extend(point_columns);
-                        ablated.extend(point_ablated);
                     }
-                    Ok((grades, columns, ablated, layout.rho_dim, layout.psi_dim))
+                    Ok((grades, columns, layout.rho_dim, layout.psi_dim))
                 })();
                 *sink.lock().expect("the observer sink lock is not poisoned") = Some(outcome);
                 Ok(())
@@ -619,7 +597,7 @@ fn covariate_constant_slope_derivatives_differentiate_the_value_criterion_2930()
         ),
     );
     let refit = fit_from_formula("Surv(time, event) ~ x", &data, &config);
-    let (grades, columns, ablated, rho_dim, psi_dim) = captured
+    let (grades, columns, rho_dim, psi_dim) = captured
         .lock().expect("the observer sink lock is not poisoned")
         .take()
         .unwrap_or_else(|| panic!("the outer runner lent no ψ-bearing seed probe: {:?}", refit.as_ref().err()))
@@ -700,43 +678,6 @@ fn covariate_constant_slope_derivatives_differentiate_the_value_criterion_2930()
                  (every central difference's band exceeds the magnitude it grades)"
             );
         }
-    }
-
-    // gam#2945 positive controls at the outer level: with one second-order completion term omitted,
-    // the same bands must reject the outer Hessian wherever the omitted term is resolvable, that is
-    // wherever it exceeds its entry's band. A band is what the ladder resolves at the
-    // [`premise_rung`], and a term below it is below the gate's resolution. On this fixture neither
-    // term reaches its band: the largest omitted-to-band ratio is 6.6e-3 at the seed, and both
-    // terms vanish at the interior point (gam#4592). So the report carries the ratio, and the gate
-    // is held to every entry the term does resolve.
-    for control in &ablated {
-        let mut rejected = 0usize;
-        let mut largest_share = 0.0_f64;
-        let mut unseen = Vec::new();
-        for grade in columns.iter().filter(|grade| grade.point == control.point) {
-            for row in 0..grade.analytic.len() {
-                let error = (control.hessian[[row, grade.column]] - grade.difference[row]).abs();
-                let omitted = (control.hessian[[row, grade.column]] - grade.analytic[row]).abs();
-                largest_share = largest_share.max(omitted / grade.band[row]);
-                if error > grade.band[row] {
-                    rejected += 1;
-                } else if omitted > grade.band[row] {
-                    unseen.push((row, grade.column, omitted, grade.band[row]));
-                }
-            }
-        }
-        eprintln!(
-            "[2930-CONTROL-OUTER] point={} without={:?} rejected_entries={rejected} \
-             largest_omitted_over_band={largest_share:.3e}",
-            control.point, control.term
-        );
-        assert!(
-            unseen.is_empty(),
-            "{}: the outer Hessian without {:?} passed the band at entries where the omitted term \
-             exceeds it, so the gate cannot see that term: {unseen:?}",
-            control.point,
-            control.term
-        );
     }
 
     // The fit declares the analytic outer Hessian, so the certificate it mints carries a measured
