@@ -1058,12 +1058,20 @@ fn solve_on_face(
     let target = coordinates(&face.b);
     let mut free = whitened_rhs.clone();
     let mut along = Array1::<f64>::zeros(held.len());
-    for _ in 0..2 {
+    let mut leave_rows = |free: &mut Array1<f64>| {
         for (direction, along) in basis.directions().iter().zip(along.iter_mut()) {
-            let part = direction.dot(&free);
+            let part = direction.dot(&*free);
             free.scaled_add(-part, direction);
             *along += part;
         }
+        free.dot(&*free)
+    };
+    // Twice is enough: what a second pass halves again was the rounding of the first one, and
+    // then `f` has no part off the rows. Kept, it would be judged by its own size, which no
+    // further pass can satisfy.
+    let once = leave_rows(&mut free);
+    if leave_rows(&mut free) < 0.25 * once {
+        free.fill(0.0);
     }
     add(&mut free, &target);
     let mut beta = back_substitution_lower_transpose(lower, &free);
@@ -3224,14 +3232,14 @@ mod tests {
         assert!(multiplier.iter().all(|value| value.is_finite()));
     }
 
-    /// `½(10¹⁴x² + y² + z²) + y + 3z` on `x + y + z ≥ 0` has its minimum at `y = 1`, `z = −1` and
-    /// `x = 2·10⁻¹⁴`, each up to `10⁻¹⁴`. An orthonormal basis of the face mixes `x` into `y` and
-    /// `z`, and `10¹⁴` rounds away their digits (#4567).
+    /// `½(x² + y² + 10¹⁴z²) + x + 3y` on `x + y + 2z ≥ 0` has its minimum at `x = 1`, `y = −1` and
+    /// `z = 4·10⁻¹⁴`, each up to `10⁻¹³`. An orthonormal basis of the face mixes `z` into `x` and
+    /// `y`, and `10¹⁴` rounds away their digits (#4567).
     #[test]
     fn stiff_projection_keeps_the_soft_directions_4567() {
-        let hessian = array![[1.0e14, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        let rhs = array![0.0, -1.0, -3.0];
-        let half_space = LinearInequalityConstraints::new(array![[1.0, 1.0, 1.0]], array![0.0])
+        let hessian = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0e14]];
+        let rhs = array![-1.0, -3.0, 0.0];
+        let half_space = LinearInequalityConstraints::new(array![[1.0, 1.0, 2.0]], array![0.0])
             .expect("one half-space");
         let (point, face) = solve_quadratic_with_linear_constraints(
             &hessian,
@@ -3242,9 +3250,10 @@ mod tests {
         )
         .expect("the projection onto one half-space");
         assert_eq!(face, vec![0]);
-        assert_relative_eq!(point[1], 1.0, epsilon = 1e-12);
-        assert_relative_eq!(point[2], -1.0, epsilon = 1e-12);
-        assert!(point.sum().abs() <= 1e-14, "the end point left its face: {point:?}");
+        assert_relative_eq!(point[0], 1.0, epsilon = 1e-12);
+        assert_relative_eq!(point[1], -1.0, epsilon = 1e-12);
+        let off_face = point[0] + point[1] + 2.0 * point[2];
+        assert!(off_face.abs() <= 1e-14, "the end point left its face: {point:?}");
     }
 
     #[test]
