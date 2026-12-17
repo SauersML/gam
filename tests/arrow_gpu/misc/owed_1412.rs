@@ -1,40 +1,6 @@
-//! #1412 — the GPU throughput decision gate must assert against a *measured*
-//! rows/sec/GPU value, not a hardcoded 100K claim, and the #1017 Phase-1
-//! dispatch re-keying must admit the LLM-shape batched work the row-count gate
-//! misses.
-//!
-//! These are pure-logic regressions (no device needed): they certify the gate
-//! *contract*: the verdict is a function of the measured throughput, whatever
-//! that turns out to be.
+//! #1412: the device weighted Gram equals the host reference or declines.
 
-use gam::gpu::policy::GpuDispatchPolicy;
 use ndarray::{Array1, Array2};
-
-/// #1017 Phase 1: the work-keyed reduced-Schur matvec gate must admit the
-/// LLM/SAE shape (few rows, wide border, modest frame depth) that the legacy
-/// row-count dense gate rejects. This is the whole point of the re-keying —
-/// the GPU must engage on `n×p×M` total batched work, not row count alone.
-#[test]
-fn dispatch_rekeying_admits_llm_shape_rejected_by_row_count() {
-    let pol = GpuDispatchPolicy::default();
-
-    // LLM/SAE: 2k rows, 2048-wide decoder border, depth-8 frames.
-    assert!(
-        pol.reduced_schur_matvec_should_offload(2_000, 2_048, 8, 8),
-        "work-keyed gate must admit the wide-border LLM shape"
-    );
-
-    // The same shape under the row-count-style dense-work gate is rejected:
-    // 2k rows × 8 columns is far below the dense flop floor.
-    assert!(
-        !pol.dense_hessian_work_target_is_gpu(2_000, 8),
-        "row-count dense gate must (still) reject the narrow-by-rows view — \
-         proving the re-keying is what admits the work"
-    );
-
-    // And a genuinely tiny shape stays on the CPU regardless.
-    assert!(!pol.reduced_schur_matvec_should_offload(30, 8, 2, 8));
-}
 
 /// #1412 (symmetric single-upload): `xt_diag_x` passes the SAME array as the
 /// left and right GEMM operand, so the device path stages `X` ONCE (aliased

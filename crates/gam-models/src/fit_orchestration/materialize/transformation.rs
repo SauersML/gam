@@ -6,7 +6,7 @@ pub(crate) fn materialize_transformation_normal<'a>(
     col_map: &HashMap<String, usize>,
     config: &FitConfig,
 ) -> Result<MaterializedModel<'a>, WorkflowError> {
-    reject_unrealized_precision_priors(config, "transformation-normal models", false)?;
+    reject_unrealized_precision_priors(config, "transformation-normal models")?;
     refuse_link_spellings(
         parsed.linkspec.as_ref(),
         config,

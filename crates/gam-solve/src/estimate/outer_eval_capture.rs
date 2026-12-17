@@ -309,8 +309,7 @@ pub struct RhoGradientParts {
 }
 
 /// The two floating-point spellings of the penalty energy `β̂ᵀS(λ)β̂` that the
-/// criterion and its ρ-gradient respectively read, plus the profiled-Gaussian
-/// scalars that connect them to `fixed_beta`.
+/// criterion and its ρ-gradient respectively read.
 ///
 /// `stable` is the inner solve's stable-basis emission (what the criterion
 /// VALUE uses); `block_sum` is `Σ_k λ_k q_k` rebuilt from the outer penalty
@@ -318,64 +317,29 @@ pub struct RhoGradientParts {
 /// per-block projection of). They are the same mathematical quantity, so any
 /// disagreement is a floating-point one; the ρ-derivative multiplies it by
 /// `λ_k`, which is why it must be measured rather than assumed small.
-///
-/// Recorded on BOTH dispersion arms (#2644). The channel reconstruction
-/// `dp_cgrad · (½λ_k q_k) / phi` is what the three scalars are for, and it is
-/// kept true on both: the profiled-Gaussian arm supplies the smooth
-/// deviance-floor chain factor and the profiled scale, while fixed dispersion
-/// — where the channel is bare `½λ_k q_k` — supplies `dp_cgrad = phi = 1.0`.
-/// `dp_raw`/`dp_floored` are the penalized deviance; on the fixed arm no
-/// criterion term reads them and they are equal.
 #[derive(Clone, Copy, Debug)]
 pub struct PenaltyEnergyAudit {
     pub stable: f64,
     pub block_sum: f64,
-    pub dp_raw: f64,
-    pub dp_floored: f64,
-    pub dp_cgrad: f64,
-    pub phi: f64,
 }
 
-/// The same penalty energy spelled from the ORIGINAL-frame canonical penalty
-/// roots and from the TRANSFORMED-frame (post-`Qs`) ones, both evaluated at the
-/// coefficient vector the outer evaluator will actually use.
-///
-/// Recorded at the assembly site, where both root sets and the inner solve's
-/// own `stable_penalty_term` are simultaneously in scope.
+/// The penalized subspace the inner solve and `H` use, beside the one
+/// `log|S(λ)|₊` is taken on (#2454).
 #[derive(Clone, Debug)]
 pub struct PenaltyFrameAudit {
-    pub stable_penalty_term: f64,
-    pub original_frame_blocks: Vec<f64>,
-    pub transformed_frame_blocks: Vec<f64>,
-    /// `‖Qs − I‖_max`; zero exactly when the reparameterization is the identity.
-    pub qs_deviation_from_identity: f64,
-    /// Which coefficient frame the inner solve reports `beta` in.
-    pub coordinate_frame: &'static str,
-    /// `βᵀ S_transformed β` from the reparameterization's rebuilt (rank-truncated)
-    /// penalty, at `β` as handed to the outer evaluator and at `Qsᵀβ`.
-    pub s_transformed_quadratic: f64,
-    pub s_transformed_quadratic_rotated: f64,
-    /// `‖E_transformed β‖²` and `‖E_transformed Qsᵀβ‖²`.
-    pub e_transformed_quadratic: f64,
-    pub e_transformed_quadratic_rotated: f64,
-    /// `p`, the reconstruction's row count (`structural_rank`), and the
-    /// dimension of the λ-invariant DECLARED-NULL subspace the split excludes.
-    pub p: usize,
+    /// The reconstruction's row count (`structural_rank`), and the dimension of
+    /// the λ-invariant DECLARED-NULL subspace the split excludes.
     pub e_rows: usize,
     pub null_dim: usize,
     /// `‖U_⊥ᵀ β_t‖²` — how much of β̂ lives in the declared-null subspace.
     pub beta_null_energy: f64,
-    /// Per-block `(Πβ_t)ᵀ S_k^t (Πβ_t)` with `Π = I − U_⊥U_⊥ᵀ`: the block
-    /// quadratic restricted to the subspace the criterion actually penalizes.
-    pub projected_frame_blocks: Vec<f64>,
     /// The rank the criterion's own `−½ log|S(λ)|₊` term ranges over, and its
-    /// value. This is the OTHER half of the same-penalty question (#2454): the
-    /// `fixed_beta` channel and `H` both carry the split-projected `S̃`, whose
-    /// rank is `e_rows`, while `log|S|₊` is taken on `Σ_k λ_k S_k` and can
-    /// therefore charge MORE directions than `½log|H|` will ever inflate. The
-    /// asymptotic slope of the criterion in ρ is `½(rank(S̃) − penalty_rank)`,
-    /// so any gap between these two integers is a linear-in-ρ ramp with no
-    /// interior optimum.
+    /// value. The `fixed_beta` channel and `H` both carry the split-projected
+    /// `S̃`, whose rank is `e_rows`, while `log|S|₊` is taken on `Σ_k λ_k S_k`
+    /// and can therefore charge MORE directions than `½log|H|` will ever
+    /// inflate. The asymptotic slope of the criterion in ρ is
+    /// `½(rank(S̃) − penalty_rank)`, so any gap between these two integers is a
+    /// linear-in-ρ ramp with no interior optimum.
     pub penalty_logdet_rank: usize,
     pub penalty_logdet_value: f64,
 }
@@ -390,10 +354,6 @@ pub struct PenaltyFrameAudit {
 /// the raw values is the whole point: the sign question this decides is which
 /// side of `d(cost)/dρ = −d(Δ_b)/dρ` each channel already lives on, and a record
 /// that pre-applied a sign would assume the answer.
-///
-/// `spliced` is the entry the assembly actually adds to the cost gradient, so
-/// `spliced` vs `−(explicit_a + trace_bc + mode_d)` is the disagreement itself,
-/// readable without re-deriving it.
 #[derive(Clone, Debug)]
 pub struct QuadratureMarginalAudit {
     /// `Δ_b` as the corrector reports it: added to the block marginal
@@ -412,10 +372,8 @@ pub struct QuadratureMarginalAudit {
     /// Per-axis quadrature errors: a Gauss–Hermite axis's paired difference with
     /// the rule one order lower, or a composite axis's Gauss–Kronrod error.
     pub axis_quadrature_errors: Vec<f64>,
-    /// The activation evidence: `max|γ_r|` over curvature directions and the
-    /// threshold `τ(n_eff)` it had to exceed.
+    /// The activation evidence: `max|γ_r|` over curvature directions.
     pub max_abs_skewness: f64,
-    pub skewness_threshold: f64,
     /// Which `H` eigenvector indices form the integrated block, ascending.
     ///
     /// An FD stencil must compare this ACROSS its points. The block is selected
@@ -439,8 +397,6 @@ pub struct QuadratureMarginalAudit {
     pub trace_bc: Vec<f64>,
     /// Channel (d), `g_dᵀ · dβ̂/dρ_j`.
     pub mode_d: Vec<f64>,
-    /// The gradient entry the assembly writes into the cost gradient.
-    pub spliced: Vec<f64>,
 }
 
 /// One outer evaluation's ρ-block audit: the criterion value decomposition and

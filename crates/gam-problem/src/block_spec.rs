@@ -2,9 +2,9 @@
 //! parameter-block specs, the effective-Jacobian abstraction, per-block working sets and states, and the block geometry
 //! directional derivative.
 //!
-//! The coefficient-group/label/prior types, `custom_family_block_role`, and the
-//! blockspec validators remain in the family crate because they depend on
-//! `CoefficientGroupPrior`/`RhoPrior`/`BlockRole`/`CustomFamilyError`.
+//! The label and prior types, `custom_family_block_role`, and the blockspec
+//! validators remain in the family crate because they depend on
+//! `RhoPrior`/`BlockRole`/`CustomFamilyError`.
 
 use std::ops::Range;
 use std::sync::Arc;

@@ -1034,7 +1034,6 @@ pub(crate) fn build_periodic_duchon_basis_1d(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        joint_null_rotation: None,
         metadata: BasisMetadata::Duchon {
             centers,
             // `input_scale: ONE` below; see the Duchon builder in
@@ -1279,7 +1278,6 @@ pub(crate) fn build_duchon_basis_mixed_periodicity(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        joint_null_rotation: None,
         metadata: BasisMetadata::Duchon {
             centers: centers_owned,
             length_scale: None,

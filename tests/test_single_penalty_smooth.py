@@ -5,6 +5,7 @@ the data, and keeps its intervals and summary when it is saved."""
 from __future__ import annotations
 
 import importlib
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -62,4 +63,4 @@ def test_the_standard_error_is_largest_inside_a_gap_and_survives_saving(tmp_path
     for name in band:
         np.testing.assert_array_equal(again[name], band[name])
     # repr, not ==: it writes every float exactly and treats a NaN as equal to itself.
-    assert repr(loaded.summary().to_dict()) == repr(model.summary().to_dict())
+    assert repr(asdict(loaded.summary())) == repr(asdict(model.summary()))

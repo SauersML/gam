@@ -5,24 +5,35 @@ use gam_math::probability::standard_normal_quantile;
 
 /// The coefficients an inner solve with no warm start begins from: the intercept
 /// whose mean is the weighted mean response, in column zero, and zeros elsewhere.
+/// In a model without an intercept column zero is a covariate, and gets the
+/// coefficient that comes closest to that constant. For a column of ones the
+/// factor is exactly one.
 ///
 /// Where no linear predictor has that mean (an all-zero response under the log
 /// link) the intercept stays zero and the solve judges the degenerate data
 /// itself, instead of starting from an invented floor (#2469).
 pub(crate) fn start_coefficients(
-    p: usize,
+    x: &DesignMatrix,
     response: &ResponseFamily,
     inverse_link: &InverseLink,
     y: ArrayView1<f64>,
     priorweights: ArrayView1<f64>,
 ) -> Array1<f64> {
-    let mut beta = Array1::<f64>::zeros(p);
+    let mut beta = Array1::<f64>::zeros(x.ncols());
     let (weighted_sum, total) = y
         .iter()
         .zip(priorweights)
         .fold((0.0, 0.0), |(sum, total), (&yi, &wi)| (sum + wi * yi, total + wi));
     if total > 0.0 {
         beta[0] = start_intercept(response, inverse_link, weighted_sum, total).unwrap_or(0.0);
+    }
+    if beta[0] != 0.0 {
+        let (sum, squares) = x
+            .extract_column(0)
+            .iter()
+            .zip(priorweights)
+            .fold((0.0, 0.0), |(sum, squares), (&v, &w)| (sum + w * v, squares + w * v * v));
+        beta[0] *= if squares > 0.0 { sum / squares } else { 0.0 };
     }
     beta
 }
@@ -115,7 +126,7 @@ pub(crate) fn start_working_weights(
     config: &PirlsConfig,
 ) -> Result<Array1<f64>, EstimationError> {
     let beta = start_coefficients(
-        x.ncols(),
+        x,
         &config.likelihood.spec.response,
         &config.link_kind,
         y,

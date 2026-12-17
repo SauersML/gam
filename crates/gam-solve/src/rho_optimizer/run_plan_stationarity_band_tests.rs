@@ -1,123 +1,11 @@
 // Child module of `run_plan::run_plan_tests` (see the `#[path]` declaration
-// there): the outer stationarity band — the #2613 gradient-only stiff-ridge
-// replay, the cost-stall window counting accepted steps, the band's anchor,
+// there): the outer stationarity band — the cost-stall window counting accepted steps,
+// the band's anchor,
 // and the #2458 derived standard on routes with no declared curvature. Scope
 // comes from the parent via `use super::*`; the split is purely physical.
 
 use super::*;
 use ndarray::array;
-
-// ─── #2613 diagnostic (zz_measure): the gradient-only stiff-ridge trajectory ──
-
-/// Replay the #2392 recovery objective with every outer evaluation logged, so
-/// the line-search path between the pull-back seed and the 12.0258 stall is
-/// visible instead of inferred. Signal test: it makes no claim about the
-/// optimum, only that the audit refuses the wrong rail, publishes an inward
-/// pull-back, and that the recovery run terminates; the `eprintln` stream is
-/// the output.
-///
-/// It RUNS. `#[ignore]` is a build-stopper here (`build.rs`'s ban scanner), and
-/// the reason that rule exists is exactly this shape: an ignored test is one
-/// nobody notices going red. The assertions above the print stream — the
-/// `expect_err` on the upper rail and the `expect` on the reseed — are the
-/// contract, and they hold at the tree this landed on.
-#[test]
-fn zz_measure_2613_gradient_only_stiff_ridge_trajectory() {
-    const AMPLITUDE: f64 = 1.0e4;
-    const RHO_STAR: f64 = 12.0;
-    // The #2392 fixture's face, stated for the audit and the recovery alike: an
-    // undeclared outer domain is the supported log-strength domain (04726d916),
-    // where 29.9 is interior.
-    const WRONG_RAIL_FACE: f64 = 30.0;
-
-    gam_runtime::test_support::install_diagnostic_logger();
-    log::set_max_level(log::LevelFilter::Trace);
-
-    let calls = Arc::new(Mutex::new(Vec::<(char, f64, f64, f64)>::new()));
-    let cost_log = Arc::clone(&calls);
-    let eval_log = Arc::clone(&calls);
-
-    let cost = move |rho: &Array1<f64>| {
-        let q = (RHO_STAR - rho[0]).exp();
-        let v = AMPLITUDE * (-q + 0.5 * q * q);
-        cost_log
-            .lock()
-            .expect("log")
-            .push(('c', rho[0], v, f64::NAN));
-        v
-    };
-    let eval = move |rho: &Array1<f64>| {
-        let q = (RHO_STAR - rho[0]).exp();
-        let v = AMPLITUDE * (-q + 0.5 * q * q);
-        let g = AMPLITUDE * (q - q * q);
-        eval_log.lock().expect("log").push(('g', rho[0], v, g));
-        OuterEval {
-            cost: v,
-            gradient: array![g],
-            hessian: HessianValue::Unavailable,
-            inner_beta_hint: Some(array![q]),
-        }
-    };
-
-    let audit_problem = OuterProblem::new(1)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
-        .with_bounds(
-            Array1::from_elem(1, -WRONG_RAIL_FACE),
-            Array1::from_elem(1, WRONG_RAIL_FACE),
-        );
-    let audit_cost = cost.clone();
-    let audit_eval = eval.clone();
-    let mut audit_obj = audit_problem.build_objective(
-        (),
-        move |_: &mut (), rho: &Array1<f64>| Ok(audit_cost(rho)),
-        move |_: &mut (), rho: &Array1<f64>| Ok(audit_eval(rho)),
-        None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
-    );
-    let refusal = audit_stationary_point_in(
-        &mut audit_obj,
-        audit_problem.config(),
-        array![29.9],
-        "gradient-only wrong-rail audit #2613",
-    )
-    .expect_err("the inward-descent upper rail must not certify");
-    let reseed = refusal
-        .result
-        .wrong_rail_reseed
-        .expect("first-order clean-tail evidence must publish an inward pull-back");
-    eprintln!("[zz_measure #2613] pull-back reseed = {reseed:?}");
-    calls.lock().expect("log").clear();
-
-    let recovery_problem = OuterProblem::new(1)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
-        .with_bounds(
-            Array1::from_elem(1, -WRONG_RAIL_FACE),
-            Array1::from_elem(1, WRONG_RAIL_FACE),
-        )
-        .with_initial_rho(reseed);
-    let mut recovery_obj = recovery_problem.build_objective(
-        (),
-        move |_: &mut (), rho: &Array1<f64>| Ok(cost(rho)),
-        move |_: &mut (), rho: &Array1<f64>| Ok(eval(rho)),
-        None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
-    );
-    let outcome = recovery_problem.run(&mut recovery_obj, "zz_measure #2613 recovery");
-    for (idx, (kind, rho, value, grad)) in calls.lock().expect("log").iter().enumerate() {
-        eprintln!(
-            "[zz_measure #2613] {idx:>4} {kind} rho={rho:+.12e} V={value:+.12e} g={grad:+.6e}"
-        );
-    }
-    match outcome {
-        Ok(result) => eprintln!(
-            "[zz_measure #2613] OK rho={:?} iters={}",
-            result.rho, result.iterations
-        ),
-        Err(err) => eprintln!("[zz_measure #2613] ERR {err}"),
-    }
-}
 
 // ─── #2613 the cost-stall guard counts ACCEPTED steps, not evaluations ────────
 
@@ -987,7 +875,6 @@ fn only_exact_curvature_rungs_are_the_derived_standard_2458() {
         StationarityBoundSource::ArithmeticLimited,
         StationarityBoundSource::CurvatureResolvability,
         StationarityBoundSource::FixedPointResidual,
-        StationarityBoundSource::CallerRequirement,
         StationarityBoundSource::NewtonDecrement,
         StationarityBoundSource::NewtonDecrementUndecided,
         StationarityBoundSource::RepresentabilityFace,
@@ -1033,7 +920,6 @@ fn only_exact_curvature_rungs_are_the_derived_standard_2458() {
         | StationarityBoundSource::ArithmeticLimited
         | StationarityBoundSource::CurvatureResolvability
         | StationarityBoundSource::FixedPointResidual
-        | StationarityBoundSource::CallerRequirement
         | StationarityBoundSource::NewtonDecrement
         | StationarityBoundSource::NewtonDecrementUndecided
         | StationarityBoundSource::RepresentabilityFace

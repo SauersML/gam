@@ -79,15 +79,6 @@ struct CancellingRowSumWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for CancellingRowSumWorkspace {
-    fn warm_up_outer_caches_for_mode(&self, eval_mode: EvalMode) -> Result<(), String> {
-        // No directional cache to prime, in any mode.
-        match eval_mode {
-            EvalMode::ValueOnly | EvalMode::ValueAndGradient | EvalMode::ValueGradientHessian => {
-                Ok(())
-            }
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         Ok(Some(array![[self.curvature]]))
     }
@@ -172,14 +163,8 @@ fn fit_result(
         name: "location".to_string(),
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]])),
         offset: array![0.0],
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(array![start]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let options = BlockwiseFitOptions {
         inner_max_cycles,

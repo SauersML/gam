@@ -16,7 +16,7 @@ fn gpu_policy_auto_falls_back_to_cpu_when_runtime_is_unavailable_and_sets_cpu_re
     let availability = GpuRuntime::resolve(gam::gpu::GpuPolicy::Auto)
         .unwrap_or_else(|error| panic!("GPU probe fault in policy test: {error}"));
     let decision = gpu::decide(
-        GpuKernel::DenseMatvec,
+        GpuKernel::DenseXtWX,
         GpuEligibility::from_flags(true, true),
     )
     .unwrap_or_else(|error| panic!("GPU decision fault in policy test: {error}"));

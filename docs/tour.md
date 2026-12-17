@@ -104,13 +104,13 @@ poisson = gamfit.fit(firms, formula)
 negbin = gamfit.fit(firms, formula, family="negative-binomial")
 
 for model in (poisson, negbin):
-    check = model.basis_check(firms)[0]
+    check = model.summary().basis_checks[0]
     print(f"{model.summary().family_name:22s} edf of s(log_assets)={check['edf']:.2f}  "
           f"basis check p={check['p_value']:.2g}")
 ```
 
 The Poisson fit spends about seven degrees of freedom on
-`s(log_assets)`, and `basis_check` reports structure left in its
+`s(log_assets)`, and `basis_checks` reports structure left in its
 residuals (a tiny p-value). The counts vary far more than a Poisson
 allows, and the smooth is soaking up that extra variance as wiggles. The
 negative binomial fit estimates the overdispersion. Its smooth relaxes to
@@ -202,5 +202,6 @@ when both coordinates share one scale.
 ## Where next
 
 - [Predictions](predictions.md) lists every column `predict` can return.
-- [Checking a fit](diagnostics.md) covers `summary()`, `basis_check()` and plots.
+- [Checking a fit](diagnostics.md) covers `summary()`, basis checks and plots.
 - [Benchmarks](benchmarks.md) compares speed, memory and accuracy with mgcv and pyGAM, losses first.
+- [Accuracy](accuracy.md) compares the error with a well tuned mgcv on 34 kinds of simulated data.

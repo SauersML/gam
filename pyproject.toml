@@ -137,7 +137,7 @@ type = [
 
 # The release line. A `release:` commit sets it, and the commit that sets it
 # builds as exactly this version; every other commit builds as a development
-# version naming its commit (scripts/gamfit_version.py). build.rs holds
+# version naming its commit (scripts/gamfit_version.py), whose tests hold
 # crates/gam-pyffi/Cargo.toml's version, which maturin reads, and uv.lock's
 # gamfit version to this first `version = ` line of the file.
 [tool.gamfit]

@@ -421,20 +421,13 @@ mod tests {
         }
     }
 
-    /// The on-disk warm-start root is not a request field: a cache directory
-    /// does not change the fitted model. The request document is
-    /// `deny_unknown_fields`, so a document naming it is refused by name rather
-    /// than silently ignored, and no request enables on-disk persistence.
+    /// The request document is `deny_unknown_fields`: a document naming the
+    /// removed on-disk warm-start root is refused by name, not silently ignored.
     #[test]
     fn persistent_warm_start_root_is_not_a_request_field() {
         let error = resolved_json(json!({"persistent_warm_start_root": "warm-root"}))
             .expect_err("the removed cache key is refused");
         assert!(error.contains("persistent_warm_start_root"), "{error}");
-        let defaulted = resolved_json(json!({})).expect("empty config resolves");
-        assert!(
-            defaulted.persistent_warm_start_store.is_none(),
-            "a request cannot enable on-disk warm-start persistence"
-        );
     }
 
     #[test]

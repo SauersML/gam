@@ -42,7 +42,7 @@ another one.
 
 ```python
 print(model.summary())            # terms, effective degrees of freedom, p-values
-print(model.basis_check(train))   # is each basis large enough?
+print(model.summary().basis_checks)  # is each basis large enough?
 model.plot_terms()                # each term with its band
 ```
 
@@ -50,7 +50,7 @@ Three things to read:
 
 1. `edf` in the summary is how flexible each smooth turned out. About 1 is a
    straight line.
-2. A small `p_value` in `basis_check` means a smooth ran out of basis functions.
+2. A small `p_value` in `basis_checks` means a smooth ran out of basis functions.
    Drop its `k=`, or raise it.
 3. `summary().notes` lists anything the engine changed or chose for you.
 

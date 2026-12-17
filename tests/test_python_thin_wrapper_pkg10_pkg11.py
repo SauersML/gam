@@ -35,9 +35,8 @@ def _three_class_table(n: int = 240) -> dict[str, typing.Any]:
     return {"x": x.tolist(), "y": ["abc"[int(c)] for c in labels]}
 
 
-@pytest.mark.parametrize("family", ["multinomial", "Multinomial"])
-def test_the_multinomial_family_reaches_the_vector_driver(family: str) -> None:
-    model = gamfit.fit(_three_class_table(), "y ~ x", family=family)
+def test_the_multinomial_family_reaches_the_vector_driver() -> None:
+    model = gamfit.fit(_three_class_table(), "y ~ x", family="multinomial")
     assert isinstance(model, gamfit.MultinomialModel)
     probabilities = np.asarray(model.predict({"x": np.array([-1.0, 0.0, 1.0])}), dtype=float)
     assert probabilities.shape == (3, 3)

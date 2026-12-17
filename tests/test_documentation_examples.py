@@ -33,11 +33,14 @@ NOT_EXECUTED_CAP = 1
 
 
 def examples(language: str):
+    """Each distinct example once: the two READMEs share most of theirs."""
+    seen = set()
     for path in DOCS:
         source = path.read_text(encoding="utf-8")
         for match in FENCE.finditer(source):
-            if match["language"] != language:
+            if match["language"] != language or match["body"] in seen:
                 continue
+            seen.add(match["body"])
             line = source.count("\n", 0, match.start()) + 2
             yield pytest.param(path, line, match["body"], id=f"{path.relative_to(ROOT)}:{line}")
 

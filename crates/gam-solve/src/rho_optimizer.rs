@@ -13,7 +13,6 @@
 //! falls back to BFGS or an EFS variant instead of synthesizing second-order
 //! curvature numerically.
 
-use gam_runtime::warm_start::Session as CacheSession;
 
 use crate::estimate::EstimationError;
 
@@ -40,7 +39,7 @@ use std::sync::Arc;
 
 use std::sync::Mutex;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub mod asymptote_certificate;
 mod bridges;

@@ -1,11 +1,14 @@
-//! Approximate leave-one-out prediction and its two standard errors, against
+//! Approximate leave-one-out prediction and the variance of the fit, against
 //! the refits they stand for. The penalty is held fixed, so every refit is a
 //! solved penalized likelihood and no reference software is needed.
 
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerCholesky;
-use gam_solve::inference::alo::{AloDiagnostics, AloInput, compute_alo_from_input};
-use ndarray::{Array1, Array2, Axis};
+use gam_linalg::matrix::DesignMatrix;
+use gam_solve::inference::alo::{
+    AloPosterior, AloRowGeometry, MultiBlockAloDiagnostics, MultiBlockAloInput, compute_multiblock_alo,
+};
+use ndarray::{Array1, Array2, Axis, array};
 use std::f64::consts::{PI, TAU};
 
 const N: usize = 90;
@@ -64,23 +67,26 @@ impl Problem {
         panic!("the logistic refit did not converge");
     }
 
+    /// Every row's quadratic likelihood `½·w·(η − response)²`.
     fn approximate(
         &self,
         eta: &Array1<f64>,
-        phi: f64,
         weights: &Array1<f64>,
         response: &Array1<f64>,
-    ) -> AloDiagnostics {
-        let hessian = self.hessian(weights);
-        compute_alo_from_input(&AloInput::from_penalized_hessian_with_working_state(
-            &hessian,
-            &self.design,
-            eta,
-            &self.offset,
-            phi,
-            weights,
-            response,
-        ))
+    ) -> MultiBlockAloDiagnostics {
+        compute_multiblock_alo(&MultiBlockAloInput {
+            n_obs: N,
+            coordinate_designs: &[DesignMatrix::from(self.design.clone())],
+            coordinate_coefficient_ranges: &[0..BASIS],
+            posterior: AloPosterior::Precision(&self.hessian(weights)),
+            row: &|i| {
+                Ok(AloRowGeometry {
+                    nll_score: array![weights[i] * (eta[i] - response[i])],
+                    observed_hessian: array![[weights[i]]],
+                    coordinate_values: array![eta[i]],
+                })
+            },
+        })
         .expect("leave-one-out diagnostics")
     }
 }
@@ -107,44 +113,33 @@ fn assert_close(name: &str, row: usize, got: f64, want: f64) {
 }
 
 /// A Gaussian fit is linear in `y`, so moving one response by one unit gives a
-/// column of the influence matrix. With `Var(y_j) = phi / w_j` that matrix gives
-/// both standard errors, and deleting a row gives the leave-one-out prediction.
+/// column of the influence matrix, whose diagonal entry over the row's weight is the
+/// posterior variance. Deleting a row gives the leave-one-out prediction.
 #[test]
-fn gaussian_leave_one_out_and_both_standard_errors_equal_refits() {
+fn gaussian_leave_one_out_and_its_variance_equal_refits() {
     let problem = Problem::new();
-    let phi = 0.3;
     let weights = problem.x.mapv(|t| 1.25 + 0.75 * (9.0 * t).cos());
     let y = Array1::from_shape_fn(N, |i| {
         (TAU * problem.x[i]).sin() + 0.5 * (37.0 * i as f64).sin()
     });
     let eta = problem.least_squares(&weights, &y);
-    let alo = problem.approximate(&eta, phi, &weights, &y);
+    let alo = problem.approximate(&eta, &weights, &y);
 
-    let mut sampling_variance = Array1::<f64>::zeros(N);
     for j in 0..N {
         let mut moved = y.clone();
         moved[j] += 1.0;
         let influence = problem.least_squares(&weights, &moved) - &eta;
-        sampling_variance.scaled_add(phi / weights[j], &influence.mapv(|a| a * a));
         assert_close(
-            "se_bayes",
+            "variance",
             j,
-            alo.se_bayes[j],
-            (phi * influence[j] / weights[j]).sqrt(),
+            alo.predictive_variance[j][0],
+            influence[j] / weights[j],
         );
         assert_close(
             "eta_tilde",
             j,
-            alo.eta_tilde[j],
+            alo.eta_tilde[j][0],
             problem.least_squares(&without(&weights, j), &y)[j],
-        );
-    }
-    for i in 0..N {
-        assert_close(
-            "se_sandwich",
-            i,
-            alo.se_sandwich[i],
-            sampling_variance[i].sqrt(),
         );
     }
 }
@@ -160,10 +155,11 @@ fn logistic_leave_one_out_is_within_five_percent_of_refits() {
     let eta = problem.logistic(&ones, &y);
     let mean = eta.mapv(probability);
     let weights = mean.mapv(|m| m * (1.0 - m));
-    let alo = problem.approximate(&eta, 1.0, &weights, &(&eta + &((&y - &mean) / &weights)));
+    let alo = problem.approximate(&eta, &weights, &(&eta + &((&y - &mean) / &weights)));
+    let approximate = Array1::from_shape_fn(N, |i| alo.eta_tilde[i][0]);
 
     let refits = Array1::from_shape_fn(N, |i| problem.logistic(&without(&ones, i), &y)[i]);
-    let (error, shift) = (rms(&(&alo.eta_tilde - &refits)), rms(&(&eta - &refits)));
+    let (error, shift) = (rms(&(&approximate - &refits)), rms(&(&eta - &refits)));
     assert!(
         error <= 0.05 * shift,
         "error {error:.3e} against a deletion shift of {shift:.3e}"

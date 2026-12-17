@@ -58,7 +58,7 @@ mod alo_replay;
 pub mod deviation_runtime;
 pub mod gpu;
 pub(crate) use alo_replay::exact_runtime_from_saved;
-pub use alo_replay::{BernoulliMarginalSlopeSavedAloReplay, BernoulliMarginalSlopeSavedAloRowGeometry};
+pub use alo_replay::BernoulliMarginalSlopeSavedAloReplay;
 pub(crate) use alo_replay::{
     BernoulliMarginalSlopeSavedAloReplayInput, replay_saved_bernoulli_marginal_slope_alo,
 };
@@ -971,7 +971,7 @@ pub enum LatentLawConsumed {
         certificate: Option<MovingLawCertificate>,
         /// What no certificate covers. Without one, the anchor is one the
         /// certificate does not evaluate, and `arm` is the arm the default fits
-        /// first; beside one, a score's shape moves and no arm follows it.
+        /// first; beside one, a score still moves in a way no arm follows.
         uncertified: Option<String>,
     },
     /// `latent_measure = "global-empirical"`: the pooled law of the score,
