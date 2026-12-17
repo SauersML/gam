@@ -1098,6 +1098,89 @@ fn a_multistart_without_an_observation_count_releases_no_seed_3325() {
     }
 }
 
+/// The criterion of one penalized contrast whose data contradict the penalty,
+/// `V = ½[4/t + ln t]` with `t = 10⁻³ + e^{−ρ}`: level towards the infinite penalty, and
+/// about 2000 lower at its minimum `ρ = −ln(4 − 10⁻³)`.
+fn contradicted_penalty(rho: f64) -> OuterEval {
+    let prior = (-rho).exp();
+    let total = 1.0e-3 + prior;
+    let slope = 0.5 * (1.0 / total - 4.0 / (total * total));
+    let bend = 0.5 * (8.0 / total.powi(3) - 1.0 / (total * total));
+    OuterEval {
+        cost: 0.5 * (4.0 / total + total.ln()),
+        gradient: array![-prior * slope],
+        hessian: HessianValue::Dense(array![[prior * slope + prior * prior * bend]]),
+        inner_beta_hint: None,
+    }
+}
+
+/// Three seeds certify on one level tail, 2000 above the minimum, and two that agree there may
+/// release the third. None of them follows the criterion from its own end: one more run does,
+/// from the winner, and its optimum and payload are published. Where the criterion refuses every
+/// point below `wall`, that run certifies nothing lower, and the winner stands with its own.
+#[test]
+fn a_multistart_follows_the_criterion_once_from_its_winner() {
+    let problem = OuterProblem::new(1)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(DeclaredHessianForm::Dense)
+        .with_problem_size(100_000, 1)
+        .with_initial_rho(array![28.0])
+        .with_bounds(array![-30.0], array![30.0]);
+    let minimum = -(4.0_f64 - 1.0e-3).ln();
+    for (wall, reaches_the_minimum) in [(f64::NEG_INFINITY, true), (2.0, false)] {
+        let ends = std::sync::Mutex::new(Vec::new());
+        let outcome = problem
+            .run_certified_multistart(&[29.0, 27.5], "level tail", 0, 1, |_, seed_problem, _| {
+                let mut obj = seed_problem.build_objective(
+                    (),
+                    |_: &mut (), theta: &Array1<f64>| Ok(contradicted_penalty(theta[0]).cost),
+                    move |_: &mut (), theta: &Array1<f64>| {
+                        Ok(if theta[0] < wall {
+                            OuterEval::infeasible(1)
+                        } else {
+                            contradicted_penalty(theta[0])
+                        })
+                    },
+                    None::<fn(&mut ())>,
+                    None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+                );
+                let outcome = seed_problem.run_certified(&mut obj, "level tail");
+                let end = outcome.as_ref().ok().map(|found| found.rho()[0]);
+                ends.lock().expect("ends").push(end);
+                (outcome, end)
+            })
+            .expect("multistart runs");
+        let ends = ends.into_inner().expect("ends");
+        assert_eq!(ends.len(), 4, "three seeds and one run from the winner: {ends:?}");
+        assert!(
+            ends[..3].iter().flatten().all(|&end| end > 27.0),
+            "a seed left the tail it certified on: {ends:?}"
+        );
+        let winner = outcome.winner.expect("a seed certifies");
+        let published = outcome.outcomes[winner].as_ref().expect("the winner certified").rho()[0];
+        assert_eq!(outcome.payload, Some(published), "the payload is the published run's");
+        if reaches_the_minimum {
+            assert!((published - minimum).abs() < 1.0e-2, "published rho={published}");
+        } else {
+            assert!(published > 27.0 && ends[3].is_none(), "published rho={published}, {ends:?}");
+        }
+    }
+}
+
+/// A winner that shows a minimum in every coordinate costs no further run.
+#[test]
+fn a_winner_without_a_level_coordinate_is_not_followed() {
+    let runs = AtomicUsize::new(0);
+    let outcome = convex_well_problem(0.0, Some(200))
+        .run_certified_multistart(&[1.0, 5.0], "one well", 0, 1, |_, seed_problem, _| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            run_convex_well_seed(&seed_problem, false)
+        })
+        .expect("multistart runs");
+    assert!(outcome.winner.is_some(), "a seed certifies");
+    assert_eq!(runs.into_inner(), outcome.seeds.len());
+}
+
 /// Whether a seed guarded by a quorum whose floor is `floor` (`None`: no quorum
 /// yet) is admitted to its next evaluation after evaluating `script` in order.
 fn admitted_after(floor: Option<f64>, script: Vec<OuterEval>) -> bool {
