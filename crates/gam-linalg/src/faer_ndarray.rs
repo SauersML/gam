@@ -1207,6 +1207,10 @@ pub struct ShortestLeastSquares {
     pub order: Vec<usize>,
     /// Orthonormal columns that span the `x` with `A x = 0`.
     pub unseen: Array2<f64>,
+    /// How far each row of `A`, in units of the columns' sizes, reaches along those directions. It
+    /// is rounding of the row's own length, except for a row that acts on one of them and is too
+    /// weak beside the others to count towards the rank.
+    pub reach: Array1<f64>,
 }
 
 /// [`ShortestLeastSquares`] by column-pivoted Householder QR of `A` itself. `size` is the length
@@ -1238,6 +1242,7 @@ pub fn shortest_least_squares(
             factor: Array2::zeros((0, n)),
             order: (0..n).collect(),
             unseen: Array2::eye(n),
+            reach: Array1::zeros(m),
         });
     }
     let scaled = a / size;
@@ -1272,14 +1277,20 @@ pub fn shortest_least_squares(
     for (i, &column) in qr.forward[..rank].iter().enumerate() {
         solution[column] = solved[(i, 0)] / size[column];
         for j in 0..free {
-            unseen[[column, j]] = -solved[(i, 1 + j)] / size[column];
+            unseen[[column, j]] = -solved[(i, 1 + j)];
         }
     }
     for (j, &column) in qr.forward[rank..].iter().enumerate() {
-        unseen[[column, j]] = size[column].recip();
+        unseen[[column, j]] = 1.0;
     }
+    for mut direction in unseen.columns_mut() {
+        let length = direction.dot(&direction).sqrt();
+        direction /= length;
+    }
+    let reach =
+        scaled.dot(&unseen).map_axis(ndarray::Axis(1), |along| along.dot(&along).sqrt());
     if free > 0 {
-        (unseen, _) = unseen.qr()?;
+        (unseen, _) = (&unseen / &size.view().insert_axis(ndarray::Axis(1))).qr()?;
         solution -= &unseen.dot(&unseen.t().dot(&solution));
     }
     if solution.iter().any(|value| !value.is_finite()) {
@@ -1297,7 +1308,7 @@ pub fn shortest_least_squares(
         }
     }
     let factor = Array2::from_shape_fn((rank, n), |(i, j)| r[(i, j)]);
-    Ok(ShortestLeastSquares { solution, range, factor, order: qr.forward, unseen })
+    Ok(ShortestLeastSquares { solution, range, factor, order: qr.forward, unseen, reach })
 }
 
 pub enum FaerSymmetricFactor {

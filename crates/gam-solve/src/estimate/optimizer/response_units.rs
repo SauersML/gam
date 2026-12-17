@@ -174,7 +174,8 @@ impl ResponseUnits {
             // Both are densities of the response, or neither exists (#2595). The profiled
             // criterion reads the response only through `½ν·ln D_p`, `ν = n − M_p`.
             if let Some(score) = fit.reml_score.as_mut() {
-                let unpenalized = fit.beta.len() - pirls.reparam_result.e_transformed.nrows();
+                let penalized = pirls.reparam_result.e_transformed.nrows();
+                let unpenalized = pirls.seen_dim().saturating_sub(penalized);
                 *score += (rows - unpenalized) as f64 * scale.ln();
                 fit.log_likelihood -= rows as f64 * scale.ln();
             }

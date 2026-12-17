@@ -461,7 +461,7 @@ pub(crate) fn averaged_smoothing_correction(
         }
     };
     let noise = if matches!(fit.likelihood.scale, LikelihoodScaleMetadata::ProfiledGaussian) {
-        let nullity = reml_state.p - fit.reparam_result.e_transformed.nrows();
+        let nullity = fit.seen_dim().saturating_sub(fit.reparam_result.e_transformed.nrows());
         let rows = crate::model_types::weighted_row_count(reml_state.weights);
         // The penalized deviance is a parabola around the coefficients without the constraints. It
         // is read at the constrained mode, where the lines meet.

@@ -1029,11 +1029,11 @@ impl<'a> RemlState<'a> {
         let (hessian_op, spectral): (Arc<dyn super::reml_outer_engine::HessianFactorization>, _) =
             match bundle.penalized_root() {
                 Some(root) => {
-                    if root.active_rank() < penalty_rank {
+                    if let Some(penalty) = root.lost_penalty() {
                         crate::bail_invalid_estim!(
-                            "the penalized rows have rank {} and the penalties {penalty_rank}: the \
-                             weakest penalty is below the rounding of the rows",
-                            root.active_rank()
+                            "penalty {penalty} acts on a direction that nothing else sees, and at \
+                             its strength that direction is below the rounding of the other rows: \
+                             log|H| cannot count it"
                         );
                     }
                     (root.clone(), None)
@@ -1044,7 +1044,7 @@ impl<'a> RemlState<'a> {
                 }
             };
 
-        let nullspace_dim = beta.len().saturating_sub(penalty_rank) as f64;
+        let nullspace_dim = pirls_result.seen_dim().saturating_sub(penalty_rank) as f64;
 
         // #1271 diagnostic: the REML log-determinant internals of each dense
         // evaluation, read by a test-installed logger.

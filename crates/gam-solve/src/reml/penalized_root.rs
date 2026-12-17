@@ -113,6 +113,8 @@ pub(crate) struct PenalizedRoot {
     /// Each penalty's rows of `B` and its strength.
     penalties: Vec<Option<(Range<usize>, f64)>>,
     projected: Option<Arc<Vec<CanonicalPenalty>>>,
+    /// The first penalty that acts on a direction left out.
+    lost_penalty: Option<usize>,
     inverse: OnceLock<InverseRoot>,
 }
 
@@ -168,6 +170,11 @@ impl PenalizedRoot {
             beta: fit.solution,
         };
         let row_lengths = (&stacked / &size).map_axis(Axis(1), length);
+        let growth = gam_math::roundoff::accumulation_growth(end.max(1) * p);
+        let lost_penalty = penalties.iter().flatten().position(|(own, _)| {
+            let of = |lengths: &Array1<f64>| length(lengths.slice(s![own.clone()]));
+            of(&fit.reach) > growth * of(&row_lengths)
+        });
         let mut root = Self {
             range: fit.range,
             factor: fit.factor,
@@ -181,13 +188,15 @@ impl PenalizedRoot {
             source_rows: rows.source_rows,
             penalties,
             projected: components.projected.clone(),
+            lost_penalty,
             inverse: OnceLock::new(),
         };
+        let rank = root.rank();
         let log_sum =
             |triangle: &Array2<f64>| triangle.diag().iter().map(|v| v.abs().ln()).sum::<f64>();
-        root.logdet = if root.active_rank() == p {
+        root.logdet = if rank == p {
             2.0 * (log_sum(&root.factor) + root.size.iter().map(|v| v.ln()).sum::<f64>())
-        } else if root.active_rank() == 0 {
+        } else if rank == 0 {
             root.turned = Some((Array2::zeros((p, 0)), Array2::zeros((0, 0))));
             0.0
         } else {
@@ -200,6 +209,17 @@ impl PenalizedRoot {
         Ok((root, solved))
     }
 
+    /// How many directions the rows and the penalties see.
+    pub(crate) fn rank(&self) -> usize {
+        self.factor.nrows()
+    }
+
+    /// The first penalty that acts on a direction left out. `log|S|₊` counts that direction and
+    /// `log|H|₊` doesn't, so no criterion can be read off this factorization.
+    pub(crate) fn lost_penalty(&self) -> Option<usize> {
+        self.lost_penalty
+    }
+
     /// The penalties the fit applied where its reparameterization projects them.
     pub(crate) fn projected_penalties(&self) -> Option<Arc<Vec<CanonicalPenalty>>> {
         self.projected.clone()
@@ -207,7 +227,7 @@ impl PenalizedRoot {
 
     /// `N`, whose row `j` holds column `j` of `B` in the basis `Q`.
     fn coefficients_of_the_range(&self) -> Array2<f64> {
-        let mut coefficients = Array2::<f64>::zeros((self.dim(), self.active_rank()));
+        let mut coefficients = Array2::<f64>::zeros((self.dim(), self.rank()));
         for (pivot, &column) in self.factor.columns().into_iter().zip(&self.order) {
             coefficients.row_mut(column).assign(&(&pivot * self.size[column]));
         }
@@ -237,7 +257,7 @@ impl PenalizedRoot {
     /// The eigenpairs of `h = BᵀB`, for the readers of single directions. Those left out have an
     /// eigenvalue of zero.
     pub(crate) fn spectral(&self, h: &Array2<f64>) -> Result<DenseSpectralOperator, String> {
-        let (p, rank) = (self.dim(), self.active_rank());
+        let (p, rank) = (self.dim(), self.rank());
         // With columns of zeros the left factor is complete.
         let mut square = Array2::<f64>::zeros((p, p));
         square.slice_mut(s![.., ..rank]).assign(&self.coefficients_of_the_range());
@@ -260,7 +280,7 @@ impl PenalizedRoot {
 
     /// What the caches that hold this fit are charged for it.
     pub(crate) fn resident_bytes(&self) -> usize {
-        let inverse = self.dim() * self.active_rank();
+        let inverse = self.dim() * self.rank();
         let numbers = self.range.len() + self.factor.len() + self.unseen.len() + inverse;
         numbers * std::mem::size_of::<f64>()
     }
@@ -298,7 +318,7 @@ impl HessianFactorization for PenalizedRoot {
     }
 
     fn active_rank(&self) -> usize {
-        self.factor.nrows()
+        self.rank()
     }
 
     fn dim(&self) -> usize {
@@ -328,7 +348,9 @@ impl HessianFactorization for PenalizedRoot {
 
 #[cfg(test)]
 mod tests {
+    use super::super::reml_outer_engine::{DriftDerivResult, factor_cross_traces};
     use super::*;
+    use ndarray::array;
 
     const DATA: [f64; 6] = [105.0, 15.5, 8.1, 3.3, 1.03, 5.0e-3];
     const PENALTIES: [&[f64]; 2] = [&[1.0, 0.7], &[0.3, 0.0, 0.44]];
@@ -442,6 +464,7 @@ mod tests {
         let logdet: f64 = (0..5).map(|i| total(i).ln()).sum();
         assert!((root.logdet() - logdet).abs() < 1e-9, "{} for {logdet}", root.logdet());
         assert!(length(root.solve(&free.to_owned()).view()) < 1e-7);
+        assert_eq!(root.lost_penalty(), None);
         let left_out = root.left_out().expect("one direction");
         assert!((left_out.column(0).dot(&free).abs() - 1.0).abs() < 1e-7);
 
@@ -453,5 +476,52 @@ mod tests {
         let spectral = root.spectral(&h).expect("the eigenpairs");
         assert_eq!(spectral.active_rank(), 5);
         assert!((spectral.logdet() - root.logdet()).abs() < 1e-6);
+    }
+
+    /// At a strength far below the rounding of the rows, a third penalty is lost where nothing else
+    /// sees its direction, and only there.
+    #[test]
+    fn a_penalty_too_weak_to_be_kept_is_named() {
+        let turn = turn(DATA.len());
+        let design = DesignMatrix::from(waves(&turn, &DATA[..5]));
+        let ones = Array1::ones(5);
+        let rows = RowTriangle::new(&design, ones.view(), ones.view()).expect("the rows");
+        for (direction, strength, rank, lost) in
+            [(5, 1e-6, 6, None), (5, 1e-34, 5, Some(2)), (4, 1e-34, 5, None)]
+        {
+            let alone = turn.column(direction).to_owned().insert_axis(Axis(0));
+            let canonical: Vec<CanonicalPenalty> = PENALTIES
+                .iter()
+                .map(|penalty| waves(&turn, penalty))
+                .chain([alone])
+                .map(|root| CanonicalPenalty::from_dense_root(root, DATA.len()))
+                .collect();
+            let lambdas = [STRENGTHS[0], STRENGTHS[1], strength];
+            let components =
+                PenaltyComponents { canonical: &canonical, projected: None, lambdas: &lambdas };
+            let (root, _) = PenalizedRoot::new(&rows, &components).expect("the factorization");
+            assert_eq!(
+                (root.rank(), root.lost_penalty()),
+                (rank, lost),
+                "direction {direction} at {strength:e}"
+            );
+        }
+    }
+
+    /// `H = v·vᵀ` with `v = (cos t, sin t)` turns and keeps its determinant. Its own curvature gives
+    /// −2 for the second derivative of `log|H|₊`, and what moves into the direction left out gives 2.
+    #[test]
+    fn a_turning_direction_keeps_its_determinant() {
+        let design = DesignMatrix::from(array![[1.0, 0.0]]);
+        let one = Array1::ones(1);
+        let rows = RowTriangle::new(&design, one.view(), one.view()).expect("the row");
+        let components = PenaltyComponents { canonical: &[], projected: None, lambdas: &[] };
+        let (root, _) = PenalizedRoot::new(&rows, &components).expect("the factorization");
+        let turning = DriftDerivResult::Dense(array![[0.0, 1.0], [1.0, 0.0]]);
+        let own = root.trace_hinv_product(&array![[-2.0, 0.0], [0.0, 2.0]]);
+        let through = root.trace_factor().expect("an inverse root");
+        let cross = factor_cross_traces(&root, through, &[(None, Some(&turning))], &[(0, 0)]);
+        assert!((own + 2.0).abs() < 1e-14, "{own}");
+        assert!((cross[0] - 2.0).abs() < 1e-14, "{}", cross[0]);
     }
 }

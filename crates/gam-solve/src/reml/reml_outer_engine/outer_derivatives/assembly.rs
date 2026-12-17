@@ -313,6 +313,57 @@ impl ProjectedDrift<'_> {
     }
 }
 
+/// [`logdet_cross_traces`] through the factor `F` of `H₊⁻¹ = F·Fᵀ`, one projection per coordinate:
+/// `−⟨FᵀḢᵢF, FᵀḢⱼF⟩`, and `2⟨Cᵢ, Cⱼ⟩` with `C = H₊⁻¹Ḣ·V⊥` for what moves between the priced directions
+/// and the ones left out, `V⊥`. A coordinate is its penalty, which reaches none of those, and the
+/// rest of its drift.
+pub(crate) fn factor_cross_traces(
+    hop: &dyn HessianFactorization,
+    (factor, cache): (&Array2<f64>, &ProjectedFactorCache),
+    coords: &[(Option<BlockRootDrift<'_>>, Option<&DriftDerivResult>)],
+    indices: &[(usize, usize)],
+) -> Vec<f64> {
+    use gam_linalg::faer_ndarray::{fast_ab, fast_ata, fast_atb};
+    let through = |drift: &DriftDerivResult| match drift {
+        DriftDerivResult::Dense(matrix) => fast_atb(factor, &fast_ab(matrix, factor)),
+        DriftDerivResult::Operator(operator) => operator.projected_matrix_cached(factor, cache),
+    };
+    let parts: Vec<ProjectedDrift<'_>> = coords
+        .iter()
+        .enumerate()
+        .map(|(index, &(penalty, drift))| {
+            let matrix = drift.map(through);
+            let Some(root) = penalty else {
+                return ProjectedDrift { rows: None, matrix };
+            };
+            let rows = hop.penalty_range(index, root.scale);
+            if rows.is_some() {
+                return ProjectedDrift { rows, matrix };
+            }
+            let mut squared = fast_ata(&DenseSpectralOperator::block_root_through(factor, &root));
+            squared *= root.scale;
+            if let Some(matrix) = matrix {
+                squared += &matrix;
+            }
+            ProjectedDrift { rows, matrix: Some(squared) }
+        })
+        .collect();
+    let leaks: Vec<Option<Array2<f64>>> = coords
+        .iter()
+        .map(|&(_, drift)| Some(hop.solve_multi(&drift?.apply_to_columns(hop.left_out()?))))
+        .collect();
+    indices
+        .par_iter()
+        .map(|&(i, j)| {
+            let leak = match (&leaks[i], &leaks[j]) {
+                (Some(left), Some(right)) => 2.0 * (left * right).sum(),
+                _ => 0.0,
+            };
+            leak - parts[i].product(&parts[j], i == j)
+        })
+        .collect()
+}
+
 /// `Γ(Ḣᵢ, Ḣⱼ)` for every pair: the second derivative of the log-determinant along two first-order
 /// drifts, `−tr(H⁻¹ḢᵢH⁻¹Ḣⱼ)` for a factored `H`.
 ///
@@ -328,7 +379,6 @@ fn logdet_cross_traces(
     spectral: Option<&DenseSpectralOperator>,
     factor: Option<(&Array2<f64>, &ProjectedFactorCache)>,
 ) -> Result<Vec<f64>, String> {
-    use gam_linalg::faer_ndarray::{fast_ab, fast_ata, fast_atb};
     let solution = first.solution;
     let hop = &*solution.hessian_op;
     if let Some(ds) = spectral {
@@ -366,55 +416,16 @@ fn logdet_cross_traces(
         }
         return Ok(indices.iter().map(|&pair| cross[pair]).collect());
     }
-    if let Some((factor, cache)) = factor.filter(|_| solution.penalty_subspace_trace.is_none()) {
-        // `−tr(H⁻¹ḢᵢH⁻¹Ḣⱼ) = −⟨FᵀḢᵢF, FᵀḢⱼF⟩`, one projection per coordinate.
-        let through = |drift: &DriftDerivResult| match drift {
-            DriftDerivResult::Dense(matrix) => fast_atb(factor, &fast_ab(matrix, factor)),
-            DriftDerivResult::Operator(operator) => operator.projected_matrix_cached(factor, cache),
-        };
-        let parts: Vec<ProjectedDrift<'_>> = coords
+    if let Some(through) = factor.filter(|_| solution.penalty_subspace_trace.is_none()) {
+        let parts: Vec<_> = coords
             .iter()
             .enumerate()
-            .map(|(index, coord)| {
-                let Some(root) = coord.penalty else {
-                    return ProjectedDrift { rows: None, matrix: Some(through(first.drift(index))) };
-                };
-                let rows = hop.penalty_range(index, root.scale);
-                let correction = coord.correction.map(through);
-                if rows.is_some() {
-                    return ProjectedDrift { rows, matrix: correction };
-                }
-                let mut drift = fast_ata(&DenseSpectralOperator::block_root_through(factor, &root));
-                drift *= root.scale;
-                if let Some(correction) = correction {
-                    drift += &correction;
-                }
-                ProjectedDrift { rows, matrix: Some(drift) }
+            .map(|(index, coord)| match coord.penalty {
+                Some(root) => (Some(root), coord.correction),
+                None => (None, Some(first.drift(index))),
             })
             .collect();
-        // What moves between the priced directions `V` and the ones left out, `H₊⁻¹Ḣ·V⊥`. A penalty
-        // reaches none of those.
-        let leaks: Vec<Option<Array2<f64>>> = coords
-            .iter()
-            .enumerate()
-            .map(|(index, coord)| {
-                let drift = match coord.penalty {
-                    Some(_) => coord.correction?,
-                    None => first.drift(index),
-                };
-                Some(hop.solve_multi(&drift.apply_to_columns(hop.left_out()?)))
-            })
-            .collect();
-        return Ok(indices
-            .par_iter()
-            .map(|&(i, j)| {
-                let leak = match (&leaks[i], &leaks[j]) {
-                    (Some(left), Some(right)) => 2.0 * (left * right).sum(),
-                    _ => 0.0,
-                };
-                leak - parts[i].product(&parts[j], i == j)
-            })
-            .collect());
+        return Ok(factor_cross_traces(hop, through, &parts, indices));
     }
     // Where `Ḣ` is a block-local penalty alone and the backend contracts roots, it is never formed.
     let roots: Vec<Option<BlockRootDrift<'_>>> = coords
