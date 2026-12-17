@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **A fit is no longer refused by a decrease its criterion does not deliver.** At the end of the search
+  gam asks how far the criterion could still fall by the quadratic model of its slope and curvature,
+  and takes that step. Where the criterion did not fall along it, gam meant to go back to the test of
+  the slope alone, but kept the bound of the model it had just set aside, which no such point can
+  meet. Fits with many smooths, some of them close to their fully smoothed limit, were refused as
+  "not stationary" with slopes around 1e-5. The test of the slope now decides, with its bound unchanged.
+
 - **One strong penalty no longer takes other terms out of a Gaussian fit.** With two equal columns in
   the model the solver decides which directions the data and the penalties determine. It did so on
   the scale of the largest penalty, so with penalties of very different size it could drop
@@ -720,7 +727,7 @@
   certificate resolves, whether it rises or falls further along. A search that landed or started
   there was certified there. `y ~ s(x)` on 100,000 rows stopped 396 above the minimum, and
   `duchon(x, k=30)` and `duchon(x, centers=50)` lost the linear trend in 13 of 16 simulated data
-  sets, and `y ~ x` lost a real slope in 8 of 30 simulated Poisson data sets (gam#4572). The
+  sets, and `y ~ x` lost a real slope in 8 of 30 simulated Poisson data sets. The
   certificate now follows the criterion both ways along every smoothing parameter whose
   slope and curvature show no minimum, all of them together, and a lower value starts the search
   again from there. A smoothing parameter whose optimum is infinite stays certified. Where the
@@ -730,6 +737,9 @@
   again; it found nothing lower there. A default basis is enlarged only from a fit whose
   certificate bounds its error, and more fits have that bound now: `y ~ s(x)` on 100,000 rows took
   4 and 45 s instead of 1 (one run each), with an RMSE of 0.013 and 0.009 instead of 0.073 and 0.071.
+  A simulated time-to-event fit of 2,000 people takes about 12 s instead of about 6, because it used
+  to stop short of its optimum. With 20,000 people it takes 351 s. An earlier version of this change
+  took 20 and 543 s; the certificate now stops following the criterion as soon as a slope shows.
 
 - **A default smooth grows also when a smoothing parameter runs to its limit.** The basis of a
   default smooth grows while the criterion certifies that a larger one is better. A fit whose
