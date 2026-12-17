@@ -121,6 +121,11 @@ fn column_squares(matrix: &Array2<f64>) -> Array1<f64> {
     (matrix * matrix).sum_axis(Axis(0))
 }
 
+/// Whether `penalty` restrains one of the `chosen` coefficients.
+fn acts_on(penalty: &CanonicalPenalty, chosen: &[bool]) -> bool {
+    chosen.get(penalty.col_range.clone()).is_some_and(|chosen| chosen.contains(&true))
+}
+
 impl QuadraticFit<'_> {
     /// What the uncertainty of the strengths adds to the covariance `φ̂H⁻¹`, with `φ̂ > 0`. `inverse` is
     /// `H⁻¹`, and `V_ρ = rho_covariance` is the covariance of `ln λ`, zero for a strength at its
@@ -130,14 +135,34 @@ impl QuadraticFit<'_> {
     /// coefficients are reported at their mode, so the average's distance from it belongs to their
     /// variance.
     ///
-    /// `None` where an average misses its precision. A fit is not lost over that: it publishes the
-    /// first-order correction and names that method.
+    /// `constrained` names the coefficients that a constraint within reach acts on, and is empty
+    /// without one. The fits along a line don't know the constraint. A weaker penalty lets them run
+    /// further across it, and the average would take that distance for an uncertainty of the
+    /// constrained fit, whose intervals could then miss their own estimate. The strengths of these
+    /// coefficients have no average. For the others the constraints keep pushing with the
+    /// `gradient` of the penalized objective at the mode, and every line runs through it.
+    ///
+    /// `None` where no strength is left to average over, and where an average misses its precision.
+    /// A fit is not lost over that: it publishes the first-order correction and names that method.
     pub fn averaged_correction(
         &self,
         inverse: &Array2<f64>,
         rho_covariance: &Array2<f64>,
+        constrained: &[bool],
+        gradient: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        match self.smoothing_correction(inverse, rho_covariance) {
+        let mut searched = self.penalties.iter().take(rho_covariance.nrows());
+        if !constrained.is_empty() && searched.all(|penalty| acts_on(penalty, constrained)) {
+            return Ok(None);
+        }
+        let mut response = self.response.clone();
+        for ((response, &force), &constrained) in response.iter_mut().zip(gradient).zip(constrained) {
+            if constrained {
+                *response += force;
+            }
+        }
+        let pushed = QuadraticFit { response: &response, ..*self };
+        match pushed.smoothing_correction(inverse, rho_covariance, constrained) {
             Ok(correction) => Ok(Some(correction)),
             Err(missed @ LineError::Unresolved { .. }) => {
                 log::warn!("{FIRST_ORDER_ONLY} The reason: {missed}");
@@ -151,6 +176,7 @@ impl QuadraticFit<'_> {
         &self,
         inverse: &Array2<f64>,
         rho_covariance: &Array2<f64>,
+        constrained: &[bool],
     ) -> Result<Array2<f64>, LineError<String>> {
         let refused = |error: ndarray::ShapeError| LineError::Point(error.to_string());
         let p = inverse.nrows();
@@ -166,7 +192,9 @@ impl QuadraticFit<'_> {
         let mut images = Array2::<f64>::zeros((p, 0));
         for (index, penalty) in self.penalties.iter().enumerate().take(searched) {
             let columns = penalty.col_range.clone();
-            let Some(mut average) = self.averaged_over(index)? else {
+            let average =
+                if acts_on(penalty, constrained) { None } else { self.averaged_over(index)? };
+            let Some(mut average) = average else {
                 let force = penalty.local.dot(&mode.slice(s![columns.clone()]));
                 let slope = inverse.slice(s![.., columns]).dot(&force) * -self.strengths[index];
                 slopes.column_mut(index).assign(&slope);

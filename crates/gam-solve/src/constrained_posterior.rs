@@ -914,28 +914,33 @@ impl ConstrainedPosteriorGeometry {
         Ok((ambient, law))
     }
 
-    /// What averaging over the smoothing parameters ([`crate::strength_average`]) adds to
-    /// `conditional`, the covariance of this conditional law's Gaussian. `None` where a draw, of this
-    /// law or of the widened one, meets a constraint.
+    /// What averaging over the smoothing parameters adds to `conditional`, the covariance of this
+    /// conditional law's Gaussian.
     ///
-    /// `average` is over fits without constraints. Where draws meet one, a weaker penalty would let
-    /// the free fit run further across it, and the average would take that distance for an uncertainty
-    /// of the constrained fit: its intervals could then miss their own estimate. The first-order
-    /// correction reads only how the coefficients move at `ρ̂`, so it holds there.
+    /// `average` leaves out the strengths of the coefficients that it is given
+    /// ([`crate::strength_average::QuadraticFit::averaged_correction`]). Those are none where no
+    /// draw meets a constraint, neither of this law nor of the one that the average widens.
+    /// Otherwise they are the coefficients that the constraints act on.
     pub fn averaged_correction<E>(
         &self,
         conditional: &Array2<f64>,
-        average: impl FnOnce() -> Result<Option<Array2<f64>>, E>,
+        average: impl Fn(&[bool]) -> Result<Option<Array2<f64>>, E>,
     ) -> Result<Option<Array2<f64>>, E> {
         let out_of_reach = |law: &Self| matches!(law.correction(), Ok(None));
-        if !out_of_reach(self) {
-            return Ok(None);
+        if out_of_reach(self) {
+            let Some(added) = average(&[])? else {
+                return Ok(None);
+            };
+            let unmoved = Array1::zeros(conditional.nrows());
+            let widened = self.smoothing_corrected(conditional, &added, &unmoved);
+            if widened.is_ok_and(|(_, law)| out_of_reach(&law)) {
+                return Ok(Some(added));
+            }
         }
-        let unmoved = Array1::zeros(conditional.nrows());
-        Ok(average()?.filter(|added| {
-            self.smoothing_corrected(conditional, added, &unmoved)
-                .is_ok_and(|(_, widened)| out_of_reach(&widened))
-        }))
+        let acts_on = |column: ArrayView1<'_, f64>| column.iter().any(|entry| *entry != 0.0);
+        let constrained: Vec<bool> =
+            self.constraints.a.columns().into_iter().map(acts_on).collect();
+        average(&constrained)
     }
 
     /// The covariance of this posterior, `ambient` being that of its Gaussian. It is a sum of

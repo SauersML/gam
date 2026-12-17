@@ -404,8 +404,9 @@ pub(crate) fn first_order_correction(
 }
 
 /// The smoothing correction of a covariance that is averaged over every smoothing parameter, on the
-/// variance scale, `None` where an average misses its precision ([`crate::strength_average`]).
-/// `scale` is the coefficients' covariance scale.
+/// variance scale, except those of the `constrained` coefficients. `None` where there is none, or
+/// one misses its precision ([`crate::strength_average`]). `scale` is the coefficients' covariance
+/// scale.
 pub(crate) fn averaged_smoothing_correction(
     reml_state: &RemlState<'_>,
     fit: &pirls::PirlsResult,
@@ -414,6 +415,7 @@ pub(crate) fn averaged_smoothing_correction(
     hessian: &Array2<f64>,
     inverse: &Array2<f64>,
     rho_covariance: &Array2<f64>,
+    constrained: &[bool],
 ) -> Result<Option<Array2<f64>>, EstimationError> {
     use crate::strength_average::{NoiseVariance, QuadraticFit};
     let failed = |reason: String| {
@@ -459,9 +461,10 @@ pub(crate) fn averaged_smoothing_correction(
         let rows = crate::model_types::weighted_row_count(reml_state.weights);
         NoiseVariance::Profiled {
             estimate: scale,
-            // At the coefficients the constraints leave out, where the gradient is zero.
+            // Where the lines meet: at the mode while the constraints push, and without them at the
+            // coefficients they leave out, where the gradient is zero.
             deviance: fit.deviance + fit.stable_penalty_term
-                - gradient.dot(&inverse.dot(&gradient)),
+                - if constrained.is_empty() { gradient.dot(&inverse.dot(&gradient)) } else { 0.0 },
             degrees: rows as f64 - nullity as f64,
             floor: reml_state.gaussian_dp_floor_scale(),
         }
@@ -475,7 +478,7 @@ pub(crate) fn averaged_smoothing_correction(
         strengths,
         noise,
     }
-    .averaged_correction(inverse, rho_covariance)
+    .averaged_correction(inverse, rho_covariance, constrained, &gradient)
     .map_err(failed)
 }
 
