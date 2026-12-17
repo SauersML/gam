@@ -153,6 +153,7 @@ posterior diagnostic, and in `gamfit.reml` `gaussian_reml_fit_formula`, `init_la
 - `predict` refuses a saved covariance that has a negative variance. It used to count as no uncertainty.
 - `curvature` says `"undetermined"` instead of `"flat"` when its interval contains zero.
 - Text columns of a Parquet file have the same level order as in a CSV file.
+- A split-conformal band, `predict(interval="conformal", calibration=...)`, is built around the reported mean, also under a curved link. If the model has weights, the band uses them: the calibration rows and the new rows both need the weight column.
 - Gaussian fits need less memory. With four smooths and 100,000 rows the peak fell from 1.05 to 0.60 GB, with 20 smooths and 10,000 rows from 0.62 to 0.43 GB. A fit with one smooth and a million rows takes about 4.6 s instead of 10, with the same prediction error (two runs each).
 - `gpu="required"` without a CUDA device is refused at once. A GPU now computes single large matrix products and factorizations only, never a whole fit.
 - Errors, warnings and the command-line help say what is wrong and what to do.
