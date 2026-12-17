@@ -1000,7 +1000,7 @@ def survival_concordance(
         _f64_list(risk_score),
         _f64_list(events),
     )
-    return None if value is None else float(value)
+    return None if math.isnan(value) else value
 
 
 def _survival_null_curve(train_times: np.ndarray, train_events: np.ndarray, grid: np.ndarray) -> np.ndarray:
