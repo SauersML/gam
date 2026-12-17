@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **P-values beside a bounded slope no longer depend on the unit of its covariate.** With `x` of size
+  1e6 or more, `summary()` could take the slope of `linear(x, min=0)` to be zero although the fit had
+  not. The slope then had no p-value, and those of the other terms were computed as if `x` were not in
+  the model. The coefficients, curves and intervals were right.
+
 - **A convex smooth with many functions is no longer refused at the start.** `s(x, k=40,
   shape=convex)` failed on 4 of 20 simulated samples of 400 rows with "EP stopped contracting after 3
   sweeps". The iteration behind the evidence of a constrained fit had tried a shortcut, found no way

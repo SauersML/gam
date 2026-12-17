@@ -82,7 +82,8 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// the coordinates its own chart gives them. The working model of a Gaussian location-scale fit
 /// has the expected information.
 ///
-/// 48 stores roots of the covariances of the posterior's nearest normal beside its centre.
+/// 48 stores roots of the covariances of the posterior's nearest normal beside its centre, and
+/// which bounds hold the mode of a constrained fit.
 pub const MODEL_PAYLOAD_VERSION: u32 = 48;
 
 /// Exact topology required to replay a saved survival location-scale fit.
