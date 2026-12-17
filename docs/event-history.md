@@ -75,9 +75,11 @@ readings as given, so it cannot use the fact that ill people are measured more o
 - **Uncertainty.** Forecasts and baseline rates are averaged over the uncertainty in
   the estimated parameters. `survival_sd` and `expected_count_sd` are the standard
   deviations that remain.
-- **Kinds of events nobody had.** Their rate is estimated as if half an event had
-  happened, so the forecast is small but not zero, and its standard deviation is
-  about as large as the forecast. The same holds for a level of a covariate.
+- **Kinds of events that few or none had.** Their rate is estimated as if up to half an
+  event more had happened: 0.47 events where nobody had one, 1.42 for one, 5.24 for five,
+  and from about twenty on their own number. So the forecast for a kind nobody had is small
+  but not zero, and its standard deviation is about as large as the forecast. The same
+  holds for a level of a covariate.
 - **Number of hidden traits.** gamfit adds one at a time for as long as the
   approximate marginal likelihood improves. The cost grows quickly with each one.
 - **Censoring** has to be unrelated to the future events of a person, given the

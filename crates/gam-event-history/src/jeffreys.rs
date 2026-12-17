@@ -1,20 +1,17 @@
-//! Jeffreys' prior on what no event bounds.
+//! Jeffreys' prior on what no penalty reaches.
 //!
 //! The likelihood of a mark nobody had only rises as the mark's log-intensity
 //! falls, and so does that of a covariate level without an event. There is no
 //! finite fit then, and no smoothing penalty reaches the coefficient. Jeffreys'
-//! prior bounds it: it counts half an event for the coefficient, so a mark with
-//! no event is fitted at `1/(2E)` for an exposure `E`.
+//! prior bounds it. Where the data say little it counts half an event, and it fades
+//! as events come in: over an exposure `E`, a mark is fitted at `0.47/E` without an
+//! event, at `1.42/E` with one, and at `20.02/E` with twenty.
 //!
-//! It acts on the directions of a mark's block that no penalty reaches and along
-//! which the log-intensity of none of the mark's own events moves
-//! ([`EventHistoryFamily::with_penalties`]). Where there is none, the fit is the
-//! penalised likelihood's own. What a mark's own events reach is therefore fitted as
-//! it would be alone, whatever the other marks lack. A mark with fewer events than
-//! unpenalised coefficients leaves directions open that its exposure alone may bound;
-//! the prior acts on those too. A penalised direction has its smoothing prior, the
-//! loadings have the prior that decides the number of factors, and neither may be
-//! counted again here.
+//! It is part of every fit, on the directions of a mark's block that no penalty
+//! reaches ([`EventHistoryFamily::with_prior`]). The model's form decides which these
+//! are and not who had an event, so two cohorts that differ by one event are fitted
+//! under one prior. A penalised direction has its smoothing prior, the loadings have the
+//! prior that decides the number of factors, and neither may be counted again here.
 //!
 //! The information it is read from is the marks' at the population intensity,
 //! `Σ_n Δ_dn e^{η_dn} x_dn x_dnᵀ` in the block of mark `d`. It does not depend
@@ -23,39 +20,31 @@
 
 use super::EventHistoryFamily;
 use crate::cohort::SubjectNodes;
+use gam_custom_family::unpenalized_directions;
 use gam_linalg::faer_ndarray::fast_xt_diag_x;
 use gam_problem::custom_family::{JeffreysCompletionOuterDerivatives, JeffreysThirdInformationDerivative};
 use gam_problem::{ParameterBlockSpec, ParameterBlockState};
-use gam_solve::estimate::reml::jeffreys_subspace::jeffreys_subspace_from_penalty;
 use ndarray::{Array1, Array2, Axis, Zip, s};
 use std::sync::Arc;
 
 impl EventHistoryFamily {
-    /// Record what bounds the coefficients without Jeffreys' prior: a matrix whose
-    /// kernel is what neither a penalty of a mark's block nor an event of the mark
-    /// reaches, or `None` where that is nothing. Every other block, and that of a
-    /// measured mark, is held out of the kernel whole.
-    pub(super) fn with_penalties(mut self, specs: &[ParameterBlockSpec]) -> Result<Self, String> {
+    /// Record the directions Jeffreys' prior acts on: those that no penalty of a mark's
+    /// block reaches, in units in which the information along them counts events
+    /// ([`unpenalized_directions`]). The latent and the noise block and the blocks of
+    /// measured marks stay out: the information says nothing about them.
+    pub(super) fn with_prior(mut self, specs: &[ParameterBlockSpec]) -> Result<Self, String> {
         let offsets = self.block_offsets();
-        let mut bounded = Array2::eye(self.total_width());
         let measured: Vec<usize> = self.measured_marks().collect();
-        for (d, (design, spec)) in self.designs.iter().zip(specs).enumerate() {
-            if measured.contains(&d) {
-                continue;
+        let mut columns: Vec<Array1<f64>> = Vec::new();
+        for d in (0..self.marks()).filter(|d| !measured.contains(d)) {
+            for direction in unpenalized_directions(&specs[d..=d])?.columns() {
+                let mut column = Array1::zeros(self.total_width());
+                column.slice_mut(s![offsets[d]..offsets[d + 1]]).assign(&direction);
+                columns.push(column);
             }
-            let block = offsets[d]..offsets[d + 1];
-            let mut sum = Array2::zeros((block.len(), block.len()));
-            let events = fast_xt_diag_x(&**design, &self.at_nodes(|subject| subject.counts.column(d).to_vec()));
-            for part in spec.penalties.iter().map(|penalty| penalty.to_dense()).chain([events]) {
-                let size = part.iter().map(|x| x * x).sum::<f64>().sqrt();
-                if size > 0.0 {
-                    sum.scaled_add(1.0 / size, &part);
-                }
-            }
-            bounded.slice_mut(s![block.clone(), block]).assign(&sum);
         }
-        let open = jeffreys_subspace_from_penalty(bounded.view())?.ncols();
-        self.bounded = (open > 0).then(|| Arc::new(bounded));
+        let span = Array2::from_shape_fn((self.total_width(), columns.len()), |(row, column)| columns[column][row]);
+        self.prior_span = (!columns.is_empty()).then(|| Arc::new(span));
         Ok(self)
     }
 

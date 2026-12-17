@@ -130,9 +130,8 @@ pub struct EventHistoryFamily {
     /// The reference population's grid and designs, when the baselines are
     /// the risk sets' marginal rates.
     reference: Option<Arc<ReferenceTables>>,
-    /// What penalties and events bound, where they leave a direction open; Jeffreys'
-    /// prior acts on its kernel ([`Self::with_penalties`]).
-    bounded: Option<Arc<Array2<f64>>>,
+    /// The directions Jeffreys' prior acts on, where there are any ([`Self::with_prior`]).
+    prior_span: Option<Arc<Array2<f64>>>,
     /// The last joint evaluation, keyed on the exact state it was made at.
     cache: Arc<Mutex<Option<(Vec<f64>, Arc<JointEvaluation>)>>>,
     /// The reference step the latest evaluation refused, typed. Evaluations
@@ -415,7 +414,7 @@ impl EventHistoryFamily {
             quadrature_tolerance,
             time_scale,
             reference: None,
-            bounded: None,
+            prior_span: None,
             cache: Arc::new(Mutex::new(None)),
             reference_refusal: Arc::new(Mutex::new(None)),
         })
@@ -1133,11 +1132,11 @@ impl CustomFamily for EventHistoryFamily {
     }
 
     fn joint_jeffreys_term_required(&self) -> bool {
-        self.bounded.is_some()
+        self.prior_span.is_some()
     }
 
-    fn jeffreys_span_aggregate_penalty(&self) -> Result<Option<Array2<f64>>, String> {
-        Ok(self.bounded.as_deref().cloned())
+    fn jeffreys_span_basis(&self) -> Result<Option<Array2<f64>>, String> {
+        Ok(self.prior_span.as_deref().cloned())
     }
 
     fn joint_jeffreys_information_matches_observed_hessian(&self) -> bool {
@@ -2365,7 +2364,7 @@ pub(crate) fn fit_at_rank(
             start.map_or_else(Vec::new, RankStart::held_rates),
             spec.quadrature_tolerance,
         )?;
-        let family = family.with_reference(reference).with_penalties(&specs)
+        let family = family.with_reference(reference).with_prior(&specs)
             .map_err(|reason| EventHistoryError::NumericalFailure { reason })?;
         preflight(order, EvaluationSize::of(&family))?;
         Ok(Built {

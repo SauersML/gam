@@ -63,6 +63,7 @@ posterior diagnostic.
 
 ### Changed
 
+- Event histories count up to half an event more for a kind of event that few people had, not only for one that nobody had: 1 event is fitted as 1.42, 5 as 5.24 and 20 as 20.02.
 - A Gaussian fit with `bounded()` coefficients chooses its residual variance together with its smoothing. It used to repeat the whole fit at each trial value of the variance.
 - The prior that keeps a separated fit finite fades smoothly as the data say more about a direction. A threshold used to switch it on and off. It acts only on what no smoothing penalty reaches.
 - `x*g` and `g*h`: no level of a factor is a reference any more. The slopes of the levels are deviations from their average and share one penalty.

@@ -3554,10 +3554,9 @@ fn a_forecast_is_the_posterior_mean_of_its_probability_2964() {
 /// `c` that maximises the evidence. All marks share the exposure `E` here, so
 /// `c = DE/Y` for `D` marks with `Y` events between them, and a rate with `y`
 /// events is Gamma(`y + 1`, `E + c`) afterwards. The mark without events has no
-/// finite likelihood estimate: Jeffreys' prior fits it at half an event, and its rate
-/// is Gamma(1/2, `E`). A mark with events keeps its own estimate, `y/E`: the prior
-/// another mark needs does not reach it. So the two models differ by what their priors
-/// count, half an event for the empty mark and one for the others.
+/// finite likelihood estimate: Jeffreys' prior fits it at about half an event. It adds next
+/// to nothing to a mark with many events ([`events_with_prior`]). So the two models differ
+/// by what their priors count, half an event for the empty mark and one for the others.
 #[test]
 fn constant_rates_match_their_exact_posterior_with_a_mark_nobody_had() {
     install_diagnostic_logger();
@@ -3573,7 +3572,7 @@ fn constant_rates_match_their_exact_posterior_with_a_mark_nobody_had() {
     let strength = 3.0 * exposure / counts.iter().sum::<f64>();
     let fit = fit_event_history(&mut cohort, &EventHistorySpec::new(vec![intercept_only_spec()])).expect("fit");
     assert_eq!(fit.rank(), 0, "the constant-hazard fixture must be rank zero: {:?}", fit.rank_path);
-    let expected = [counts[0], counts[1], 0.5];
+    let expected = counts.map(events_with_prior);
     for d in 0..3 {
         let fitted = fit.mark_coefficients(d)[0].exp() * exposure;
         assert!((fitted / expected[d] - 1.0).abs() < 1e-3, "mark {d}: fitted at {fitted} events for {}", expected[d]);
@@ -3623,13 +3622,20 @@ fn small_cohort(counts: &[usize]) -> EventHistoryCohort {
     }
 }
 
-/// Small cohorts are fitted, whatever number of events each mark had, and at that number:
-/// with one mark or several, and at half an event where nobody had it.
+/// The number of events at which Jeffreys' prior has a group fitted that had `events`: the root
+/// of `m = events + ½x/(eˣ − 1)`, `x = m/4`. Without an event it is `4 ln(9/8)`.
+fn events_with_prior(events: f64) -> f64 {
+    (0..100).fold(events + 0.5, |m, _| events + 0.5 * (m / 4.0) / (m / 4.0).exp_m1())
+}
+
+/// Small cohorts are fitted, whatever number of events each mark had, each mark as if it were
+/// alone, and with no step between one that nobody had and one that somebody did.
 #[test]
 fn small_cohorts_are_fitted_at_their_event_counts() {
     install_diagnostic_logger();
-    let cohorts: [&[usize]; 14] = [
-        &[0], &[1], &[3], &[20], &[0, 0], &[0, 1], &[0, 5], &[0, 30], &[1, 1], &[2, 2], &[8, 8], &[12, 12], &[30, 30], &[0, 2, 9],
+    let cohorts: [&[usize]; 20] = [
+        &[0], &[1], &[2], &[3], &[5], &[8], &[12], &[16], &[20],
+        &[0, 0], &[0, 1], &[0, 5], &[0, 30], &[1, 1], &[2, 2], &[5, 5], &[8, 8], &[12, 12], &[30, 30], &[0, 2, 9],
     ];
     let mut wrong = Vec::new();
     for counts in cohorts {
@@ -3638,7 +3644,7 @@ fn small_cohorts_are_fitted_at_their_event_counts() {
         let report = match &outcome {
             Ok(fit) => {
                 let fitted: Vec<f64> = (0..counts.len()).map(|d| fit.mark_coefficients(d)[0].exp() * 40.0).collect();
-                let near = |(fitted, &count): (&f64, &usize)| (fitted / (count as f64).max(0.5) - 1.0).abs() < 1e-3;
+                let near = |(fitted, &count): (&f64, &usize)| (fitted / events_with_prior(count as f64) - 1.0).abs() < 1e-3;
                 if fit.rank() != 0 || !fitted.iter().zip(counts).all(near) {
                     wrong.push(counts);
                 }
@@ -3654,22 +3660,33 @@ fn small_cohorts_are_fitted_at_their_event_counts() {
     assert!(wrong.is_empty(), "wrong or refused: {wrong:?}");
 }
 
-/// A model of one mark, at a covariate level nobody had it at: the fit with Jeffreys'
-/// prior has one block, whose curvature the engine has to find at the end.
+/// A model of one mark, at a covariate level nobody had it at: the prior counts the level's
+/// own rows, whether half of the people are there or one in ten, and in whatever unit the
+/// covariate is.
 #[test]
 fn one_mark_with_a_level_nobody_had_it_at_is_fitted() {
     install_diagnostic_logger();
-    let mut cohort = small_cohort(&[20]);
-    for (s, subject) in cohort.subjects.iter_mut().enumerate() {
-        subject.events.retain(|_| s % 2 == 0);
+    let mut wrong = Vec::new();
+    for (every, unit) in [(2, 1.0), (2, 10.0), (10, 1.0), (10, 10.0)] {
+        let mut cohort = small_cohort(&[20]);
+        let at_level = |s: usize| s % every == every - 1;
+        for (s, subject) in cohort.subjects.iter_mut().enumerate() {
+            cohort.covariates[[s, 0]] = if at_level(s) { unit } else { 0.0 };
+            subject.events.retain(|_| !at_level(s));
+        }
+        let events = cohort.subjects.iter().map(|subject| subject.events.len()).sum::<usize>() as f64;
+        let people = 40.0 / every as f64;
+        let formula = "linear(x, double_penalty=false)";
+        let fit = fit_event_history_formulas(&mut cohort, &[formula], BlockwiseFitOptions::default(), None).expect("fit");
+        let beta = fit.mark_coefficients(0);
+        let fitted = [beta[0].exp() * (40.0 - people), (beta[0] + unit * beta[1]).exp() * people];
+        let expected = [events_with_prior(events), events_with_prior(0.0)];
+        emit(&format!("[one mark] 1 in {every} at x = {unit}: rank {}, {events} and 0 events are fitted at {fitted:?}, expected {expected:?}", fit.rank()));
+        if fitted.iter().zip(expected).any(|(fitted, expected)| (fitted / expected - 1.0).abs() >= 1e-3) {
+            wrong.push((every, unit));
+        }
     }
-    let events = cohort.subjects.iter().map(|subject| subject.events.len()).sum::<usize>() as f64;
-    let formula = "linear(x, double_penalty=false)";
-    let fit = fit_event_history_formulas(&mut cohort, &[formula], BlockwiseFitOptions::default(), None).expect("fit");
-    let beta = fit.mark_coefficients(0);
-    let fitted = [beta[0].exp() * 20.0, (beta[0] + beta[1]).exp() * 20.0];
-    emit(&format!("[one mark] rank {}, {events} and 0 events are fitted at {fitted:?}", fit.rank()));
-    assert!((fitted[0] / events - 1.0).abs() < 1e-3 && (fitted[1] / 0.5 - 1.0).abs() < 1e-3, "{fitted:?}");
+    assert!(wrong.is_empty(), "wrong at {wrong:?}");
 }
 
 /// A static factor's loading far beyond the data moves all of a mark's rate to people
@@ -3706,9 +3723,8 @@ fn a_history_without_events_is_certain_under_a_loading_without_bound() {
 /// A covariate level at which nobody had an event, under a term no penalty reaches.
 ///
 /// The two levels share no coefficient but the intercept, so the likelihood sends the
-/// effect to minus infinity. Jeffreys' prior counts half an event at the empty level:
-/// the fitted rate there is `1/(2E₁)`, and the other level keeps its own events over
-/// its exposure.
+/// effect to minus infinity. Jeffreys' prior counts about half an event at the empty level,
+/// and next to nothing at the other ([`events_with_prior`]).
 #[test]
 fn a_level_without_events_is_fitted_at_half_an_event() {
     install_diagnostic_logger();
@@ -3732,7 +3748,8 @@ fn a_level_without_events_is_fitted_at_half_an_event() {
     emit(&format!("[empty level] rank {}, {events:?} events: coefficients {beta:?}, mean rates {counted:?} over the exposures", fit.rank()));
     assert!(beta.iter().all(|b| b.abs() < 20.0), "a coefficient ran away: {beta:?}");
     let modes = [beta[0].exp() * exposure[0], (beta[0] + beta[1]).exp() * exposure[1]];
-    for (level, own) in [events[0], 0.5].into_iter().enumerate() {
+    for (level, had) in [events[0], 0.0].into_iter().enumerate() {
+        let own = events_with_prior(had);
         assert!((modes[level] / own - 1.0).abs() < 1e-3, "level {level}: fitted at {} events for {own}", modes[level]);
         assert!((counted[level] - own).abs() < 0.1 * own.sqrt(), "level {level}: {} for {own} events", counted[level]);
     }
