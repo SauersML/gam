@@ -6,7 +6,8 @@
   survival marginal-slope fit of 195,780 simulated rows. Above 0.5, `gam fit` and the report now
   say "NOT certified", the fit prints a note (in Python, a warning), and
   `summary().convergence["certified"]` is `False`. `convergence["outer"]["criterion_error"]` holds
-  the error of every fit that measured it. No fit is refused by this, and no number of a fit changes.
+  the error. The fixed-point search and models saved before this was stored state none; their summary
+  and report say so. No fit is refused by this, and no number of a fit changes.
 - **A prediction refuses a matrix that is no covariance.** A negative variance of a coefficient was set
   to zero before the matrix was checked, so a row along that coefficient was predicted without any
   uncertainty. The check now reads the matrix as it was saved.

@@ -9,7 +9,7 @@
 //! it; nothing prints a stand-in number.
 
 use crate::inference::saved_summary::{SummaryConvergence, SummaryPayload};
-use crate::report::{criterion_row, format_significant};
+use crate::report::{CRITERION_ERROR_NOT_STATED, criterion_row, format_significant};
 use gam_solve::estimate::ParametricTest;
 use std::fmt::Write as _;
 
@@ -343,6 +343,10 @@ fn convergence_text(convergence: &SummaryConvergence) -> String {
                 format_significant(outer.stationarity_bound),
             )
             .expect("writing to a String cannot fail");
+            if outer.criterion_error.is_none() {
+                write!(text, "; {CRITERION_ERROR_NOT_STATED}")
+                    .expect("writing to a String cannot fail");
+            }
             if let Some(psd) = outer.hessian_psd {
                 text.push_str(if psd {
                     "; Hessian positive semidefinite"
