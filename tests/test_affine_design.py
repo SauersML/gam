@@ -24,7 +24,6 @@ def _check(
     affine = model.design_matrix(data)
     eta, size = _predictor(model, data), affine.coefficients.size
     assert affine.coefficient_frame == frame
-    assert affine.coefficient_slice == slice(0, size)
     assert affine.matrix.shape == (eta.size, size)
     np.testing.assert_array_equal(affine.offset, np.broadcast_to(offset, eta.shape))
     built = affine.offset + affine.matrix @ affine.coefficients

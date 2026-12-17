@@ -20,8 +20,10 @@ def test_the_names_are_those_of_terms_levels_and_columns() -> None:
     model = gamfit.fit(data, "y ~ x + group(g) + s(z)")
 
     names = _names(model)
-    # The levels of a group come in the order of the rows.
-    assert names[:5] == ["Intercept", "x", *(f"g[{level}]" for level in dict.fromkeys(g))]
+    # The levels are sorted. Only `b` has an effect, of one, so its name is on the right one.
+    assert names[:5] == ["Intercept", "x", "g[a]", "g[b]", "g[c]"]
+    effects = {row["name"]: row["estimate"] for row in model.summary().coefficients}
+    assert effects["g[b]"] - max(effects["g[a]"], effects["g[c]"]) > 0.8
     assert names[5:] == [f"s(z)[{index}]" for index in range(len(names) - 5)]
     draws = model.sample(data, samples=20, seed=1)
     assert draws.coefficient_names == tuple(names)

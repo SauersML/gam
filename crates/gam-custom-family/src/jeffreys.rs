@@ -1392,7 +1392,7 @@ pub(crate) fn custom_family_outer_jeffreys_hphi_drift_batched<
 
 /// The value kept for `direction`, matched by exact bit pattern, or `compute`'s
 /// result, kept for the next request along the same direction.
-fn kept_along_response<T>(
+pub(crate) fn kept_along_response<T>(
     kept: &std::sync::Mutex<Vec<(Vec<u64>, Arc<T>)>>,
     direction: &Array1<f64>,
     compute: impl FnOnce() -> Result<T, CustomFamilyError>,
