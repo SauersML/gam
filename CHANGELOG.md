@@ -160,6 +160,8 @@ posterior diagnostic.
 - `y ~ x + s(z)` with `x` of size 1e8, such as a position in base pairs. The slope of a plain `x` or `linear(x)` beside a smooth is the same in units from 1 to 1e8.
 - Slopes with a bound or a penalty on a covariate of any size: `linear(x, min=0)` with `x` of size 1e8, and `x + s(z)` with `x` of size 1e-8. Such a column is now scaled for the solve. The model stays the same.
 - `summary()` of a fit with a learned link, which could stop with "WPS PSD trace is negative beyond roundoff". The corrected AIC of these fits changes.
+- `predict(interval=...)` of a constrained fit with a curved link, which could stop with "the posterior variance of the mean ... is not a number".
+- Learned links that are much steeper than their base link: the posterior is cut off at the bounds that hold such a link, and `summary()` says so.
 - Event histories with very few events, and those of one kind of event that nobody had at one level of a covariate.
 - `y ~ 0 + year` for counts and yes/no data, `y ~ g*h` with an empty combination of levels, and `s(x, by=g)` with a level that has one row.
 - Full-conformal sets of Poisson fits had no upper end.

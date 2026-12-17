@@ -5,7 +5,7 @@
 use super::*;
 
 use gam_problem::jeffreys_arming::JeffreysArmingEvidence;
-use gam_solve::constrained_posterior::{ConePropernessEvidence, ConstrainedPosteriorMomentStatus};
+use gam_solve::constrained_posterior::ConePropernessEvidence;
 use gam_solve::model_types::UnifiedFitResult;
 
 /// A family whose Jeffreys/Firth prior arms on evidence rather than by
@@ -139,16 +139,11 @@ fn certified_fit_evidence(fit: &UnifiedFitResult) -> Option<JeffreysArmingEviden
 }
 
 /// The face evidence a certified fit carries: its constrained mode's
-/// cone-truncated posterior proved improper (#979). A declined posterior and a
-/// certified boundary-mode law both keep that evidence, so both arm.
+/// cone-truncated posterior proved improper (#979). A posterior whose curvature was
+/// raised keeps that evidence like a declined one, so both arm.
 fn improper_cone_posterior_evidence(fit: &UnifiedFitResult) -> Option<JeffreysArmingEvidence> {
     let geometry = fit.geometry.as_ref()?.constrained_posterior.as_ref()?;
-    let decline = match &geometry.moment_status {
-        ConstrainedPosteriorMomentStatus::Available => return None,
-        ConstrainedPosteriorMomentStatus::Declined(decline)
-        | ConstrainedPosteriorMomentStatus::BoundaryApproximation { decline, .. } => decline,
-    };
-    let ConePropernessEvidence::Certificate(certificate) = &decline.properness else {
+    let ConePropernessEvidence::Certificate(certificate) = &geometry.moment_evidence()?.properness else {
         return None;
     };
     (certificate.is_proper() == Some(false)).then(|| {

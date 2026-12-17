@@ -238,7 +238,6 @@ fn a_declined_posterior_has_no_corrected_law_2705() {
                 reason: "probe: properness was not certified".to_string(),
             },
             active_rows: Vec::new(),
-            boundary_approximation_refusal: None,
         },
     );
     let refusal = geometry
