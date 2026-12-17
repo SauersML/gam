@@ -928,6 +928,35 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         return Ok((pirls_result, working_summary));
     }
 
+    // The solve begins at the lower of two points: the given start and the constant mean. A start
+    // from other strengths can lie above that mean, or outside the link's range, where it has no
+    // value (#2519).
+    let in_solve_frame = |beta: &Array1<f64>| match transform_active.as_ref() {
+        Some(transform) => transform.apply_transpose(beta),
+        None => beta.clone(),
+    };
+    let deviance_scale = super::curvature::penalized_objective_deviance_scale(likelihood)?;
+    let objective = |beta: &Array1<f64>| {
+        let eta = x_original.matrixvectormultiply(beta) + &offset;
+        calculate_deviance_from_eta(y, &eta, likelihood, &config.link_kind, priorweights)
+            .map_or(f64::INFINITY, |deviance| {
+                deviance_scale * deviance + penalty_active.quadratic(&in_solve_frame(beta))
+            })
+    };
+    let mean = start_coefficients(
+        &x_original,
+        &config.likelihood.spec.response,
+        &config.link_kind,
+        y,
+        priorweights,
+    );
+    let warm = warm_start_beta.map(|beta| &beta.0).filter(|&beta| {
+        beta.len() == penalty.p && {
+            let value = objective(beta);
+            value.is_finite() && value <= objective(&mean)
+        }
+    });
+
     let x_original_for_result = x_original.clone();
     let mut working_model = GamWorkingModel::new(
         x_original.clone(),
@@ -954,33 +983,20 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         // #1111 / #1033 mechanism (c): frozen-W first-Fisher-step XᵀWX in the
         // original (conditioned x_fit) frame, served n-free on the first inner
         // iteration. Suppressed under Firth bias reduction, which shifts the
-        // working response per iteration (the installer also gates Firth off).
-        if config.firth_bias_reduction {
+        // working response per iteration (the installer also gates Firth off). It is the Gram at
+        // the given start and serves no other.
+        if config.firth_bias_reduction || warm.is_none() {
             None
         } else {
             glm_first_step_gram.cloned()
         },
     );
 
-    let mut beta_guess_original = warm_start_beta
-        .filter(|beta| beta.len() == penalty.p)
-        .map(|beta| beta.to_owned())
-        .unwrap_or_else(|| {
-            Coefficients::new(start_coefficients(
-                &x_original,
-                &config.likelihood.spec.response,
-                &config.link_kind,
-                y,
-                priorweights,
-            ))
-        });
+    let mut start = warm.cloned().unwrap_or(mean);
     if let Some(lb) = penalty.coefficient_lower_bounds {
-        project_coefficients_to_lower_bounds(&mut beta_guess_original.0, lb);
+        project_coefficients_to_lower_bounds(&mut start, lb);
     }
-    let initial_beta = transform_active
-        .as_ref()
-        .map(|transform| transform.apply_transpose(beta_guess_original.as_ref()))
-        .unwrap_or_else(|| beta_guess_original.as_ref().clone());
+    let initial_beta = in_solve_frame(&start);
     let initial_beta = if let Some(constraints) = linear_constraints.as_ref() {
         // Worst per-row *scaled* (geometric) slack of the current seed against the
         // constraint cone. Negative ⇒ the seed violates a row; ~0 ⇒ the seed sits
