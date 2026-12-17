@@ -6,6 +6,11 @@
   where one kind of event happened once and another once or never. It now uses the finer rule, or
   keeps the model without the trait and records that step as unresolved. Where nobody had any event,
   it no longer searches for traits.
+- **A model of one kind of event is fitted where nobody had it at one level of a covariate.** It was
+  refused; only models of several kinds were not. gam used to fit such data once without Jeffreys'
+  prior, and again with it once that had failed. The design now decides: the prior acts on what
+  neither a penalty nor an event of that kind reaches, in one fit. A kind with fewer events than
+  coefficients without a penalty can get slightly different estimates from that.
 - **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
   the constraints one after another and used to subtract each from the covariance of the rest. With
   more constraints than free directions one of them can have next to no variance left, and the rule
