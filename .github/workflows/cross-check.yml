@@ -1,9 +1,11 @@
 name: Compile gate (native Linux + non-Linux cross)
+run-name: ${{ inputs.follow && 'Follow main' || '' }}
 
 # The gate on main: does it compile, with the repository's own lints enforced?
 #
 # Native Linux checks every target of every crate, gam-pyffi included. It runs
-# after a push and follows main until it stands still (.github/scripts/check_main.sh).
+# after a push and then follows main all day on one runner (.github/scripts/check_main.sh).
+# Before its job reaches GitHub's time limit it starts its successor with `follow`.
 # The windows-gnu check runs nightly and by hand. It compiles the other side of
 # every `cfg(target_os = "linux")`, which otherwise first fails in the release
 # wheels (#2377); it cross-installs in seconds. It leaves out gam-pyffi, whose PyO3
@@ -20,11 +22,17 @@ on:
   schedule:
     - cron: "40 4 * * *"
   workflow_dispatch:
+    inputs:
+      follow:
+        description: Follow main on this runner instead of checking one commit
+        type: boolean
+        default: false
 
 concurrency:
-  # One run follows main, and only the newest push waits behind it. A running gate
+  # One run follows main, and only the newest push waits behind it; a successor has a
+  # group of its own, so it can start while the old run still works. A running gate
   # is never cancelled, so every verdict that starts completes.
-  group: cross-check-${{ github.event_name == 'push' && 'push' || github.sha }}
+  group: cross-check-${{ github.event_name == 'push' && 'push' || inputs.follow && 'follow' || github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -40,14 +48,15 @@ jobs:
       - uses: actions/checkout@v5
         with:
           # A push that waited for a runner is outdated: take what main is now.
-          ref: ${{ github.event_name == 'push' && 'main' || github.sha }}
+          ref: ${{ (github.event_name == 'push' || inputs.follow) && 'main' || github.sha }}
           fetch-depth: 2 # the root build.rs compares SPEC.md with the parent commit
       - uses: ./.github/actions/warm-target
         with:
           kinds: check
           same-lock: 'true'
-      - name: Check, lint and rules, until main stands still
+      - name: Check, lint and rules
         env:
+          FOLLOW: ${{ github.event_name == 'push' || inputs.follow || false }}
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/check_main.sh
       # What gha-run.yml and focused-rust-proof.yml start `cargo check` from.
@@ -57,7 +66,7 @@ jobs:
           kind: check
 
   windows-gnu-check:
-    if: github.event_name != 'push'
+    if: github.event_name != 'push' && !inputs.follow
     name: Non-Linux cross (x86_64-pc-windows-gnu)
     runs-on: ubuntu-24.04
     timeout-minutes: 45

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Does the newest main compile, and does it keep the lints and the repository's rules?
-# After a push it goes on to the newest main each time main has moved, and gives its
-# runner back when nothing was pushed for an hour: waiting for a new runner takes longer
-# than a check. By hand and at night it looks at one commit. Each verdict is a check run
-# on the commit it is about, with the errors in it. The exit code is that of the last
-# commit.
+# With FOLLOW=true it goes on to the newest main each time main has moved, and keeps its
+# runner in between: waiting for a new one takes longer than a check. A job may take six
+# hours, so after four and a half it asks for a successor, and it ends once a younger
+# follower is at work. By hand and at night it looks at one commit. Each verdict is a
+# check run on the commit it is about, with the errors in it. The exit code is that of
+# the last commit.
 set -uo pipefail
 
 mark() { # NAME COMMIT EXIT-CODE LOG
@@ -32,13 +33,7 @@ run() { # NAME COMMAND...
   return "$code"
 }
 
-sha=$(git rev-parse HEAD)
-if [ "$GITHUB_EVENT_NAME" = push ] &&
-  [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=compiles" --jq .total_count)" != 0 ]; then
-  echo "$sha has its verdict already"
-  exit 0
-fi
-while :; do
+judge() { # all checks of the commit that is checked out; sets `bad`
   bad=0
   # `--locked` refuses a Cargo.lock the manifests have drifted from; a plain check
   # would rewrite it and pass, and the drift would first fail at publish time.
@@ -48,16 +43,42 @@ while :; do
     bad=1
   fi
   run rules pipx run pytest -q --noconftest tests/test_repository_rules.py || bad=1
-  [ "$GITHUB_EVENT_NAME" = push ] || exit "$bad"
-  still=$SECONDS
-  while :; do
-    # Another run takes over after five hours; a job may take six.
-    if [ "$SECONDS" -gt 18000 ] || [ $((SECONDS - still)) -gt 3600 ]; then exit "$bad"; fi
-    newest=$(git ls-remote origin refs/heads/main | cut -f1)
-    if [ -n "$newest" ] && [ "$newest" != "$sha" ]; then break; fi
+}
+
+judged() { # does the commit have its verdict already?
+  [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=compiles" --jq .total_count)" -gt 0 ] 2>/dev/null
+}
+
+younger() { # the followers with a runner that were started after this one
+  gh api "repos/$GITHUB_REPOSITORY/actions/workflows/cross-check.yml/runs?status=in_progress&per_page=100" --jq \
+    ".workflow_runs[] | select(.id > $GITHUB_RUN_ID and (.event == \"push\" or .display_title == \"Follow main\")) | .id"
+}
+
+bad=0
+sha=$(git rev-parse HEAD)
+if [ "${FOLLOW:-false}" != true ]; then
+  judge
+  exit "$bad"
+fi
+judged || judge
+looked=$SECONDS successor='' seen=''
+while [ "$SECONDS" -lt 19800 ]; do
+  newest=$(git ls-remote origin refs/heads/main | cut -f1)
+  if [ -n "$newest" ] && [ "$newest" != "$sha" ] &&
+    git fetch --quiet --depth=2 origin "$newest" && git checkout --quiet --force --detach "$newest"; then
+    sha=$newest
+    judge
+  else
     sleep 30
-  done
-  git fetch --quiet --depth=2 origin "$newest" || exit 1
-  git checkout --quiet --force --detach "$newest"
-  sha=$newest
+  fi
+  [ $((SECONDS - looked)) -ge 120 ] || continue
+  looked=$SECONDS
+  if [ -z "$successor" ] && [ "$SECONDS" -gt 16200 ]; then
+    gh workflow run cross-check.yml -R "$GITHUB_REPOSITORY" --ref main -f follow=true && successor=asked
+  fi
+  # Seen twice, it has had two minutes to restore its build and can take over.
+  now=$(younger)
+  if [ -n "$seen" ] && [ -n "$now" ]; then break; fi
+  seen=$now
 done
+exit "$bad"
