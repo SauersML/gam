@@ -151,6 +151,11 @@ fn a_forward_step_interpolates_no_node_factor_2964() {
     }
 }
 
+/// Each target's own values, out of a batch in which the target runs fastest.
+fn by_target(values: &[f64], targets: usize) -> Vec<Vec<f64>> {
+    (0..targets).map(|at| values[at..].iter().step_by(targets).copied().collect()).collect()
+}
+
 #[test]
 fn forward_kernel_is_exact_on_a_gaussian() {
     let gh = GaussHermite::new(15).expect("rule");
@@ -174,7 +179,8 @@ fn forward_kernel_is_exact_on_a_gaussian() {
         ForwardKernel::new(&gh, &from, &SplitDensity::whole(&log_alpha), &to, &[transition.clone()]);
     let predicted = kernel.log_predicted();
     let tau2 = phi * phi * sigma0 * sigma0 + q;
-    for (j, row) in kernel.rows().enumerate() {
+    let rows: Vec<Vec<f64>> = kernel.rows().flat_map(|rows| by_target(&rows.transfer(), rows.targets.len())).collect();
+    for (j, transfer) in rows.iter().enumerate() {
         let z = *to.coordinate(j, 0);
         let exact = gaussian(z, phi * mu0, tau2).ln();
         assert!(
@@ -184,7 +190,6 @@ fn forward_kernel_is_exact_on_a_gaussian() {
         );
         // The row's conditional expectation of z is the exact posterior mean
         // of the source given the target.
-        let transfer = row.transfer();
         let mean: f64 = (0..from.size())
             .map(|i| transfer[i] * from.coordinate(i, 0))
             .sum();
@@ -201,8 +206,9 @@ fn forward_kernel_is_exact_on_a_gaussian() {
     let (inner, _) = gh.normal_rule(q.sqrt() / to.factor[0]);
     let zero = backward.around(&LogFactor::zero(&0.0));
     let read = |start: &[f64], values: &[f64]| -> Vec<f64> {
-        let weights = backward.terms(start, &zero, &vec![0.0; to.size()]);
-        backward.terms(start, &zero, values).iter().zip(weights).map(|(term, weight)| term - weight).collect()
+        let starts = [start.to_vec()];
+        let weights = backward.terms(&starts, &zero, &vec![0.0; to.size()]);
+        backward.terms(&starts, &zero, values).iter().zip(weights).map(|(term, weight)| term - weight).collect()
     };
     let ones = vec![1.0; to.size()];
     for i in 0..from.size() {
@@ -261,20 +267,32 @@ fn forward_kernel_is_exact_on_a_correlated_gaussian_with_a_static_atom() {
     let log_alpha: Vec<f64> = (0..from.size()).map(|i| log_normal(point(&from, i), mean, cov)).collect();
     let kernel = ForwardKernel::new(&gh, &from, &SplitDensity::whole(&log_alpha), &to, &transitions);
     let predicted = kernel.log_predicted();
-    for (j, row) in kernel.rows().enumerate() {
+    let targets = kernel.rows().flat_map(|rows| {
+        let batch = rows.targets.len();
+        let innovations = [0, 1].map(|k| {
+            let (u, z) = kernel.innovations(&rows.targets, k);
+            (by_target(&u, batch), by_target(&z, batch))
+        });
+        let (transfer, weights) = (by_target(&rows.transfer(), batch), by_target(&rows.weights, batch));
+        rows.targets.enumerate().map(move |(at, j)| {
+            let moments = innovations.each_ref().map(|(u, z)| {
+                let mean = |values: &[f64]| weights[at].iter().zip(values).map(|(w, value)| w * value).sum::<f64>();
+                (mean(&u[at]), mean(&z[at]))
+            });
+            (j, transfer[at].clone(), moments)
+        })
+    });
+    for (j, transfer, moments) in targets {
         let target = point(&to, j);
         let next_mean = [phi[0] * mean[0], mean[1]];
         let exact = log_normal(target, next_mean, next);
         assert!((predicted[j] - exact).abs() < 1e-8, "node {j}: {} against {exact}", predicted[j]);
         let s = solve(target, next_mean, next);
-        let transfer = row.transfer();
         for k in 0..2 {
             let exact = mean[k] + cov[2 * k] * phi[0] * s[0] + cov[2 * k + 1] * phi[1] * s[1];
             let carried: f64 = transfer.iter().enumerate().map(|(i, t)| t * from.coordinate(i, k)).sum();
             assert!((carried - exact).abs() < 1e-8, "node {j}, atom {k}: {carried} against {exact}");
-            let (u, z) = row.weights.iter().zip(kernel.innovations(j, k)).fold((0.0, 0.0), |sum, (w, (u, z))| {
-                (sum.0 + w * u, sum.1 + w * z)
-            });
+            let (u, z) = moments[k];
             assert!((z - exact).abs() < 1e-8, "node {j}, atom {k}: {z} against {exact}");
             let innovation = if k == 0 { (target[0] - phi[0] * exact) / q.sqrt() } else { 0.0 };
             assert!((u - innovation).abs() < 1e-7, "node {j}, atom {k}: {u} against {innovation}");

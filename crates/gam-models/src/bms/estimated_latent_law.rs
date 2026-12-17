@@ -747,13 +747,11 @@ pub(crate) fn local_law_parts(
     grid_size: usize,
     contexts: Option<usize>,
 ) -> Result<LocalLawParts, String> {
-    let requested_contexts = contexts;
-    let n = z.len();
     let features = context.features;
-    if weights.len() != n || features.nrows() != n {
+    if z.len() != features.nrows() {
         return Err(format!(
-            "estimated local latent law length mismatch: z={n}, weights={}, context rows={}",
-            weights.len(),
+            "estimated local latent law length mismatch: z={}, context rows={}",
+            z.len(),
             features.nrows()
         ));
     }
@@ -762,6 +760,86 @@ pub(crate) fn local_law_parts(
             "estimated local latent law context has {} columns but names {} feature columns",
             features.ncols(),
             context.feature_cols.len()
+        ));
+    }
+    let Contexts { kept, scales, points, active, centers, assignment } =
+        partition_contexts(weights, features, grid_size, contexts)?;
+    let mut grids = Vec::with_capacity(centers.len() + 1);
+    for context_idx in 0..centers.len() {
+        let rows: Vec<usize> = active
+            .iter()
+            .zip(&assignment)
+            .filter(|&(_, &context)| context == context_idx)
+            .map(|(&row, _)| row)
+            .collect();
+        let local_z = Array1::from_iter(rows.iter().map(|&row| z[row]));
+        let local_w = Array1::from_iter(rows.iter().map(|&row| weights[row]));
+        grids.push(build_empirical_law_on_own_axis(
+            local_z.view(),
+            local_w.view(),
+            grid_size,
+            &format!("estimated local latent law, context {context_idx}"),
+        )?);
+    }
+    grids.push(build_empirical_law_on_own_axis(
+        z.view(),
+        weights.view(),
+        grid_size,
+        "estimated local latent law, pooled law",
+    )?);
+
+    let top_k = centers.len().min(LOCAL_LAW_TOP_K);
+    Ok(LocalLawParts {
+        feature_cols: kept.iter().map(|&j| context.feature_cols[j]).collect(),
+        input_scales: scales,
+        points,
+        centers,
+        grids,
+        top_k,
+    })
+}
+
+/// The positive-weight rows of a table partitioned by their covariates.
+struct Contexts {
+    /// The columns that vary, and the scale each is divided by.
+    kept: Vec<usize>,
+    scales: Vec<f64>,
+    /// Every row's scaled point.
+    points: Array2<f64>,
+    /// The positive-weight rows, and the context of each.
+    active: Vec<usize>,
+    assignment: Vec<usize>,
+    centers: Vec<Vec<f64>>,
+}
+
+/// Every row's context as a column of ones per context, a zero-weight row in none:
+/// the columns a [`conditional_law_evidence`] test reads for structure the marginal
+/// formula's own terms do not carry.
+pub(crate) fn context_indicators(
+    weights: &Array1<f64>,
+    features: ArrayView2<'_, f64>,
+    grid_size: usize,
+) -> Result<Array2<f64>, String> {
+    let contexts = partition_contexts(weights, features, grid_size, None)?;
+    let mut columns = Array2::zeros((weights.len(), contexts.centers.len()));
+    for (&row, &context) in contexts.active.iter().zip(&contexts.assignment) {
+        columns[[row, context]] = 1.0;
+    }
+    Ok(columns)
+}
+
+/// The partition [`local_law_parts`] estimates its laws over.
+fn partition_contexts(
+    weights: &Array1<f64>,
+    features: ArrayView2<'_, f64>,
+    grid_size: usize,
+    requested_contexts: Option<usize>,
+) -> Result<Contexts, String> {
+    let n = features.nrows();
+    if weights.len() != n {
+        return Err(format!(
+            "estimated local latent law length mismatch: weights={}, context rows={n}",
+            weights.len()
         ));
     }
     if features.iter().any(|v| !v.is_finite()) {
@@ -862,40 +940,7 @@ pub(crate) fn local_law_parts(
         })
         .collect();
     recompute_centers(&points, weights, &active, assignment.iter().copied(), &mut centers);
-
-    let mut grids = Vec::with_capacity(centers.len() + 1);
-    for context_idx in 0..centers.len() {
-        let rows: Vec<usize> = active
-            .iter()
-            .zip(&assignment)
-            .filter(|&(_, &context)| context == context_idx)
-            .map(|(&row, _)| row)
-            .collect();
-        let local_z = Array1::from_iter(rows.iter().map(|&row| z[row]));
-        let local_w = Array1::from_iter(rows.iter().map(|&row| weights[row]));
-        grids.push(build_empirical_law_on_own_axis(
-            local_z.view(),
-            local_w.view(),
-            grid_size,
-            &format!("estimated local latent law, context {context_idx}"),
-        )?);
-    }
-    grids.push(build_empirical_law_on_own_axis(
-        z.view(),
-        weights.view(),
-        grid_size,
-        "estimated local latent law, pooled law",
-    )?);
-
-    let top_k = centers.len().min(LOCAL_LAW_TOP_K);
-    Ok(LocalLawParts {
-        feature_cols: kept.iter().map(|&j| context.feature_cols[j]).collect(),
-        input_scales: scales,
-        points,
-        centers,
-        grids,
-        top_k,
-    })
+    Ok(Contexts { kept, scales, points, active, assignment, centers })
 }
 
 /// The kernel mixture over the `top_k` nearest context centres of one scaled

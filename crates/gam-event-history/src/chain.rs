@@ -43,6 +43,7 @@ use super::cohort::EventHistoryError;
 use super::scalar::{Jet, add_real, div, exp, ln, recip, sqrt, square};
 use gam_math::nested_dual::JetField;
 use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
+use std::ops::Range;
 
 /// Physicists' Gauss-Hermite rule with the derived constants the chain uses.
 #[derive(Clone, Debug)]
@@ -333,40 +334,50 @@ impl GaussHermite {
     pub(crate) fn forward_basis(&self, xs: &[f64], order: usize) -> Vec<f64> {
         let (g, points) = (self.order, xs.len());
         let mut basis = self.lagrange_basis(xs, order);
-        for (at, x) in xs.iter().enumerate().filter(|_| g >= 3) {
-            // How many node gaps `x` lies past the edge, on either side.
-            let beyond = [(0, 0, 1), (g - 3, g - 1, g - 2)].into_iter().find_map(|(first, edge, inner)| {
-                let rate = 1.0 / (self.nodes[edge] - self.nodes[inner]);
-                let u = (x - self.nodes[edge]) * rate;
-                (u > 0.0).then_some((first, u, rate))
-            });
-            let Some((first, u, rate)) = beyond else { continue };
+        if g < 3 {
+            return basis;
+        }
+        for (first, edge, inner) in [(0, 0, 1), (g - 3, g - 1, g - 2)] {
+            // The points past this edge, and how many node gaps past it they lie.
+            let rate = 1.0 / (self.nodes[edge] - self.nodes[inner]);
+            let gaps = |at: usize| (xs[at] - self.nodes[edge]) * rate;
+            let past: Vec<usize> = (0..points).filter(|&at| gaps(at) > 0.0).collect();
+            if past.is_empty() {
+                continue;
+            }
             let ends = &self.nodes[first..first + 3];
             let weights = [0, 1, 2].map(|i| {
                 1.0 / (0..3).filter(|&m| m != i).map(|m| ends[i] - ends[m]).product::<f64>()
             });
-            let end = product_basis(ends, &weights, &[*x], order);
-            // The quadratic's share `u³(10 − 15u + 6u²)`, as Taylor coefficients in `x`.
-            let share = if u < 1.0 {
-                [
-                    u.powi(3) * (10.0 - 15.0 * u + 6.0 * u * u),
-                    30.0 * (u * (1.0 - u)).powi(2) * rate,
-                    30.0 * u * (1.0 - u) * (1.0 - 2.0 * u) * rate.powi(2),
-                    10.0 * (1.0 - 6.0 * u * (1.0 - u)) * rate.powi(3),
-                    15.0 * (2.0 * u - 1.0) * rate.powi(4),
-                ]
-            } else {
-                [1.0, 0.0, 0.0, 0.0, 0.0]
-            };
-            for (k, i) in (0..=order).rev().flat_map(|k| (0..g).map(move |i| (k, i))) {
-                let slot = |k: usize| (k * g + i) * points + at;
-                basis[slot(k)] = (0..=k)
-                    .map(|m| {
-                        let whole = basis[slot(k - m)];
-                        let quadratic = if (first..first + 3).contains(&i) { end[(k - m) * 3 + i - first] } else { 0.0 };
-                        (f64::from(m == 0) - share[m]) * whole + share[m] * quadratic
-                    })
-                    .sum();
+            let end = product_basis(ends, &weights, &past.iter().map(|&at| xs[at]).collect::<Vec<_>>(), order);
+            for (p, &at) in past.iter().enumerate() {
+                let u = gaps(at);
+                // The quadratic's share `u³(10 − 15u + 6u²)`, as Taylor coefficients in `x`.
+                let share = if u < 1.0 {
+                    [
+                        u.powi(3) * (10.0 - 15.0 * u + 6.0 * u * u),
+                        30.0 * (u * (1.0 - u)).powi(2) * rate,
+                        30.0 * u * (1.0 - u) * (1.0 - 2.0 * u) * rate.powi(2),
+                        10.0 * (1.0 - 6.0 * u * (1.0 - u)) * rate.powi(3),
+                        15.0 * (2.0 * u - 1.0) * rate.powi(4),
+                    ]
+                } else {
+                    [1.0, 0.0, 0.0, 0.0, 0.0]
+                };
+                for (k, i) in (0..=order).rev().flat_map(|k| (0..g).map(move |i| (k, i))) {
+                    let slot = |k: usize| (k * g + i) * points + at;
+                    basis[slot(k)] = (0..=k)
+                        .map(|m| {
+                            let whole = basis[slot(k - m)];
+                            let quadratic = if (first..first + 3).contains(&i) {
+                                end[((k - m) * 3 + i - first) * past.len() + p]
+                            } else {
+                                0.0
+                            };
+                            (f64::from(m == 0) - share[m]) * whole + share[m] * quadratic
+                        })
+                        .sum();
+                }
             }
         }
         basis
@@ -444,21 +455,23 @@ pub(crate) fn product_grid_size(order: usize, axes: usize) -> Result<usize, Even
     Ok(size)
 }
 
-/// `start + Σ_c slopes[c] x_c` at every point `x` of the product of `rules`,
-/// axis 0 fastest.
-fn affine<S: JetField>(start: S, slopes: &[S], rules: &[&[f64]]) -> impl Iterator<Item = S> + use<S> {
-    slopes
-        .iter()
-        .zip(rules)
-        .fold(vec![start], |sums, (slope, rule)| {
-            rule.iter()
-                .flat_map(|&x| {
-                    let step = slope.scale(x);
-                    sums.iter().map(move |sum| sum.add(&step))
-                })
-                .collect()
-        })
-        .into_iter()
+/// `start + Σ_c slopes[c] x_c` for each of `starts` at every point `x` of the product
+/// of `rules`, the start fastest, then axis 0.
+fn affine<S: JetField>(starts: Vec<S>, slopes: &[S], rules: &[&[f64]]) -> Vec<S> {
+    slopes.iter().zip(rules).fold(starts, |sums, (slope, rule)| {
+        let mut next = Vec::with_capacity(sums.len() * rule.len());
+        for &x in *rule {
+            let step = slope.scale(x);
+            next.extend(sums.iter().map(|sum| sum.add(&step)));
+        }
+        next
+    })
+}
+
+/// How many centres a kernel takes at once when each has `points` inner points: one
+/// table serves them all, and with three atoms the `G^6` points are never all held.
+fn batch(points: usize) -> usize {
+    (1024 / points).max(1)
 }
 
 /// The latent states `z = centre + √2 F x`, with `x` over the product of one rule
@@ -486,7 +499,7 @@ impl<S: JetField> States<'_, S> {
                     .scale(SQRT_2)
             })
             .collect();
-        affine(start, &slopes, self.rules)
+        affine(vec![start], &slopes, self.rules).into_iter()
     }
 }
 
@@ -606,7 +619,7 @@ impl<S: JetField> Grid<S> {
         let points = (0..axes)
             .flat_map(|k| {
                 let steps: Vec<S> = factor[k * axes..(k + 1) * axes].iter().map(|f| f.scale(SQRT_2)).collect();
-                affine(centre[k].clone(), &steps, &rules)
+                affine(vec![centre[k].clone()], &steps, &rules)
             })
             .collect();
         let volume = atoms
@@ -833,15 +846,16 @@ impl<S: JetField> SourceGivenTarget<S> {
 }
 
 /// Points at which a function carried by its nodal values on a grid is read:
-/// `centre + M x` in the grid's standardised coordinates, `x` over the product of
-/// one rule per axis, axis 0 fastest.
+/// `centre + M x` in the grid's standardised coordinates for each of some centres, `x`
+/// over the product of one rule per axis. The centre runs fastest, then axis 0.
 ///
 /// `M` is lower triangular, so axis `c`'s coordinate depends on `x_0 … x_c`
 /// alone. The axes are contracted in that order, which costs `O(G^{K+1})` a
 /// reading and never forms the `G^K × G^K` map.
 pub(crate) struct InnerPoints<S> {
     order: usize,
-    /// The coordinate on each axis, per `(x_0 … x_c)`.
+    centres: usize,
+    /// The coordinate on each axis, per centre and `(x_0 … x_c)`.
     standardised: Vec<Vec<S>>,
     /// The basis of the axis's nodes at each of those coordinates, as the Taylor
     /// tables of [`GaussHermite::lagrange_basis`] to order `S::ORDER`.
@@ -849,16 +863,25 @@ pub(crate) struct InnerPoints<S> {
 }
 
 impl<S: Jet> InnerPoints<S> {
-    fn new(order: usize, centre: &[S], factor: &[S], rules: &[&[f64]], basis: impl Fn(&[f64]) -> Vec<f64>) -> Self {
+    fn new(
+        order: usize,
+        centres: &[impl AsRef<[S]>],
+        factor: &[S],
+        rules: &[&[f64]],
+        basis: impl Fn(&[f64]) -> Vec<f64>,
+    ) -> Self {
         let width = rules.len();
         let standardised: Vec<Vec<S>> = (0..width)
-            .map(|c| affine(centre[c].clone(), &factor[c * width..=c * width + c], &rules[..=c]).collect())
+            .map(|c| {
+                let starts = centres.iter().map(|centre| centre.as_ref()[c].clone()).collect();
+                affine(starts, &factor[c * width..=c * width + c], &rules[..=c])
+            })
             .collect();
         let bases = standardised
             .iter()
             .map(|axis| basis(&axis.iter().map(JetField::value).collect::<Vec<_>>()))
             .collect();
-        Self { order, standardised, bases }
+        Self { order, centres: centres.len(), standardised, bases }
     }
 
     /// `values` at the points. With `curvature`, `values` is the log ratio of a
@@ -886,8 +909,17 @@ impl<S: Jet> InnerPoints<S> {
                         }
                     }
                     for (row, f) in table.chunks_exact(points.len()).zip(block.chunks_exact(stride)) {
-                        for ((reading, b), f) in readings.iter_mut().zip(row).zip(f.iter().cycle()) {
-                            reading.accumulate(f, *b, S::ORDER - k);
+                        // On the first axis every point reads the same nodal value.
+                        if let [f] = f {
+                            for (reading, b) in readings.iter_mut().zip(row) {
+                                reading.accumulate(f, *b, S::ORDER - k);
+                            }
+                            continue;
+                        }
+                        for (readings, row) in readings.chunks_exact_mut(stride).zip(row.chunks_exact(stride)) {
+                            for ((reading, b), f) in readings.iter_mut().zip(row).zip(f) {
+                                reading.accumulate(f, *b, S::ORDER - k);
+                            }
                         }
                     }
                 }
@@ -905,13 +937,13 @@ impl<S: Jet> InnerPoints<S> {
         current
     }
 
-    /// The transpose of the unbounded [`Self::read`]: the weight each node gets
-    /// from `weights` at the points.
+    /// The transpose of the unbounded [`Self::read`]: the weight each node gets from
+    /// `weights` at each centre's points, the centre fastest.
     fn spread(&self, weights: &[S]) -> Vec<S> {
         let zero = weights[0].constant_like(0.0);
         let mut current = weights.to_vec();
         for (c, (points, bases)) in self.standardised.iter().zip(&self.bases).enumerate().rev() {
-            let stride = if c == 0 { 1 } else { self.standardised[c - 1].len() };
+            let stride = if c == 0 { self.centres } else { self.standardised[c - 1].len() };
             let offsets: Vec<S> = points.iter().map(|x| x.with_value(0.0)).collect();
             let mut next = vec![zero.clone(); current.len() / points.len() * stride * self.order];
             for (weights, nodes) in current.chunks_exact(points.len()).zip(next.chunks_exact_mut(stride * self.order)) {
@@ -955,7 +987,7 @@ fn inner_rules<'a, S: JetField>(gh: &'a GaussHermite, factor: &[S], axes: usize)
 }
 
 /// The Gaussian transition across one gap, from a filtered density on `from`
-/// to the grid `to`, evaluated one target point at a time.
+/// to the grid `to`, evaluated a batch of target points at a time.
 ///
 /// `z' | z ~ N(Φz, Q)`. Write the filtered density against the envelope
 /// `e = N(μ, F Fᵀ)` of `from` as `α(z) = e(z) r(z)`. The product of the kernel and
@@ -994,8 +1026,8 @@ fn inner_rules<'a, S: JetField>(gh: &'a GaussHermite, factor: &[S], axes: usize)
 ///
 /// Normalising the inner weights of target point `z'_j` gives `ŵ_{jl}`, the
 /// quadrature rule of the law of `z` given `z'_j` and the data so far
-/// ([`KernelRow`]). Nothing of size `|to| × |from|` is formed: each target row is
-/// built, used and dropped.
+/// ([`KernelRows`]). Nothing of size `|to| × |from|` is formed on a large grid: the
+/// targets' rows are built, used and dropped a [`batch`] at a time.
 pub(crate) struct ForwardKernel<'a, S> {
     gh: &'a GaussHermite,
     /// `ln r` on the points of `from`.
@@ -1029,16 +1061,20 @@ struct Target<S> {
     log_gauss: S,
 }
 
-/// The law of the source state given one target point and the data so far.
-pub(crate) struct KernelRow<S> {
+/// The laws of the source state given each of a batch of target points and the data so
+/// far.
+pub(crate) struct KernelRows<S> {
+    /// The batch, as positions on the target grid.
+    pub targets: Range<usize>,
     points: InnerPoints<S>,
-    /// The normalised inner weights `ŵ_{j·}`, axis 0 fastest.
+    /// The normalised inner weights `ŵ_{jl}`, the target `j` fastest, then axis 0.
     pub weights: Vec<S>,
 }
 
-impl<S: Jet> KernelRow<S> {
-    /// This row of the conditional-expectation operator: `Σ_i M_{ji} f(z_i)` is
-    /// `E[f(z) | z'_j]` for `f` carried by its values on the source grid.
+impl<S: Jet> KernelRows<S> {
+    /// These rows of the conditional-expectation operator, the target fastest:
+    /// `Σ_i M_{ji} f(z_i)` is `E[f(z) | z'_j]` for `f` carried by its values on the
+    /// source grid.
     pub fn transfer(&self) -> Vec<S> {
         self.points.spread(&self.weights)
     }
@@ -1298,29 +1334,41 @@ struct MarkAround<S> {
 }
 
 impl<S: JetField> FactorAround<S> {
-    /// The factor at every point around `centre`.
-    fn at(&self, centre: &[S]) -> Vec<S> {
+    /// The factor at every point around each of `centres`, the centre fastest.
+    fn at(&self, centres: &[impl AsRef<[S]>]) -> Vec<S> {
         /// Below this sum of magnitudes no factor of a compensator overflows or
         /// loses digits to underflow, whatever the signs.
         const SAFE_EXPONENT: f64 = 690.0;
-        let mut out = vec![self.constant.clone(); self.size];
+        let mut out = vec![self.constant.clone(); self.size * centres.len()];
         for MarkAround { mark, steps, growth, reach } in &self.marks {
-            let start = mark.loadings.iter().zip(centre).fold(mark.base.clone(), |sum, (a, z)| sum.add(&a.mul(z)));
+            let mut starts: Vec<S> = centres
+                .iter()
+                .map(|centre| {
+                    let terms = mark.loadings.iter().zip(centre.as_ref());
+                    terms.fold(mark.base.clone(), |sum, (a, z)| sum.add(&a.mul(z)))
+                })
+                .collect();
             if mark.count != 0.0 {
-                for (value, step) in out.iter_mut().zip(steps) {
-                    *value = value.add(&start.add(step).scale(mark.count));
+                for (values, step) in out.chunks_exact_mut(centres.len()).zip(steps) {
+                    for (value, start) in values.iter_mut().zip(&starts) {
+                        *value = value.add(&start.add(step).scale(mark.count));
+                    }
                 }
             }
             let Some(log_exposure) = mark.log_exposure else { continue };
-            let start = add_real(&start, log_exposure);
-            if start.value().abs() + reach < SAFE_EXPONENT {
-                let scale = exp(&start);
-                for (value, growth) in out.iter_mut().zip(growth) {
-                    *value = value.sub(&scale.mul(growth));
-                }
-            } else {
-                for (value, step) in out.iter_mut().zip(steps) {
-                    *value = value.sub(&exp(&start.add(step)));
+            for start in &mut starts {
+                *start = add_real(start, log_exposure);
+            }
+            let scales: Vec<Option<S>> = starts
+                .iter()
+                .map(|start| (start.value().abs() + reach < SAFE_EXPONENT).then(|| exp(start)))
+                .collect();
+            for ((values, step), growth) in out.chunks_exact_mut(centres.len()).zip(steps).zip(growth) {
+                for ((value, start), scale) in values.iter_mut().zip(&starts).zip(&scales) {
+                    *value = value.sub(&match scale {
+                        Some(scale) => scale.mul(growth),
+                        None => exp(&start.add(step)),
+                    });
                 }
             }
         }
@@ -1522,44 +1570,57 @@ impl<'a, S: Jet> ForwardKernel<'a, S> {
         }
     }
 
-    /// The inner points of a target, and the log of every inner term there.
-    fn terms(&self, target: &Target<S>) -> (InnerPoints<S>, Vec<S>) {
-        let points = InnerPoints::new(self.gh.order, &target.standardised, &self.given, &self.rules, |xs| {
-            self.gh.forward_basis(xs, S::ORDER)
-        });
-        let terms = self
-            .factor
-            .at(&target.state)
-            .iter()
-            .zip(points.read(&self.gh.nodes, &self.log_ratio, Some(&self.curvature)))
-            .zip(&self.log_inner_weights)
-            .map(|((f, r), &w)| add_real(&r.add(f), w))
-            .collect();
-        (points, terms)
+    /// The targets in batches, each with its inner points, the log of every inner term
+    /// there and the log of each target's sum of them. The target runs fastest.
+    fn batches(&self) -> impl Iterator<Item = (Range<usize>, InnerPoints<S>, Vec<S>, Vec<S>)> {
+        let size = batch(self.log_inner_weights.len());
+        self.targets.chunks(size).enumerate().map(move |(at, targets)| {
+            let standardised: Vec<&[S]> = targets.iter().map(|target| &target.standardised[..]).collect();
+            let states: Vec<&[S]> = targets.iter().map(|target| &target.state[..]).collect();
+            let points = InnerPoints::new(self.gh.order, &standardised, &self.given, &self.rules, |xs| {
+                self.gh.forward_basis(xs, S::ORDER)
+            });
+            let mut terms = points.read(&self.gh.nodes, &self.log_ratio, Some(&self.curvature));
+            let factors = self.factor.at(&states);
+            for ((terms, factors), &weight) in
+                terms.chunks_exact_mut(targets.len()).zip(factors.chunks_exact(targets.len())).zip(&self.log_inner_weights)
+            {
+                for (term, factor) in terms.iter_mut().zip(factors) {
+                    *term = add_real(&term.add(factor), weight);
+                }
+            }
+            let log_masses = log_sums_exp(&terms, targets.len());
+            (at * size..at * size + targets.len(), points, terms, log_masses)
+        })
     }
 
     /// The log predicted density at every point of the target grid.
     pub fn log_predicted(&self) -> Vec<S> {
-        self.targets.iter().map(|target| log_sum_exp(&self.terms(target).1).add(&target.log_gauss)).collect()
+        let log_masses = self.batches().flat_map(|(.., log_masses)| log_masses);
+        log_masses.zip(&self.targets).map(|(log_mass, target)| log_mass.add(&target.log_gauss)).collect()
     }
 
-    /// Every target point's row, in the order of the target grid.
-    pub fn rows(&self) -> impl Iterator<Item = KernelRow<S>> {
-        self.targets.iter().map(|target| {
-            let (points, terms) = self.terms(target);
-            let log_mass = log_sum_exp(&terms);
-            KernelRow { points, weights: terms.iter().map(|t| exp(&t.sub(&log_mass))).collect() }
+    /// Every target point's row, a batch at a time, in the order of the target grid.
+    pub fn rows(&self) -> impl Iterator<Item = KernelRows<S>> {
+        self.batches().map(|(targets, points, mut weights, log_masses)| {
+            for (at, weight) in weights.iter_mut().enumerate() {
+                *weight = exp(&weight.sub(&log_masses[at % targets.len()]));
+            }
+            KernelRows { targets, points, weights }
         })
     }
 
-    /// Atom `k`'s standardised innovation `u` and source state `z` at every inner
-    /// point of target `j`.
-    pub fn innovations(&self, j: usize, k: usize) -> impl Iterator<Item = (S, S)> + use<S> {
+    /// Atom `k`'s standardised innovation `u` and its source state `z` at every inner
+    /// point of `targets`, the target fastest.
+    pub fn innovations(&self, targets: &Range<usize>, k: usize) -> (Vec<S>, Vec<S>) {
         let axes = self.rules.len();
         let row = k * axes..(k + 1) * axes;
         let steps: Vec<S> = self.state_factor[row.clone()].iter().map(|f| f.scale(SQRT_2)).collect();
-        affine(self.targets[j].innovation[k].clone(), &self.innovation_slopes[row], &self.rules)
-            .zip(affine(self.targets[j].state[k].clone(), &steps, &self.rules))
+        let targets = &self.targets[targets.clone()];
+        (
+            affine(targets.iter().map(|t| t.innovation[k].clone()).collect(), &self.innovation_slopes[row], &self.rules),
+            affine(targets.iter().map(|t| t.state[k].clone()).collect(), &steps, &self.rules),
+        )
     }
 }
 
@@ -1641,11 +1702,16 @@ impl<'a, S: Jet> BackwardKernel<'a, S> {
         Arrival { centre: centre.iter().zip(&steps).map(|(z, step)| z.add(step)).collect(), read: Some((shift, density)) }
     }
 
-    /// `values` on `to`, at every inner point around `centre`.
-    fn read_around(&self, centre: &[S], values: &[S]) -> Vec<S> {
-        let offset: Vec<S> = centre.iter().zip(&self.to.centre).map(|(z, mu)| z.sub(mu)).collect();
-        let standardised: Vec<S> =
-            product(&self.inverse, &offset, self.rules.len()).iter().map(|y| y.scale(FRAC_1_SQRT_2)).collect();
+    /// `values` on `to`, at every inner point around each of `centres`, the centre
+    /// fastest.
+    fn read_around(&self, centres: &[Vec<S>], values: &[S]) -> Vec<S> {
+        let standardised: Vec<Vec<S>> = centres
+            .iter()
+            .map(|centre| {
+                let offset: Vec<S> = centre.iter().zip(&self.to.centre).map(|(z, mu)| z.sub(mu)).collect();
+                product(&self.inverse, &offset, self.rules.len()).iter().map(|y| y.scale(FRAC_1_SQRT_2)).collect()
+            })
+            .collect();
         InnerPoints::new(self.gh.order, &standardised, &self.standardised_factor, &self.rules, |xs| {
             self.gh.spline_basis(xs, S::ORDER)
         })
@@ -1657,20 +1723,35 @@ impl<'a, S: Jet> BackwardKernel<'a, S> {
         factor.around(&self.state_factor, &self.rules)
     }
 
-    /// The log of every inner term of `E[exp(factor + values) L | start]`, with `L` the
-    /// likelihood of the readings at the gap's end.
-    pub fn terms(&self, start: &[S], factor: &FactorAround<S>, values: &[S]) -> Vec<S> {
-        let Arrival { centre, read } = self.arrival(start);
-        let terms = factor
-            .at(&centre)
-            .into_iter()
-            .zip(self.read_around(&centre, values))
-            .zip(&self.log_inner_weights)
-            .map(|((node, value), &weight)| add_real(&node.add(&value), weight));
-        match read {
-            Some((_, density)) => terms.map(|term| term.add(&density)).collect(),
-            None => terms.collect(),
+    /// How many starts [`Self::terms`] takes at once.
+    pub fn batch(&self) -> usize {
+        batch(self.log_inner_weights.len())
+    }
+
+    /// The log of every inner term of `E[exp(factor + values) L | start]` for each of
+    /// `starts`, the start fastest, with `L` the likelihood of the readings at the gap's
+    /// end.
+    pub fn terms(&self, starts: &[Vec<S>], factor: &FactorAround<S>, values: &[S]) -> Vec<S> {
+        let (centres, reads): (Vec<Vec<S>>, Vec<_>) = starts
+            .iter()
+            .map(|start| {
+                let Arrival { centre, read } = self.arrival(start);
+                (centre, read)
+            })
+            .unzip();
+        let mut terms = factor.at(&centres);
+        let values = self.read_around(&centres, values);
+        for ((terms, values), &weight) in
+            terms.chunks_exact_mut(starts.len()).zip(values.chunks_exact(starts.len())).zip(&self.log_inner_weights)
+        {
+            for ((term, value), read) in terms.iter_mut().zip(values).zip(&reads) {
+                *term = add_real(&term.add(value), weight);
+                if let Some((_, density)) = read {
+                    *term = term.add(density);
+                }
+            }
         }
+        terms
     }
 
     /// The standardised innovation `u` of every atom at every inner point of the
@@ -1683,7 +1764,7 @@ impl<'a, S: Jet> BackwardKernel<'a, S> {
         let mut by_atom = vec![Vec::new(); axes];
         for (c, &k) in self.to.atoms.iter().enumerate() {
             let slopes: Vec<S> = law.spread[c * axes..(c + 1) * axes].iter().map(|m| m.scale(SQRT_2)).collect();
-            by_atom[k] = affine(shift[c].clone(), &slopes, &self.rules).collect();
+            by_atom[k] = affine(vec![shift[c].clone()], &slopes, &self.rules);
         }
         Some(by_atom)
     }
@@ -1714,8 +1795,19 @@ impl<'a, S: Jet> BackwardKernel<'a, S> {
 /// Returning the value the sum has removes the NaN and leaves that condition
 /// to be reported by whoever cares that it is not finite.
 pub(crate) fn log_sum_exp<S: JetField>(terms: &[S]) -> S {
+    log_sum_exp_of(terms, 1)
+}
+
+/// [`log_sum_exp`] of each of `sums` sums whose terms take turns in `terms`.
+pub(crate) fn log_sums_exp<S: JetField>(terms: &[S], sums: usize) -> Vec<S> {
+    (0..sums).map(|first| log_sum_exp_of(&terms[first..], sums)).collect()
+}
+
+/// [`log_sum_exp`] of every `step`-th term.
+fn log_sum_exp_of<S: JetField>(terms: &[S], step: usize) -> S {
     let shift = terms
         .iter()
+        .step_by(step)
         .map(|t| t.value())
         .fold(f64::NEG_INFINITY, f64::max);
     if !shift.is_finite() {
@@ -1726,6 +1818,7 @@ pub(crate) fn log_sum_exp<S: JetField>(terms: &[S]) -> S {
     }
     let sum = terms
         .iter()
+        .step_by(step)
         .fold(terms[0].constant_like(0.0), |acc, t| acc.add(&exp(&add_real(t, -shift))));
     add_real(&ln(&sum), shift)
 }
