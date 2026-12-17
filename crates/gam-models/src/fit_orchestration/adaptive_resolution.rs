@@ -607,18 +607,20 @@ fn refit_start(
         start[railed] = f64::NAN;
     }
     for refinement in refinements {
-        for (start, block) in start.iter_mut().zip(&current.design.penaltyinfo) {
-            if block.termname.as_deref() != Some(refinement.term_name.as_str()) {
-                continue;
-            }
-            match refinement.log_strength {
-                Some(strength) => {
-                    if matches!(block.penalty.source, gam_terms::basis::PenaltySource::Primary) {
-                        *start = strength;
-                    }
-                }
-                None => *start = f64::NAN,
-            }
+        let term = Some(refinement.term_name.as_str());
+        let blocks = start.iter_mut().zip(&current.design.penaltyinfo);
+        let mut own = blocks.filter(|(_, block)| block.termname.as_deref() == term);
+        let Some(strength) = refinement.log_strength else {
+            own.for_each(|(start, _)| *start = f64::NAN);
+            continue;
+        };
+        // An `fs` smooth names the penalties on the levels and slopes of its groups like the
+        // one on their curvature, which comes first. No size changes what those two measure.
+        let shape = own.find(|(_, block)| {
+            matches!(block.penalty.source, gam_terms::basis::PenaltySource::Primary)
+        });
+        if let Some((start, _)) = shape {
+            *start = strength;
         }
     }
     Some(start)
@@ -869,7 +871,10 @@ fn adaptive_refinements(
         };
         let limit = match (&current, &support) {
             (AdaptiveResolution::InternalKnots(now), AdaptiveResolution::InternalKnots(most)) => {
-                AdaptiveResolution::InternalKnots(*most.min(&(now + spare_rank)))
+                // A knot adds a coefficient to the curve of every group of an `fs` smooth.
+                let more = width(&AdaptiveResolution::InternalKnots(now + 1));
+                let each = more.saturating_sub(width(&current)).max(1);
+                AdaptiveResolution::InternalKnots(*most.min(&(now + spare_rank / each)))
             }
             _ => support.clone(),
         };
@@ -978,8 +983,8 @@ mod adaptive_spatial_resolution_tests {
         AdaptiveRefinement, AdaptiveResolution, Dataset, FitConfig, FormulaFitResult,
         OuterCriterionCertificate, OuterStationarityCertificate, ScoredSize, StandardFitResult,
         adaptive_refinements, chain_proposal, complete_fit, criterion_bounds, fit_once,
-        growth_directions, joint_refinement_prefix, partial_response, sizes_within, smooth_alone,
-        standard_result, working_data,
+        growth_directions, joint_refinement_prefix, partial_response, refit_start, sizes_within,
+        smooth_alone, standard_result, working_data,
     };
     use csv::StringRecord;
     use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
@@ -1175,6 +1180,39 @@ mod adaptive_spatial_resolution_tests {
         }
         let edf = realized(&banded.sizes[0]).edf;
         assert!((edf - banded.edf).abs() < 0.05, "{edf} against {}", banded.edf);
+    }
+
+    /// An `fs` smooth is sized by the rows of its groups, in one step. The refit starts from
+    /// the strength that this size has for the curvature, and from the spreads that the fit in
+    /// hand found for the levels and slopes of the groups.
+    #[test]
+    fn a_curve_for_each_group_asks_for_the_size_it_needs() {
+        let rows = (0..1500).map(|i| {
+            let (x, group) = ((f64::from(i) + 0.5) / 1500.0, i % 3);
+            let wave = (std::f64::consts::TAU * (12.0 * x + f64::from(group) / 3.0)).sin();
+            let noise = if (i / 3) % 2 == 0 { 0.3 } else { -0.3 };
+            let y = f64::from(group) + wave + noise;
+            StringRecord::from(vec![y.to_string(), x.to_string(), format!("g{group}")])
+        });
+        let headers = ["y", "x", "g"].map(String::from).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
+            .expect("encode the waves");
+        let config = FitConfig {
+            family: Some("gaussian".to_string()),
+            adaptive_resolution: Some(Vec::new()),
+            ..FitConfig::default()
+        };
+        let outcome = fit_once("y ~ fs(x, g)", &data, &config).expect("the waves fit");
+        let fit = standard_result(&outcome).expect("a standard fit");
+        let found = adaptive_refinements(fit, &data, &mut [usize::MAX], &mut Vec::new());
+        let found = found.expect("a matching term list");
+        let [refinement] = found.as_slice() else { panic!("{found:?}") };
+        let size = refinement.proposed.scalar();
+        assert!(size.is_some_and(|size| (27..=111).contains(&size)), "{size:?}");
+        let strength = refinement.log_strength.expect("a score");
+        let start = refit_start(fit, &[refinement]).expect("strengths");
+        assert_eq!((start.len(), start[0]), (3, strength), "{start:?}");
+        assert!(start[1..].iter().all(|&spread| spread != strength), "{start:?}");
     }
 
     /// The ridge of a harmonic sphere holds every coefficient, so it shapes the curve. The score
