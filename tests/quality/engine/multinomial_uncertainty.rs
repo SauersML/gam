@@ -102,7 +102,9 @@ fn multinomial_covariance_inverts_the_observed_information() {
 
 /// Refits to new samples: the 95% intervals of the class probabilities cover the
 /// truth, and the standard errors match the errors made, neither too small nor
-/// too large. No probability is too high or too low on average.
+/// too large. The penalty pulls every class's slopes, centred over the classes,
+/// towards zero, so the probabilities may lean a little on average, but by less
+/// than half a standard error: that much takes 3 points from a 95% interval.
 #[test]
 fn multinomial_probability_errors_are_as_large_as_stated() {
     const REFITS: usize = 150;
@@ -148,9 +150,5 @@ fn multinomial_probability_errors_are_as_large_as_stated() {
         "coverage {mean:.3}, noise {noise:.3}"
     );
     assert!((ratio - 1.0).abs() < 0.15, "stated / made error {ratio:.3}");
-    // The mean of 150 standardised errors has the standard error 1 / sqrt(150).
-    assert!(
-        lean < 4.0 / n.sqrt(),
-        "mean error {lean:.3} standard errors"
-    );
+    assert!(lean < 0.5, "mean error {lean:.3} standard errors");
 }

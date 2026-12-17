@@ -1522,19 +1522,9 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
         let before = solves();
-        let optimum = crate::rho_optimizer::OuterResult::new(
-            rho.clone(),
-            0.0,
-            0,
-            true,
-            crate::rho_optimizer::OuterPlan {
-                solver: crate::rho_optimizer::Solver::Arc,
-                hessian_source: crate::rho_optimizer::HessianSource::Analytic,
-            },
-        );
         assert!(
             !state
-                .decide_block_correction_admission(&rho, &optimum)
+                .decide_block_correction_admission(&rho, None)
                 .expect("decision"),
             "the correction never applies to a Gaussian-identity fit"
         );
@@ -6155,7 +6145,7 @@ impl RemlArena {
 /// 1246493). A search therefore prices the Laplace criterion, decides once at
 /// its certified optimum, and either declines there or latches and continues
 /// the corrected search from that optimum.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BlockCorrectionDecision {
     /// Decided at the first evaluation whose verdict engages (a fixed-ρ caller).
     AtFirstEngagedEvaluation,
@@ -6164,27 +6154,10 @@ pub(crate) enum BlockCorrectionDecision {
     DeferredToOptimum,
     /// The next evaluation, at the search's certified optimum, decides.
     DecidingAtOptimum,
-    /// The skewness did not engage at the certified optimum: zero for the fit.
+    /// The verdict declined at the certified optimum: zero for the fit.
     DeclinedAtOptimum,
-    /// The correction moves the curve negligibly from the certified optimum: no
-    /// evaluation carries it, and the published criterion adds it once.
-    NegligibleAtOptimum(NegligibleBlockCorrection),
     /// Admitted at the certified optimum and latched.
     AdmittedAtOptimum,
-}
-
-/// A block correction at the Laplace optimum of a search that did not have to
-/// follow it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct NegligibleBlockCorrection {
-    /// `−Δ_b`, which the corrected criterion adds there.
-    pub(crate) cost: f64,
-    /// `δρᵀ V_ρρ δρ` for the first-order shift `δρ` of the optimum. Added to the
-    /// `λ̂²` the search left, it is at least how far the corrected criterion
-    /// falls to its own minimum: `½(x + y)² ≤ x² + y²`.
-    pub(crate) decrease_left: f64,
-    /// The certified error of the quadrature behind `cost`.
-    pub(crate) error: f64,
 }
 
 /// The #784 block quadrature latched beside the admission (#2623): whether the

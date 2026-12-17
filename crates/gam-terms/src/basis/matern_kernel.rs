@@ -3077,8 +3077,9 @@ mod third_order_operator_tests {
         }
     }
 
-    /// The third-order penalty holds at every length scale. A transform that removes the
-    /// linear functions removes the operator's leading part at a long one, and the penalty, a
+    /// The third-order penalty holds at every length scale, and so does the tension penalty at a
+    /// very short one. A transform that removes the linear functions removes the third-order
+    /// operator's leading part at a long one, and the penalty, a
     /// small difference of the Gram's entries when it was formed from the Gram, was refused as
     /// indefinite. At a very short one all entries of the operator are too small for `f64`, and
     /// between the two they lose digits; the penalty has a limit there, which keeps the nearest
@@ -3098,7 +3099,7 @@ mod third_order_operator_tests {
             MaternNu::NineHalves,
         ] {
             let losing_digits = nearest_decay(centers.view(), None, 1.0, nu) / 720.0;
-            for length_scale in [1e-4, losing_digits, 0.3, 3.0, 100.0, 1000.0] {
+            for length_scale in [1e-9, 1e-4, losing_digits, 0.3, 3.0, 100.0, 1000.0] {
                 let decay = nearest_decay(centers.view(), None, length_scale, nu);
                 let candidates = build_matern_operator_penalty_candidates(
                     centers.view(),
@@ -3126,24 +3127,35 @@ mod third_order_operator_tests {
                         t, t_r, r, &h, row / (d * d) % d, row / d % d, row % d,
                     );
                 }
-                let built = penalty.matrix.dense();
-                let gap_to = |operator: &Array2<f64>| {
+                let gap_to = |penalty: &PenaltyCandidate, operator: &Array2<f64>| {
+                    let built = penalty.matrix.dense();
+                    assert!(built.column(z.ncols()).iter().all(|&value| value == 0.0));
                     let kernel = operator.dot(&z);
                     let expected = normalize_penalty(&symmetrize(&kernel.t().dot(&kernel))).0;
                     (&built.slice(s![..z.ncols(), ..z.ncols()]) - &expected)
                         .iter()
                         .fold(0.0_f64, |held, value| held.max(value.abs()))
                 };
-                let gap = gap_to(&operator);
-                assert!(gap <= 1e-9, "nu={nu:?}, length scale {length_scale}: gap {gap:.3e}");
-                assert!(built.column(z.ncols()).iter().all(|&value| value == 0.0));
-                if length_scale == 1e-4 {
+                // Two distances that are equal but for the rounding of the centers differ in
+                // their exponents by that rounding times the exponent.
+                let tolerance = 1e-9_f64.max(32.0 * f64::EPSILON * decay);
+                let gap = gap_to(penalty, &operator);
+                assert!(gap <= tolerance, "nu={nu:?}, length scale {length_scale}: gap {gap:.3e}");
+                if length_scale <= 1e-4 {
                     // The nearest pairs are the second and third center of each row of the grid.
                     let nearest = Array2::from_shape_fn((p, p), |(i, j)| {
                         if i == j && matches!(i % 5, 1 | 2) { 1.0 } else { 0.0 }
                     });
-                    let gap = gap_to(&nearest);
-                    assert!(gap <= 1e-9, "nu={nu:?}: gap to the limit {gap:.3e}");
+                    let tension = &candidates[1];
+                    assert_eq!(tension.source, PenaltySource::OperatorTension);
+                    for penalty in [tension, penalty] {
+                        let gap = gap_to(penalty, &nearest);
+                        assert!(
+                            gap <= tolerance,
+                            "nu={nu:?}, length scale {length_scale}, {:?}: gap to the limit {gap:.3e}",
+                            penalty.source
+                        );
+                    }
                 }
             }
         }
