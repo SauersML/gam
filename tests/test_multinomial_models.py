@@ -73,7 +73,7 @@ def test_the_summary_shows_all_smoothing_parameters_and_the_norm_of_each_class()
     for part in ("MultinomialModel formula", "s(x)", "s(z)", "null space"):
         assert part in summary, summary
     shown = [len(line.split(", ")) for line in re.findall(r"λ = \[(.*)\]", summary)]
-    saved = json.loads(model.dumps())["saved"]
+    saved = json.loads(model.dumps())["model"]
     assert shown == list(saved["lambdas_per_block"]) and shown == [4, 4, 4], shown
 
     coefficients = np.reshape(saved["coefficients_flat"], (-1, 3))
