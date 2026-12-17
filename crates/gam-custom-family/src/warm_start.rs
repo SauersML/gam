@@ -1077,6 +1077,8 @@ pub fn blockwise_fit_from_parts(
     if let Some(corrected) = smoothing_corrected.as_ref() {
         require_standard_errors("corrected covariance V_c", &corrected.covariance)?;
     }
+    let criterion_correction_trace =
+        smoothing_corrected.as_ref().and_then(|corrected| corrected.criterion_trace);
     let (correction, smoothing_correction_first_order, corrected_cov) = match smoothing_corrected
     {
         Some(corrected) => (
@@ -1155,6 +1157,7 @@ pub fn blockwise_fit_from_parts(
             pirls: None,
             criterion_certificate,
             joint_log_lambdas,
+            criterion_correction_trace,
             ..Default::default()
         },
         inner_cycles,
