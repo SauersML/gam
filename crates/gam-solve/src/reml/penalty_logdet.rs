@@ -2339,6 +2339,27 @@ mod tests {
         );
     }
 
+    /// `S = AᵀA` moves as `e^{2ψ}` in both of its directions, so `log|S|` has the slope 4. One
+    /// direction has 1e-12 of the other's strength: the rounding of `S'` counts 1e12 times there.
+    #[test]
+    pub(crate) fn the_slope_along_a_length_scale_reads_the_penaltys_factors() {
+        let turn = array![[0.6, 0.8], [-0.8, 0.6]];
+        let factor = array![[1.0, 0.0], [0.0, 1e-6]].dot(&turn);
+        let penalty = gam_terms::construction::CanonicalPenalty::from_dense_root(factor.clone(), 2);
+        let pld = PenaltyPseudologdet::from_penalties(&[penalty], &[1.0], 2).unwrap();
+        assert_eq!(pld.rank(), 2);
+
+        let matrix = factor.t().dot(&factor) * 2.0;
+        let factor = std::sync::Arc::new(factor);
+        let slope = gam_terms::basis::PenaltyPsiDerivative {
+            matrix,
+            factors: Some((factor.clone(), factor)),
+        };
+        let slope = super::super::HyperPenaltyDerivative::from_embedded(slope, 0..2, 2)
+            .trace_within(&pld.w_factor);
+        assert!((slope - 4.0).abs() < 1e-8, "the slope of log|S| is {slope}, not 4");
+    }
+
     #[test]
     pub(crate) fn test_block_factored_tau_hessian_preserves_internal_nullspace() {
         let s1 = 3.0_f64;

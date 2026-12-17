@@ -1055,7 +1055,7 @@ pub fn build_constant_curvature_basis_kappa_derivatives(
     Ok(BasisPsiDerivativeBundle {
         first: BasisPsiDerivativeResult {
             design_derivative: jets.design_kappa,
-            penalties_derivative: vec![jets.penalty_kappa],
+            penalties_derivative: vec![jets.penalty_kappa.into()],
             implicit_operator: None,
         },
         second: BasisPsiSecondDerivativeResult {
@@ -1656,7 +1656,7 @@ mod tests {
                 .expect("fixture points lie inside the chart for every probed kappa");
             (
                 bundle.first.design_derivative,
-                bundle.first.penalties_derivative,
+                bundle.first.penalties_derivative.into_iter().map(|penalty| penalty.matrix).collect::<Vec<_>>(),
             )
         };
 

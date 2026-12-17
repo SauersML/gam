@@ -1324,7 +1324,7 @@ pub(crate) struct MaternCrossPenaltyContext {
 /// part along `A`. So only `D/√c` enters. `c` itself falls like `exp(−2κr)` for a decaying kernel
 /// and leaves the range of `f64` long before `D` does ([`operator_chart_scale`]).
 pub(crate) struct NormalizedOperator {
-    factor: Array2<f64>,
+    factor: std::sync::Arc<Array2<f64>>,
     penalty: Array2<f64>,
     chart: f64,
     root: f64,
@@ -1332,8 +1332,8 @@ pub(crate) struct NormalizedOperator {
 
 /// The first derivative of a [`NormalizedOperator`] along one axis.
 pub(crate) struct OperatorSlope {
-    factor: Array2<f64>,
-    pub(crate) penalty: Array2<f64>,
+    factor: std::sync::Arc<Array2<f64>>,
+    penalty: Array2<f64>,
     /// Twice the part along `A` that was taken off: `∂ log c`.
     along: f64,
 }
@@ -1348,7 +1348,8 @@ impl NormalizedOperator {
             return None;
         }
         let root = norm.sqrt();
-        Some(Self { factor: charted.mapv_into(|entry| entry / root), penalty, chart, root })
+        let factor = std::sync::Arc::new(charted.mapv_into(|entry| entry / root));
+        Some(Self { factor, penalty, chart, root })
     }
 
     fn scaled(&self, operator: Array2<f64>) -> Array2<f64> {
@@ -1365,7 +1366,15 @@ impl NormalizedOperator {
         let along = (&self.penalty * &penalty).sum();
         penalty.scaled_add(-along, &self.penalty);
         factor.scaled_add(-0.5 * along, &self.factor);
-        OperatorSlope { factor, penalty, along }
+        OperatorSlope { factor: std::sync::Arc::new(factor), penalty, along }
+    }
+
+    /// `S'` with the two factors it was formed from.
+    pub(crate) fn derivative(&self, slope: &OperatorSlope) -> PenaltyPsiDerivative {
+        PenaltyPsiDerivative {
+            matrix: slope.penalty.clone(),
+            factors: Some((self.factor.clone(), slope.factor.clone())),
+        }
     }
 
     /// `∂²S` along two axes, which may be the same, from the operator's second derivative.
@@ -1519,7 +1528,7 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
     eta: &[f64],
 ) -> Result<
     (
-        Vec<(Vec<Array2<f64>>, Vec<Array2<f64>>)>,
+        Vec<(Vec<PenaltyPsiDerivative>, Vec<Array2<f64>>)>,
         Vec<(usize, usize)>,
         AnisoPenaltyCrossProvider,
     ),
@@ -1804,7 +1813,7 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
         let columns = operator.ncols();
         let Some(operator) = NormalizedOperator::new(&operator) else {
             for (first, second) in &mut per_axis_results {
-                first.push(Array2::zeros((columns, columns)));
+                first.push(PenaltyPsiDerivative::from(Array2::<f64>::zeros((columns, columns))));
                 second.push(Array2::zeros((columns, columns)));
             }
             operators.push(None);
@@ -1816,7 +1825,7 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
         {
             let slope = operator.slope(pad(slope, 0.0));
             second.push(operator.second(&slope, &slope, pad(bend, 0.0)));
-            first.push(slope.penalty.clone());
+            first.push(operator.derivative(&slope));
             slopes.push(slope);
         }
         operators.push(Some((operator, slopes)));
@@ -3002,7 +3011,7 @@ mod third_order_operator_tests {
                 let scale = reference.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0);
                 gap / scale
             };
-            let first_gap = relative(&first[3], &fd_first);
+            let first_gap = relative(&first[3].matrix, &fd_first);
             let second_gap = relative(&second[3], &fd_second);
             assert!(first_gap < 1e-5, "{aniso:?} ∂S₃/∂ψ mismatch: relative gap {first_gap:.3e}");
             assert!(second_gap < 1e-3, "{aniso:?} ∂²S₃/∂ψ² mismatch: relative gap {second_gap:.3e}");
@@ -3218,12 +3227,12 @@ mod third_order_operator_tests {
                 let cross = cross.evaluate(0, 1).expect("Matérn cross η-derivatives");
                 assert_eq!([first.len(), per_axis[0].0.len(), cross.len()], [4; 3]);
                 for block in 0..4 {
-                    let first_sum = &per_axis[0].0[block] + &per_axis[1].0[block];
+                    let first_sum = &per_axis[0].0[block].matrix + &per_axis[1].0[block].matrix;
                     let second_sum =
                         &per_axis[0].1[block] + &per_axis[1].1[block] + &cross[block] * 2.0;
                     // Each derivative brings the exponent down once, and its rounding with it.
                     for (order, sum, whole) in
-                        [(1, first_sum, &first[block]), (2, second_sum, &second[block])]
+                        [(1, first_sum, &first[block].matrix), (2, second_sum, &second[block])]
                     {
                         let gap = (&sum - whole).iter().fold(0.0_f64, |held, v| held.max(v.abs()));
                         assert!(
@@ -3320,7 +3329,7 @@ mod third_order_operator_tests {
                     let fd_first = (&plus[block] - &minus[block]) / (2.0 * step);
                     let fd_second = (&plus[block] - &(&center[block] * 2.0) + &minus[block])
                         / (step * step);
-                    let first_gap = relative(&first[block], &fd_first);
+                    let first_gap = relative(&first[block].matrix, &fd_first);
                     let second_gap = relative(&second[block], &fd_second);
                     assert!(
                         first_gap < 1e-5,
@@ -3645,8 +3654,12 @@ mod operator_chart_tests {
                 let size = norm(&middle[block]);
                 assert!((size - 1.0).abs() < 1e-12, "decay {decay}, block {block}: norm {size}");
                 for (name, exact, difference) in [
-                    ("first", &first[block], (&high[block] - &low[block]) / (2.0 * step)),
-                    ("second", &second[block], (&first_high[block] - &first_low[block]) / (2.0 * step)),
+                    ("first", &first[block].matrix, (&high[block] - &low[block]) / (2.0 * step)),
+                    (
+                        "second",
+                        &second[block],
+                        (&first_high[block].matrix - &first_low[block].matrix) / (2.0 * step),
+                    ),
                 ] {
                     let gap = norm(&(exact - &difference));
                     assert!(
@@ -3657,7 +3670,22 @@ mod operator_chart_tests {
                 }
             }
             // Not a comparison of zeros: the tension penalty and the third-order one move.
-            assert!(decay < 100.0 || (norm(&first[1]) > 1e-3 && norm(&first[3]) > 1e-3), "decay {decay}");
+            assert!(
+                decay < 100.0 || [1, 3].iter().all(|&block| norm(&first[block].matrix) > 1e-3),
+                "decay {decay}"
+            );
+            for (block, slope) in first.iter().enumerate() {
+                let (factor, moved) = slope.factors.as_ref().expect("a Matérn penalty has factors");
+                let half = factor.t().dot(&**moved);
+                let gaps = [
+                    norm(&(&factor.t().dot(&**factor) - &middle[block])),
+                    norm(&(&half + &half.t() - &slope.matrix)),
+                ];
+                assert!(
+                    gaps.iter().all(|&gap| gap < 1e-12 * (1.0 + decay)),
+                    "decay {decay}, block {block}: the factors give another penalty or slope: {gaps:?}"
+                );
+            }
         }
     }
 
@@ -3683,8 +3711,8 @@ mod operator_chart_tests {
             let cross = cross.evaluate(0, 1).expect("cross derivatives");
             assert_eq!((first.len(), cross.len()), (4, 4), "decay {decay}");
             for block in 0..4 {
-                let sum = &per_axis[0].0[block] + &per_axis[1].0[block];
-                let gap = norm(&(&sum - &first[block]));
+                let sum = &per_axis[0].0[block].matrix + &per_axis[1].0[block].matrix;
+                let gap = norm(&(&sum - &first[block].matrix));
                 assert!(gap < 1e-8, "decay {decay}, block {block}: first derivatives differ by {gap:.3e}");
                 let sum = &per_axis[0].1[block] + &per_axis[1].1[block] + 2.0 * &cross[block];
                 let gap = norm(&(&sum - &second[block]));
