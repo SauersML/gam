@@ -51,6 +51,7 @@ posterior diagnostic.
 
 ### Changed
 
+- A Gaussian fit with `bounded()` coefficients chooses its residual variance together with its smoothing. It used to repeat the whole fit at each trial value of the variance.
 - `x*g` and `g*h`: no level of a factor is a reference any more. The slopes of the levels are deviations from their average and share one penalty.
 - `s(x, g, bs="re")` is `group(g)` plus random slopes `g:x`. With numbered groups the formula has to say `group(g)`.
 - `pca()` takes its projections, `pca(x1, x2, basis=...)`, instead of a file of scores.
