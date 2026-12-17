@@ -1963,15 +1963,16 @@ struct SurvivalSmoothingSelection {
 /// mode with three binding faces and an indefinite Hessian, 3.46 nats above
 /// the interior mode at the same ρ, and the LAML refuses it.
 ///
-/// So under delayed entry the seed ρ is solved from both structural starts,
-/// the cold one and the exponential baseline. A solve that fails or does not
+/// So under delayed entry the seed ρ is solved from every structural start: the
+/// cold one and, where the time block has one, the exponential baseline. A small
+/// cohort often has none. A solve that fails or does not
 /// certify is not a candidate. The selector needs a mode where the Laplace
 /// approximation exists, so the start is the candidate with the lowest
 /// penalized objective among those where the LAML gives a value and a
 /// ρ-gradient. On a small cohort the collapsed branch can hold the lower mode
 /// of the two, and the start is then not the lowest certified mode.
 ///
-/// The LAML can have no value at either start. The time penalty at the seed ρ is
+/// The LAML can have no value at any start. The time penalty at the seed ρ is
 /// then too weak to hold the curvature the entry term removes, and both solves
 /// end on the collapsed branch or do not certify. The outer search retreats from
 /// such a ρ only once it has a value to retreat to, so every λ is raised by one
@@ -1991,12 +1992,15 @@ fn survival_first_inner_start(
     seed_rho: &Array1<f64>,
     upper_rho: &Array1<f64>,
 ) -> (Array1<f64>, Array1<f64>) {
-    let Some(exponential_start) = intercept_column
-        .filter(|_| model.has_delayed_entry())
-        .and_then(|column| model.exponential_baseline_start(column))
-    else {
+    if !model.has_delayed_entry() {
         return (seed_rho.clone(), beta0.clone());
-    };
+    }
+    let mut starts = vec![("cold", beta0.clone())];
+    if let Some(start) =
+        intercept_column.and_then(|column| model.exponential_baseline_start(column))
+    {
+        starts.push(("exponential baseline", start));
+    }
     struct SeedSolve {
         end_point: Array1<f64>,
         penalized_objective: f64,
@@ -2042,10 +2046,8 @@ fn survival_first_inner_start(
     let mut rho = seed_rho.clone();
     let mut at_seed = None;
     loop {
-        let solves = [
-            ("cold", solve_at(&rho, beta0)),
-            ("exponential baseline", solve_at(&rho, &exponential_start)),
-        ];
+        let solves: Vec<_> =
+            starts.iter().map(|(name, start)| (*name, solve_at(&rho, start))).collect();
         for (name, solved) in &solves {
             match solved {
                 Ok(solve) => log::debug!(
