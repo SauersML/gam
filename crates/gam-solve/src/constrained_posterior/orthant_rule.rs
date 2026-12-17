@@ -27,6 +27,7 @@ use super::{
     scalar_truncated_moments,
 };
 use gam_linalg::faer_ndarray::{FaerArrayView, FaerLu, array1_to_col_matmut};
+use gam_linalg::triangular::{CholeskyGuard, cholesky_factor_in_place};
 use gam_linalg::utils::splitmix64_hash;
 use gam_math::probability::{
     normal_cdf_and_pdf, normal_logsf, standard_normal_quantile_from_log_cdf,
@@ -34,7 +35,7 @@ use gam_math::probability::{
 };
 use gam_problem::LinearInequalityConstraints;
 use ndarray::linalg::general_mat_mul;
-use ndarray::{Array1, Array2, ArrayView1, Axis, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut2, Axis, s};
 use rayon::prelude::*;
 
 /// Nodes per block: the unit the dense passes run over. A pass over a replicate
@@ -609,37 +610,54 @@ impl OrderedFace {
     }
 }
 
+/// Reflects the directions that `rows` read, so that `row` reads the first of them alone and with a
+/// positive step.
+fn turn_onto(mut rows: ArrayViewMut2<'_, f64>, row: usize) {
+    let mut mirror = rows.row(row).to_owned();
+    let length = mirror.dot(&mirror).sqrt();
+    let side = if mirror[0] < 0.0 { -1.0 } else { 1.0 };
+    mirror[0] += side * length;
+    let along = rows.dot(&mirror) * (2.0 / mirror.dot(&mirror));
+    for (mut other, along) in rows.outer_iter_mut().zip(along) {
+        other.scaled_add(-along, &mirror);
+    }
+    // The reflection has taken the row to `−side·length`.
+    rows.column_mut(0).mapv_inplace(|step| -side * step);
+}
+
 fn ordered_face(
     mean: &Array1<f64>,
     walls: &LinearInequalityConstraints,
     covariance: &Array2<f64>,
 ) -> Result<OrderedFace, String> {
     let q = mean.len();
+    let Some(root) = cholesky_factor_in_place(covariance.view(), CholeskyGuard::FiniteStrict) else {
+        return Err("the constraint-normal covariance is not positive definite".to_string());
+    };
     let axes = Array2::<f64>::eye(q);
     let normals = ndarray::concatenate![Axis(0), axes.view(), walls.a.view()];
     let beyond = walls.a.dot(mean) - &walls.b;
     let offset = ndarray::concatenate![Axis(0), mean.view(), beyond.view()];
-    // What the directions so far leave of the rows' covariance.
-    let mut left = normals.dot(covariance).dot(&normals.t());
-    if let Some(k) = (0..q).find(|&k| !(left[[k, k]].is_finite() && left[[k, k]] > 0.0)) {
-        return Err(format!(
-            "the constraint-normal covariance is not positive definite: coordinate {k} has \
-             variance {:.3e}",
-            left[[k, k]]
-        ));
-    }
+    // Every row in independent standard normals. A step turns the ones left so that the row taken
+    // reads one of them alone, which keeps the rows' covariance to rounding. Reducing the covariance
+    // itself divides by what the row has left, and a wall can have next to nothing.
+    let mut rows = normals.dot(&root);
     // A row is settled when what is left of its variance is less than its terms resolve, by the
     // rule that admits a row as a coordinate.
     let sizes = normals.mapv(f64::abs);
     let resolved = (&sizes.dot(&covariance.mapv(f64::abs)) * &sizes).sum_axis(Axis(1))
         * (q as f64 * f64::EPSILON / ORTHANT_MOMENT_RELATIVE_TOLERANCE);
-    let mut open: Vec<usize> =
-        (0..offset.len()).filter(|&row| left[[row, row]] > resolved[row]).collect();
-    let mut rows = Array2::<f64>::zeros((offset.len(), q));
+    let mut open: Vec<usize> = (0..offset.len())
+        .filter(|&row| rows.row(row).dot(&rows.row(row)) > resolved[row])
+        .collect();
     let mut value = offset.clone();
     let (mut sorted, mut ends, mut start) = (Vec::new(), Vec::new(), Vec::new());
     while !open.is_empty() {
         let direction = ends.len();
+        // The covariance that the directions so far leave of the open rows, which go by their place
+        // in `open` here.
+        let unread = rows.slice(s![.., direction..]).select(Axis(0), &open);
+        let left = unread.dot(&unread.t());
         // The share of `row`'s own direction in `other`.
         let share = |row: usize, other: usize| {
             let scale = left[[row, row]].sqrt();
@@ -649,15 +667,15 @@ fn ordered_face(
             let settles = |&other: &usize| {
                 other == row
                     || direction + 1 == q
-                    || left[[other, other]] - share(row, other).powi(2) <= resolved[other]
+                    || left[[other, other]] - share(row, other).powi(2) <= resolved[open[other]]
             };
-            open.iter().copied().filter(settles).collect()
+            (0..open.len()).filter(settles).collect()
         };
         let bounds = |row: usize, settled: &[usize]| {
-            interval(settled.iter().map(|&other| (value[other], share(row, other))))
+            interval(settled.iter().map(|&other| (value[open[other]], share(row, other))))
         };
         let mut best: Option<(usize, usize, f64)> = None;
-        for &row in &open {
+        for row in 0..open.len() {
             let settled = settled_by(row);
             let (low, high) = bounds(row, &settled);
             let log_mass = truncated_standard_normal(low, high)
@@ -675,14 +693,13 @@ fn ordered_face(
         // where all of its mass sits.
         let place = truncated_standard_normal(low, high)
             .map_or(low, |law| law.mean);
-        let shares: Vec<(usize, f64)> =
-            open.iter().map(|&other| (other, share(row, other))).collect();
-        for &(other, step) in &shares {
-            rows[[other, direction]] = step;
-            value[other] += step * place;
-            for &(another, across) in &shares {
-                left[[other, another]] -= step * across;
-            }
+        let settled: Vec<usize> = settled.into_iter().map(|other| open[other]).collect();
+        turn_onto(rows.slice_mut(s![.., direction..]), open[row]);
+        for &other in &open {
+            value[other] += rows[[other, direction]] * place;
+        }
+        for &other in &settled {
+            rows.slice_mut(s![other, direction + 1..]).fill(0.0);
         }
         open.retain(|other| !settled.contains(other));
         sorted.extend(settled);

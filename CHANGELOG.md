@@ -12,6 +12,12 @@
 - **A complementary log-log model with few events predicts.** The search for the posterior's centre
   ended with "saturated Bernoulli row inconsistent with response" where a row without an event could
   have a probability that rounds to one. It now reads the slope of the log likelihood itself.
+- **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
+  the constraints one after another and used to subtract each from the covariance of the rest. With
+  more constraints than free directions one of them can have next to no variance left, and the rule
+  divided by it. In three interval-censored fits on 300 simulated rows the rule then worked with a
+  covariance that was wrong by 0.1 to 9 variances. gam refused those fits; a smaller error of this kind
+  would have gone unnoticed. The rule now turns the coordinates instead, which loses nothing.
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
@@ -195,10 +201,8 @@
 
 - **The standard fit was reviewed for wrong answers.** These results change:
   - *Shape constraints.* A constrained fit counts its degrees of freedom on the face where its
-    constraints bind. Its smoothing parameters, its dispersion and its `raw_reml_score` are those
-    of the fit without the constraints. `reml_score`, which compares models, is now `None` for
-    every fit under inequality constraints, and the summary says why. A Gamma, Beta or
-    Tweedie fit counted what a bound took out of it as noise. Smoothing-corrected predictions
+    constraints bind. `reml_score`, which compares models, is now `None` for
+    every fit under inequality constraints, and the summary says why. Smoothing-corrected predictions
     beside a parametric covariate used the solver's internal columns, and an improper posterior
     could be certified as proper when the curvature was above about 1e6. A Gaussian response of
     size 1e-7 lost its shape, and one of size 1e9 was refused: the fit now runs in the response's
@@ -443,7 +447,9 @@
 
   **Not covered:** fits too large for a dense covariance keep the first-order correction, and so
   does what a fit learns besides its smoothing parameters, such as a length scale or the shape of
-  a link. A fit whose average misses its precision keeps it too instead of being refused. Where the
+  a link. A fit whose average misses its precision keeps it too instead of being refused. So does a
+  fit with one predictor whose posterior draws meet a `shape=`, a `min=` or a `max=`: the average is
+  over fits without that constraint, and with it an interval could miss its own estimate. Where the
   intervals have only the first-order correction, the notes of the summary say so.
 
   What the 95 % band covers now, in simulations of 150 rows with Gaussian noise at three levels,
