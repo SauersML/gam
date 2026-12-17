@@ -2405,7 +2405,7 @@ pub(crate) fn declared_outer_starts(
 /// are priced with what the Laplace term lacks at a fold.
 pub(crate) fn refused_search_came_lower(
     outcome: &mut gam_solve::rho_optimizer::MultistartOutcome<CustomOuterState>,
-    problem: &OuterProblem,
+    problem: &gam_solve::rho_optimizer::OuterProblem,
     (search, (lower, lower_rho)): (usize, (f64, Array1<f64>)),
 ) -> Option<EstimationError> {
     let certified = outcome.outcomes[outcome.winner?].as_ref().ok()?;
