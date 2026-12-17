@@ -884,6 +884,39 @@ fn every_default_basis_is_contained_in_its_next_level() {
     assert!(faults.is_empty(), "{} of {compared}:\n{}", faults.len(), faults.join("\n"));
 }
 
+/// The rows of level `a` leave out the middle third, where some splines have their whole
+/// support. The curve without roughness is still a straight line there, on rows of the fit and
+/// on new ones.
+#[test]
+fn a_level_with_a_gap_in_its_rows_keeps_its_straight_line() {
+    use crate::smooth::{build_term_collection_design, freeze_term_collection_from_design};
+    use gam_linalg::faer_ndarray::FaerEigh;
+    let rows: Vec<Vec<f64>> = (0..400)
+        .map(|i| vec![0.0, i as f64 / 399.0, (i % 2) as f64])
+        .filter(|row| row[2] == 1.0 || !(0.33..0.67).contains(&row[1]))
+        .collect();
+    let ds = mixed_dataset(&[("y", &[]), ("x", &[]), ("g", &["a", "b"])], rows);
+    let grid = Array2::from_shape_fn((101, 3), |(i, column)| {
+        if column == 1 { i as f64 / 100.0 } else { 0.0 }
+    });
+    let spec = build_formula("y ~ s(x, by=g, k=24)", &ds);
+    let design = build_term_collection_design(ds.values.view(), &spec).expect("a design");
+    let frozen = freeze_term_collection_from_design(&spec, &design).expect("frozen");
+    let term = &design.smooth.terms[0];
+    assert!(term.name.ends_with("[a]"), "{} is not the level with the gap", term.name);
+    let curvature = &term.active_penalties[0];
+    assert_eq!((curvature.nullity, term.active_penalties.len()), (1, 2));
+    let (values, vectors) = curvature.matrix.eigh(faer::Side::Lower).expect("a spectrum");
+    let flattest = (0..values.len()).min_by(|&a, &b| values[a].total_cmp(&values[b])).unwrap();
+    let replay = build_term_collection_design(grid.view(), &frozen).expect("a replay");
+    let line = replay.smooth.term_designs[0].to_dense().dot(&vectors.column(flattest));
+    let rise = (line[100] - line[0]).abs();
+    let bend = (1..100)
+        .map(|i| (line[i + 1] - 2.0 * line[i] + line[i - 1]).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(bend < 1e-7 * rise, "the curve bends by {bend:e} and rises by {rise:e}");
+}
+
 /// The provisioned open B-spline default: `unique / 4` internal knots, held
 /// between 4 and 8.
 #[test]

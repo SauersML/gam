@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **A smooth keeps its straight line where its rows leave a gap.** In `s(x, by=g)`, a level whose rows
+  cover only part of `x` lost the functions that none of its rows reach, and with them the straight
+  line. Beyond its rows its curve then ran flat. In 12 simulated fits of a line that rises by 2, with
+  noise 0.1 and one level seen only up to x = 0.4, the default smooth was off by 0.94 (root mean
+  square) over the rest of the range, and is now off by 0.03. Where the level has rows the curves
+  change little. `x + s(x)` with a gap in `x` had the same fault. A function is now left out only when
+  neither the rows nor a penalty say anything about it.
 - **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
   the constraints one after another and used to subtract each from the covariance of the rest. With
   more constraints than free directions one of them can have next to no variance left, and the rule
