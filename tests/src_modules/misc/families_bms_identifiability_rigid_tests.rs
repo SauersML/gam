@@ -127,11 +127,11 @@ fn bernoulli_marginal_slope_declares_its_certified_multistart_levels() {
     let search = family
         .independent_outer_search()
         .expect("the Bernoulli marginal-slope family runs each outer search on its own member");
-    let levels = search.additional_outer_start_levels();
+    let starts = search.additional_outer_starts();
     for anchor in [2.0, 4.0] {
         assert!(
-            levels.contains(&anchor),
-            "missing symmetric GLM startup level rho={anchor}: {levels:?}"
+            starts.contains(&gam_problem::custom_family::OuterStart::Level(anchor)),
+            "missing symmetric GLM startup level rho={anchor}: {starts:?}"
         );
     }
 }
