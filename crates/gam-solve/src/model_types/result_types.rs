@@ -2043,18 +2043,45 @@ pub enum FaceSearch {
     NotCertified { reason: String },
 }
 
-/// Where the posterior of the coefficients is centred. The published coefficients are the mode of a
-/// fit without inequality constraints, and under a curved link the mode of a skewed posterior is
-/// not its mean.
+/// The normal law that stands for the posterior of the coefficients. The published coefficients are
+/// the mode of a fit without inequality constraints and the published covariances have its curvature.
+/// Under a curved link the mode of a skewed posterior is not its mean, and the nearest normal
+/// has another width.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum PosteriorCenter {
     /// At the published coefficients.
     #[default]
     AtCoefficients,
-    /// This far from the published coefficients.
-    Shifted(Array1<f64>),
+    /// This far from the published coefficients, with `change` added to every published covariance.
+    Shifted {
+        shift: Array1<f64>,
+        /// `None` where it is too small to matter.
+        change: Option<Array2<f64>>,
+    },
     /// Nowhere that could be found, for this reason: the data say too little for a posterior mean.
     NotFound(String),
+}
+
+impl PosteriorCenter {
+    /// The largest posterior standard deviation of a linear predictor that is given a posterior mean,
+    /// infinite where a score grows no faster than the predictor. Beside a wall at zero the predictor
+    /// is measured in the response's units and its law ends at the wall.
+    ///
+    /// Compared with exact posteriors of groups of 5 to 1000 rows, a logistic or probit mean misses by
+    /// less than half the standard error printed beside it at any width. Under a link whose score
+    /// grows as fast as `e^η` that holds up to 2, a factor of seven either way. At 3 a complementary
+    /// log-log mean of a group without events misses by a whole standard error, and a rate beyond the
+    /// data is three times too large.
+    pub fn widest_predicted(family: &gam_problem::LikelihoodSpec) -> f64 {
+        use gam_problem::{EtaFeasibility, InverseLink, StandardLink};
+        let exponential = matches!(
+            family.link,
+            InverseLink::Standard(StandardLink::Log | StandardLink::CLogLog | StandardLink::LogLog)
+                | InverseLink::LatentCLogLog(_)
+        );
+        let walled = family.eta_feasibility() != EtaFeasibility::Unrestricted;
+        if exponential && !walled { 2.0 } else { f64::INFINITY }
+    }
 }
 
 /// `R` with `R·Rᵀ = V` for the covariances `V` of a fit, one row a coefficient.
@@ -5135,10 +5162,19 @@ impl UnifiedFitResult {
     pub fn posterior_shift(&self) -> Result<Option<&Array1<f64>>, EstimationError> {
         match &self.artifacts.posterior_center {
             PosteriorCenter::AtCoefficients => Ok(None),
-            PosteriorCenter::Shifted(shift) => Ok(Some(shift)),
+            PosteriorCenter::Shifted { shift, .. } => Ok(Some(shift)),
             PosteriorCenter::NotFound(reason) => {
                 Err(EstimationError::InvalidInput(reason.clone()))
             }
+        }
+    }
+
+    /// What the posterior's nearest normal adds to every published covariance of the coefficients,
+    /// `None` where it adds nothing.
+    pub fn covariance_change(&self) -> Option<&Array2<f64>> {
+        match &self.artifacts.posterior_center {
+            PosteriorCenter::Shifted { change, .. } => change.as_ref(),
+            PosteriorCenter::AtCoefficients | PosteriorCenter::NotFound(_) => None,
         }
     }
 
@@ -5219,8 +5255,21 @@ impl UnifiedFitResult {
             )?;
         }
         let beta = flatten_block_betas(&blocks);
-        if let PosteriorCenter::Shifted(shift) = &artifacts.posterior_center {
-            validate_all_finite_estimation("fit_result.posterior_center", shift.iter().copied())?;
+        if let PosteriorCenter::Shifted { shift, change } = &artifacts.posterior_center {
+            let changes = change.iter().flatten();
+            validate_all_finite_estimation(
+                "fit_result.posterior_center",
+                shift.iter().chain(changes).copied(),
+            )?;
+            if let Some(change) = change
+                && change.dim() != (beta.len(), beta.len())
+            {
+                bail_fit_result_invariant!(
+                    "UnifiedFitResult posterior covariance changes by a {:?} matrix for {} coefficients",
+                    change.dim(),
+                    beta.len()
+                );
+            }
             if shift.len() != beta.len() {
                 bail_fit_result_invariant!(
                     "UnifiedFitResult posterior centre has {} coordinates for {} coefficients",
@@ -6114,8 +6163,12 @@ impl UnifiedFitResult {
             state.beta = beta;
         }
         lifted.beta = flatten_block_betas(&lifted.blocks);
-        if let PosteriorCenter::Shifted(shift) = &mut lifted.artifacts.posterior_center {
+        if let PosteriorCenter::Shifted { shift, change } = &mut lifted.artifacts.posterior_center {
             *shift = frame.t_full.dot(shift);
+            *change = change
+                .as_ref()
+                .map(|change| push_forward(change, "change of the covariance"))
+                .transpose()?;
         }
         lifted.artifacts.covariance_roots.carry(|root| frame.t_full.dot(root));
         lifted.covariance_conditional = self

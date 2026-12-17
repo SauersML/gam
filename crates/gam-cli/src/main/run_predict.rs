@@ -124,8 +124,8 @@ pub(crate) fn run_predict(args: PredictArgs) -> CliResult<()> {
     } else {
         predict_table(&model, &ds, &options)?
     };
-    // A conformal set may be unbounded or empty.
-    if prediction.interval_method.is_some() {
+    // A conformal set may be unbounded or empty, and a row may have no posterior mean.
+    if prediction.interval_method.is_some() || prediction.missing_mean_note.is_some() {
         write_columns_csv(&args.out, ids.as_ref(), &prediction.columns)?;
     } else {
         write_prediction_csv(&args.out, ids.as_ref(), &prediction.columns)?;
@@ -138,7 +138,8 @@ pub(crate) fn run_predict(args: PredictArgs) -> CliResult<()> {
             prediction.uncertainty_covariance
         )
     );
-    for note in prediction.interval_method.iter().chain(&prediction.point_note) {
+    let notes = [&prediction.interval_method, &prediction.point_note, &prediction.missing_mean_note];
+    for note in notes.into_iter().flatten() {
         cli_out!("note: {note}");
     }
     Ok(())

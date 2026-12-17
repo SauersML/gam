@@ -91,6 +91,7 @@ posterior diagnostic.
 - Bands are wider where the smoothing of a term is uncertain, above all where a curve was estimated as a straight line.
 - With few events, `predict` returns the posterior mean it promises, and its predictions add up to the right number of events. In 69 simulated smooth fits with at most 5 events it was off from the exact posterior mean by more than 20% in 44 fits before and in 6 now; the median difference fell from 26% to 0.4%.
 - The limits of that: predictions do not come closer to the true risk of a single person. With 1 to 5 events a single fit can still differ from the exact posterior mean by up to a factor of 4. At five expected events the 95% intervals cover the true risk in 90% of the rows, before in 93%.
+- Under a curved link, predictions and their intervals use the spread that the posterior itself has. The curvature at the fitted coefficients gives a far wider one where the data say little, as for a group without events. `Model.design_matrix` returns these covariances; those of the summary have not changed.
 - Transformation-normal models predict the posterior mean, and place their knots at quantiles of the response.
 - A learned link never falls. It is fitted together with the coefficients.
 - The smoothing of a binomial fit with a learned link is chosen by a corrected criterion, so these fits change.
@@ -173,6 +174,7 @@ posterior diagnostic.
 ### Fixed: fits that were refused, predictions that took too long
 
 - A fit whose coefficients left one basin for another was refused a few steps before the optimum ([#4592](https://github.com/SauersML/gam/issues/4592)).
+- `predict` no longer refuses a whole model because one training row is hardly known ([#4648](https://github.com/SauersML/gam/issues/4648)). Under log, log-log and complementary log-log links such a row has no posterior mean: it is NaN, with a warning, and `mean_plugin` is still given.
 - Predicting from the default survival model no longer takes minutes: 20 held-out people of a lung cancer table, on the default time grid, took about 40 minutes in 0.1.277 and take 0.7 s now (one run each).
 - Additive models with many smooths, refused as "not stationary". A reported table with 921 rows is refused by 0.1.277 and now fits in 2.5 to 3.9 s.
 - Of 1,206 simulated additive models, 0.1.277 refused 38 and had not finished one after 1,069 s; now all are fitted. The longest fit takes 6 s; the longest that 0.1.277 finished took 491 s.

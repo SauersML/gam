@@ -35,6 +35,7 @@ from ._tables import (
     model_table,
     restore_output_table,
 )
+from ._warnings import emit_inference_warnings
 
 if TYPE_CHECKING:
     from ._rust import _FittedModel
@@ -45,6 +46,7 @@ _PREDICTION_NOTES = (
     "covariance_source",
     "point_covariance_source",
     "point_covariance_note",
+    "missing_mean_note",
 )
 
 AffineCoefficientFrame = Literal["full", "link_wiggle_joint"]
@@ -61,7 +63,8 @@ class AffineDesign:
 
     ``posterior_center`` is the centre of the posterior they are the covariances
     of. ``coefficients`` are its mode, and under a curved link the two differ:
-    :meth:`Model.predict` averages around the centre. It is ``None`` where the
+    :meth:`Model.predict` averages over the normal nearest to the posterior, whose
+    centre and covariances these are. The centre is ``None`` where the
     data say too little for one, and ``predict`` refuses there.
 
     ``eta_gradient`` is ``d eta / d coefficients``, which pairs with the
@@ -266,6 +269,8 @@ class Model:
         if kind == "competing_risks_prediction":
             return CompetingRisksPrediction(**payload, id_column=id_column, row_ids=row_ids)
         columns = payload["columns"]
+        if note := payload.get("missing_mean_note"):
+            emit_inference_warnings([note])
         if not interval and return_type is None and id_column is None:
             curves = payload.get("point_columns")
             if curves is None:

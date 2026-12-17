@@ -65,12 +65,12 @@ fn survival_probability_band_covers_truth_at_nominal() {
     });
 }
 
-/// `S ± z·se` at one new row, from the standard error `predict_survival` reports.
+/// `S ± z·se` at one new row, from the posterior mean and the standard error that
+/// `predict_survival` reports. The plug-in has no error of its own.
 fn wald_intervals(
     model: &Path,
     row: &[(&str, &[f64])],
     time_grid: Option<&[f64]>,
-    estimand: SurvivalPredictEstimand,
 ) -> Vec<Interval> {
     let model = FittedModel::load_from_path(model).expect("load the model");
     let data = dataset(row);
@@ -84,7 +84,7 @@ fn wald_intervals(
         noise_offset: &offset,
         time_grid,
         with_uncertainty: true,
-        estimand,
+        estimand: SurvivalPredictEstimand::PosteriorMean,
     };
     let result = predict_survival(request, InferenceCovarianceMode::Conditional)
         .expect("survival prediction");
@@ -98,7 +98,6 @@ fn wald_intervals(
     LEVELS.map(interval).to_vec()
 }
 
-/// The posterior-mean estimand integrates over the coefficients.
 #[test]
 fn survival_posterior_mean_se_covers_true_survival_probability_at_nominal() {
     let folder = tempfile::tempdir().expect("tempdir");
@@ -120,16 +119,14 @@ fn survival_posterior_mean_se_covers_true_survival_probability_at_nominal() {
         let x = between(rng, -0.8..0.8);
         let row: [(&str, &[f64]); 4] =
             [("entry", &[0.0]), ("exit", &[1.0]), ("event", &[1.0]), ("x", &[x])];
-        let estimand = SurvivalPredictEstimand::PosteriorMean;
-        let intervals = wald_intervals(&model, &row, Some(&[QUERY_TIME]), estimand);
+        let intervals = wald_intervals(&model, &row, Some(&[QUERY_TIME]));
         (weibull_survival(QUERY_TIME, log_scale(x)), intervals)
     });
 }
 
-/// The plug-in estimand has a delta-method error of its own, here for a
-/// log-normal time with an unknown spread.
+/// A log-normal time with an unknown spread.
 #[test]
-fn survival_location_scale_delta_method_se_covers_true_survival_probability_at_nominal() {
+fn survival_location_scale_se_covers_true_survival_probability_at_nominal() {
     const TIME: f64 = 3.0;
     let folder = tempfile::tempdir().expect("tempdir");
     let (train, model) = (folder.path().join("train.csv"), folder.path().join("model.json"));
@@ -149,7 +146,7 @@ fn survival_location_scale_delta_method_se_covers_true_survival_probability_at_n
 
         let x = sign(rng);
         let row: [(&str, &[f64]); 3] = [("t", &[TIME]), ("d", &[1.0]), ("x", &[x])];
-        let intervals = wald_intervals(&model, &row, None, SurvivalPredictEstimand::Plugin);
+        let intervals = wald_intervals(&model, &row, None);
         (normal_cdf((log_time(x) - TIME.ln()) / sigma), intervals)
     });
 }
