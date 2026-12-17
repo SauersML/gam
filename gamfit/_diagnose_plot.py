@@ -18,9 +18,11 @@ if TYPE_CHECKING:
 
 def diagnose(model: "Model", data: Any, *, interval: float | None) -> Diagnostics:
     rows, _ = model._table(data)
-    observed = model._prediction_model.observed_response(rows)
-    predicted = model.predict(data, interval=interval, return_type="dict")
     fitted = model._prediction_model
+    observed = fitted.observed_response(rows)
+    response_name = fitted.response_name
+    assert response_name is not None  # observed_response refuses a model without one
+    predicted = model.predict(data, interval=interval, return_type="dict")
     point = predicted[fitted.point_column]
     scored = rust_module().diagnostics_from_predictions(observed, point)
     metrics = scored["metrics"]
@@ -31,7 +33,7 @@ def diagnose(model: "Model", data: Any, *, interval: float | None) -> Diagnostic
         }
     return Diagnostics(
         formula=model.formula,
-        response_name=fitted.response_name,
+        response_name=response_name,
         observed=observed,
         residuals=scored["residuals"],
         predicted=predicted,

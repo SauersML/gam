@@ -107,11 +107,12 @@ def test_unpenalized_fit_is_the_glm(quality: Quality, name: str, draw: Any, opti
 
 
 def test_posterior_draws(quality: Quality) -> None:
-    """Draws of a logistic smooth against mgcv's Metropolis-Hastings sampler of the same posterior.
+    """Draws of a logistic smooth against mgcv's Metropolis-Hastings sampler.
 
-    gam draws this model by Polya-Gamma Gibbs steps. The draws also check what
-    predict() reports without sampling: the posterior mean, and the width of the
-    interval at the fitted smoothing parameter.
+    gam draws this model by Polya-Gamma Gibbs steps, and its draws carry the
+    uncertainty of the smoothing parameters, which mgcv's sampler holds fixed.
+    They also check what predict() reports by default without sampling: the
+    posterior mean, and the width of the interval.
     """
     grid = pd.DataFrame({"x": np.linspace(0.05, 0.95, 40)})
     truth = 0.3 + 1.2 * np.sin(2 * PI * grid.x.to_numpy())
@@ -135,7 +136,7 @@ def test_posterior_draws(quality: Quality) -> None:
         band = posterior.predict(grid, level=0.90)
         scores.append(interval_score(target, np.asarray(band["posterior_mean_lower"]), np.asarray(band["posterior_mean_upper"]), 0.90))
         errors.append(rmse(np.asarray(band["posterior_mean"]), target))
-        direct = predict(model, grid, interval=0.90, covariance_mode="conditional")
+        direct = predict(model, grid, interval=0.90)
         shifts.append(rmse(np.asarray(band["posterior_mean"]), direct["posterior_mean"]))
         drawn = np.asarray(band["posterior_mean_upper"]) - np.asarray(band["posterior_mean_lower"])
         widths.append(float(np.median(drawn / (direct["posterior_mean_upper"] - direct["posterior_mean_lower"]))))

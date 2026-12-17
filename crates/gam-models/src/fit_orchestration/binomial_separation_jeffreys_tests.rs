@@ -152,7 +152,7 @@ fn the_tests_of_a_firth_fit_read_the_score_of_the_likelihood() {
     let xs: Vec<f64> = (0..n).map(|i| (i as f64 + 0.5) / n as f64).collect();
     let ys: Vec<f64> = (0..n).map(|i| f64::from(u8::from(i % 7 == 0))).collect();
     let data = dataset(&xs, &ys);
-    for family in ["binomial", "binomial-probit"] {
+    for family in ["binomial", "binomial(probit)"] {
         let config = FitConfig {
             family: Some(family.to_string()),
             firth: true,

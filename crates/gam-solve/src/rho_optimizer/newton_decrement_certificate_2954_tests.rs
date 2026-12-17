@@ -1841,6 +1841,25 @@ fn a_backtrack_without_a_resolved_decrease_is_a_typed_refusal_3012() {
     assert_eq!(published[0].to_bits(), theta.to_bits());
 }
 
+/// The other side of the same rule: the criterion is level where its gradient `5e-4` and
+/// curvature `1e-4` promise a decrease of `λ̂² = 2.5e-3`, ten times `τ_stat`. The gradient is
+/// inside its coordinate band `1e-3·(1 + ½)`, so the ladder the decrement defers to certifies
+/// the point, by that band and not by the bound of the decrement it has just set aside.
+#[test]
+fn a_contradicted_decrement_leaves_the_point_to_the_coordinate_band_3228() {
+    let (outcome, published) = certify_scripted_2954(
+        2_000,
+        0.0,
+        (-20.0, 20.0),
+        Some((true, true)),
+        |_| [0.6, 2.5e-7, 5.0e-8],
+        None,
+    );
+    let certificate = outcome.expect("a gradient inside its own band certifies");
+    assert_eq!(certificate.stationarity.rung().label, "coordinate-band");
+    assert_eq!(published[0].to_bits(), 0.0_f64.to_bits());
+}
+
 /// The decrement tolerance is the statistical resolution less the objective
 /// band while the arithmetic resolves more than half of it, and the band itself
 /// once it does not (C3): continuous at `band_f = τ_stat/2`, never above

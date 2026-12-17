@@ -1436,7 +1436,8 @@ pub struct FitOptions {
     /// Where the search starts, one entry per penalty block, when an earlier fit
     /// of the same terms left it: `ln(λ/c)`, `c` the scale the block's penalty was
     /// normalized by. That is the strength of the penalty itself, which a nested
-    /// basis of another size shares and the normalized `λ` does not.
+    /// basis of another size shares and the normalized `λ` does not. An entry that
+    /// is not finite is not known, and the search places it as in a first fit.
     pub start_log_strengths: Option<Vec<f64>>,
     /// The fit is only where another search starts. Its own search stops at the first
     /// certified point and does not follow the criterion along level smoothing parameters:
@@ -4828,9 +4829,8 @@ pub const NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE: &str = "this fit reports i
      them. Compare its raw criterion only against fits of the same family and penalty \
      structure, or compare on predictive accuracy";
 
-/// Why a fit under inequality constraints has no comparable criterion. A standard fit takes
-/// its criterion from the fit without them, and a custom family integrates over what they
-/// leave of the posterior; neither divides by what they leave of the prior.
+/// Why a fit under inequality constraints has no comparable criterion. It integrates over what
+/// they leave of the posterior and does not divide by what they leave of the prior.
 const NO_COMPARABLE_CRITERION_UNDER_CONSTRAINTS: &str = "this fit obeys inequality constraints (a shape, a bound on a coefficient or an increasing \
      link), and its raw REML/LAML criterion (raw_reml_score) leaves out what they rule out, so \
      it can't be compared with the criterion of another model. Compare on corrected AIC or on \

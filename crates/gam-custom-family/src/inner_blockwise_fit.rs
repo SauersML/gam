@@ -147,12 +147,17 @@ pub(crate) fn inner_blockwise_fit<F: CustomFamily + Clone + Send + Sync + 'stati
     if let Some(seed) = warm_start
         && seed.block_beta.len() == states.len()
     {
-        // A block whose width differs keeps its own start.
+        // A block whose width differs keeps its own start. A constrained block's hook may
+        // only refuse a β outside its constraints, and a start can lie there: the one past
+        // a mode's saddle does. Such a block's start is seated below.
         for (b, beta_seed) in seed.block_beta.iter().enumerate() {
             if beta_seed.len() == states[b].beta.len() {
-                let beta_projected =
-                    family.post_update_block_beta(&states, b, &specs[b], beta_seed.clone())?;
-                states[b].beta.assign(&beta_projected);
+                let start = if family.block_linear_constraints(&states, b, &specs[b])?.is_some() {
+                    beta_seed.clone()
+                } else {
+                    family.post_update_block_beta(&states, b, &specs[b], beta_seed.clone())?
+                };
+                states[b].beta.assign(&start);
             }
         }
         refresh_all_block_etas(family, specs, &mut states)?;

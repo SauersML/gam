@@ -394,3 +394,60 @@ fn a_constrained_fit_is_corrected_before_it_is_truncated() {
         .expect("a truncated variance");
     is(&past.covariance, expected[[0, 0]]);
 }
+
+/// One coefficient on `β ≥ 0` with data `G = 10⁴`, a ridge of strength `λ` and the centre `center`.
+fn constrained_ridge(center: f64, strength: f64) -> SmoothingCorrected {
+    let gram = array![[1e4]];
+    let precision = &gram + strength;
+    let ambient = precision.mapv(f64::recip);
+    let constraints = gam_problem::LinearInequalityConstraints::new(array![[1.0]], array![0.0])
+        .expect("one nonnegativity row");
+    let mode = array![center];
+    let truncation =
+        constrained_posterior_correction_from_covariance(&ambient, &mode, &constraints)
+            .expect("the truncation at the mode");
+    let posterior = ConstrainedPosteriorGeometry::with_moments(
+        constraints,
+        mode.clone(),
+        mode.clone(),
+        truncation,
+    );
+    let reported = posterior.covariance(&ambient).expect("the reported covariance");
+    let response = precision.dot(&mode);
+    let geometry = FitGeometry { constrained_posterior: Some(posterior), ..free(&precision) };
+    let rho = array![strength.ln()];
+    let specs = [block(vec![array![[1.0]]])];
+    let outer = OuterOptimum {
+        specs: &specs,
+        penalties: &BlockPenaltyRoots::new(&specs, &[rho.clone()], None).expect("one ridge"),
+        strength_of: &[Some(0)],
+        rho: &rho,
+        psi_scores: None,
+        hessian: &array![[2.0]],
+        gradient: &Array1::zeros(0),
+        excluded: &[],
+    };
+    let likelihood = LikelihoodQuadratic { mode, gram, response };
+    smoothing_corrected(&geometry, &reported, likelihood, &outer)
+        .expect("well formed")
+        .expect("a proper posterior is corrected")
+}
+
+/// The average over a strength is over fits without the constraint. One standard deviation from the
+/// bound the first-order correction `(λβ̂/H)²·V_ρ` stays, and 500 of them away the average is taken.
+#[test]
+fn a_strength_is_averaged_only_where_no_draw_meets_a_constraint() {
+    let near = constrained_ridge(0.01, 100.0);
+    assert!(matches!(
+        near.method,
+        SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { .. }
+    ));
+    assert!(near.first_order.is_none(), "the correction is the first-order one itself");
+    close(&near.correction, &array![[(1.0_f64 / 10_100.0).powi(2) * 0.5]], 1e-12);
+
+    let far = constrained_ridge(5.0, 0.04);
+    assert_eq!(
+        far.method,
+        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1 }
+    );
+}

@@ -61,7 +61,7 @@ use crate::wiggle::{
 
 use gam_linalg::matrix::{
     DenseDesignMatrix, DesignMatrix, MultiChannelOperator, RowwiseKroneckerOperator,
-    SymmetricMatrix,
+    SymmetricMatrix, symmetrize,
 };
 
 use gam_solve::mixture_link::{

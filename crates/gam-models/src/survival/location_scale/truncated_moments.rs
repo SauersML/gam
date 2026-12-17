@@ -344,8 +344,7 @@ impl<'a> ConeFrame<'a> {
         // `Σ_res` itself, and the block came out indefinite.
         let ambient_factor = factorize_psd_covariance(&ambient, "ambient covariance")?;
         let residual_root = &ambient_factor - &lift.dot(&pulled_rows.dot(&ambient_factor));
-        let residual_covariance =
-            symmetrize_and_clip_covariance(&residual_root.dot(&residual_root.t()));
+        let residual_covariance = symmetrize(&residual_root.dot(&residual_root.t()));
 
         // `Δ = W − Cov[u]` with both PSD, so `0 ≤ Δ_kk ≤ W_kk`. `Δ` is READ from
         // the correction while `W` is RECONSTRUCTED here from the raw ambient

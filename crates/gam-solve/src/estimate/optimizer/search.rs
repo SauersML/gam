@@ -132,7 +132,8 @@ impl SearchProblem<'_> {
     /// The one start of a ρ search: a restart's ρ, else the caller's, else the
     /// point `ln(tr(XᵀWX_j)/tr(S_j))` that balances each penalty against the
     /// data curvature it regularizes (#2069, #1575). A coordinate that point
-    /// cannot place starts at the prior weights' own log scale (#877, #893).
+    /// cannot place starts at the prior weights' own log scale (#877, #893). An
+    /// entry of the caller's that is not finite is placed the same way.
     fn start_rho(
         &self,
         state: &RemlState<'_>,
@@ -143,16 +144,23 @@ impl SearchProblem<'_> {
             domain.lower.iter().copied(),
             domain.upper.iter().copied(),
         )?;
-        if let Some(given) = restart.map(|restart| restart.rho.view()).or(self.heuristic) {
+        let given = restart.map(|restart| restart.rho.view()).or(self.heuristic);
+        if let Some(given) = given.filter(|given| given.iter().all(|value| value.is_finite())) {
             return Ok(given.mapv(|value| window.clamp(value)));
         }
         let anchor =
             Array1::from_elem(domain.lower.len(), window.clamp(state.rho_weight_anchor()));
-        Ok(self
+        let mut start = self
             .start_curvature
             .as_ref()
             .and_then(|curvature| state.analytic_initial_sp_rho(&anchor, window, curvature))
-            .unwrap_or(anchor))
+            .unwrap_or(anchor);
+        for (start, &given) in start.iter_mut().zip(given.iter().flatten()) {
+            if given.is_finite() {
+                *start = window.clamp(given);
+            }
+        }
+        Ok(start)
     }
 
     /// Search `(ρ, shape)` jointly on the LAML, with no prior on the shape, and
@@ -548,7 +556,8 @@ pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor(
         domain_upper.iter().copied(),
     )?;
     let mut anchors = vec![Array1::<f64>::zeros(k)];
-    if let Some(heuristic) = heuristic_log_lambdas.filter(|h| h.len() == k) {
+    let known = |given: &&[f64]| given.len() == k && given.iter().all(|value| value.is_finite());
+    if let Some(heuristic) = heuristic_log_lambdas.filter(known) {
         let clamped = Array1::from_iter(heuristic.iter().map(|&value| envelope.clamp(value)));
         if clamped.iter().any(|value| *value != 0.0) {
             anchors.push(clamped);

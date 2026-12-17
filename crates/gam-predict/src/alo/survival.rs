@@ -38,7 +38,9 @@ pub(super) fn compute_saved_survival_alo(
         FittedSurvivalBlocks::MarginalSlope(blocks) => {
             marginal_slope_alo(model, blocks, &rows.entry_at_origin, observations)
         }
-        FittedSurvivalBlocks::Latent(blocks) => latent_alo(model, blocks, observations),
+        FittedSurvivalBlocks::Latent(blocks) => {
+            latent_alo(model, blocks, &rows.entry_at_origin, observations)
+        }
     }
 }
 
@@ -141,6 +143,7 @@ fn log_hazard_alo(
 fn latent_alo(
     model: &FittedModel,
     rows: &LatentWindowRows,
+    entry_at_origin: &Array1<bool>,
     observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
     let LatentWindowRows {
@@ -178,6 +181,7 @@ fn latent_alo(
                 hazard_loading,
                 event: events[row],
                 prior_weight: observations.prior_weights[row],
+                entry_at_origin: entry_at_origin[row],
                 q_entry: q_entry[row],
                 q_exit: q_exit[row],
                 mu: mu[row],
@@ -218,6 +222,7 @@ fn latent_alo(
                 (_, event) => event,
             },
             prior_weight: observations.prior_weights[row],
+            entry_at_origin: entry_at_origin[row],
             q_entry: q_entry[row],
             q_exit: q_exit[row],
             qdot_exit: qdot_exit[row],

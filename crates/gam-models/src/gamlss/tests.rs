@@ -2671,7 +2671,7 @@ pub(crate) fn binomial_location_scale_terms_reject_unidentified_log_sigma_early(
     for (log_sigmaspec, reason) in [
         (
             simple_matern_term_collection(&[0, 1], 0.75),
-            "cannot have smooth or group terms",
+            "cannot have smooth, group or factor terms",
         ),
         (
             empty_term_collection(),

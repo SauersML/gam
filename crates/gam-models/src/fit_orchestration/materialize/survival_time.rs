@@ -1,6 +1,7 @@
 use super::*;
 
 pub struct PreparedSurvivalTimeStack {
+    pub entry_at_origin: Array1<bool>,
     pub eta_offset_entry: Array1<f64>,
     pub eta_offset_exit: Array1<f64>,
     pub derivative_offset_exit: Array1<f64>,
@@ -36,6 +37,12 @@ impl PreparedSurvivalTimeStack {
             initial_log_lambdas: self.time_initial_log_lambdas.clone(),
             initial_beta,
         }
+    }
+
+    /// The log loaded mass behind a latent row at its entry, given its time index `q_entry`
+    /// there: `−∞` for a row that enters at the origin.
+    pub fn latent_entry_log_mass(&self, row: usize, q_entry: f64) -> f64 {
+        if self.entry_at_origin[row] { f64::NEG_INFINITY } else { q_entry }
     }
 }
 
@@ -172,6 +179,8 @@ pub fn prepare_survival_time_stack(
         ))
     };
     Ok(PreparedSurvivalTimeStack {
+        entry_at_origin: age_entry
+            .mapv(|age| age <= crate::survival::base::ENTRY_AT_ORIGIN_THRESHOLD),
         eta_offset_entry,
         eta_offset_exit,
         derivative_offset_exit,

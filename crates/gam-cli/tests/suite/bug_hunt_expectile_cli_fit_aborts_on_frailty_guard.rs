@@ -11,7 +11,7 @@ fn expectile_cli_fit_does_not_abort_on_standard_frailty_guard() {
     let family = ["--family", "expectile", "--expectile-tau", "0.5", "--out", "model.gam"];
     let ran = scratch.gam(&[&["fit", &data, "y ~ s(x)"][..], &family].concat());
     // The line names the estimator, as Python's `family_name` does, not the working likelihood.
-    assert!(ran.stdout.contains("family=Expectile(tau=0.5)"), "{}", ran.stdout);
+    assert!(ran.stdout.contains("Expectile(tau=0.5) fit | "), "{}", ran.stdout);
 
     let saved: serde_json::Value =
         serde_json::from_str(&scratch.read("model.gam")).expect("the saved model is JSON");
