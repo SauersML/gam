@@ -1,9 +1,8 @@
 //! The exact outer ρ-Hessian of the latched #784 block-local correction.
 //!
 //! The correction enters the REML/LAML cost as `−Δ_b` with
-//! `Δ_b = Σ_k V_k + Ψ`: one Gauss–Hermite piece `V_k` per block axis (or one
-//! for a single-axis block) plus, when the block is split by axis, the
-//! mixed-axis term `Ψ = Σ_T κ_T f_T` ([`MixedAxisRule`]). Every quantity either
+//! `Δ_b = Σ_k V_k + Ψ`: one piece `V_k` per block axis plus, for two axes or
+//! more, the mixed-axis term `Ψ = Σ_T κ_T f_T` ([`MixedAxisRule`]). Every quantity either
 //! reads depends on ρ through three smooth objects, and this module carries
 //! each of them to second order:
 //!
@@ -21,82 +20,40 @@
 //! axes of `T`, at `s = Σ_r z_r Y_r`, so it reads the same row derivatives.
 //! No quantity here is differenced; the tests difference it.
 
-use super::block_quadrature_correction::{
-    MixedAxisPosterior, MixedAxisRule, block_axis_target, visit_mixed_axis_nodes,
-};
+use super::block_quadrature_correction::{MixedAxisPosterior, MixedAxisRule, block_axis_target};
 use gam_math::branch_free::{Row, RowKernel, sweep_rows};
 use gam_math::probability::positive_log_sum_exp;
 use super::*;
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv, fast_av, fast_xt_diag_y};
+use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold;
 use ndarray::ShapeBuilder;
+use std::ops::Range;
 
-/// Whether the correction's ρ-Hessian exists in closed form for this fit.
-/// `Err` names the mathematical reason it does not.
-///
-/// The excess `F = Σ ψ(η̂+s) − ψ(η̂) − ψ'(η̂)s − ½W s²` has the row derivatives
-/// this module uses only when `W = ψ''(η̂)`: the exported curvature is the
-/// likelihood's observed information, or a canonical link where the Fisher
-/// weights coincide with it. The split block's `Ψ` reads the same excess on
-/// nodes that move several axes at once, so it needs nothing past these.
-pub(super) fn block_correction_hessian_support(
-    pirls_result: &PirlsResult,
+/// `ψ'(η̂+s) − ψ'(η̂)` and `ψ''(η̂+s)` on the rows `rows`, which `s` displaces.
+fn displaced_rows(
     target: &Gam784BlockTarget<'_>,
-    axis_split: bool,
-    block_dim: usize,
-) -> Result<(), String> {
-    if !matches!(pirls_result.firth, crate::pirls::FirthDiagnostics::Inactive) {
-        return Err(
-            "the Firth-penalized inner objective has no closed-form ρ-derivative of its \
-             Jeffreys term through the block eigenframe"
-                .to_string(),
-        );
-    }
-    if pirls_result.derivatives_unsupported {
-        return Err("the inner solve exports no likelihood derivatives past the curvature".to_string());
-    }
-    if target.canonical_rows.is_none()
-        && (!matches!(
-            pirls_result.exported_laplace_curvature,
-            crate::pirls::ExportedLaplaceCurvature::ObservedExact
-        ) || !crate::pirls::supports_observed_hessian_curvature_for_likelihood(
-            &target.likelihood,
-            &target.inverse_link,
-        ))
-    {
-        return Err(format!(
-            "the exported curvature of {:?} is not the likelihood's observed information, so \
-             W ≠ ψ''(η̂) and the excess F has no closed-form second derivative in η̂",
-            reml_spec(&target.likelihood).response
-        ));
-    }
-    if !axis_split && block_dim >= 2 {
-        return Err(format!(
-            "a {block_dim}-axis block integrated by one tensor rule has no exact curvature, so \
-             its excess has no closed-form second derivative"
-        ));
-    }
-    Ok(())
-}
-
-/// `ψ''(η̂ + s)` per row into `out`.
-fn displaced_row_curvature(
-    target: &Gam784BlockTarget<'_>,
+    rows: Range<usize>,
     s: &[f64],
-    out: &mut [f64],
+    score: &mut [f64],
+    curvature: &mut [f64],
 ) -> Result<(), EstimationError> {
-    if let Some(rows) = &target.canonical_rows {
-        rows.displaced_curvature(target.eta_hat.view(), s, out);
+    if let Some(canonical) = &target.canonical_rows {
+        canonical.displaced(rows, target.eta_hat.view(), s, score, curvature);
         return Ok(());
     }
-    let (observed, ..) = crate::pirls::compute_observed_hessian_curvature_arrays(
-        &target.likelihood,
-        &target.inverse_link,
-        &(&target.eta_hat + &ArrayView1::from(s)),
-        target.y.view(),
-        target.prior_weights.view(),
-    )?;
-    for (out, value) in out.iter_mut().zip(observed) {
-        *out = value;
+    let rule = crate::pirls::WorkingRowRule::new(&target.likelihood, &target.inverse_link)?;
+    for (k, i) in rows.enumerate() {
+        let (y, eta) = (target.y[i], target.eta_hat[i] + s[k]);
+        let displaced = crate::pirls::deviance_eta_row_on_measure(
+            i,
+            y,
+            eta,
+            &target.likelihood,
+            &target.inverse_link,
+            &target.row_measures[i],
+        )?;
+        score[k] = displaced.eta_score - target.base_neg_score_at_mode[i];
+        curvature[k] = rule.observed_row(i, y, eta, target.prior_weights[i])?[0];
     }
     Ok(())
 }
@@ -138,10 +95,11 @@ pub(super) enum PieceRule<'r> {
 
 /// Everything the Hessian reads besides the block target.
 pub(super) struct BlockCorrectionHessianInputs<'x> {
-    pub(super) axis_split: bool,
-    /// The rule each piece was integrated by (one piece for `m = 1`).
+    /// The rule each axis was integrated by.
     pub(super) piece_rules: &'x [PieceRule<'x>],
-    /// The eigensystem of `H` the block was drawn from.
+    /// A split block's mixed-axis rule and its node measure at this evaluation.
+    pub(super) mixed: Option<(&'x MixedAxisRule, &'x MixedAxisPosterior)>,
+    /// The eigensystem of `H` the block was drawn from, infinite along a null direction.
     pub(super) evals: &'x Array1<f64>,
     pub(super) evecs: &'x Array2<f64>,
     pub(super) block_cols: &'x [usize],
@@ -159,7 +117,7 @@ pub(super) struct BlockCorrectionCostHessian {
     pub(super) implied_gradient: Array1<f64>,
     /// Each piece's `V_k` from the nodes this module integrated.
     pub(super) piece_values: Vec<f64>,
-    /// `Ψ` from the nodes this module integrated, for a split block.
+    /// `Ψ` for a split block.
     pub(super) mixed_value: Option<f64>,
 }
 
@@ -239,7 +197,7 @@ impl Geometry<'_, '_> {
             .collect();
         let inverse = self.evals.mapv(f64::recip);
         // H β̇_j = −λ_j S_j β̂.
-        let beta_dot = -self.spectral_columns(&inverse, &columns_matrix(self.evecs.nrows(), &score));
+        let beta_dot = -self.spectral_columns(&inverse, &columns_matrix(0..self.evecs.nrows(), &score));
         let eta_dot = matrix_columns(&fast_ab(x, &beta_dot));
         let beta_dot = matrix_columns(&beta_dot);
         // Differentiating H β̇_j = −λ_j S_j β̂ along ρ_l, with
@@ -291,7 +249,7 @@ impl Geometry<'_, '_> {
         let mut b = fast_atb(
             x,
             &columns_matrix(
-                n,
+                0..n,
                 &(0..n_rho)
                     .map(|j| self.c * &mode.eta_dot[j] * &xu)
                     .collect::<Vec<_>>(),
@@ -361,11 +319,16 @@ impl Geometry<'_, '_> {
     }
 }
 
-/// Vectors of length `n` as the columns of a matrix.
-fn columns_matrix(n: usize, columns: &[Array1<f64>]) -> Array2<f64> {
-    let mut out = Array2::<f64>::zeros((n, columns.len()).f());
+/// The rows `rows` of a vector.
+fn on<'v>(rows: &Range<usize>, column: &'v Array1<f64>) -> ArrayView1<'v, f64> {
+    column.slice(ndarray::s![rows.clone()])
+}
+
+/// The rows `rows` of the vectors as the columns of a matrix.
+fn columns_matrix(rows: Range<usize>, columns: &[Array1<f64>]) -> Array2<f64> {
+    let mut out = Array2::<f64>::zeros((rows.len(), columns.len()).f());
     for (mut target, column) in out.columns_mut().into_iter().zip(columns) {
-        target.assign(column);
+        target.assign(&on(&rows, column));
     }
     out
 }
@@ -459,31 +422,19 @@ struct NodeRows {
     f_ee: Array1<f64>,
 }
 
-/// The rows of [`NodeRows`], where `f_ss` holds `ψ''(η̂+s)` beforehand.
+/// The rows of [`NodeRows`], where `f_s` holds `ψ'(η̂+s) − ψ'(η̂)` and `f_ss` holds
+/// `ψ''(η̂+s)` beforehand.
 struct ExcessDerivatives;
-impl RowKernel<0, 6, 5, 0> for ExcessDerivatives {
+impl RowKernel<0, 4, 5, 0> for ExcessDerivatives {
     #[inline(always)]
-    fn at(row: Row<0, 6, 5>) -> ([f64; 5], [f64; 0]) {
-        let [s, score, base_score, weight, c, d] = row.inputs;
-        let f_s = score - base_score - weight * s;
+    fn at(row: Row<0, 4, 5>) -> ([f64; 5], [f64; 0]) {
+        let [s, weight, c, d] = row.inputs;
+        let f_s = row.outputs[0] - weight * s;
         let f_ss = row.outputs[1] - weight;
         let f_e = f_s - 0.5 * c * s * s;
         let f_es = f_ss - c * s;
         let f_ee = f_es - 0.5 * d * s * s;
         ([f_s, f_ss, f_e, f_es, f_ee], [])
-    }
-}
-
-/// `∂²F/∂ρ_j∂ρ_l` of one node as a sum over its rows, from [`NodeRows`] and the
-/// motions of `η̂` and `s`.
-struct SecondMotion;
-impl RowKernel<0, 11, 0, 1> for SecondMotion {
-    #[inline(always)]
-    fn at(row: Row<0, 11, 0>) -> ([f64; 0], [f64; 1]) {
-        let [f_s, f_ss, f_e, f_es, f_ee, e_j, e_l, s_j, s_l, e_jl, s_jl] = row.inputs;
-        let along_l = f_ee * e_l + f_es * s_l;
-        let along_l_s = f_es * e_l + f_ss * s_l;
-        ([], [e_j * along_l + s_j * along_l_s + f_e * e_jl + f_s * s_jl])
     }
 }
 
@@ -502,65 +453,52 @@ impl NodeRows {
         }
     }
 
-    /// Overwrite the rows with those of the node at `s` with displaced score
-    /// `neg_score`.
+    /// Overwrite with the rows `rows` of a node that displaces them by `s`.
     fn evaluate(
         &mut self,
-        target: &Gam784BlockTarget<'_>,
         geometry: &Geometry<'_, '_>,
+        rows: Range<usize>,
         s: &[f64],
-        neg_score: &Array1<f64>,
     ) -> Result<(), EstimationError> {
+        let target = geometry.target;
         let Self { f_s, f_ss, f_e, f_es, f_ee } = self;
         let [f_s, f_ss, f_e, f_es, f_ee] = [f_s, f_ss, f_e, f_es, f_ee]
             .map(|rows| rows.as_slice_mut().expect("a node's rows are contiguous"));
-        displaced_row_curvature(target, s, f_ss)?;
-        sweep_rows::<ExcessDerivatives, 0, 6, 5, 0>(
+        displaced_rows(target, rows.clone(), s, f_s, f_ss)?;
+        let [weight, c, d] = [&target.weights_obs, geometry.c, geometry.d]
+            .map(|column| &contiguous(column)[rows.clone()]);
+        sweep_rows::<ExcessDerivatives, 0, 4, 5, 0>(
             [],
-            [
-                s,
-                contiguous(neg_score),
-                contiguous(&target.base_neg_score_at_mode),
-                contiguous(&target.weights_obs),
-                contiguous(geometry.c),
-                contiguous(geometry.d),
-            ],
+            [s, weight, c, d],
             [f_s, f_ss, f_e, f_es, f_ee],
         );
         Ok(())
     }
+}
 
-    /// `∂F/∂ρ_j = f_e·E_j + f_s·ṡ_j` for a node moving at `ṡ_j`.
-    fn gradient(&self, mode: &ModeMotion, s_dot: &[Array1<f64>]) -> Array1<f64> {
-        Array1::from_shape_fn(s_dot.len(), |j| {
-            self.f_e.dot(&mode.eta_dot[j]) + self.f_s.dot(&s_dot[j])
+/// What a pass over the nodes sums over its rows: every node's `∂F/∂ρ`, one row
+/// per node, and per ρ-pair the nodes' weighted `Σ_q ω_q ∂²F_q/∂ρ_j∂ρ_l`.
+struct NodeSums {
+    gradients: Array2<f64>,
+    seconds: Array1<f64>,
+}
+
+impl NodeSums {
+    /// The sums over `n` rows from those over a block of them. `n` alone fixes the
+    /// blocks and the order they are added in, so the bits do not depend on the
+    /// number of threads.
+    fn over_rows(
+        n: usize,
+        block: impl Fn(Range<usize>) -> Result<Self, EstimationError> + Sync,
+    ) -> Result<Self, EstimationError> {
+        let sums = par_deterministic_try_block_fold(n, block, |mut left: Self, right: Self| {
+            left.gradients += &right.gradients;
+            left.seconds += &right.seconds;
+            Ok(left)
+        })?;
+        sums.ok_or_else(|| {
+            EstimationError::InvalidInput("#784 ρ-Hessian: the block target has no rows".to_string())
         })
-    }
-
-    /// `∂²F/∂ρ_j∂ρ_l` for pair `k = (j, l)` of a node accelerating at `s_ddot`.
-    fn second(
-        &self,
-        mode: &ModeMotion,
-        s_dot: &[Array1<f64>],
-        s_ddot: &Array1<f64>,
-        k: usize,
-        (j, l): (usize, usize),
-    ) -> f64 {
-        let rows = [
-            &self.f_s,
-            &self.f_ss,
-            &self.f_e,
-            &self.f_es,
-            &self.f_ee,
-            &mode.eta_dot[j],
-            &mode.eta_dot[l],
-            &s_dot[j],
-            &s_dot[l],
-            &mode.eta_ddot[k],
-            s_ddot,
-        ];
-        let [second] = sweep_rows::<SecondMotion, 0, 11, 0, 1>([], rows.map(contiguous), []);
-        second
     }
 }
 
@@ -641,36 +579,38 @@ impl NodeMoments {
         }
     }
 
-    /// `E_p[∂²F/∂ρ_j∂ρ_l]` for every pair.
+    /// What the rows `rows`, which the moments hold, add to `E_p[∂²F/∂ρ_j∂ρ_l]`
+    /// for every pair.
     fn expected_second(
         &self,
         axis: &AxisMotion,
         mode: &ModeMotion,
         ends: &[AxisEnd],
         pairs: &[(usize, usize)],
+        rows: &Range<usize>,
     ) -> Array1<f64> {
-        let n = self.ee.len();
-        let eta_dot = columns_matrix(n, &mode.eta_dot);
-        let y_dot = columns_matrix(n, &axis.y_dot);
+        let eta_dot = columns_matrix(rows.clone(), &mode.eta_dot);
+        let y_dot = columns_matrix(rows.clone(), &axis.y_dot);
+        let y = on(rows, &axis.y);
         let ee = fast_xt_diag_y(&eta_dot, &self.ee, &eta_dot);
         let es = fast_xt_diag_y(&eta_dot, &self.es_tau, &y_dot);
         let ss = fast_xt_diag_y(&y_dot, &self.ss_tau, &y_dot);
-        let along_y = |m: &Array1<f64>| m * &axis.y;
+        let along_y = |m: &Array1<f64>| m * &y;
         // Per end, over j: E_jᵀ M_a Y, Ẏ_jᵀ M_a Y and Ẏ_j·M_a.
         let es_end: Vec<Array1<f64>> =
             self.es_end.iter().map(|m| fast_atv(&eta_dot, &along_y(m))).collect();
         let ss_tau_end: Vec<Array1<f64>> =
             self.ss_tau_end.iter().map(|m| fast_atv(&y_dot, &along_y(m))).collect();
         let s_end: Vec<Array1<f64>> = self.s_end.iter().map(|m| fast_atv(&y_dot, m)).collect();
-        let ss_end: Vec<f64> = self.ss_end.iter().map(|m| along_y(m).dot(&axis.y)).collect();
+        let ss_end: Vec<f64> = self.ss_end.iter().map(|m| along_y(m).dot(&y)).collect();
         Array1::from_shape_fn(pairs.len(), |k| {
             let (j, l) = pairs[k];
             let mut value = ee[(j, l)]
                 + es[(j, l)]
                 + es[(l, j)]
                 + ss[(j, l)]
-                + self.e.dot(&mode.eta_ddot[k])
-                + self.s_tau.dot(&axis.y_ddot[k]);
+                + self.e.dot(&on(rows, &mode.eta_ddot[k]))
+                + self.s_tau.dot(&on(rows, &axis.y_ddot[k]));
             for (a, end_a) in ends.iter().enumerate() {
                 let (a_j, a_l) = (end_a.dot[j], end_a.dot[l]);
                 value += a_l * (es_end[a][j] + ss_tau_end[a][j] + s_end[a][j])
@@ -684,6 +624,15 @@ impl NodeMoments {
             value
         })
     }
+}
+
+/// A node of a piece that carries mass: its posterior mass, its position `τ`, its
+/// sensitivity `σ_a` to each end and its own motion `τ̇_j`.
+struct PieceNode {
+    prob: f64,
+    tau: f64,
+    sigma: Vec<f64>,
+    tau_dot: Vec<f64>,
 }
 
 /// A piece is integrated on the corrector's own rule: the standard-normal
@@ -791,61 +740,69 @@ fn piece_second_order(
         nodes.push(node);
     }
     let draws = Array2::from_shape_fn((1, nodes.len()), |(_, q)| nodes[q].0 / sqrt_lambda);
-    let batched = piece_target.excess_with_displaced_neg_score_batch(&draws);
-    if batched.len() != nodes.len() {
+    let excesses = piece_target.excess_batch(&draws);
+    if excesses.len() != nodes.len() {
         crate::bail_invalid_estim!(
             "#784 ρ-Hessian: the excess batch returned {} nodes for {}",
-            batched.len(),
+            excesses.len(),
             nodes.len()
         );
     }
     let log_node_weights: Vec<f64> = nodes.iter().map(|&(_, _, ln_w)| ln_w).collect();
     let log_norm = positive_log_sum_exp(&log_node_weights);
-    let feasible: Vec<(f64, [f64; 2], f64, Array1<f64>)> = batched
+    let feasible: Vec<(f64, [f64; 2], f64)> = excesses
         .into_iter()
-        .zip(nodes.iter())
-        .filter_map(|((excess, ngs), &(tau, sensitivity, ln_w))| match ngs {
-            Some(ngs) if excess.is_finite() => Some((tau, sensitivity, ln_w - excess, ngs)),
-            _ => None,
-        })
+        .zip(&nodes)
+        .filter(|(excess, _)| excess.is_finite())
+        .map(|(excess, &(tau, sensitivity, ln_w))| (tau, sensitivity, ln_w - excess))
         .collect();
     if feasible.is_empty() {
         crate::bail_invalid_estim!("#784 ρ-Hessian: every node of the piece's rule was infeasible");
     }
-    let log_feasible_weights: Vec<f64> = feasible.iter().map(|(_, _, lw, _)| *lw).collect();
+    let log_feasible_weights: Vec<f64> = feasible.iter().map(|&(_, _, lw)| lw).collect();
     let log_mass = positive_log_sum_exp(&log_feasible_weights);
     let value = log_mass - log_norm + log_mass_of_interval;
 
-    let mut moments = NodeMoments::new(piece_target.eta_hat.len(), ends.len());
-    let mut row = NodeRows::zeros(piece_target.eta_hat.len());
-    let mut node_gradients: Vec<(f64, Array1<f64>)> = Vec::with_capacity(feasible.len());
-    for (tau, sensitivity, lw, ngs) in feasible {
-        let prob = (lw - log_mass).exp();
-        // A node whose mass rounds to zero adds nothing, and its row derivatives can overflow.
-        if prob == 0.0 {
-            continue;
-        }
-        // The displacement the excess and score were evaluated at, bit for bit:
-        // on a truncated axis a node can sit one rounding from the end `η = 0`.
-        let s = piece_target.displacement(ArrayView1::from(&[tau / sqrt_lambda]));
-        row.evaluate(piece_target, geometry, &s, &ngs)?;
-        // The node `s = Y τ` moves with the axis and, on a truncated axis, with
-        // the ends: ṡ_j = Ẏ_j τ + Y τ̇_j with τ̇_j = Σ_a σ_a ė_a,j.
-        let sigma: Vec<f64> = ends.iter().map(|end| sensitivity[end.side]).collect();
-        let tau_dot: Vec<f64> = (0..n_rho)
-            .map(|j| ends.iter().zip(&sigma).map(|(end, s_a)| s_a * end.dot[j]).sum())
-            .collect();
-        let f_s_y = row.f_s.dot(&axis.y);
-        let node_gradient = Array1::from_shape_fn(n_rho, |j| {
-            row.f_e.dot(&mode.eta_dot[j]) + tau * row.f_s.dot(&axis.y_dot[j]) + tau_dot[j] * f_s_y
-        });
-        moments.add(prob, tau, &sigma, &row, f_s_y);
-        node_gradients.push((prob, node_gradient));
-    }
-    let expected_second = moments.expected_second(axis, mode, &ends, pairs);
+    // The node `s = Y τ` moves with the axis and, on a truncated axis, with the
+    // ends: ṡ_j = Ẏ_j τ + Y τ̇_j with τ̇_j = Σ_a σ_a ė_a,j. A node whose mass rounds
+    // to zero adds nothing, and its row derivatives can overflow.
+    let nodes: Vec<PieceNode> = feasible
+        .into_iter()
+        .map(|(tau, sensitivity, lw)| {
+            let sigma: Vec<f64> = ends.iter().map(|end| sensitivity[end.side]).collect();
+            let tau_dot = (0..n_rho)
+                .map(|j| ends.iter().zip(&sigma).map(|(end, s_a)| s_a * end.dot[j]).sum())
+                .collect();
+            PieceNode { prob: (lw - log_mass).exp(), tau, sigma, tau_dot }
+        })
+        .filter(|node| node.prob > 0.0)
+        .collect();
+    let NodeSums { gradients: node_gradients, seconds: expected_second } =
+        NodeSums::over_rows(axis.y.len(), |rows| {
+            let mut moments = NodeMoments::new(rows.len(), ends.len());
+            let mut row = NodeRows::zeros(rows.len());
+            let mut s = vec![0.0; rows.len()];
+            let mut gradients = Array2::<f64>::zeros((nodes.len(), n_rho));
+            for (node, mut gradient) in nodes.iter().zip(gradients.rows_mut()) {
+                // The displacement the excess was evaluated at, bit for bit: on a
+                // truncated axis a node can sit one rounding from the end `η = 0`.
+                let t = [node.tau / sqrt_lambda];
+                piece_target.displacement(rows.clone(), ArrayView1::from(&t), &mut s);
+                row.evaluate(geometry, rows.clone(), &s)?;
+                let f_s_y = row.f_s.dot(&on(&rows, &axis.y));
+                for (j, gradient) in gradient.iter_mut().enumerate() {
+                    *gradient = row.f_e.dot(&on(&rows, &mode.eta_dot[j]))
+                        + node.tau * row.f_s.dot(&on(&rows, &axis.y_dot[j]))
+                        + node.tau_dot[j] * f_s_y;
+                }
+                moments.add(node.prob, node.tau, &node.sigma, &row, f_s_y);
+            }
+            let seconds = moments.expected_second(axis, mode, &ends, pairs, &rows);
+            Ok(NodeSums { gradients, seconds })
+        })?;
     let mut node_gradient_mean = Array1::<f64>::zeros(n_rho);
-    for (prob, g) in &node_gradients {
-        node_gradient_mean.scaled_add(*prob, g);
+    for (node, g) in nodes.iter().zip(node_gradients.rows()) {
+        node_gradient_mean.scaled_add(node.prob, &g);
     }
     // The cost is −V: E_p[∂²F] − Var_p(∂F) − ∂² ln Z, with gradient
     // E_p[∂F] − ∂ ln Z.
@@ -858,8 +815,8 @@ fn piece_second_order(
     let mut hessian = Array2::<f64>::zeros((n_rho, n_rho));
     for (k, &(j, l)) in pairs.iter().enumerate() {
         let mut h = expected_second[k];
-        for (prob, g) in &node_gradients {
-            h -= prob * (g[j] - node_gradient_mean[j]) * (g[l] - node_gradient_mean[l]);
+        for (node, g) in nodes.iter().zip(node_gradients.rows()) {
+            h -= node.prob * (g[j] - node_gradient_mean[j]) * (g[l] - node_gradient_mean[l]);
         }
         for a in &ends {
             h -= a.log_mass_gradient * a.ddot[k] - a.value * a.log_mass_gradient * a.dot[j] * a.dot[l];
@@ -910,22 +867,13 @@ pub(super) fn block_correction_cost_hessian(
         })
         .collect();
 
-    let piece_count = if inputs.axis_split { m } else { 1 };
-    if inputs.piece_rules.len() != piece_count {
-        crate::bail_invalid_estim!(
-            "#784 ρ-Hessian: {} piece rules for {piece_count} pieces",
-            inputs.piece_rules.len()
-        );
-    }
-    if !inputs.axis_split && m != 1 {
-        crate::bail_invalid_estim!(
-            "#784 ρ-Hessian: a {m}-axis block under one tensor rule has no closed-form Hessian"
-        );
+    if inputs.piece_rules.len() != m {
+        crate::bail_invalid_estim!("#784 ρ-Hessian: {} piece rules for {m} axes", inputs.piece_rules.len());
     }
     let mut hessian = Array2::<f64>::zeros((n_rho, n_rho));
     let mut implied_gradient = Array1::<f64>::zeros(n_rho);
-    let mut piece_values = Vec::with_capacity(piece_count);
-    for k in 0..piece_count {
+    let mut piece_values = Vec::with_capacity(m);
+    for k in 0..m {
         let axis_target = block_axis_target(target, k);
         let piece = piece_second_order(
             &axis_target,
@@ -939,13 +887,14 @@ pub(super) fn block_correction_cost_hessian(
         piece_values.push(piece.value);
     }
 
-    let mixed_value = if inputs.axis_split {
-        let mixed = mixed_axis_second_order(target, &axes, &mode, &geometry)?;
-        hessian += &mixed.hessian;
-        implied_gradient += &mixed.gradient;
-        Some(mixed.value)
-    } else {
-        None
+    let mixed_value = match inputs.mixed {
+        Some((rule, posterior)) => {
+            let mixed = mixed_axis_second_order(target, rule, posterior, &axes, &mode, &geometry)?;
+            hessian += &mixed.hessian;
+            implied_gradient += &mixed.gradient;
+            Some(mixed.value)
+        }
+        None => None,
     };
     Ok(BlockCorrectionCostHessian {
         hessian,
@@ -955,77 +904,157 @@ pub(super) fn block_correction_cost_hessian(
     })
 }
 
-/// `Ψ` of a split block with its cost-side ρ-gradient and ρ-Hessian.
+/// The row sums that the second derivatives of the mixed-axis nodes share.
 ///
-/// Every node `z` of the rule sits at `s = Σ_r z_r Y_r` with `z` fixed, so it
-/// moves at `ṡ_j = Σ_r z_r Ẏ_{r,j}` and `s̈_jl = Σ_r z_r Ÿ_{r,jl}`. The block
-/// target is evaluated once, with its displaced scores, and each feasible
-/// node's `∂ΔF` and `∂²ΔF` are kept for [`mixed_axis_cost_second_order`].
+/// A node `z` of weight `ω` moves at `ṡ_j = Σ_r z_r Ẏ_{r,j}` and accelerates at
+/// `s̈_jl = Σ_r z_r Ÿ_{r,jl}`. With `⟨·⟩` the ω-weighted sum over the nodes,
+///
+/// ```text
+///   ⟨∂²ΔF/∂ρ_j∂ρ_l⟩ = E_jᵀ⟨F_ee⟩E_l + ⟨F_e⟩·η̈_jl
+///     + Σ_r (E_jᵀ⟨z_r F_es⟩Ẏ_{r,l} + E_lᵀ⟨z_r F_es⟩Ẏ_{r,j} + ⟨z_r f_s⟩·Ÿ_{r,jl})
+///     + Σ_rq Ẏ_{r,j}ᵀ⟨z_r z_q F_ss⟩Ẏ_{q,l},
+/// ```
+///
+/// so a node is read once, however many pairs there are.
+struct MixedNodeMoments {
+    ee: Array1<f64>,
+    e: Array1<f64>,
+    /// Per axis `⟨z_r F_es⟩` and `⟨z_r f_s⟩`.
+    es: Vec<Array1<f64>>,
+    s: Vec<Array1<f64>>,
+    /// `⟨z_r z_q F_ss⟩` at [`Self::axis_pair`].
+    ss: Vec<Array1<f64>>,
+}
+
+impl MixedNodeMoments {
+    fn zeros(n: usize, m: usize) -> Self {
+        let rows = |count: usize| vec![Array1::<f64>::zeros(n); count];
+        Self {
+            ee: Array1::zeros(n),
+            e: Array1::zeros(n),
+            es: rows(m),
+            s: rows(m),
+            ss: rows(m * (m + 1) / 2),
+        }
+    }
+
+    fn axis_pair(r: usize, q: usize) -> usize {
+        let (low, high) = (r.min(q), r.max(q));
+        high * (high + 1) / 2 + low
+    }
+
+    /// Adds a node of weight `weight` that moves the axes `moved`, each `(r, z_r)`.
+    fn add(&mut self, weight: f64, moved: &[(usize, f64)], rows: &NodeRows) {
+        self.ee.scaled_add(weight, &rows.f_ee);
+        self.e.scaled_add(weight, &rows.f_e);
+        for (k, &(r, z_r)) in moved.iter().enumerate() {
+            self.es[r].scaled_add(weight * z_r, &rows.f_es);
+            self.s[r].scaled_add(weight * z_r, &rows.f_s);
+            for &(q, z_q) in &moved[..=k] {
+                self.ss[Self::axis_pair(r, q)].scaled_add(weight * z_r * z_q, &rows.f_ss);
+            }
+        }
+    }
+
+    /// What the rows `rows`, which the moments hold, add to `⟨∂²ΔF/∂ρ_j∂ρ_l⟩` for
+    /// every pair.
+    fn seconds(
+        &self,
+        axes: &[AxisMotion],
+        mode: &ModeMotion,
+        pairs: &[(usize, usize)],
+        rows: &Range<usize>,
+    ) -> Array1<f64> {
+        // Per `l`, what `E_j` and what each `Ẏ_{r,j}` is contracted with.
+        let along: Vec<(Array1<f64>, Vec<Array1<f64>>)> = (0..mode.eta_dot.len())
+            .map(|l| {
+                let e_l = on(rows, &mode.eta_dot[l]);
+                let mut with_mode = &self.ee * &e_l;
+                for (es, axis) in self.es.iter().zip(axes) {
+                    with_mode += &(es * &on(rows, &axis.y_dot[l]));
+                }
+                let with_axes = self
+                    .es
+                    .iter()
+                    .enumerate()
+                    .map(|(r, es)| {
+                        let mut with_axis = es * &e_l;
+                        for (q, axis) in axes.iter().enumerate() {
+                            let ss = &self.ss[Self::axis_pair(r, q)];
+                            with_axis += &(ss * &on(rows, &axis.y_dot[l]));
+                        }
+                        with_axis
+                    })
+                    .collect();
+                (with_mode, with_axes)
+            })
+            .collect();
+        Array1::from_shape_fn(pairs.len(), |k| {
+            let (j, l) = pairs[k];
+            let (with_mode, with_axes) = &along[l];
+            let mut value = with_mode.dot(&on(rows, &mode.eta_dot[j]))
+                + self.e.dot(&on(rows, &mode.eta_ddot[k]));
+            for ((axis, with_axis), s) in axes.iter().zip(with_axes).zip(&self.s) {
+                value += with_axis.dot(&on(rows, &axis.y_dot[j])) + s.dot(&on(rows, &axis.y_ddot[k]));
+            }
+            value
+        })
+    }
+}
+
+/// `Ψ` of a split block with its cost-side ρ-gradient and ρ-Hessian, on the nodes
+/// of `rule` under the measure `posterior`.
+///
+/// Every node `z` sits at `s = Σ_r z_r Y_r` with `z` fixed. Each node that carries
+/// mass keeps its own `∂ΔF`, which the variances of `∂²Ψ` read; the `∂²ΔF` enter
+/// only through their sum under the node measure ([`MixedNodeMoments`]).
 fn mixed_axis_second_order(
     target: &Gam784BlockTarget<'_>,
+    rule: &MixedAxisRule,
+    posterior: &MixedAxisPosterior,
     axes: &[AxisMotion],
     mode: &ModeMotion,
     geometry: &Geometry<'_, '_>,
 ) -> Result<PieceSecondOrder, EstimationError> {
-    let m = axes.len();
-    let n = target.eta_hat.len();
     let n_rho = target.lambdas.len();
     let pairs = &geometry.pairs;
-    let rule = MixedAxisRule::new(m);
-    let q = rule.node_count();
     let inv_sqrt = target.block_lambdas.mapv(|lambda| lambda.sqrt().recip());
-    let mut excesses = vec![f64::NAN; q];
-    let mut node_gradients = Array2::<f64>::zeros((q, n_rho));
-    let mut node_seconds = Array2::<f64>::zeros((q, pairs.len()));
-    // One node's displacement, its motions and its row derivatives are live at
-    // a time.
-    let fixed_bytes = n
-        .saturating_mul(7 + n_rho)
-        .saturating_mul(std::mem::size_of::<f64>());
-    let mut row = NodeRows::zeros(n);
-    let mut s_dot = vec![Array1::<f64>::zeros(n); n_rho];
-    let mut s_ddot = Array1::<f64>::zeros(n);
-    visit_mixed_axis_nodes(target, &rule, true, fixed_bytes, |start, z, results| {
-        for (k, (excess, score)) in results.into_iter().enumerate() {
-            let node = start + k;
-            excesses[node] = excess;
-            if !excess.is_finite() {
-                continue;
-            }
-            let Some(score) = score else {
-                crate::bail_invalid_estim!(
-                    "#784 ρ-Hessian: mixed-axis node {node} is feasible and has no displaced score"
-                );
-            };
-            // Most nodes move one to three axes; the others contribute nothing.
-            let moved: Vec<(f64, &AxisMotion)> = axes
-                .iter()
-                .enumerate()
-                .filter_map(|(r, axis)| (z[(r, k)] != 0.0).then_some((z[(r, k)], axis)))
-                .collect();
-            // `out = Σ_r z_r y_r` over the moved axes.
-            let combine = |out: &mut Array1<f64>, y: &dyn Fn(&AxisMotion) -> &Array1<f64>| {
-                out.fill(0.0);
-                for &(z_r, axis) in &moved {
-                    out.scaled_add(z_r, y(axis));
+    let mut carries_mass = vec![false; rule.node_count()];
+    for &(node, _) in posterior.pieces.iter().flat_map(|piece| &piece.nodes) {
+        carries_mass[node] = true;
+    }
+    // Each such node with its block displacement `t` and the axes it moves, at
+    // most three of them.
+    let nodes: Vec<(usize, Array1<f64>, Vec<(usize, f64)>)> = (0..rule.node_count())
+        .filter(|&node| carries_mass[node])
+        .map(|node| {
+            let z = rule.nodes.column(node);
+            let moved: Vec<(usize, f64)> =
+                z.iter().copied().enumerate().filter(|&(_, z_r)| z_r != 0.0).collect();
+            (node, &z * &inv_sqrt, moved)
+        })
+        .collect();
+    let sums = NodeSums::over_rows(target.eta_hat.len(), |rows| {
+        let mut moments = MixedNodeMoments::zeros(rows.len(), axes.len());
+        let mut row = NodeRows::zeros(rows.len());
+        let mut s = vec![0.0; rows.len()];
+        let mut gradients = Array2::<f64>::zeros((rule.node_count(), n_rho));
+        for (node, t, moved) in &nodes {
+            target.displacement(rows.clone(), t.view(), &mut s);
+            row.evaluate(geometry, rows.clone(), &s)?;
+            for (j, gradient) in gradients.row_mut(*node).iter_mut().enumerate() {
+                *gradient = row.f_e.dot(&on(&rows, &mode.eta_dot[j]));
+                for &(r, z_r) in moved {
+                    *gradient += z_r * row.f_s.dot(&on(&rows, &axes[r].y_dot[j]));
                 }
-            };
-            for (j, out) in s_dot.iter_mut().enumerate() {
-                combine(out, &|axis| &axis.y_dot[j]);
             }
-            let t = &z.column(k) * &inv_sqrt;
-            row.evaluate(target, geometry, &target.displacement(t.view()), &score)?;
-            node_gradients.row_mut(node).assign(&row.gradient(mode, &s_dot));
-            for (p, &pair) in pairs.iter().enumerate() {
-                combine(&mut s_ddot, &|axis| &axis.y_ddot[p]);
-                node_seconds[(node, p)] = row.second(mode, &s_dot, &s_ddot, p, pair);
-            }
+            moments.add(posterior.node_weights[*node], moved, &row);
         }
-        Ok(())
+        let seconds = moments.seconds(axes, mode, pairs, &rows);
+        Ok(NodeSums { gradients, seconds })
     })?;
-    let posterior = rule.posterior(&excesses)?;
     let (gradient, hessian) =
-        mixed_axis_cost_second_order(&posterior, &node_gradients, &node_seconds, pairs);
+        mixed_axis_cost_second_order(posterior, &sums.gradients, &sums.seconds, pairs);
     Ok(PieceSecondOrder {
         value: posterior.value,
         gradient,
@@ -1034,45 +1063,42 @@ fn mixed_axis_second_order(
 }
 
 /// `∂(−Ψ)/∂ρ` and `∂²(−Ψ)/∂ρ∂ρᵀ` from each node's `g = ∂ΔF/∂ρ` (row `z` of
-/// `node_gradients`) and `h_jl = ∂²ΔF/∂ρ_j∂ρ_l` (row `z` of `node_seconds`,
-/// one column per pair).
+/// `node_gradients`) and, per pair, `Σ_z ω(z) h_jl(z)` with `h_jl = ∂²ΔF/∂ρ_j∂ρ_l`
+/// and `ω` the node measure.
 ///
 /// With `f_T = log Σ w_T e^{−ΔF} − log Σ w_T` and `p_T` its node posterior,
 /// `∂f_T = −E_{p_T}[g]` and `∂²f_T = Var_{p_T}(g) − E_{p_T}[h]`, so
 ///
 ///   ∂(−Ψ)  = Σ_T κ_T E_{p_T}[g],
-///   ∂²(−Ψ) = Σ_T κ_T (E_{p_T}[h] − Var_{p_T}(g)).
+///   ∂²(−Ψ) = Σ_z ω(z) h(z) − Σ_T κ_T Var_{p_T}(g),   ω = Σ_T κ_T p_T.
 ///
 /// Only a piece's feasible nodes are read.
 fn mixed_axis_cost_second_order(
     posterior: &MixedAxisPosterior,
     node_gradients: &Array2<f64>,
-    node_seconds: &Array2<f64>,
+    seconds: &Array1<f64>,
     pairs: &[(usize, usize)],
 ) -> (Array1<f64>, Array2<f64>) {
     let n_rho = node_gradients.ncols();
     let mut gradient = Array1::<f64>::zeros(n_rho);
-    let mut hessian = Array2::<f64>::zeros((n_rho, n_rho));
+    let mut curvature = seconds.clone();
     for piece in &posterior.pieces {
         let mut mean = Array1::<f64>::zeros(n_rho);
         for &(node, prob) in &piece.nodes {
             mean.scaled_add(prob, &node_gradients.row(node));
         }
-        let mut second = vec![0.0_f64; pairs.len()];
         for &(node, prob) in &piece.nodes {
             let centred = &node_gradients.row(node) - &mean;
-            for (k, &(j, l)) in pairs.iter().enumerate() {
-                second[k] += prob * (node_seconds[(node, k)] - centred[j] * centred[l]);
+            for (value, &(j, l)) in curvature.iter_mut().zip(pairs) {
+                *value -= piece.coefficient * prob * centred[j] * centred[l];
             }
         }
         gradient.scaled_add(piece.coefficient, &mean);
-        for (k, &(j, l)) in pairs.iter().enumerate() {
-            let h = piece.coefficient * second[k];
-            hessian[(j, l)] += h;
-            if j != l {
-                hessian[(l, j)] += h;
-            }
-        }
+    }
+    let mut hessian = Array2::<f64>::zeros((n_rho, n_rho));
+    for (&value, &(j, l)) in curvature.iter().zip(pairs) {
+        hessian[(j, l)] = value;
+        hessian[(l, j)] = value;
     }
     (gradient, hessian)
 }
@@ -1127,7 +1153,13 @@ mod mixed_axis_second_order_tests {
             }
         }
         let posterior = rule.posterior(&excesses).expect("posterior");
-        mixed_axis_cost_second_order(&posterior, &gradients, &seconds, &pairs)
+        let mut weighted = Array1::<f64>::zeros(pairs.len());
+        for (&weight, h) in posterior.node_weights.iter().zip(seconds.rows()) {
+            if weight != 0.0 {
+                weighted.scaled_add(weight, &h);
+            }
+        }
+        mixed_axis_cost_second_order(&posterior, &gradients, &weighted, &pairs)
     }
 
     #[test]
@@ -1234,7 +1266,7 @@ mod mixed_axis_second_order_tests {
                 }
                 moments.add(*prob, *tau, &sigma, rows, f_s_y);
             }
-            let contracted = moments.expected_second(&axis, &mode, &ends, &pairs);
+            let contracted = moments.expected_second(&axis, &mode, &ends, &pairs, &(0..n));
             let scale = reference.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
             for k in 0..pairs.len() {
                 assert!(
@@ -1243,6 +1275,97 @@ mod mixed_axis_second_order_tests {
                     ends.len(),
                     pairs[k],
                     contracted[k],
+                    reference[k],
+                );
+            }
+        }
+    }
+
+    /// The shared row sums of the mixed-axis nodes equal the per-node, per-pair
+    /// second derivatives they replace, whole and cut into two ranges of rows.
+    #[test]
+    fn mixed_node_moments_match_the_per_node_second_derivatives() {
+        let (n, n_rho, m) = (11usize, 3usize, 4usize);
+        let pairs = rho_pairs(n_rho);
+        let row = |seed: f64| Array1::from_shape_fn(n, |i| ((i as f64 + 1.0) * seed).sin());
+        let rows = |seed: f64, step: f64, count: usize| -> Vec<Array1<f64>> {
+            (0..count).map(|k| row(seed + step * k as f64)).collect()
+        };
+        let mode = ModeMotion {
+            eta_dot: rows(0.71, 0.13, n_rho),
+            eta_ddot: rows(0.37, 0.29, pairs.len()),
+            w_ddot: rows(0.53, 0.17, pairs.len()),
+        };
+        let axes: Vec<AxisMotion> = (0..m)
+            .map(|r| {
+                let shift = 0.07 * r as f64;
+                AxisMotion {
+                    y: row(1.19 + shift),
+                    y_dot: rows(0.43 + shift, 0.31, n_rho),
+                    y_ddot: rows(0.61 + shift, 0.23, pairs.len()),
+                }
+            })
+            .collect();
+        let nodes: Vec<(f64, Vec<(usize, f64)>, NodeRows)> = [
+            (0.7, vec![]),
+            (-0.4, vec![(2, 1.7)]),
+            (1.3, vec![(0, -1.7), (3, 1.7)]),
+            (-2.1, vec![(1, 1.7), (2, -1.7), (3, -1.7)]),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(q, (weight, moved))| {
+            let seed = 0.3 + 0.11 * q as f64;
+            let rows = NodeRows {
+                f_s: row(seed + 0.01),
+                f_ss: row(seed + 0.02),
+                f_e: row(seed + 0.03),
+                f_es: row(seed + 0.04),
+                f_ee: row(seed + 0.05),
+            };
+            (weight, moved, rows)
+        })
+        .collect();
+        let mut reference = Array1::<f64>::zeros(pairs.len());
+        for (weight, moved, rows) in &nodes {
+            let moving = |y: &dyn Fn(&AxisMotion) -> Array1<f64>| {
+                moved.iter().fold(Array1::<f64>::zeros(n), |sum, &(r, z_r)| sum + y(&axes[r]) * z_r)
+            };
+            let s_dot: Vec<Array1<f64>> =
+                (0..n_rho).map(|j| moving(&|axis: &AxisMotion| axis.y_dot[j].clone())).collect();
+            for (k, &(j, l)) in pairs.iter().enumerate() {
+                let (e_j, e_l) = (&mode.eta_dot[j], &mode.eta_dot[l]);
+                reference[k] += weight
+                    * ((&rows.f_ee * e_j).dot(e_l)
+                        + (&rows.f_es * e_j).dot(&s_dot[l])
+                        + (&rows.f_es * e_l).dot(&s_dot[j])
+                        + (&rows.f_ss * &s_dot[j]).dot(&s_dot[l])
+                        + rows.f_e.dot(&mode.eta_ddot[k])
+                        + rows.f_s.dot(&moving(&|axis: &AxisMotion| axis.y_ddot[k].clone())));
+            }
+        }
+        let shared = |range: Range<usize>| {
+            let mut moments = MixedNodeMoments::zeros(range.len(), m);
+            for (weight, moved, rows) in &nodes {
+                let block = NodeRows {
+                    f_s: on(&range, &rows.f_s).to_owned(),
+                    f_ss: on(&range, &rows.f_ss).to_owned(),
+                    f_e: on(&range, &rows.f_e).to_owned(),
+                    f_es: on(&range, &rows.f_es).to_owned(),
+                    f_ee: on(&range, &rows.f_ee).to_owned(),
+                };
+                moments.add(*weight, moved, &block);
+            }
+            moments.seconds(&axes, &mode, &pairs, &range)
+        };
+        let scale = reference.iter().fold(1.0_f64, |most, value| most.max(value.abs()));
+        for (cut, seconds) in [("whole", shared(0..n)), ("two ranges", shared(0..4) + shared(4..n))] {
+            for k in 0..pairs.len() {
+                assert!(
+                    (seconds[k] - reference[k]).abs() <= 1e-12 * scale,
+                    "{cut}, pair {:?}: shared {} against per-node {}",
+                    pairs[k],
+                    seconds[k],
                     reference[k],
                 );
             }

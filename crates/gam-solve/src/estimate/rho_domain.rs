@@ -19,13 +19,18 @@
 //! unpenalized to the gradient's resolution. Between the two the criterion's
 //! gradient resolves the term. A search reaching either edge has found a
 //! structural result, not a wall.
+//!
+//! That counts degrees of freedom only. A Gaussian criterion also carries the
+//! penalty's energy in its estimate of the variance, and beside a very large
+//! coefficient that moves the lower edge further down ([`lower_past_energy`]).
 
 use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use faer::Side;
-use gam_linalg::faer_ndarray::FaerEigh;
+use gam_linalg::faer_ndarray::{FaerEigh, fast_xt_diag_x_with_parallelism, pool_parallelism};
 use gam_linalg::matrix::DesignMatrix;
+use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work;
 use gam_terms::construction::CanonicalPenalty;
-use ndarray::{Array1, Array2, ArrayView1, Axis, s};
+use ndarray::{Array1, Array2, ArrayView1, s};
 
 /// Generalized eigenvalues `γ_j` of the Gram `G = XᵀX` (or `XᵀWX`) against the
 /// penalty `S` on the penalty's range space, quotiented by `ker(S)`: with
@@ -486,8 +491,9 @@ pub(crate) fn resolvability_domain_from_design(
     design: &DesignMatrix,
     penalties: &[CanonicalPenalty],
 ) -> Result<(Array1<f64>, Array1<f64>), String> {
-    resolvability_domain_and_limit_faces_from_design(weights, design, penalties)
-        .map(|domain| (domain.lower, domain.upper))
+    let curvature = PenaltyRangeGrams::from_design(weights, design, penalties)?;
+    let domain = resolvability_domain_and_limit_faces(Some(&curvature), penalties);
+    Ok((domain.lower, domain.upper))
 }
 
 /// The #2812 resolvability domain with the kind of each of its faces (#2954).
@@ -507,12 +513,43 @@ pub(crate) struct ResolvabilityDomain {
     pub(crate) upper_is_limit: Vec<bool>,
 }
 
+/// `lower`, or an edge below it for a penalty that a Gaussian criterion still resolves there.
+///
+/// The criterion has `½ν·ln(RSS + Σλβ̂ᵀSβ̂)`. For a term without degrees of freedom left it is
+/// smallest where the energy `λβ̂ᵀSβ̂` is one residual variance for each penalized direction. That
+/// lies below `√ε γ_min` for a coefficient more than `ε^(−1/4)`, about 8,000, standard errors from
+/// zero. A search held above it adds the energy to the variance, and every other smooth is judged by
+/// that sum and flattened. The range then ends where the energy is `√ε` of one variance.
+///
+/// `variance` and `energy = β̂ᵀSβ̂` are those of a fit that hardly penalizes the term.
+pub fn lower_past_energy(lower: f64, variance: f64, energy: f64) -> f64 {
+    let one_variance = (variance / energy).ln();
+    if one_variance < lower {
+        (one_variance + log_gradient_resolution()).max(gam_problem::LOG_STRENGTH_MIN)
+    } else {
+        lower
+    }
+}
+
+impl ResolvabilityDomain {
+    /// [`lower_past_energy`] for each lower edge that stands for the unpenalized fit.
+    pub(crate) fn lower_past_energies(&mut self, variance: f64, energies: &[f64]) {
+        for (k, &energy) in energies.iter().enumerate() {
+            if self.lower_is_limit[k] {
+                self.lower[k] = lower_past_energy(self.lower[k], variance, energy);
+                self.lower_is_limit[k] = self.lower[k] > gam_problem::LOG_STRENGTH_MIN;
+            }
+        }
+    }
+}
+
 /// The weighted Gram `X_rᵀ W X_r` of each range's columns `r`. A sparse design
 /// is read column by column: a range whose columns share no row gets only its
 /// diagonal `Σ w x²`, any other range the exact products of its column pairs.
-/// A dense or lazy design is streamed in the library's byte-balanced row chunks
-/// (`byte_balanced_row_chunk`), so no `p × p` matrix is formed, and a range
-/// Gram that comes out exactly diagonal is kept as its diagonal.
+/// A dense or lazy design is read in the library's byte-balanced row chunks
+/// (`byte_balanced_row_chunk`), several at once, so no `p × p` matrix is formed.
+/// The chunks' Grams are added in a fixed tree, whatever the number of threads,
+/// and a range Gram that comes out exactly diagonal is kept as its diagonal.
 fn range_grams(
     weights: ArrayView1<'_, f64>,
     design: &DesignMatrix,
@@ -572,26 +609,31 @@ fn range_grams(
         }
         return Ok(grams);
     }
-    let mut grams: Vec<Array2<f64>> = ranges
-        .iter()
-        .map(|range| Array2::<f64>::zeros((range.len(), range.len())))
-        .collect();
     let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, n);
-    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
-    for start in (0..n).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(n);
-        let rows = end - start;
-        design
-            .row_chunk_into(start..end, chunk.slice_mut(s![0..rows, ..]))
-            .map_err(|err| format!("ρ-domain Gram failed to stream design rows: {err}"))?;
-        let row_weights = weights.slice(s![start..end]).insert_axis(Axis(1));
-        for (range, gram) in ranges.iter().zip(grams.iter_mut()) {
-            let block = chunk.slice(s![0..rows, range.clone()]);
-            let weighted = &block * &row_weights;
-            *gram += &block.t().dot(&weighted);
-        }
-    }
+    let grams = par_deterministic_try_block_fold_by_work(
+        n.div_ceil(chunk_rows),
+        chunk_rows,
+        |chunks| {
+            let rows = chunks.start * chunk_rows..(chunks.end * chunk_rows).min(n);
+            let chunk = design
+                .try_row_chunk(rows.clone())
+                .map_err(|err| format!("ρ-domain Gram failed to stream design rows: {err}"))?;
+            let row_weights = weights.slice(s![rows]);
+            let gram = |range: &std::ops::Range<usize>| {
+                let block = chunk.slice(s![.., range.clone()]);
+                fast_xt_diag_x_with_parallelism(&block, &row_weights, pool_parallelism())
+            };
+            Ok::<_, String>(ranges.iter().map(gram).collect::<Vec<_>>())
+        },
+        |mut left, right| {
+            for (sum, part) in left.iter_mut().zip(&right) {
+                *sum += part;
+            }
+            Ok(left)
+        },
+    )?;
     Ok(grams
+        .unwrap_or_else(|| ranges.iter().map(|r| Array2::zeros((r.len(), r.len()))).collect())
         .into_iter()
         .map(|gram| match exact_diagonal(&gram) {
             Some(diagonal) => RangeGram::Diagonal(diagonal),
@@ -600,34 +642,85 @@ fn range_grams(
         .collect())
 }
 
-pub(crate) fn resolvability_domain_and_limit_faces_from_design(
-    weights: ArrayView1<'_, f64>,
-    design: &DesignMatrix,
-    penalties: &[CanonicalPenalty],
-) -> Result<ResolvabilityDomain, String> {
-    let n = design.nrows();
-    let p = design.ncols();
-    if weights.len() != n {
-        return Err(format!(
-            "ρ-domain Gram: {} weights for a design with {n} rows",
-            weights.len()
-        ));
-    }
-    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
-    for penalty in penalties {
-        let range = &penalty.col_range;
-        if range.start < range.end && range.end <= p && !ranges.contains(range) {
-            ranges.push(range.clone());
+/// The data curvature `X_rᵀWX_r` on each distinct column range `r` the
+/// penalties sit on. The λ search reads both its domain and its start from this
+/// one object, so the rows are walked once for the two.
+pub(crate) struct PenaltyRangeGrams {
+    ranges: Vec<std::ops::Range<usize>>,
+    grams: Vec<RangeGram>,
+}
+
+impl PenaltyRangeGrams {
+    fn distinct_ranges(penalties: &[CanonicalPenalty], p: usize) -> Vec<std::ops::Range<usize>> {
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        for penalty in penalties {
+            let range = &penalty.col_range;
+            if range.start < range.end && range.end <= p && !ranges.contains(range) {
+                ranges.push(range.clone());
+            }
         }
+        ranges
     }
-    let grams = range_grams(weights, design, &ranges)?;
+
+    /// One pass over the rows of `design` at row weights `weights`.
+    pub(crate) fn from_design(
+        weights: ArrayView1<'_, f64>,
+        design: &DesignMatrix,
+        penalties: &[CanonicalPenalty],
+    ) -> Result<Self, String> {
+        if weights.len() != design.nrows() {
+            return Err(format!(
+                "ρ-domain Gram: {} weights for a design with {} rows",
+                weights.len(),
+                design.nrows()
+            ));
+        }
+        let ranges = Self::distinct_ranges(penalties, design.ncols());
+        let grams = range_grams(weights, design, &ranges)?;
+        Ok(Self { ranges, grams })
+    }
+
+    /// The same blocks read from a `XᵀWX` the caller already holds.
+    pub(crate) fn from_gram(gram: &Array2<f64>, penalties: &[CanonicalPenalty]) -> Self {
+        let ranges = Self::distinct_ranges(penalties, gram.nrows());
+        let grams = ranges
+            .iter()
+            .map(|range| {
+                let block = gram.slice(s![range.clone(), range.clone()]);
+                match exact_diagonal(&block) {
+                    Some(diagonal) => RangeGram::Diagonal(diagonal),
+                    None => RangeGram::Dense(block.to_owned()),
+                }
+            })
+            .collect();
+        Self { ranges, grams }
+    }
+
+    fn get(&self, range: &std::ops::Range<usize>) -> Option<&RangeGram> {
+        let index = self.ranges.iter().position(|held| held == range)?;
+        self.grams.get(index)
+    }
+
+    /// `diag(X_rᵀWX_r)`, or `None` for a range no penalty sits on.
+    pub(crate) fn diagonal(&self, range: &std::ops::Range<usize>) -> Option<Array1<f64>> {
+        self.get(range).map(|gram| match gram {
+            RangeGram::Dense(gram) => gram.diag().to_owned(),
+            RangeGram::Diagonal(diagonal) => diagonal.clone(),
+        })
+    }
+}
+
+pub(crate) fn resolvability_domain_and_limit_faces(
+    curvature: Option<&PenaltyRangeGrams>,
+    penalties: &[CanonicalPenalty],
+) -> ResolvabilityDomain {
     let (box_lo, box_hi) = coordinate_domain(None, None);
     let mut lower = Array1::<f64>::from_elem(penalties.len(), box_lo);
     let mut upper = Array1::<f64>::from_elem(penalties.len(), box_hi);
     let mut lower_is_limit = vec![false; penalties.len()];
     let mut upper_is_limit = vec![false; penalties.len()];
     for (k, penalty) in penalties.iter().enumerate() {
-        let Some(index) = ranges.iter().position(|range| *range == penalty.col_range) else {
+        let Some(gram) = curvature.and_then(|held| held.get(&penalty.col_range)) else {
             continue;
         };
         let companions = shared_columns_companions(
@@ -639,7 +732,7 @@ pub(crate) fn resolvability_domain_and_limit_faces_from_design(
             penalty.local.dim(),
         );
         let resolvability =
-            shared_columns_resolvability(&grams[index], &penalty.local, companions.as_ref());
+            shared_columns_resolvability(gram, &penalty.local, companions.as_ref());
         if let Some(interval) = resolvability.interval {
             let (lo, hi) = coordinate_domain(Some(interval), None);
             lower[k] = lo;
@@ -647,7 +740,7 @@ pub(crate) fn resolvability_domain_and_limit_faces_from_design(
             // λ → ∞ is the null-space fit whatever the data. λ → 0 is a limit
             // only where the unpenalized fit exists: the term's own data must
             // identify its penalized range.
-            let columns = grams[index].dim();
+            let columns = gram.dim();
             let identified = resolvability
                 .own_gammas
                 .as_deref()
@@ -656,12 +749,12 @@ pub(crate) fn resolvability_domain_and_limit_faces_from_design(
             upper_is_limit[k] = hi == interval.1;
         }
     }
-    Ok(ResolvabilityDomain {
+    ResolvabilityDomain {
         lower,
         upper,
         lower_is_limit,
         upper_is_limit,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -721,6 +814,36 @@ mod tests {
             "complementary ridge upper edge {} must stay the shared edge {expected}",
             upper[1]
         );
+    }
+
+    /// A dense design of several row chunks gives each range the Gram of its own
+    /// columns, with weights of either sign.
+    #[test]
+    fn range_grams_of_several_row_chunks_match_the_written_out_sums() {
+        let (rows, columns) = (4_100, 600);
+        let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(columns, rows);
+        assert!(rows > 2 * chunk_rows, "one chunk holds {chunk_rows} of {rows} rows");
+        let x = Array2::from_shape_fn((rows, columns), |(i, j)| {
+            ((i * 7 + j * 13 + i * j) % 31) as f64 / 8.0 - 2.0
+        });
+        let weights = Array1::from_shape_fn(rows, |i| ((i * 5) % 11) as f64 / 4.0 - 0.5);
+        let ranges = [1..4, 588..600];
+        let design = DesignMatrix::from(x.clone());
+        let grams = range_grams(weights.view(), &design, &ranges).expect("Grams");
+        assert_eq!(grams.len(), ranges.len());
+        for (range, gram) in ranges.iter().zip(&grams) {
+            let gram = gram.to_dense();
+            for (a, column_a) in range.clone().enumerate() {
+                for (b, column_b) in range.clone().enumerate() {
+                    let terms = (0..rows).map(|i| x[[i, column_a]] * weights[i] * x[[i, column_b]]);
+                    let (sum, size) =
+                        terms.fold((0.0, 0.0), |(sum, size), t| (sum + t, size + t.abs()));
+                    let gap = (gram[[a, b]] - sum).abs();
+                    let bound = 2.0 * rows as f64 * f64::EPSILON * size;
+                    assert!(gap <= bound, "{range:?} [{a}, {b}]: gap {gap}, bound {bound}");
+                }
+            }
+        }
     }
 
     /// A many-level factor's range Gram is read column by column from the sparse

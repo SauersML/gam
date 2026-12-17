@@ -6,6 +6,7 @@
 //! it asked for, while a request that is not a marginal-slope fit is still
 //! refused by name.
 
+use crate::support::{Scratch, normal_draws};
 use gam::config_resolve::parse_fit_request_json;
 use gam::families::bms::LatentMeasureKind;
 use gam::inference::model_payload_builders::fit_formula_to_payload;
@@ -26,17 +27,7 @@ fn request_document(config: &str) -> String {
 /// normal score from a fixed linear congruential stream, and
 /// `y = 1{-0.2 + 0.5·x + 0.8·z + ε > 0}`.
 fn write_training_fixture(path: &Path) {
-    let mut state: u64 = 2956;
-    let mut uniform = move || {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        ((state >> 11) as f64 + 0.5) / (1_u64 << 53) as f64
-    };
-    let mut normal = move || {
-        let (u1, u2) = (uniform(), uniform());
-        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-    };
+    let mut normal = normal_draws(2956);
     let mut writer = csv::Writer::from_path(path).expect("create training fixture");
     writer.write_record(["x", "z", "y"]).expect("write training header");
     let rows = 800;
@@ -53,8 +44,8 @@ fn write_training_fixture(path: &Path) {
 
 #[test]
 fn a_request_document_without_a_family_accepts_latent_measure_2956() {
-    let scratch = tempfile::tempdir().expect("scratch dir");
-    let train_path = scratch.path().join("train.csv");
+    let scratch = Scratch::new();
+    let train_path = scratch.path("train.csv");
     write_training_fixture(&train_path);
     let dataset = gam_data::load_csvwith_inferred_schema(&train_path).expect("load training fixture");
 

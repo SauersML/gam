@@ -1,9 +1,10 @@
 // #2953: the n-block exact-joint design cache keeps a realizer's trial refusal
-// typed. README.md:201's CTN fit died at an ARC trial, ψ = 21.09, whose Matérn
+// typed. The README's CTN fit once died at an ARC trial, ψ = 21.09, whose Matérn
 // rebuild dropped its odd-order blocks. The realizer refused the trial, but
 // `ExactJointDesignCache::ensure_theta` turned the error into a string and the
 // n-block closures raised it again as InvalidInput, which aborted the fit instead
-// of the trial. Self-contained `#[cfg(test)] mod`.
+// of the trial. Those blocks now exist at every length scale, so this test moves
+// the centers onto one point instead, where they are zero at any ψ.
 #[cfg(test)]
 mod n_block_realization_refusal_2953_tests {
     use super::*;
@@ -34,14 +35,12 @@ mod n_block_realization_refusal_2953_tests {
                         length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.7),
                         nu: MaternNu::FiveHalves,
                         include_intercept: false,
-                        double_penalty: true,
                         identifiability: MaternIdentifiability::CenterSumToZero,
                         aniso_log_scales: Some(vec![0.0, 0.0]),
                     },
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
         };
         let specs = [spec("mean"), spec("noise")];
@@ -71,7 +70,6 @@ mod n_block_realization_refusal_2953_tests {
                 ..SpatialLengthScaleOptimizationOptions::default()
             },
             &joint_setup,
-            true,
             true,
             true,
             Some(signals.clone()),
@@ -106,7 +104,6 @@ mod n_block_realization_refusal_2953_tests {
                     mode: followed,
                 })
             },
-            |_, _, _| Err(ExactJointRefusal::Reason("no fixed-point step".to_string())),
             |_: &Array1<f64>| Ok(gam_solve::rho_optimizer::SeedOutcome::NoSlot),
         )
         .unwrap_or_else(|error| panic!("the quadratic has a minimum: {error:?}"));
@@ -130,16 +127,32 @@ mod n_block_realization_refusal_2953_tests {
         )
         .expect("n-block cache");
         let theta0 = joint_setup.theta0();
-        cache.ensure_theta(&theta0).expect("the seed realizes");
+        let moved = |by: f64| {
+            let mut theta = theta0.clone();
+            for axis in 0..joint_setup.log_kappa_dims_per_term()[0] {
+                theta[joint_setup.rho_dim() + axis] += by;
+            }
+            theta
+        };
+        // The first rebuild leaves the realizer its own copy of the term, with the centers in it.
+        cache.ensure_theta(&moved(0.25)).expect("another length scale realizes");
 
-        // ψ = 21 on every axis of the mean term: ℓ = e^{−21}, far below the
-        // center spacing, where the kernel underflows between centers and the
-        // odd-order collocation Grams are exactly zero, so the rebuild drops the
-        // cached tension block and the realizer refuses the trial.
-        let mut trial = theta0.clone();
-        for axis in 0..joint_setup.log_kappa_dims_per_term()[0] {
-            trial[joint_setup.rho_dim() + axis] = 21.0;
+        // The first derivatives of a radial kernel are zero at its center. With every
+        // center of the mean term on one point the rebuild has no tension block, the
+        // cached one has no matrix at the trial, and the realizer refuses it.
+        let kept = cache.realizers[0].spatial_realization_geometry[0].as_mut();
+        let Some(SmoothBasisSpec::Matern { spec: kept, .. }) = kept.map(|term| &mut term.basis)
+        else {
+            panic!("the realizer keeps a copy of the Matérn term");
+        };
+        let CenterStrategy::UserProvided(centers) = &mut kept.center_strategy else {
+            panic!("the copy has its centers");
+        };
+        let point = centers.row(0).to_owned();
+        for mut center in centers.rows_mut() {
+            center.assign(&point);
         }
+        let trial = moved(0.5);
         let error = cache.ensure_theta(&trial).expect_err("the trial must not realize");
         assert!(
             matches!(

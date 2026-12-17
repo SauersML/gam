@@ -1,31 +1,17 @@
-//! Deployment-time model surgery: extending a fitted model with a new
-//! random-effect group level without a refit.
-//!
-//! This capability used to live entirely inside the PyO3 boundary crate, which
-//! made it reachable from Python only. SPEC rule 9 (CLI / Python / Rust
-//! parity) requires one source of truth, so the typed request and the whole
-//! mutation live here next to [`FittedModel`]; the FFI layer is now a thin
-//! JSON adapter over [`FittedModel::extend_with_group`].
+//! Extending a fitted model with new levels of a random effect, without a refit.
 
 use crate::inference::model::{
     ColumnKindTag, FittedModel, FittedModelPayload, PredictModelClass, SavedDeploymentExtension,
-    SchemaColumn, saved_lambdas_index_rebuilt_layout,
+    SchemaColumn,
 };
+use crate::inference::saved_summary::prediction_model_class_label;
 use gam_solve::estimate::{BlockRole, UnifiedFitResult};
 use gam_solve::model_types::PosteriorCenter;
-use gam_terms::smooth::{
-    FactorSmoothFlavour, SmoothBasisSpec, build_term_collection_design,
-    factor_smooth_marginal_center,
-};
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
+use ndarray::{Array1, Array2, ArrayView2, s};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// A request to extend a fitted model with one or more new group levels.
-///
-/// The field set is the on-wire contract the Python `extend_with_group` API
-/// already spoke; it is plain serde over core types, so the CLI and Rust
-/// library callers can build it directly instead of round-tripping JSON.
+/// The new levels of one group.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtendGroupRequest {
@@ -72,7 +58,7 @@ impl FittedModel {
         if !matches!(self.predict_model_class(), PredictModelClass::Standard) {
             return Err(format!(
                 "extend_with_group currently supports standard GAM models only; got '{}'",
-                self.predict_model_class().name()
+                prediction_model_class_label(self)
             ));
         }
         if self.has_link_wiggle() {
@@ -111,13 +97,16 @@ impl FittedModel {
                 let spec = payload.resolved_termspec.as_ref().ok_or_else(|| {
                     "extend_with_group requires saved resolved_termspec; refit".to_string()
                 })?;
-                if spec.random_effect_terms.len() == 1 {
-                    spec.random_effect_terms[0].name.clone()
-                } else {
-                    return Err(
-                        "extend_with_group requires term when the model has zero or multiple group terms"
-                            .to_string(),
-                    );
+                let mut groups =
+                    spec.random_effect_terms.iter().filter(|term| term.main_effect_of().is_some());
+                match (groups.next(), groups.next()) {
+                    (Some(group), None) => group.name.clone(),
+                    _ => {
+                        return Err(
+                            "extend_with_group requires term when the model has zero or multiple group terms"
+                                .to_string(),
+                        );
+                    }
                 }
             }
         };
@@ -175,10 +164,7 @@ impl FittedModel {
         let (Some(saved), Some(fit)) = (&self.resolved_termspec, &self.fit_result) else {
             return Ok(None);
         };
-        let by_group = |basis: &SmoothBasisSpec| matches!(basis, SmoothBasisSpec::FactorSmooth { .. });
-        if !saved.random_effect_terms.iter().any(|term| term.lenient_unseen)
-            && !saved.smooth_terms.iter().any(|term| by_group(&term.basis))
-        {
+        if !saved.random_effect_terms.iter().any(|term| term.lenient_unseen) {
             return Ok(None);
         }
         let spec = crate::survival::predict::resolve_termspec_for_prediction(
@@ -190,73 +176,31 @@ impl FittedModel {
         .map_err(|error| format!("variance of an unseen group: {error}"))?;
         let mut total: Option<Array1<f64>> = None;
         for (index, term) in spec.random_effect_terms.iter().enumerate() {
-            let (true, Some(frozen)) = (term.lenient_unseen, &term.frozen_levels) else {
+            let (true, Some(frozen)) = (term.lenient_unseen, &term.frozen) else {
                 continue;
             };
             let added = self
                 .deployment_extensions
                 .iter()
                 .filter(|extension| extension.term == term.name)
-                .map(|extension| extension.level_bits);
-            let known = frozen.iter().copied().chain(added);
-            let unseen = rows_outside(data.column(term.feature_col), known);
+                .map(|extension| vec![extension.level_bits]);
+            let known: HashSet<Vec<u64>> = frozen.cells.iter().cloned().chain(added).collect();
+            let rows = data.outer_iter().enumerate();
+            let unseen: Vec<_> = rows.filter(|(_, row)| !known.contains(&term.cell(*row))).collect();
             if unseen.is_empty() {
                 continue;
             }
+            // The ridge of the slopes is scaled by the mean square of what they multiply.
             let penalty = spec.random_effect_penalty_index(index);
-            let variance = fitted_level_variance(fit, penalty, &term.name)?;
+            let variance = fitted_level_variance(fit, penalty, &term.name)? / frozen.function_mass;
             let total = total.get_or_insert_with(|| Array1::zeros(data.nrows()));
-            for row in unseen {
-                total[row] += variance;
-            }
-        }
-        for (index, term) in spec.smooth_terms.iter().enumerate() {
-            let SmoothBasisSpec::FactorSmooth { spec: slopes } = &term.basis else {
-                continue;
-            };
-            let (FactorSmoothFlavour::Re, Some(frozen)) =
-                (&slopes.flavour, &slopes.group_frozen_levels)
-            else {
-                continue;
-            };
-            let unseen = rows_outside(data.column(slopes.group_col), frozen.iter().copied());
-            if unseen.is_empty() {
-                continue;
-            }
-            // A level's columns are `[1, x - c]` with one ridge each. One row replays the scales of
-            // the ridges.
-            let context = "variance of an unseen group";
-            let design = build_term_collection_design(data.slice(s![0..1, ..]), &spec)
-                .map_err(|error| format!("{context}: {error}"))?;
-            saved_lambdas_index_rebuilt_layout(design.penalties.len(), fit, context)
-                .map_err(|error| error.to_string())?;
-            let center = factor_smooth_marginal_center(&design.smooth.terms[index].metadata);
-            let mut variances = [0.0; 2];
-            for info in &design.penaltyinfo {
-                if info.termname.as_ref() == Some(&term.name) {
-                    variances[info.penalty.original_index] = info.penalty.normalization_scale
-                        * fitted_level_variance(fit, info.global_index, &term.name)?;
-                }
-            }
-            let total = total.get_or_insert_with(|| Array1::zeros(data.nrows()));
-            for row in unseen {
-                let x = data[[row, slopes.continuous_cols[0]]] - center;
-                total[row] += variances[0] + x * x * variances[1];
+            for (at, row) in unseen {
+                let along = term.numeric_product(row) - frozen.center;
+                total[at] += along * along * variance;
             }
         }
         Ok(total)
     }
-}
-
-/// The rows of a grouping column that hold none of the `levels`, given by their bits.
-fn rows_outside(column: ArrayView1<'_, f64>, levels: impl Iterator<Item = u64>) -> Vec<usize> {
-    let known: HashSet<u64> = levels
-        .map(|bits| gam_data::canonical_level_bits(f64::from_bits(bits)))
-        .collect();
-    let rows = column.iter().enumerate();
-    rows.filter(|(_, level)| !known.contains(&gam_data::canonical_level_bits(**level)))
-        .map(|(row, _)| row)
-        .collect()
 }
 
 fn extend_model_with_random_effect_level(
@@ -277,11 +221,13 @@ fn extend_model_with_random_effect_level(
             .iter()
             .position(|term| term.name == term_name)
             .ok_or_else(|| format!("extend_with_group unknown random-effect term '{term_name}'"))?;
-        (
-            term_idx,
-            spec.random_effect_terms[term_idx].feature_col,
-            spec.random_effect_penalty_index(term_idx),
-        )
+        let factor = spec.random_effect_terms[term_idx].main_effect_of().ok_or_else(|| {
+            format!(
+                "extend_with_group cannot add a level to '{term_name}': it is an interaction, \
+                 not the effect of one group"
+            )
+        })?;
+        (term_idx, factor, spec.random_effect_penalty_index(term_idx))
     };
     let coefficient_index = payload
         .fit_result
@@ -318,15 +264,15 @@ fn extend_model_with_random_effect_level(
         let spec = payload.resolved_termspec.as_ref().ok_or_else(|| {
             "extend_with_group requires saved resolved_termspec; refit".to_string()
         })?;
-        let levels = spec.random_effect_terms[term_idx]
-            .frozen_levels
+        let frozen = spec.random_effect_terms[term_idx]
+            .frozen
             .as_ref()
             .ok_or_else(|| {
                 format!(
                     "extend_with_group term '{term_name}' is not frozen; refit with persisted metadata"
                 )
             })?;
-        if levels.contains(&level_bits) {
+        if frozen.levels(0).contains(&level_bits) {
             return Err(format!(
                 "extend_with_group level {} already exists for random-effect term '{term_name}'",
                 compact_json(&level)
@@ -401,7 +347,7 @@ fn level_bits_for_extension(
         }
         ColumnKindTag::Continuous | ColumnKindTag::Binary => {
             let value = json_level_to_f64(level)?;
-            Ok((value.to_bits(), value))
+            Ok((gam_data::canonical_level_bits(value), value))
         }
     }
 }
@@ -592,9 +538,23 @@ fn insert_coefficient_into_saved_fit(
         ));
     }
     fit.beta = insert_array1(&fit.beta, index, value);
-    if let PosteriorCenter::Shifted(shift) = &mut fit.artifacts.posterior_center {
+    // The new coefficient is independent of the others, with a column of its own.
+    let grow = |root: &Array2<f64>| {
+        let mut grown = Array2::zeros((root.nrows() + 1, root.ncols() + 1));
+        for (row, values) in root.rows().into_iter().enumerate() {
+            let row = if row < index { row } else { row + 1 };
+            grown.slice_mut(s![row, ..root.ncols()]).assign(&values);
+        }
+        grown[[index, root.ncols()]] = variance.sqrt();
+        grown
+    };
+    if let PosteriorCenter::Shifted { shift, roots } = &mut fit.artifacts.posterior_center {
         *shift = insert_array1(shift, index, 0.0);
+        if let Some(roots) = roots {
+            roots.carry(grow);
+        }
     }
+    fit.artifacts.covariance_roots.carry(grow);
     let block_idx = fit
         .blocks
         .iter()
@@ -676,6 +636,22 @@ fn insert_coefficient_into_saved_fit(
     if let Some(cov) = fit.covariance_conditional.as_mut() {
         *cov = insert_symmetric_array2(cov, index, variance)?;
     }
+    // The new level has no rows, so the working model holds nothing on it.
+    if let Some(working) = fit.artifacts.working_model.as_mut() {
+        if let Some(expected) = working.expected.as_mut() {
+            expected.gram = insert_symmetric_array2(&expected.gram, index, 0.0)?;
+            expected.penalized = insert_symmetric_array2(&expected.penalized, index, precision_diag)?;
+            expected.mean += usize::from(index <= expected.mean);
+        }
+        working.moment = insert_array1(&working.moment, index, 0.0);
+        working.gradient = insert_array1(&working.gradient, index, 0.0);
+        if let Some(gram) = working.score_gram.as_mut() {
+            *gram = insert_symmetric_array2(gram, index, 0.0)?;
+        }
+        if let Some(prior) = working.prior_uncertainty.as_mut() {
+            prior.insert_coefficient(index);
+        }
+    }
     if let Some(cov) = fit.covariance_corrected.as_mut() {
         *cov = insert_symmetric_array2(cov, index, variance)?;
     }
@@ -712,19 +688,8 @@ fn insert_coefficient_into_saved_fit(
         if let Some(influence) = inference.coefficient_influence.as_mut() {
             *influence = insert_symmetric_array2(influence, index, 0.0)?;
         }
-        // Both the primary correction and the retained first-order one (which
-        // the corrected-EDF channel reads) gain the new level's zero row.
-        for correction in [
-            inference.smoothing_correction.as_mut(),
-            inference.smoothing_correction_first_order.as_mut(),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for correction in inference.smoothing_corrections_mut() {
             *correction = insert_symmetric_array2(correction, index, 0.0)?;
-        }
-        if let Some(qs) = inference.reparam_qs.as_mut() {
-            *qs = insert_symmetric_array2(qs, index, 1.0)?;
         }
     }
     if let Some(geometry) = fit.geometry.as_mut() {
@@ -832,7 +797,6 @@ mod unseen_level_prior_scale_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,
@@ -849,6 +813,7 @@ mod unseen_level_prior_scale_tests {
             artifacts: FitArtifacts {
                 pirls: None,
                 posterior_center: Default::default(),
+                covariance_roots: Default::default(),
                 null_space_logdet: None,
                 null_space_dim: None,
                 survival_link_wiggle_knots: None,
@@ -861,13 +826,13 @@ mod unseen_level_prior_scale_tests {
                 covariance_declined: None,
                 jeffreys_arming_evidence: None,
                 improper_penalty_null_posterior: None,
+                criterion_correction_trace: None,
                 outer_warm_start: None,
                 null_deviance: None,
                 binomial_trial_counts: false,
                 coefficient_mode_selection:
                     gam_solve::model_types::CoefficientModeSelection::NotRecorded,
-                random_effect_tests: Vec::new(),
-                linear_term_tests: Vec::new(),
+                working_model: None,
             },
             inner_cycles: 0,
         })

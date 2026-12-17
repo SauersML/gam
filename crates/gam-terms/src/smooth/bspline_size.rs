@@ -1,0 +1,1011 @@
+//! The size a one-dimensional B-spline smooth needs, read from the working
+//! model of a converged fit.
+//!
+//! Around a converged fit a smooth `f` sees Gaussian data: its partial working
+//! response `z = f̂ + (y* − η̂)` with the working weights `W`. The penalty
+//! `λ∫(f″)²` is a functional of the curve, so every size of the term's nested
+//! chain poses the same prior to those data, and a size's restricted
+//! likelihood says how much of the signal its span can carry. The rows are
+//! banded, so one size costs `O(n)` once and `O(k)` per `λ`, and every size is
+//! scored, not only the next one: a tone no small span resolves shows no gain at
+//! all until the span that resolves it. A function no row sees costs a size
+//! nothing: it adds `ρ` to `ln|G + λS|`, which the rank of `S` takes away again.
+
+use super::size_score::{Evidence, LANES, Lanes, SizeScore};
+use super::{AdaptiveResolution, SmoothBasisSpec};
+use crate::basis::{
+    BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineKnotSpec, BandedRows,
+    BasisError, BsplineRows, OneDimensionalBoundary, automatic_knot_vector, refined_internal_knots,
+};
+use gam_math::roundoff::accumulation_growth;
+use gam_math::special::gauss_legendre;
+use gam_problem::log_gradient_resolution;
+use ndarray::{Array1, ArrayView1, ArrayView2, Axis, Zip};
+use rayon::prelude::*;
+
+/// The working data of one smooth.
+pub struct WorkingData<'a> {
+    pub response: ArrayView1<'a, f64>,
+    pub weights: ArrayView1<'a, f64>,
+    /// The scale the weights leave out, or `None` where it is profiled.
+    pub scale: Option<f64>,
+}
+
+impl WorkingData<'_> {
+    /// Whether the weighted sum of squares `misfit` is at most a millionth of the
+    /// response's own: the curve is then missed by a thousandth of its spread.
+    ///
+    /// The evidence sets no such limit. Without noise every larger basis is
+    /// better, down to rounding, and nobody sees the difference.
+    pub fn is_met_by(&self, misfit: f64) -> bool {
+        let mean = self.weights.dot(&self.response) / self.weights.sum();
+        let rows = self.weights.iter().zip(&self.response);
+        misfit <= 1e-6 * rows.map(|(weight, y)| weight * (y - mean).powi(2)).sum::<f64>()
+    }
+}
+
+/// A size of a smooth's nested chain, at the strength its evidence is best at.
+#[derive(Clone, Debug)]
+pub struct ScoredSize {
+    pub resolution: AdaptiveResolution,
+    /// `ln λ` of its penalty before the normalization, for a B-spline `λ∫(f″)²`. Not finite
+    /// where no size has an evidence.
+    pub log_strength: f64,
+    /// The log evidence it gives up against the size the smooth needs.
+    pub loss: f64,
+}
+
+/// The sizes of a smooth up to the one it needs.
+#[derive(Clone, Debug)]
+pub struct NeededSizes {
+    /// From the size the basis has to the one it needs, without those that give up no
+    /// less than a smaller one: the losses fall, and the last one is zero.
+    pub sizes: Vec<ScoredSize>,
+    /// The degrees of freedom of the curve at the size the basis has.
+    pub edf: f64,
+    /// Whether the data or the evidence of the sizes decide it. They do not where
+    /// rounding moves that evidence by a whole degree of freedom.
+    pub certified: bool,
+}
+
+/// The sizes of `basis` for `data`, from the one it has to the one it needs: the
+/// smallest size of its nested chain, up to `limit`, that meets the data
+/// ([`WorkingData::is_met_by`]) or whose evidence no other size betters by more
+/// than its criterion resolves.
+///
+/// `None` for a basis this score does not cover: it needs one automatically
+/// sized open B-spline of one column under `∫(f″)²`, or that times a `by=`
+/// variable, with no end fixed at a value other than zero and at least one internal
+/// knot for every coefficient its ends take away. It knows nothing of a shape
+/// constraint; the refit at the size decides.
+pub fn needed_internal_knots(
+    basis: &SmoothBasisSpec,
+    values: ArrayView2<'_, f64>,
+    limit: usize,
+    data: &WorkingData<'_>,
+) -> Result<Option<NeededSizes>, BasisError> {
+    if let SmoothBasisSpec::ByVariable { inner, by_col, by } = basis {
+        // `w(z − bf)² = wb²(z/b − f)²`. The rows with `b = 0` keep their place in
+        // the covariate, where they help to lay the knots.
+        let factor = values.column(*by_col).mapv(|value| by.factor(value));
+        let weights = &factor * &factor * data.weights;
+        let response = Zip::from(data.response)
+            .and(&factor)
+            .map_collect(|&z, &b| if b == 0.0 { 0.0 } else { z / b });
+        let data =
+            WorkingData { response: response.view(), weights: weights.view(), scale: data.scale };
+        return needed_internal_knots(inner, values, limit, &data);
+    }
+    let SmoothBasisSpec::BSpline1D { feature_col, spec } = basis else {
+        return Ok(None);
+    };
+    let BSplineKnotSpec::Automatic { num_internal_knots, placement, .. } = &spec.knotspec else {
+        return Ok(None);
+    };
+    let open = matches!(spec.boundary, OneDimensionalBoundary::Open)
+        && !spec.boundary_conditions.has_nonzero_anchor();
+    let ends = Ends::new(spec.boundary_conditions);
+    let enough = *num_internal_knots >= ends.lost[0] + ends.lost[1];
+    if spec.penalty_order != 2 || spec.degree < 2 || !open || !enough {
+        return Ok(None);
+    }
+    let x = values.column(*feature_col);
+    let mut order: Vec<usize> = (0..x.len()).collect();
+    order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
+    let sorted = |column: ArrayView1<'_, f64>| column.select(Axis(0), &order);
+    let (x, response, weights) = (sorted(x), sorted(data.response), sorted(data.weights));
+    let data =
+        WorkingData { response: response.view(), weights: weights.view(), scale: data.scale };
+    let next = |&size: &usize| Some(refined_internal_knots(size)).filter(|&next| next <= limit);
+    let sizes: Vec<usize> = std::iter::successors(Some(*num_internal_knots), next).collect();
+    let optima = sizes
+        .par_iter()
+        .map(|&size| {
+            let knots = automatic_knot_vector(x.view(), size, *placement, spec.degree)?;
+            let model = SizeModel::new(&x, &data, &knots, spec.degree, &ends)?;
+            let best = model.best_evidence();
+            let scored = |best: Evidence| {
+                let clear = model.rounding(best.rho) < 1.0;
+                (best, model.resolution(), data.is_met_by(best.misfit), clear)
+            };
+            Ok(best.map(scored))
+        })
+        .collect::<Vec<Result<_, BasisError>>>();
+    let mut scored = Vec::with_capacity(sizes.len());
+    let mut all_compared = true;
+    for optimum in optima {
+        match optimum {
+            Ok(Some(optimum)) => scored.push(optimum),
+            // Without a finite evidence the larger sizes are not known to be no better.
+            Ok(None) => {
+                all_compared = false;
+                break;
+            }
+            Err(error) if scored.is_empty() => return Err(error),
+            // The chain ends with the largest size these rows can carry.
+            Err(_) => break,
+        }
+    }
+    let bars = scored.iter().map(|(best, resolution, ..)| best.value + resolution);
+    let bar = bars.fold(f64::INFINITY, f64::min);
+    let enough = |(best, _, met, _): &(Evidence, f64, bool, bool)| *met || best.value <= bar;
+    let Some(needed) = scored.iter().position(enough) else {
+        let resolution = AdaptiveResolution::InternalKnots(sizes[0]);
+        let size = ScoredSize { resolution, log_strength: f64::NAN, loss: 0.0 };
+        return Ok(Some(NeededSizes { sizes: vec![size], edf: 0.0, certified: false }));
+    };
+    let mut choices: Vec<ScoredSize> = Vec::new();
+    for (&internal_knots, (best, ..)) in sizes.iter().zip(&scored[..=needed]) {
+        let loss = (best.value - scored[needed].0.value).max(0.0);
+        if choices.last().is_none_or(|smaller| loss < smaller.loss) {
+            let resolution = AdaptiveResolution::InternalKnots(internal_knots);
+            choices.push(ScoredSize { resolution, log_strength: best.rho, loss });
+        }
+    }
+    Ok(Some(NeededSizes {
+        sizes: choices,
+        edf: scored[0].0.free,
+        certified: scored[needed].2 || (all_compared && scored[needed].3),
+    }))
+}
+
+/// What the conditions at the ends leave of the coefficients. On knots repeated
+/// at an end the outermost coefficient is the curve's value there, and it equals
+/// the next one where the curve is flat. So a flat end makes one coefficient of
+/// these two, and an end that is flat at zero removes both.
+struct Ends {
+    /// The coefficients lost on the left and on the right.
+    lost: [usize; 2],
+    /// The dimension of the straight lines that meet the conditions.
+    lines: usize,
+}
+
+impl Ends {
+    fn new(conditions: BSplineBoundaryConditions) -> Self {
+        let lost = [conditions.left, conditions.right].map(|end| match end {
+            BSplineEndpointBoundaryCondition::Free => 0,
+            BSplineEndpointBoundaryCondition::Clamped => 1,
+            BSplineEndpointBoundaryCondition::Anchored { .. } => 2,
+        });
+        let lines = if lost == [0, 0] { 2 } else { usize::from(!lost.contains(&2)) };
+        Self { lost, lines }
+    }
+
+    /// Rewrite the stretch `row` from column `first` of `size` free coefficients
+    /// for those that are left, and return its first column there.
+    fn restrict(&self, first: usize, size: usize, row: &mut [f64]) -> usize {
+        let [left, right] = self.lost;
+        let width = row.len();
+        if left == 1 && first == 0 {
+            row[1] += row[0];
+        }
+        if right == 1 && first + width == size {
+            row[width - 2] += row[width - 1];
+        }
+        let beyond = (first + width + right).saturating_sub(size);
+        row[width - beyond..].fill(0.0);
+        let start = first.saturating_sub(left).min(size - left - right - width);
+        if start + left > first {
+            let shift = start + left - first;
+            row.copy_within(shift.., 0);
+            row[width - shift..].fill(0.0);
+        } else {
+            let shift = first - start - left;
+            row.copy_within(..width - shift, shift);
+            row[..shift].fill(0.0);
+        }
+        start
+    }
+}
+
+/// Weighted rows rotated one at a time into `D^½R`, where `R` is upper triangular with
+/// a unit diagonal, so that `RᵀDR` is the sum of their squares. That sum itself is never
+/// formed: `G + λS` loses `G` to rounding long before `λ` turns the curve into its
+/// straight line. Kept apart from `R`, `D` needs no square roots (Gentleman 1973).
+struct Triangle {
+    /// The entries a row has from its diagonal on.
+    width: usize,
+    /// The rows of `R`, each with its entry of `D` in the place of the one.
+    band: Vec<f64>,
+    /// The rotated responses.
+    rhs: Vec<f64>,
+    /// The squared part of the responses that no coefficient reaches.
+    misfit: f64,
+}
+
+impl Triangle {
+    fn zeros(size: usize, width: usize) -> Self {
+        Self { width, band: vec![0.0; size * width], rhs: vec![0.0; size], misfit: 0.0 }
+    }
+
+    fn row(&self, row: usize) -> &[f64] {
+        &self.band[row * self.width..][..self.width]
+    }
+
+    /// Add a row of this `weight` whose nonzero stretch `entries` starts at column
+    /// `first`. Rows come in the order of `first`, so the triangle holds nothing right of
+    /// this stretch and `width` rotations use the row up.
+    fn push(&mut self, first: usize, entries: &mut [f64], mut response: f64, mut weight: f64) {
+        let width = self.width;
+        let rows = self.band[first * width..].chunks_exact_mut(width);
+        for (at, (kept, rhs)) in rows.zip(&mut self.rhs[first..]).take(width).enumerate() {
+            let lead = entries[at];
+            let total = kept[0] + weight * lead * lead;
+            // Below this the product loses digits, and the entry is nothing beside the
+            // rounding of any other.
+            if weight * lead * lead < f64::MIN_POSITIVE {
+                continue;
+            }
+            let (keep, take) = (kept[0] / total, weight * lead / total);
+            let rotate = |kept: &mut f64, entry: &mut f64| {
+                (*kept, *entry) = (keep * *kept + take * *entry, *entry - lead * *kept);
+            };
+            kept[1..].iter_mut().zip(&mut entries[at + 1..]).for_each(|(k, e)| rotate(k, e));
+            rotate(rhs, &mut response);
+            kept[0] = total;
+            weight *= keep;
+        }
+        self.misfit += weight * response * response;
+    }
+
+    /// `ln` of the determinant of the leading `size` rows and columns of `RᵀDR`.
+    fn log_det(&self, size: usize) -> f64 {
+        self.band.chunks_exact(self.width).take(size).map(|row| row[0].ln()).sum()
+    }
+
+    /// The diagonal of `RᵀDR`.
+    fn diagonal(&self) -> Vec<f64> {
+        let mut diagonal = vec![0.0; self.rhs.len()];
+        for (row, entries) in self.band.chunks_exact(self.width).enumerate() {
+            diagonal[row] += entries[0];
+            let sums = diagonal[row + 1..].iter_mut().zip(&entries[1..]);
+            sums.for_each(|(sum, entry)| *sum += entries[0] * entry * entry);
+        }
+        diagonal
+    }
+}
+
+/// The rows of the data and of the penalty at [`LANES`] strengths, rotated into one
+/// triangle for each of them.
+struct Sweep {
+    width: usize,
+    /// The triangles as in [`Triangle`], lane beside lane.
+    band: Vec<Lanes>,
+    rhs: Vec<Lanes>,
+    /// The derivatives by `ρ` of the `width` rows that later rows still reach.
+    slopes: Vec<Lanes>,
+    /// The row to rotate, and its derivative.
+    entries: Vec<Lanes>,
+    changes: Vec<Lanes>,
+    misfit: Lanes,
+}
+
+/// What [`Sweep::run`] finds at each strength.
+struct Swept {
+    log_det: Lanes,
+    /// `tr((RᵀDR)⁻¹λS)`.
+    penalized: Lanes,
+    roughness: Lanes,
+    misfit: Lanes,
+}
+
+impl Sweep {
+    /// The sweep, compiled for `fma,avx2` too, which the CPU gets where it has them.
+    fn run(seen: &Triangle, bending: &Triangle, bent: usize, strengths: Lanes) -> Swept {
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "fma,avx2")]
+            fn wide(seen: &Triangle, bending: &Triangle, bent: usize, strengths: Lanes) -> Swept {
+                Sweep::run_body(seen, bending, bent, strengths)
+            }
+            if std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("avx2")
+            {
+                // SAFETY: the two probes are for exactly the features `wide` enables.
+                return unsafe { wide(seen, bending, bent, strengths) };
+            }
+        }
+        Self::run_body(seen, bending, bent, strengths)
+    }
+
+    /// Row `c` of the triangle is final once the rows that start at `c` are in. Its entry
+    /// of `D` is the least of `vᵀ(G + λS)v` over the `v` that end in a one at `c`, so its
+    /// derivative by `ρ` is `λvᵀSv` at that `v`, between nothing and all of it. The
+    /// shares sum to `tr((G + λS)⁻¹λS)`, the derivative of `ln|G + λS|`.
+    #[inline(always)]
+    fn run_body(seen: &Triangle, bending: &Triangle, bent: usize, strengths: Lanes) -> Swept {
+        let (size, width) = (seen.rhs.len(), seen.width);
+        let none = [0.0; LANES];
+        let mut sweep = Self {
+            width,
+            band: vec![none; size * width],
+            rhs: vec![none; size],
+            slopes: vec![none; width * width],
+            entries: vec![none; width],
+            changes: vec![none; width],
+            misfit: [seen.misfit; LANES],
+        };
+        let mut log_det = LogProduct::ONE;
+        let mut penalized = none;
+        for column in 0..size {
+            // The row that comes within reach takes the place of the one that left it.
+            let new = (column + width - 1) % width;
+            sweep.slopes[new * width..][..width].fill(none);
+            let data = seen.row(column);
+            sweep.rotate(column, data, seen.rhs[column], [data[0]; LANES], none);
+            if column < bent {
+                let bend = bending.row(column);
+                let weight = strengths.map(|strength| strength * bend[0]);
+                sweep.rotate(column, bend, 0.0, weight, weight);
+            }
+            let (whole, slope) =
+                (&sweep.band[column * width], &sweep.slopes[column % width * width]);
+            log_det.times(whole);
+            for lane in 0..LANES {
+                penalized[lane] += (slope[lane] / whole[lane]).clamp(0.0, 1.0);
+            }
+        }
+        Swept {
+            log_det: log_det.ln(),
+            penalized,
+            roughness: sweep.roughness(bending, bent),
+            misfit: sweep.misfit,
+        }
+    }
+
+    /// Add a row that starts at column `first` with a one in the place of its `row[0]`. Its
+    /// `weight` and that weight's derivative `growth` differ between the lanes.
+    #[inline(always)]
+    fn rotate(&mut self, first: usize, row: &[f64], response: f64, weight: Lanes, growth: Lanes) {
+        let width = self.width;
+        let (mut weight, mut growth, mut response) = (weight, growth, [response; LANES]);
+        self.entries.iter_mut().zip(row).for_each(|(lanes, &entry)| *lanes = [entry; LANES]);
+        self.entries[0] = [1.0; LANES];
+        self.changes.fill([0.0; LANES]);
+        for at in 0..width.min(self.rhs.len() - first) {
+            let column = first + at;
+            let kept = &mut self.band[column * width..][..width];
+            let slopes = &mut self.slopes[column % width * width..][..width];
+            let (lead, turn) = (self.entries[at], self.changes[at]);
+            let (mut keep, mut take) = ([0.0; LANES], [0.0; LANES]);
+            let (mut keeps, mut takes) = ([0.0; LANES], [0.0; LANES]);
+            for lane in 0..LANES {
+                let heavy = weight[lane] * lead[lane];
+                let total = kept[0][lane] + heavy * lead[lane];
+                let rise = growth[lane] * lead[lane] + weight[lane] * turn[lane];
+                let slope = slopes[0][lane] + (rise + weight[lane] * turn[lane]) * lead[lane];
+                // Nothing has reached an empty column yet, and this row doesn't either.
+                let empty = total < f64::MIN_POSITIVE;
+                let share = if empty { 0.0 } else { total.recip() };
+                keep[lane] = if empty { 1.0 } else { kept[0][lane] * share };
+                take[lane] = heavy * share;
+                keeps[lane] = (slopes[0][lane] - keep[lane] * slope) * share;
+                takes[lane] = (rise - take[lane] * slope) * share;
+                kept[0][lane] = total;
+                slopes[0][lane] = slope;
+                growth[lane] = growth[lane] * keep[lane] + weight[lane] * keeps[lane];
+                weight[lane] *= keep[lane];
+            }
+            for right in 1..width - at {
+                let (kept, slopes) = (&mut kept[right], &mut slopes[right]);
+                let entry = &mut self.entries[at + right];
+                let change = &mut self.changes[at + right];
+                for lane in 0..LANES {
+                    let (k, s, e, c) = (kept[lane], slopes[lane], entry[lane], change[lane]);
+                    entry[lane] = e - lead[lane] * k;
+                    change[lane] = c - turn[lane] * k - lead[lane] * s;
+                    kept[lane] = keep[lane] * k + take[lane] * e;
+                    slopes[lane] =
+                        keeps[lane] * k + keep[lane] * s + takes[lane] * e + take[lane] * c;
+                }
+            }
+            for lane in 0..LANES {
+                let (k, y) = (self.rhs[column][lane], response[lane]);
+                response[lane] = y - lead[lane] * k;
+                self.rhs[column][lane] = keep[lane] * k + take[lane] * y;
+            }
+        }
+        for lane in 0..LANES {
+            self.misfit[lane] += weight[lane] * response[lane] * response[lane];
+        }
+    }
+
+    /// `β̂ᵀSβ̂`, with the coefficients in the place of the rotated responses.
+    #[inline(always)]
+    fn roughness(&mut self, bending: &Triangle, bent: usize) -> Lanes {
+        let mut roughness = [0.0; LANES];
+        for column in (0..self.rhs.len()).rev() {
+            let (before, after) = self.rhs.split_at_mut(column + 1);
+            let beta = &mut before[column];
+            let row = &self.band[column * self.width..][..self.width];
+            for (entry, after) in row[1..].iter().zip(&*after) {
+                for lane in 0..LANES {
+                    beta[lane] -= entry[lane] * after[lane];
+                }
+            }
+            if column < bent {
+                let bend = bending.row(column);
+                let mut along = *beta;
+                for (entry, after) in bend[1..].iter().zip(&*after) {
+                    for lane in 0..LANES {
+                        along[lane] += entry * after[lane];
+                    }
+                }
+                for lane in 0..LANES {
+                    roughness[lane] += bend[0] * along[lane] * along[lane];
+                }
+            }
+        }
+        roughness
+    }
+}
+
+/// `ln` of a product of positive numbers, taken once: the exponents of the factors are
+/// summed apart, and their mantissas multiplied.
+struct LogProduct {
+    mantissa: Lanes,
+    exponent: Lanes,
+    least: Lanes,
+    factors: usize,
+}
+
+impl LogProduct {
+    const ONE: Self = Self {
+        mantissa: [1.0; LANES],
+        exponent: [0.0; LANES],
+        least: [f64::INFINITY; LANES],
+        factors: 0,
+    };
+    /// The place of the exponent in the bits of a number.
+    const PLACE: u32 = f64::MANTISSA_DIGITS - 1;
+
+    #[inline(always)]
+    fn times(&mut self, factor: &Lanes) {
+        self.factors += 1;
+        for lane in 0..LANES {
+            let bits = factor[lane].to_bits();
+            let mantissa = (bits & ((1 << Self::PLACE) - 1)) | 1.0_f64.to_bits();
+            self.mantissa[lane] *= f64::from_bits(mantissa);
+            self.exponent[lane] += (bits >> Self::PLACE) as i32 as f64;
+            self.least[lane] = self.least[lane].min(factor[lane]);
+        }
+        // Each mantissa is below two, so these are below the largest number.
+        if self.factors % 1000 == 0 {
+            for lane in 0..LANES {
+                let exponent = self.mantissa[lane].log2().floor();
+                self.mantissa[lane] *= (-exponent).exp2();
+                self.exponent[lane] += exponent;
+            }
+        }
+    }
+
+    /// `−∞` where a factor is zero.
+    fn ln(&self) -> Lanes {
+        let one = (self.factors * (1.0_f64.to_bits() >> Self::PLACE) as usize) as f64;
+        std::array::from_fn(|lane| {
+            if self.least[lane] < f64::MIN_POSITIVE {
+                return f64::NEG_INFINITY;
+            }
+            self.mantissa[lane].ln() + (self.exponent[lane] - one) * std::f64::consts::LN_2
+        })
+    }
+}
+
+/// One size of a chain against the working data.
+struct SizeModel {
+    /// The weighted rows `B` with their responses, a root of `G = BᵀWB`.
+    seen: Triangle,
+    /// A root of the penalty. Its last two rows are zero but for rounding, the
+    /// straight lines being free, and are left out.
+    bending: Triangle,
+    observations: f64,
+    fixed_scale: Option<f64>,
+    /// The dimension of the curves without a penalty.
+    lines: usize,
+    /// The range of `ρ` outside which the penalty is nothing or everything. It does
+    /// not go below `hidden`.
+    domain: (f64, f64),
+    /// The `ρ` at which the rounding of the data's rows is as large as the penalty.
+    hidden: f64,
+    /// What that rounding is beside the least that the rows say about a straight line.
+    loose: f64,
+    /// `ln|ZᵀZ| − ln|S|₊` for the coefficients `Z` of the straight lines the ends
+    /// allow: a flat prior on the line itself, whatever basis carries it, which
+    /// makes sizes comparable. With `S₋` the penalty without as many of its last
+    /// coefficients, the principal-minor identity of a singular matrix makes this
+    /// `2 ln(ξ_k − ξ_{k−1}) − ln|S₋|` for `1` and `x`, where `ξ` are the Greville
+    /// abscissae, and `−ln|S₋|` for `1` alone.
+    normalizer: f64,
+}
+
+impl SizeModel {
+    /// `x` ascends.
+    fn new(
+        x: &Array1<f64>,
+        data: &WorkingData<'_>,
+        knots: &Array1<f64>,
+        degree: usize,
+        ends: &Ends,
+    ) -> Result<Self, BasisError> {
+        let basis = BsplineRows::new(knots.view(), degree, 0)?;
+        let curvature = BsplineRows::new(knots.view(), degree, 2)?;
+        let (free, width) = (basis.ncols(), basis.support());
+        let size = free - ends.lost[0] - ends.lost[1];
+        let evaluate = |rows: &BsplineRows<'_>, at: f64, row: &mut [f64]| {
+            let first = rows.row(at, row);
+            ends.restrict(first, free, row)
+        };
+        let mut row = vec![0.0; width];
+
+        let mut seen = Triangle::zeros(size, width);
+        for ((&x, &weight), &response) in x.iter().zip(data.weights).zip(data.response) {
+            let first = evaluate(&basis, x, &mut row);
+            seen.push(first, &mut row, response, weight);
+        }
+
+        // `(f″)²` has degree `2(degree − 2)` on a span, which this rule
+        // integrates exactly.
+        let (nodes, node_weights) = gauss_legendre(degree - 1);
+        let mut bending = Triangle::zeros(size, width);
+        for span in 0..free - degree {
+            let (left, right) = (knots[span + degree], knots[span + degree + 1]);
+            let (center, half) = (0.5 * (left + right), 0.5 * (right - left));
+            for (node, weight) in nodes.iter().zip(&node_weights) {
+                let first = evaluate(&curvature, center + half * node, &mut row);
+                bending.push(first, &mut row, 0.0, half * weight);
+            }
+        }
+
+        let seen_at_all = seen.diagonal().into_iter().filter(|&seen| seen > 0.0);
+        let least_seen = seen_at_all.fold(f64::INFINITY, f64::min);
+        let stiffest = bending.diagonal().into_iter().fold(0.0, f64::max);
+        // On a range of length `L` a curve obeys `f(x)² ≤ (L³/48)∫(f″)²` without its
+        // chord, and `f(x)² ≤ (L³/3)∫(f″)²` without its value at a flat end, so no
+        // direction outweighs its penalty beyond the upper edge.
+        let range = knots[free] - knots[degree];
+        let bound = if ends.lines == 2 { 48.0 } else { 3.0 };
+        let outweighed = (data.weights.sum() * range.powi(3) / bound).ln();
+        // The rotations keep each row up to its own rounding. That of a heavy row reaches
+        // directions which only the penalty holds, and moves the penalty's trace by up to
+        // `2γ exp(½(outweighed − ρ))`. At `hidden` this is one.
+        let grown = 2.0 * accumulation_growth(size);
+        let hidden = outweighed + 2.0 * grown.ln();
+        let mean = data.weights.dot(x) / data.weights.sum();
+        let spread: f64 =
+            x.iter().zip(data.weights).map(|(x, weight)| weight * (x - mean).powi(2)).sum();
+        let loose = if ends.lines == 2 {
+            grown * range * (data.weights.sum() / spread).sqrt()
+        } else {
+            0.0
+        };
+        let last_step = (knots[free + degree - 1] - knots[free - 1]) / degree as f64;
+        let lines = if ends.lines == 2 { 2.0 * last_step.ln() } else { 0.0 };
+        Ok(Self {
+            seen,
+            observations: data.weights.iter().filter(|weight| **weight > 0.0).count() as f64,
+            fixed_scale: data.scale,
+            lines: ends.lines,
+            domain: (
+                ((least_seen / stiffest).ln() + log_gradient_resolution()).max(hidden),
+                outweighed - log_gradient_resolution(),
+            ),
+            hidden,
+            loose,
+            normalizer: lines - bending.log_det(size - ends.lines),
+            bending,
+        })
+    }
+}
+
+impl SizeScore for SizeModel {
+    fn range(&self) -> (f64, f64) {
+        self.domain
+    }
+
+    fn penalty_rank(&self) -> f64 {
+        (self.seen.rhs.len() - self.lines) as f64
+    }
+
+    fn observations(&self) -> f64 {
+        self.observations
+    }
+
+    fn evidences(&self, rhos: Lanes) -> Option<[Evidence; LANES]> {
+        // Rounding is then as large as all that the rows say about a straight line.
+        if self.loose >= 1.0 {
+            return None;
+        }
+        let size = self.seen.rhs.len();
+        let bent = size - self.lines;
+        let swept = Sweep::run(&self.seen, &self.bending, bent, rhos.map(f64::exp));
+        let freedom = self.observations - self.lines as f64;
+        let at = |lane: usize| {
+            let (rho, misfit) = (rhos[lane], swept.misfit[lane]);
+            let scale = self.fixed_scale.unwrap_or(misfit / freedom);
+            let misfit_term = match self.fixed_scale {
+                Some(scale) => misfit / scale,
+                None => freedom * (scale.ln() + 1.0),
+            };
+            let value = 0.5
+                * (misfit_term + swept.log_det[lane] - bent as f64 * rho + self.normalizer);
+            (scale > 0.0 && value.is_finite()).then_some(Evidence {
+                rho,
+                value,
+                penalized: swept.penalized[lane],
+                free: size as f64 - swept.penalized[lane],
+                roughness: swept.roughness[lane],
+                scale,
+                misfit,
+            })
+        };
+        Some([at(0)?, at(1)?, at(2)?, at(3)?])
+    }
+
+    fn rounding(&self, rho: f64) -> f64 {
+        (0.5 * (self.hidden - rho)).exp() + self.loose
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::basis::{BSplineBasisSpec, BSplineIdentifiability, BSplineKnotPlacement};
+    use crate::smooth::ByVariableSpec;
+    use faer::Side;
+    use gam_linalg::faer_ndarray::FaerEigh;
+    use ndarray::{Array2, s};
+
+    const DEGREE: usize = 3;
+
+    impl SizeModel {
+        fn evidence(&self, rho: f64) -> Option<Evidence> {
+            self.evidences([rho; LANES]).map(|[found, ..]| found)
+        }
+    }
+
+    fn covariate(rows: usize) -> Array1<f64> {
+        Array1::from_shape_fn(rows, |i| (i as f64 + 0.5) / rows as f64)
+    }
+
+    fn knots(x: &Array1<f64>, size: usize) -> Array1<f64> {
+        automatic_knot_vector(x.view(), size, BSplineKnotPlacement::Uniform, DEGREE).expect("knots")
+    }
+
+    fn model(x: &Array1<f64>, data: &WorkingData<'_>, size: usize) -> SizeModel {
+        SizeModel::new(x, data, &knots(x, size), DEGREE, &Ends::new(Default::default()))
+            .expect("valid knots")
+    }
+
+    /// The size `basis` needs, after a look at the losses on the way to it.
+    fn needed_size(
+        basis: &SmoothBasisSpec,
+        values: ArrayView2<'_, f64>,
+        limit: usize,
+        data: &WorkingData<'_>,
+    ) -> Option<usize> {
+        let needed = needed_internal_knots(basis, values, limit, data).expect("a valid basis")?;
+        let falls = |pair: &[ScoredSize]| {
+            pair[1].resolution.exceeds(&pair[0].resolution) && pair[0].loss > pair[1].loss
+        };
+        assert!(needed.sizes.windows(2).all(falls), "{needed:?}");
+        let last = needed.sizes.last().expect("a chain has its first size");
+        assert_eq!(last.loss, 0.0, "{needed:?}");
+        last.resolution.scalar()
+    }
+
+    /// Every kind of pair of ends.
+    fn all_ends() -> Vec<Ends> {
+        use BSplineEndpointBoundaryCondition::{Anchored, Clamped, Free};
+        let kinds = [Free, Clamped, Anchored { value: 0.0 }];
+        let pairs = kinds.iter().flat_map(|&left| kinds.map(|right| (left, right)));
+        pairs.map(|(left, right)| Ends::new(BSplineBoundaryConditions { left, right })).collect()
+    }
+
+    /// With all weight on the penalty every size fits the same straight line
+    /// under the same prior, so their evidence is one number.
+    #[test]
+    fn the_straight_line_has_one_evidence_at_every_size() {
+        let x = covariate(400);
+        let response = x.mapv(|x| 1.0 + 2.0 * x + (40.0 * x).sin());
+        let weights = x.mapv(|x| 1.0 + x);
+        for scale in [None, Some(1.0)] {
+            let data = WorkingData { response: response.view(), weights: weights.view(), scale };
+            for ends in all_ends() {
+                let at_the_line = |size: usize| {
+                    let model = SizeModel::new(&x, &data, &knots(&x, size), DEGREE, &ends);
+                    let model = model.expect("valid knots");
+                    model.evidence(model.domain.1).expect("a scale").value
+                };
+                let first = at_the_line(8);
+                for size in [17, 35, 71, 143, 287] {
+                    let (value, lost) = (at_the_line(size), ends.lost);
+                    let near = (value - first).abs() < 1e-5;
+                    assert!(near, "ends {lost:?}, {size} knots: {value} against {first}");
+                }
+            }
+        }
+    }
+
+    /// The rotations and recurrences against dense matrices and the definition
+    /// of the evidence, for every kind of ends.
+    #[test]
+    fn the_evidence_is_its_definition() {
+        let x = covariate(400);
+        let response = x.mapv(|x| (9.0 * x).sin() + 0.1 * (7919.0 * x).cos());
+        let weights = x.mapv(|x| 1.0 + x);
+        let data = WorkingData { response: response.view(), weights: weights.view(), scale: None };
+        let (knots, rho) = (knots(&x, 8), -3.0_f64);
+        let rows = |order| BsplineRows::new(knots.view(), DEGREE, order).expect("valid knots");
+        let (basis, curvature) = (rows(0), rows(2));
+        let free = basis.ncols();
+        let all_rows = basis.dense(x.view());
+        let mut full_penalty = Array2::<f64>::zeros((free, free));
+        let (nodes, node_weights) = gauss_legendre(4);
+        for span in DEGREE..free {
+            let half = 0.5 * (knots[span + 1] - knots[span]);
+            for (node, weight) in nodes.iter().zip(&node_weights) {
+                let bend = curvature.dense(ndarray::aview1(&[knots[span] + half * (1.0 + node)]));
+                full_penalty += &(bend.t().dot(&bend) * (half * weight));
+            }
+        }
+        let greville = Array1::from_shape_fn(free, |i| {
+            knots.slice(s![i + 1..=i + DEGREE]).sum() / DEGREE as f64
+        });
+        for ends in all_ends() {
+            let ([left, right], lines) = (ends.lost, ends.lines);
+            let size = free - left - right;
+            // Free coefficient `i` is the kept one `i − left`, a flat end repeats
+            // its neighbour, and one that is flat at zero is zero.
+            let kept = Array2::from_shape_fn((free, size), |(i, j)| {
+                let same = i == j + left
+                    || (left == 1 && i == 0 && j == 0)
+                    || (right == 1 && i + 1 == free && j + 1 == size);
+                f64::from(same)
+            });
+            let design = all_rows.dot(&kept);
+            let penalty = kept.t().dot(&full_penalty).dot(&kept);
+            let weighted = &design * &weights.view().insert_axis(Axis(1));
+            let system = weighted.t().dot(&design) + &(&penalty * rho.exp());
+            let (spectrum, vectors) = system.eigh(Side::Lower).expect("a finite system");
+            let inverse = (&vectors / &spectrum).dot(&vectors.t());
+            let beta = inverse.dot(&weighted.t().dot(&response));
+            let residual = &response - &design.dot(&beta);
+            let roughness = beta.dot(&penalty.dot(&beta));
+            let freedom = (x.len() - lines) as f64;
+            let misfit = (&residual * &residual * &weights).sum() + rho.exp() * roughness;
+            let scale = misfit / freedom;
+            let line = match lines {
+                2 => size as f64 * greville.dot(&greville) - greville.sum().powi(2),
+                1 => size as f64,
+                _ => 1.0,
+            };
+            let stiffness = penalty.eigh(Side::Lower).expect("a finite penalty").0;
+            let value = 0.5
+                * (freedom * (scale.ln() + 1.0) + spectrum.mapv(f64::ln).sum()
+                    - (size - lines) as f64 * rho
+                    - stiffness.slice(s![lines..]).mapv(f64::ln).sum()
+                    + line.ln());
+
+            let model = SizeModel::new(&x, &data, &knots, DEGREE, &ends);
+            let found = model.expect("valid knots").evidence(rho).expect("a scale");
+            let penalized = rho.exp() * (&inverse * &penalty).sum();
+            for (name, found, defined) in [
+                ("value", found.value, value),
+                ("penalized", found.penalized, penalized),
+                ("roughness", found.roughness, roughness),
+                ("scale", found.scale, scale),
+            ] {
+                let near = (found - defined).abs() < 1e-8 * (1.0 + defined.abs());
+                assert!(near, "ends {:?}, {name}: {found} against {defined}", ends.lost);
+            }
+        }
+    }
+
+    /// The search meets the lowest value a fine scan of `ρ` finds.
+    #[test]
+    fn the_search_finds_the_global_optimum() {
+        let x = covariate(400);
+        let weights = Array1::ones(x.len());
+        for frequency in [0.0, 3.0, 60.0] {
+            let response = x.mapv(|x| (frequency * x).sin() + 0.3 * (7919.0 * x).cos());
+            let data = WorkingData { response: response.view(), weights: weights.view(), scale: None };
+            let model = model(&x, &data, 35);
+            let (low, high) = model.domain;
+            let scanned = (0..=4000)
+                .filter_map(|i| model.evidence(low + (high - low) * f64::from(i) / 4000.0))
+                .fold(f64::INFINITY, |least, point| least.min(point.value));
+            let found = model.best_evidence().expect("a scale").value;
+            assert!(found <= scanned + 0.5 / 400.0, "frequency {frequency}: {found} above {scanned}");
+        }
+    }
+
+    /// One event in 50 rows and a curve that falls away from it: the farthest weigh
+    /// `1e-12` or `1e-32`, and most curves are nearly unseen. The penalty's trace stays
+    /// one there, and the search ends after a few places. Taken as `size − tr((G + λS)⁻¹G)`
+    /// it was rounding of any size, no cell could be dropped, and their number doubled
+    /// until the memory was full.
+    #[test]
+    fn the_search_ends_where_most_rows_weigh_nothing() {
+        let x = covariate(50);
+        for steepness in [1.2, 3.0] {
+            let eta = Array1::from_shape_fn(50, |i| 2.0 - steepness * (i as f64 - 25.0).abs());
+            let mean = eta.mapv(|eta: f64| (1.0 + (-eta).exp()).recip());
+            let weights = mean.mapv(|mean| mean * (1.0 - mean));
+            let events = Array1::from_shape_fn(50, |i| f64::from(i == 25));
+            let response = &eta + &((&events - &mean) / &weights);
+            let data =
+                WorkingData { response: response.view(), weights: weights.view(), scale: Some(1.0) };
+            for size in [9, 19, 39] {
+                let model = model(&x, &data, size);
+                let (low, high) = model.domain;
+                let rank = (model.seen.rhs.len() - model.lines) as f64;
+                let scanned: Vec<Evidence> = (0..=400)
+                    .map(|i| low + (high - low) * f64::from(i) / 400.0)
+                    .map(|rho| model.evidence(rho).expect("an evidence"))
+                    .collect();
+                for pair in scanned.windows(2) {
+                    let (now, next) = (pair[0].penalized, pair[1].penalized);
+                    let rounding = 2.0 * model.rounding(pair[0].rho) + 1e-12 * rank;
+                    let grows = next >= now - rounding && next <= rank + rounding;
+                    assert!(grows, "{size} knots, {steepness}: {now} then {next} of {rank}");
+                }
+                let least = scanned.iter().fold(f64::INFINITY, |least, at| least.min(at.value));
+                let (points, best) = model.search().expect("an evidence");
+                let (count, found) = (points.len(), points[best].value);
+                eprintln!("{size} knots, steepness {steepness}: {count} places");
+                assert!(count < 2000, "{size} knots, {steepness}: {count} places");
+                assert!(found <= least + model.resolution(), "{found} above {least}");
+            }
+        }
+    }
+
+    /// One far row stretches the range, and nine tenths of the functions see nothing. The
+    /// more rows, the finer the resolution: what keeps the search short is that the bounds
+    /// follow the slope, not that they are finite.
+    #[test]
+    fn the_search_stays_short_beside_many_empty_functions() {
+        for rows in [6_000, 100_000] {
+            let mut x = covariate(rows);
+            x[rows - 1] = 10.0;
+            let response = Array1::from_shape_fn(rows, |i| tone(20.0 * x[i]) + noise(i));
+            let weights = Array1::ones(rows);
+            let data =
+                WorkingData { response: response.view(), weights: weights.view(), scale: None };
+            for size in [79, 639] {
+                let (points, _) = model(&x, &data, size).search().expect("an evidence");
+                eprintln!("{rows} rows, {size} knots: {} places", points.len());
+                assert!(points.len() < 2000, "{rows} rows, {size} knots: {}", points.len());
+            }
+        }
+    }
+
+    /// Rows that all weigh nothing but one do not even place a straight line. No size is
+    /// certified then, and with a second such row far away every size is.
+    #[test]
+    fn a_size_is_certified_only_where_the_rows_place_a_line() {
+        let x = covariate(50);
+        let response = x.mapv(|x| 1.0 + x);
+        let certified = |heavy: &[usize]| {
+            let weights = Array1::from_shape_fn(50, |i| f64::from(heavy.contains(&i)));
+            let data =
+                WorkingData { response: response.view(), weights: weights.view(), scale: Some(1.0) };
+            let values = x.view().insert_axis(Axis(1));
+            let needed = needed_internal_knots(&uniform_basis(), values, 40, &data);
+            needed.expect("a valid basis").expect("a basis it covers").certified
+        };
+        assert!(!certified(&[25]));
+        assert!(certified(&[5, 40]));
+    }
+
+    fn uniform_basis() -> SmoothBasisSpec {
+        SmoothBasisSpec::BSpline1D {
+            feature_col: 0,
+            spec: BSplineBasisSpec {
+                degree: DEGREE,
+                penalty_order: 2,
+                knotspec: BSplineKnotSpec::Automatic {
+                    num_internal_knots: 9,
+                    placement: BSplineKnotPlacement::Uniform,
+                    adaptive: true,
+                },
+                double_penalty: false,
+                identifiability: BSplineIdentifiability::None,
+                boundary: OneDimensionalBoundary::Open,
+                boundary_conditions: Default::default(),
+            },
+        }
+    }
+
+    /// Cubic splines with spacing `h` miss `sin ωx` by about `1.4(ωh/2π)⁴` of its
+    /// size: 1.4 % at 19 internal knots, 0.09 % at 39 and 0.006 % at 79. Every
+    /// larger size has a better evidence still, up to the limit.
+    #[test]
+    fn a_curve_without_noise_stops_at_a_thousandth_of_its_spread() {
+        let x = covariate(400);
+        let (response, weights) = (x.mapv(|x| (40.0 * x).sin()), Array1::ones(x.len()));
+        let data = WorkingData { response: response.view(), weights: weights.view(), scale: None };
+        let values = x.view().insert_axis(Axis(1));
+        let needed = needed_size(&uniform_basis(), values, 350, &data);
+        assert!(needed.is_some_and(|needed| [39, 79].contains(&needed)), "{needed:?}");
+    }
+
+    /// 200 cycles over the range in noise of a third of their power: no size below
+    /// two knots per cycle shows a gain, and the line's evidence there has to stay
+    /// exact for the search to get past them. The second time one far row
+    /// stretches the range, and most functions of every size see nothing.
+    #[test]
+    fn a_tone_far_beyond_the_first_size_is_found() {
+        for range in [1.0, 10.0] {
+            let mut x = covariate(6000);
+            x[5999] = range;
+            let response =
+                Array1::from_shape_fn(x.len(), |i| tone(200.0 * x[i] / range) + noise(i));
+            let weights = Array1::ones(x.len());
+            let data =
+                WorkingData { response: response.view(), weights: weights.view(), scale: None };
+            let values = x.view().insert_axis(Axis(1));
+            let needed = needed_size(&uniform_basis(), values, 700, &data);
+            assert!(needed.is_some_and(|needed| needed >= 400), "range {range}: {needed:?}");
+        }
+    }
+
+    fn tone(turns: f64) -> f64 {
+        (std::f64::consts::TAU * turns).sin()
+    }
+
+    fn noise(row: usize) -> f64 {
+        0.85 * tone(0.618_033_988_749_895 * (row * row) as f64)
+    }
+
+    /// A level of a factor is sized on its own rows, and a numeric `by=` on the
+    /// curve it multiplies, wherever it changes its sign.
+    #[test]
+    fn a_by_variable_sizes_the_curve_it_multiplies() {
+        let x = covariate(6000);
+        let values = Array2::from_shape_fn((x.len(), 3), |(i, column)| match column {
+            0 => x[i],
+            1 => (i % 2) as f64,
+            _ => [-1.5, 0.5, 1.0][i % 3],
+        });
+        let weights = Array1::ones(x.len());
+        let needed = |by_col: usize, by: ByVariableSpec, truth: &dyn Fn(usize) -> f64| {
+            let basis = SmoothBasisSpec::ByVariable { inner: Box::new(uniform_basis()), by_col, by };
+            let response = Array1::from_shape_fn(x.len(), |i| truth(i) + noise(i));
+            let data =
+                WorkingData { response: response.view(), weights: weights.view(), scale: None };
+            needed_size(&basis, values.view(), 700, &data)
+        };
+        let level = |value: f64| ByVariableSpec::Level {
+            value_bits: value.to_bits(),
+            label: value.to_string(),
+        };
+        let by_level = |i: usize| if i % 2 == 1 { tone(100.0 * x[i]) } else { 2.0 * x[i] };
+        let line = needed(1, level(0.0), &by_level);
+        assert!(line.is_some_and(|line| line < 80), "a level with a straight line: {line:?}");
+        let wave = needed(1, level(1.0), &by_level);
+        assert!(wave.is_some_and(|wave| wave >= 200), "a level with a fast wave: {wave:?}");
+        let by_value = |i: usize| values[[i, 2]] * tone(100.0 * x[i]);
+        let wave = needed(2, ByVariableSpec::Numeric, &by_value);
+        assert!(wave.is_some_and(|wave| wave >= 200), "a fast wave times a number: {wave:?}");
+    }
+}

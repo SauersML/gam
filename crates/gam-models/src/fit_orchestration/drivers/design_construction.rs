@@ -22,7 +22,7 @@ pub fn build_term_collection_designs_joint(
     for (spec, planned_terms) in specs.iter().zip(planned_blocks.into_iter()) {
         let mut planned_spec = spec.clone();
         planned_spec.smooth_terms = planned_terms;
-        out.push(build_planned_term_collection_design_inner_with_policy(
+        out.push(build_planned_term_collection_design(
             data,
             &planned_spec,
             &policy,
@@ -55,134 +55,6 @@ pub fn fit_term_collection_forspec(
     fit_term_collection_forspecwith_heuristic_log_lambdas(
         data, y, weights, offset, spec, None, family, options,
     )
-}
-
-pub fn fit_term_collection_with_coefficient_groups(
-    data: ArrayView2<'_, f64>,
-    y: ArrayView1<'_, f64>,
-    weights: ArrayView1<'_, f64>,
-    offset: ArrayView1<'_, f64>,
-    spec: &TermCollectionSpec,
-    groups: &[CoefficientGroupSpec],
-    family: LikelihoodSpec,
-    options: &FitOptions,
-) -> Result<FittedTermCollection, EstimationError> {
-    if groups.is_empty() {
-        return fit_term_collection_forspec(data, y, weights, offset, spec, family, options);
-    }
-    let design = build_term_collection_design_with_policy(data, spec, &options.resource_policy)?;
-    let base_fit_opts = adaptive_fit_options_base(options, &design);
-    let realized = design
-        .realize_coefficient_groups(groups, &base_fit_opts.rho_prior)
-        .map_err(EstimationError::BasisError)?;
-    let effective_offset = design
-        .compose_offset(offset, "coefficient-group fit")
-        .map_err(EstimationError::BasisError)?;
-    let mut grouped_options = base_fit_opts.clone();
-    grouped_options.rho_prior = realized.rho_prior;
-    let fitted = FittedTermCollection {
-        fit: gam_solve::estimate::fit_gam_with_penalty_specs(
-            design.design.clone(),
-            y,
-            weights,
-            effective_offset.view(),
-            realized.penalty_specs,
-            realized.nullspace_dims,
-            family.clone(),
-            &grouped_options,
-        )?,
-        design,
-    };
-    enforce_term_constraint_feasibility(&fitted.design, &fitted.fit)?;
-    Ok(fitted)
-}
-
-pub fn fit_term_collection_with_penalty_block_gamma_priors(
-    data: ArrayView2<'_, f64>,
-    y: ArrayView1<'_, f64>,
-    weights: ArrayView1<'_, f64>,
-    offset: ArrayView1<'_, f64>,
-    spec: &TermCollectionSpec,
-    priors: &[(String, f64, f64)],
-    family: LikelihoodSpec,
-    options: &FitOptions,
-) -> Result<FittedTermCollection, EstimationError> {
-    let design = build_term_collection_design_with_policy(data, spec, &options.resource_policy)?;
-    let effective_offset = design
-        .compose_offset(offset, "penalty-prior fit")
-        .map_err(EstimationError::BasisError)?;
-    let mut fit_opts = adaptive_fit_options_base(options, &design);
-    fit_opts.rho_prior = realize_keyed_penalty_block_gamma_priors(&design, priors)
-        .map_err(EstimationError::BasisError)?;
-    let fitted = FittedTermCollection {
-        fit: fit_gamwith_heuristic_log_lambdas(
-            design.design.clone(),
-            y,
-            weights,
-            effective_offset.view(),
-            &design.penalties,
-            None,
-            family.clone(),
-            &fit_opts,
-        )?,
-        design,
-    };
-    enforce_term_constraint_feasibility(&fitted.design, &fitted.fit)?;
-    Ok(fitted)
-}
-
-pub fn fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors(
-    data: ArrayView2<'_, f64>,
-    y: ArrayView1<'_, f64>,
-    weights: ArrayView1<'_, f64>,
-    offset: ArrayView1<'_, f64>,
-    spec: &TermCollectionSpec,
-    groups: &[CoefficientGroupSpec],
-    priors: &[(String, f64, f64)],
-    family: LikelihoodSpec,
-    options: &FitOptions,
-) -> Result<FittedTermCollection, EstimationError> {
-    if groups.is_empty() {
-        return fit_term_collection_with_penalty_block_gamma_priors(
-            data, y, weights, offset, spec, priors, family, options,
-        );
-    }
-    if priors.is_empty() {
-        return fit_term_collection_with_coefficient_groups(
-            data, y, weights, offset, spec, groups, family, options,
-        );
-    }
-
-    // The base design already emits one term-named function-space ridge per
-    // recoverable linear effect, so keyed priors and coefficient groups address
-    // the same authoritative λ coordinates as every other fit path.
-    let design = build_term_collection_design_with_policy(data, spec, &options.resource_policy)?;
-    let base_fit_opts = adaptive_fit_options_base(options, &design);
-    let base_rho_prior = realize_keyed_penalty_block_gamma_priors(&design, priors)
-        .map_err(EstimationError::BasisError)?;
-    let realized = design
-        .realize_coefficient_groups(groups, &base_rho_prior)
-        .map_err(EstimationError::BasisError)?;
-    let effective_offset = design
-        .compose_offset(offset, "coefficient-group and penalty-prior fit")
-        .map_err(EstimationError::BasisError)?;
-    let mut grouped_options = base_fit_opts.clone();
-    grouped_options.rho_prior = realized.rho_prior;
-    let fitted = FittedTermCollection {
-        fit: gam_solve::estimate::fit_gam_with_penalty_specs(
-            design.design.clone(),
-            y,
-            weights,
-            effective_offset.view(),
-            realized.penalty_specs,
-            realized.nullspace_dims,
-            family.clone(),
-            &grouped_options,
-        )?,
-        design,
-    };
-    enforce_term_constraint_feasibility(&fitted.design, &fitted.fit)?;
-    Ok(fitted)
 }
 
 fn fit_term_collection_forspecwith_heuristic_log_lambdas(
@@ -292,7 +164,11 @@ fn fit_term_collection_on_realized_design(
         )?,
         design: design.clone(),
     };
-    enforce_term_constraint_feasibility(&fitted.design, &fitted.fit)?;
+    // The solver's tolerance is absolute in its own coefficient unit, which only the
+    // posterior carries. A fit for the evidence alone has none and is never returned.
+    if !base_fit_opts.evidence_only {
+        enforce_term_constraint_feasibility(&fitted.design, &fitted.fit)?;
+    }
     Ok(fitted)
 }
 
@@ -3088,10 +2964,6 @@ fn exact_bounded_edf(
 /// error, Wald statistic and interval width computed from it is then too narrow,
 /// which is the direction nothing downstream can detect: a too-wide interval is
 /// visibly useless, a too-narrow one just looks confident.
-///
-/// The caller states `residual_dof` rather than passing `n` and `edf`, because
-/// the routes legitimately differ on what they subtract — a fit that computed no
-/// inference has spent no measured effective parameters and uses `n`.
 fn certified_profiled_gaussian_scale(
     deviance: f64,
     residual_dof: f64,
@@ -3176,7 +3048,7 @@ fn transform_bounded_latent_precision_to_user_internal(
 fn bounded_latent_bilinear_to_user(
     latent: &Array2<f64>,
     jac_diag: &Array1<f64>,
-    conditioning: &LinearFitConditioning,
+    conditioning: &gam_solve::estimate::ParametricColumnConditioning,
 ) -> Result<Array2<f64>, EstimationError> {
     let p = latent.nrows();
     if latent.ncols() != p || jac_diag.len() != p {
@@ -3193,17 +3065,7 @@ fn bounded_latent_bilinear_to_user(
         scaled.row_mut(i).mapv_inplace(|value| value * scale);
         scaled.column_mut(i).mapv_inplace(|value| value * scale);
     }
-    let mut left = Array2::<f64>::zeros((p, p));
-    for j in 0..p {
-        left.column_mut(j)
-            .assign(&conditioning.backtransform_beta(&scaled.column(j).to_owned()));
-    }
-    let mut out = Array2::<f64>::zeros((p, p));
-    for i in 0..p {
-        out.row_mut(i)
-            .assign(&conditioning.backtransform_beta(&left.row(i).to_owned()));
-    }
-    Ok(out)
+    Ok(conditioning.backtransform_covariance(&scaled))
 }
 
 fn fit_bounded_term_collection_with_design(
@@ -3221,54 +3083,28 @@ fn fit_bounded_term_collection_with_design(
             "precision_hyperpriors is not supported with bounded() terms, whose fit does not read them"
         );
     }
-    let conditioning_cols: Vec<usize> = spec
+    let is_bounded = |linear: &LinearTermSpec| {
+        matches!(linear.coefficient_geometry, LinearCoefficientGeometry::Bounded { .. })
+    };
+    // The intercept takes up the means of the centred columns. Without one, a bounded column of
+    // ones would be taken for it, and its bounds hold for its own coefficient only.
+    let has_intercept = !design.intercept_range.is_empty();
+    let linear_columns = spec
         .linear_terms
         .iter()
-        .enumerate()
-        .filter_map(|(j, linear)| {
-            (!linear.double_penalty).then_some(design.intercept_range.end + j)
-        })
-        .collect();
-    let conditioning = LinearFitConditioning::from_columns(design, &conditioning_cols);
-    let dense_design = design.design.to_dense_cow();
-    let fit_design = conditioning.apply_to_design(&dense_design);
-    // A shrinkage-prior bounded coefficient's one-column ridge acts on its
-    // latent logit coordinate, which the conditioning map never touches (it
-    // only rescales the box), so that block passes through untransformed.
-    // Every other penalty is a user-coordinate penalty and is conditioned.
-    let shrinkage_cols: Vec<usize> = spec
-        .linear_terms
-        .iter()
-        .enumerate()
-        .filter_map(|(j, linear)| {
-            matches!(
-                linear.coefficient_geometry,
-                LinearCoefficientGeometry::Bounded {
-                    prior: BoundedCoefficientPriorSpec::Shrinkage,
-                    ..
-                }
-            )
-            .then_some(design.intercept_range.end + j)
-        })
-        .collect();
-    let fit_penalties: Vec<PenaltySpec> = design
-        .penalties
-        .iter()
-        .map(|bp| {
-            let latent_block =
-                bp.col_range.len() == 1 && shrinkage_cols.contains(&bp.col_range.start);
-            if latent_block {
-                PenaltySpec::from_blockwise(bp.clone())
-            } else {
-                conditioning
-                    .transform_blockwise_penalties_to_internal(
-                        std::slice::from_ref(bp),
-                        design.design.ncols(),
-                    )
-                    .remove(0)
-            }
-        })
-        .collect();
+        .zip(design.intercept_range.end..)
+        .filter(|(linear, _)| !linear.double_penalty && (has_intercept || !is_bounded(linear)))
+        .map(|(_, column)| column);
+    let unpenalized: Vec<usize> = design.intercept_range.clone().chain(linear_columns).collect();
+    let conditioning = gam_solve::estimate::ParametricColumnConditioning::from_column_indices(
+        &design.design,
+        &unpenalized,
+    );
+    let fit_design = conditioning.transform_matrix_columnswith_a(&design.design.to_dense_cow());
+    // The only penalty on one of these columns is the ridge of a bounded coefficient, which acts
+    // on its logit. So no penalty changes with the columns.
+    let fit_penalties: Vec<PenaltySpec> =
+        design.penalties.iter().cloned().map(PenaltySpec::from_blockwise).collect();
     if design.linear_constraints.is_some() {
         crate::bail_invalid_estim!(
             "bounded() terms are not yet compatible with explicit linear constraints"
@@ -3276,12 +3112,7 @@ fn fit_bounded_term_collection_with_design(
     }
     let mut bounded_terms = Vec::<BoundedLinearTermMeta>::new();
     for (j, term) in spec.linear_terms.iter().enumerate() {
-        if term.double_penalty
-            && matches!(
-                term.coefficient_geometry,
-                LinearCoefficientGeometry::Bounded { .. }
-            )
-        {
+        if term.double_penalty && is_bounded(term) {
             crate::bail_invalid_estim!(
                 "bounded linear term '{}' cannot also use double_penalty",
                 term.name
@@ -3291,7 +3122,8 @@ fn fit_bounded_term_collection_with_design(
             term.coefficient_geometry.clone()
         {
             let col_idx = design.intercept_range.end + j;
-            let (min_internal, max_internal) = conditioning.internal_bounds_for(col_idx, min, max);
+            let scale = conditioning.scale_of(col_idx);
+            let (min_internal, max_internal) = (min * scale, max * scale);
             let latent_center = match prior {
                 BoundedCoefficientPriorSpec::Shrinkage => {
                     bounded_shrinkage_latent_center(min_internal, max_internal)
@@ -3417,8 +3249,7 @@ fn fit_bounded_term_collection_with_design(
                 design: fit_design.clone(),
                 bounded_terms: bounded_terms.clone(),
             })),
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
     let fit_options = BlockwiseFitOptions {
         inner_tol: options.tol,
@@ -3503,7 +3334,7 @@ fn fit_bounded_term_collection_with_design(
     // column in along different orders on the two triangles; it is symmetric
     // in exact arithmetic, so it is mirrored where formed (#4350).
     let mut penalized_hessian =
-        conditioning.transform_penalized_hessian_to_original(&user_precision_internal);
+        conditioning.backtransform_penalized_hessian(&user_precision_internal);
     gam_linalg::matrix::symmetrize_in_place(&mut penalized_hessian);
 
     // User-scale posterior covariance via the delta method. The reported
@@ -3544,36 +3375,21 @@ fn fit_bounded_term_collection_with_design(
     // (untransformed) coordinate system the penalties `fit_penalties` live in,
     // so it needs the latent posterior covariance `(H_latent + S_λ)⁻¹`, not the
     // user-scale one. Invert the same latent precision that produced the
-    // reported user precision so the two are an exact transform pair.
-    // A Gaussian fit that searched no dispersion reads its residual variance off the EDF.
-    let variance_from_residuals = fit_adapter.log_dispersion.is_none()
-        && matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
-        );
-    let latent_cov = if options.compute_inference || variance_from_residuals {
-        Some(certified_bounded_posterior_covariance(
-            &latent_precision,
-            "bounded latent posterior precision",
-        )?)
-    } else {
-        None
-    };
+    // reported user precision so the two are an exact transform pair. The EDF
+    // sets the residual variance of a fit that searched no dispersion, so it is
+    // formed whether or not the covariance is asked for.
+    let latent_cov = certified_bounded_posterior_covariance(
+        &latent_precision,
+        "bounded latent posterior precision",
+    )?;
     // The penalty the fit minimised, in the coordinates it acts on: user-scale
     // penalties are conditioned into `s_lambda_internal`, which leaves their
     // quadratic form unchanged, and a latent shrinkage ridge reads the latent
     // coordinate it is centred on.
     let penalty_term = latent_beta.dot(&s_lambda_internal.dot(&latent_beta));
     let deviance = -2.0 * eta_state.log_likelihood;
-    let (edf_by_block, penalty_block_trace, edf_total) = if let Some(cov) = latent_cov.as_ref() {
-        exact_bounded_edf(&fit_penalties, &lambdas, cov)?
-    } else {
-        (
-            vec![0.0; fit_penalties.len()],
-            vec![0.0; fit_penalties.len()],
-            0.0,
-        )
-    };
+    let (edf_by_block, penalty_block_trace, edf_total) =
+        exact_bounded_edf(&fit_penalties, &lambdas, &latent_cov)?;
 
     // Dispersion. The bounded fit's working weight is scale-free for a profiled
     // Gaussian (`W = priorweights`), so the unscaled penalized Hessian carries
@@ -3588,8 +3404,11 @@ fn fit_bounded_term_collection_with_design(
     // never drift from the standard contract (gam#1514).
     let profiled_gaussian_standard_deviation = if fit_adapter.log_dispersion.is_some() {
         Some(fit_phi.sqrt())
-    } else if variance_from_residuals {
-        // A row without weight carries no information about the variance.
+    } else if matches!(
+        resolved_likelihood_scale,
+        gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
+    ) {
+        // A row of weight zero says nothing about the scale, so it doesn't count.
         let rows = weights.iter().filter(|weight| **weight > 0.0).count() as f64;
         Some(certified_profiled_gaussian_scale(
             deviance,
@@ -3636,25 +3455,25 @@ fn fit_bounded_term_collection_with_design(
                 "bounded coefficient covariance cannot produce standard errors: {err}"
             ))
         })?;
-    // #2903: with lambda selected, `fit_custom_family` minted the first-order
-    // correction `C = A·V_ρ·Aᵀ`, `A = V_cond·U`, `U[:, k] = λ_k S_k θ̂`, on the latent
-    // coefficients from the certified outer rho-Hessian. The user coefficients are
-    // `M·b(θ)`, so `∂β_user/∂ρ = M·J·∂θ̂/∂ρ` and C reaches user scale through the
-    // conditional covariance's own congruence. It carries no dispersion factor,
-    // because `∂θ̂/∂ρ` has none. A fit that selects no lambda has `Vp = Vb`
-    // exactly; a penalized fit whose correction was refused keeps the typed absence.
-    let smoothing_corrected = match (
-        fit.smoothing_correction(),
-        fit.smoothing_correction_method(),
-    ) {
-        (Some(latent_correction), Some(method)) => Some((
-            bounded_latent_bilinear_to_user(latent_correction, &jac_diag, &conditioning)?,
-            method,
-        )),
-        _ => None,
+    // #2903: with lambda selected, `fit_custom_family` minted the correction `C` on the
+    // latent coefficients from the certified outer rho-Hessian, and the first-order one
+    // beside it. The user coefficients are `M·b(θ)`, so both reach user scale through the
+    // conditional covariance's own congruence. They carry no dispersion factor: the latent
+    // fit ran at the dispersion. A fit that selects no lambda has `Vp = Vb` exactly; a
+    // penalized fit whose correction was refused keeps the typed absence.
+    let to_user = |latent: Option<&Array2<f64>>| {
+        latent
+            .map(|latent| bounded_latent_bilinear_to_user(latent, &jac_diag, &conditioning))
+            .transpose()
     };
-    let covariance_corrected = match (smoothing_corrected.as_ref(), beta_covariance.as_ref()) {
-        (Some((correction, _)), Some(v_cond)) => Some(v_cond + correction),
+    let smoothing_correction = to_user(fit.smoothing_correction())?;
+    let smoothing_correction_first_order = to_user(
+        fit.inference
+            .as_ref()
+            .and_then(|inference| inference.smoothing_correction_first_order.as_ref()),
+    )?;
+    let covariance_corrected = match (smoothing_correction.as_ref(), beta_covariance.as_ref()) {
+        (Some(correction), Some(v_cond)) => Some(v_cond + correction),
         (None, Some(v_cond)) if fit_penalties.is_empty() => Some(v_cond.clone()),
         _ => None,
     };
@@ -3695,25 +3514,13 @@ fn fit_bounded_term_collection_with_design(
                 penalty_block_trace,
                 edf_rank_bound: Vec::new(),
                 edf_total,
-                // This lane publishes only the first-order correction, so its
-                // retained first-order pair is its primary pair.
-                smoothing_correction: smoothing_corrected
-                    .as_ref()
-                    .map(|(correction, _)| correction.clone()),
-                smoothing_correction_method: smoothing_corrected
-                    .as_ref()
-                    .map(|(_, method)| *method),
-                smoothing_correction_first_order: smoothing_corrected
-                    .as_ref()
-                    .map(|(correction, _)| correction.clone()),
-                smoothing_correction_method_first_order: smoothing_corrected
-                    .as_ref()
-                    .map(|(_, method)| *method),
+                smoothing_correction,
+                smoothing_correction_method: fit.smoothing_correction_method(),
+                smoothing_correction_first_order,
                 smoothing_correction_absence,
                 // Boundary adapter: `penalized_hessian` storage is now
                 // `UnscaledPrecision`.
                 penalized_hessian: penalized_hessian.clone().into(),
-                reparam_qs: None,
                 dispersion,
                 factorized_standard_errors: None,
                 smoothing_correction_factorized: None,
@@ -3721,7 +3528,6 @@ fn fit_bounded_term_collection_with_design(
                 coefficient_influence: None,
                 weighted_gram: None,
                 identified_subspace: None,
-                working_residual: None,
             };
             let covariance_conditional = beta_covariance;
             // Sealed `UnifiedFitResult`: existence certifies inner+outer
@@ -3735,7 +3541,7 @@ fn fit_bounded_term_collection_with_design(
                     edf: edf_total,
                     lambdas: lambdas.clone(),
                 }],
-                training_sample_size: y.len(),
+                training_sample_size: gam_solve::model_types::weighted_row_count(weights),
                 training_response_fingerprint: Some(
                     gam_solve::model_types::training_response_fingerprint(&[y, weights]),
                 ),
@@ -3749,7 +3555,6 @@ fn fit_bounded_term_collection_with_design(
                 reml_score: fit_objective,
                 stable_penalty_term: penalty_term,
                 penalized_objective: fit_objective,
-                used_device: false,
                 outer_iterations: fit.outer_iterations,
                 // Sealed result ⇒ outer convergence was certified at assembly.
                 outer_converged: true,
@@ -3793,7 +3598,13 @@ fn enforce_term_constraint_feasibility(
     // 1e-6 is 2.6e-8 in geometric units. Auditing a completed fit against a
     // different number than the one it was accepted at is the inconsistency that
     // made well-conditioned clamped fits get rejected after they completed cleanly.
-    let tol = gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
+    let tol = fit
+        .geometry
+        .as_ref()
+        .and_then(|geometry| geometry.constrained_posterior.as_ref())
+        .map_or(gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL, |posterior| {
+            posterior.feasibility_tolerance()
+        });
     let smooth_start = design
         .design
         .ncols()
@@ -3802,25 +3613,6 @@ fn enforce_term_constraint_feasibility(
     for term in &design.smooth.terms {
         let gr = (smooth_start + term.coeff_range.start)..(smooth_start + term.coeff_range.end);
         let beta_local = fit.beta.slice(s![gr.clone()]).to_owned();
-        if let Some(lb) = term.lower_bounds_local.as_ref() {
-            let mut worst = 0.0_f64;
-            let mut worst_idx = 0usize;
-            for i in 0..lb.len().min(beta_local.len()) {
-                if lb[i].is_finite() {
-                    let viol = (lb[i] - beta_local[i]).max(0.0);
-                    if viol > worst {
-                        worst = viol;
-                        worst_idx = i;
-                    }
-                }
-            }
-            if worst > tol {
-                violations.push(format!(
-                    "term='{}' kind=lower-bound maxviolation={:.3e} coeff_index={}",
-                    term.name, worst, worst_idx
-                ));
-            }
-        }
         if let Some(lin) = term.linear_constraints_local.as_ref() {
             let mut worst = 0.0_f64;
             let mut worstrow = 0usize;
@@ -4058,48 +3850,6 @@ mod spatial_trial_recovery_tests {
     }
 }
 
-/// Surface the two ways the exact spatial-κ route can fail to produce a
-/// candidate at all: it was unavailable, or it errored.
-///
-/// # ⚠ It deliberately does NOT grade the candidate's score (#2748)
-///
-/// It used to. A candidate whose realized score was worse than the incumbent's
-/// by more than `max(1e-6, |score|·1e-8)` was turned into a
-/// `RemlOptimizationFailed` and **killed the whole fit** — measured on
-/// `geo_disease_eas_matern_k6`, where a `1.267594e3 → 1.267595e3` regression
-/// (`8e-7` relative, some eighty times that bar) took down all four of its
-/// non-flexible benchmark lanes, `rust_gam` included.
-///
-/// Two things were wrong with that, and neither is the size of the bar.
-///
-/// 1. **The incumbent exists.** κ optimization is a refinement of a fit that
-///    has already been produced and scored. "The refinement did not improve on
-///    the incumbent" is an argument for shipping the incumbent, not for
-///    destroying it — which is exactly what the sibling
-///    `JointSpatialKappaOutcome::DeclinedKeepIncumbent` arm concluded when the
-///    joint route graded its own candidate one level in. Two graders of the
-///    same comparison reaching opposite responses is the defect, and the
-///    response that keeps a valid fit is the right one.
-/// 2. **A comparison between two measured numbers needs no tolerance.** The
-///    caller now keeps whichever of the incumbent and the candidate has the
-///    smaller score. `argmin` over two values is monotone by construction: it
-///    cannot ship something worse than what it was handed, at any drift, so
-///    there is nothing left for a bar to calibrate.
-fn require_available_spatial_optimization_result<T>(
-    result: Result<Option<T>, EstimationError>,
-) -> Result<T, EstimationError> {
-    match result {
-        Ok(Some(value)) => Ok(value),
-        Ok(None) => Err(EstimationError::RemlOptimizationFailed(
-            "spatial kappa optimization is unavailable for one or more eligible spatial terms"
-                .to_string(),
-        )),
-        Err(err) => Err(EstimationError::RemlOptimizationFailed(format!(
-            "spatial kappa optimization failed: {err}"
-        ))),
-    }
-}
-
 fn external_opts_for_design(
     family: &LikelihoodSpec,
     design: &TermCollectionDesign,
@@ -4107,19 +3857,7 @@ fn external_opts_for_design(
 ) -> ExternalOptimOptions {
     ExternalOptimOptions {
         family: family.clone(),
-        latent_cloglog: options.latent_cloglog,
-        mixture_link: options.mixture_link.clone(),
-        optimize_mixture: options.optimize_mixture,
-        sas_link: options.sas_link,
-        optimize_sas: options.optimize_sas,
-        compute_inference: options.compute_inference,
-        max_iter: options.max_iter,
-        tol: options.tol,
-        nullspace_dims: design.nullspace_dims.clone(),
-        linear_constraints: design.linear_constraints.clone(),
-        firth_bias_reduction: Some(options.firth_bias_reduction),
-        rho_prior: options.rho_prior.clone(),
-        persistent_warm_start_store: options.persistent_warm_start_store.clone(),
+        fit: adaptive_fit_options_base(options, design),
     }
 }
 
@@ -4144,7 +3882,7 @@ fn evaluate_joint_reml_outer_eval_at_theta(
         &design.design,
         &design.penalties,
         &design.nullspace_dims,
-        design.linear_constraints.clone(),
+        design.linear_constraints.as_ref(),
         theta,
         rho_dim,
         hyper_dirs,
@@ -4198,7 +3936,7 @@ fn evaluate_joint_reml_efs_at_theta(
         &design.design,
         &design.penalties,
         &design.nullspace_dims,
-        design.linear_constraints.clone(),
+        design.linear_constraints.as_ref(),
         theta,
         rho_dim,
         hyper_dirs,
@@ -4206,34 +3944,6 @@ fn evaluate_joint_reml_efs_at_theta(
         "evaluate_joint_reml_efs_at_theta",
         design_revision,
     )
-}
-
-fn exact_joint_spatial_outer_hessian_available(
-    family: &LikelihoodSpec,
-    design: &TermCollectionDesign,
-) -> bool {
-    // Every supported response (Gaussian, Binomial-*, Poisson, Tweedie,
-    // NegativeBinomial, Beta, Gamma, inverse Gaussian, Royston-Parmar) routes
-    // through the unified evaluator's outer-Hessian path, which chooses the
-    // matrix-free operator representation when dense assembly is too large.
-    // Match every response explicitly so any future family addition (which
-    // may not yet provide outer-Hessian ingredients) forces an authoring
-    // decision here rather than silently inheriting `true`.
-    let family_supported = match &family.response {
-        ResponseFamily::Gaussian
-        | ResponseFamily::Binomial
-        | ResponseFamily::Poisson
-        | ResponseFamily::Tweedie { .. }
-        | ResponseFamily::NegativeBinomial { .. }
-        | ResponseFamily::Beta { .. }
-        | ResponseFamily::Gamma
-        | ResponseFamily::InverseGaussian
-        | ResponseFamily::StudentT { .. }
-        | ResponseFamily::RoystonParmar => true,
-    };
-    // A design with zero columns has no joint outer-Hessian to compute;
-    // the analytic path is only meaningful for non-empty parameter blocks.
-    family_supported && design.design.ncols() > 0
 }
 
 fn try_build_spatial_term_log_kappa_derivativeinfo(
@@ -4246,9 +3956,7 @@ fn try_build_spatial_term_log_kappa_derivativeinfo(
         global_range,
         total_p,
         x_psi_local,
-        s_psi_local_check,
         x_psi_psi_local,
-        s_psi_psi_local,
         s_psi_components_local,
         s_psi_psi_components_local,
         implicit_operator,
@@ -4273,9 +3981,6 @@ fn try_build_spatial_term_log_kappa_derivativeinfo(
         .map(|j| penalty_start + j)
         .collect::<Vec<_>>();
     let penalty_index = penalty_indices[0];
-    if s_psi_local_check.nrows() == 0 || s_psi_psi_local.nrows() == 0 {
-        return Ok(None);
-    }
     Ok(Some(SpatialPsiDerivative {
         penalty_index,
         penalty_indices,
@@ -4380,14 +4085,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
                         .standardized_value(),
                 );
             }
-            // #1122: the realized Matérn design always carries the operator
-            // {mass, tension, stiffness} penalty triplet (`build_term` overrides
-            // the `double_penalty` kernel penalty via
-            // `matern_operator_penalty_triplet_from_metadata`). The per-axis
-            // κ-gradient must differentiate that SAME triplet, not the kernel
-            // double-penalty blocks, or the analytic `tr(S⁺ Ṡ)` desyncs from the
-            // FD of the criterion's operator-triplet `log|Sλ|₊` (the iso-axis
-            // analogue is handled in `try_build_spatial_term_log_kappa_derivative`).
             // The jet is built in the FITTED coefficient chart. The incremental
             // realizer hands this builder a spec whose identifiability the freeze
             // wrote in the TERM-LOCAL chart `z_local` (gam#2760, #3001) so that a design
@@ -4411,7 +4108,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
                     transform: transform.clone(),
                 };
             }
-            spec_operator.double_penalty = false;
             build_matern_basis_log_kappa_aniso_derivatives(x.view(), &spec_operator)
                 .map_err(EstimationError::from)?
         }
@@ -4428,8 +4124,8 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
         // must differentiate the design the criterion is built on, and that
         // design lives in the composition `z_local · T0` the realized term's
         // metadata records — the same frozen chart the Duchon arm below replays
-        // from its metadata. Built on `z_local` alone, every jet came out
-        // `local_columns` wide against a `coeff_range` one gauge rank narrower,
+        // from its metadata. Built on `z_local` alone, every jet came out as wide
+        // as the local build against a `coeff_range` one gauge rank narrower,
         // the width check below declined the term, and the whole measure-jet ψ
         // search aborted at revision 0 (`failed to build anisotropic hyper_dirs
         // at current psi` on the 3-D/5-D helix and the 1-D formula fixtures).
@@ -4582,7 +4278,7 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
             log::debug!(
                 "[spatial-kappa] term {term_idx}: per-axis ψ declined -- the Duchon producer \
                  emitted {emitted} active penalty block(s) but the realized design carries {} \
-                 ({:?}); the term falls back to its isotropic axis",
+                 ({:?}); the joint κ route is unavailable for this fit",
                 smooth_term.active_penalties.len(),
                 smooth_term
                     .active_penalties
@@ -4611,8 +4307,8 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
     let penalties_cross_provider = aniso_result.penalties_cross_provider.clone();
     /// Take the emitted per-candidate blocks and keep only the fitted ones, in
     /// fitted order. Consumes the source so no `(n × p)` block is cloned.
-    fn select_fitted(blocks: Vec<Array2<f64>>, keep: &[usize]) -> Vec<Array2<f64>> {
-        let mut slots: Vec<Option<Array2<f64>>> = blocks.into_iter().map(Some).collect();
+    fn select_fitted<T>(blocks: Vec<T>, keep: &[usize]) -> Vec<T> {
+        let mut slots: Vec<Option<T>> = blocks.into_iter().map(Some).collect();
         keep.iter()
             .filter_map(|&index| slots.get_mut(index).and_then(Option::take))
             .collect()
@@ -4623,27 +4319,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
     // design jet into the collection's fixed row-space complement (gam#2760).
     // The shared implicit operator covers first, diagonal-second, and cross-
     // second axes; dense fallbacks are projected here by the identical object.
-    // gam#2760 — the same stage-2 joint-null rotation the isotropic arm applies
-    // in `try_build_spatial_term_log_kappa_derivative`. The realized design this
-    // derivative is graded against is `X·Q`, so an unrotated per-axis block is a
-    // derivative of a different model. Before the row-space projector: `Q` acts
-    // on coefficients, the projector on rows.
-    if let Some(rotation) = smooth_term.joint_null_rotation.as_ref() {
-        let Some(rotated) = aniso_result
-            .rotated_by_joint_null(rotation)
-            .map_err(EstimationError::from)?
-        else {
-            log::debug!(
-                "[spatial-kappa] term {term_idx}: per-axis ψ declined -- the realized design \
-                 carries a joint-null rotation of {} coefficients that the per-axis derivative \
-                 blocks do not admit",
-                rotation.rotation.nrows()
-            );
-            return Ok(None);
-        };
-        aniso_result = rotated;
-    }
-
     if let Some(gauge) = smooth_term.collection_gauge.as_ref() {
         let projector =
             FixedRowSpaceProjector::from_constraint_block(gauge.constraint_block.view())
@@ -4652,7 +4327,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
             .design_first
             .iter_mut()
             .chain(aniso_result.design_second_diag.iter_mut())
-            .chain(aniso_result.design_second_cross.iter_mut())
         {
             if matrix.nrows() > 0 {
                 projector
@@ -4717,17 +4391,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
                     continue;
                 }
                 cd.push((b, Array2::<f64>::zeros((0, 0))));
-            }
-            cd
-        } else if !aniso_result.design_second_cross.is_empty() {
-            let mut cd = Vec::new();
-            for (cross_idx, &(pa, pb)) in aniso_result.design_second_cross_pairs.iter().enumerate()
-            {
-                if pa == a {
-                    cd.push((pb, aniso_result.design_second_cross[cross_idx].clone()));
-                } else if pb == a {
-                    cd.push((pa, aniso_result.design_second_cross[cross_idx].clone()));
-                }
             }
             cd
         } else {
@@ -5279,6 +4942,89 @@ mod refit_seed_2902_tests {
         assert!(stale_design > 1e-4, "the moved spec must be stale for this test to mean anything");
     }
 
+    /// Far below the distance of its centers a Matérn smooth records the scales of its tension
+    /// and its third-order penalty as zero, and no strength is known through them. A refit then
+    /// starts these where a first fit does, and not at `NaN`.
+    #[test]
+    fn a_refit_carries_no_start_through_a_scale_recorded_as_zero() {
+        let sites = ndarray::array![[0.0, 0.0], [1.0, 0.2], [0.3, 1.1], [1.4, 1.5], [2.2, 0.4]];
+        let n = 60;
+        let data = Array2::from_shape_fn((n, 2), |(row, axis)| sites[[row % 5, axis]]);
+        let y = Array1::from_shape_fn(n, |row| (row % 5) as f64 + 0.1 * (row as f64).sin());
+        let (weights, offset) = (Array1::<f64>::ones(n), Array1::<f64>::zeros(n));
+        let spec = TermCollectionSpec {
+            linear_terms: vec![],
+            random_effect_terms: vec![],
+            smooth_terms: vec![SmoothTermSpec {
+                frozen_parametric_residualization: None,
+                name: "matern".to_string(),
+                basis: SmoothBasisSpec::Matern {
+                    feature_cols: vec![0, 1],
+                    spec: gam_terms::basis::MaternBasisSpec {
+                        periodic: None,
+                        center_strategy: gam_terms::basis::CenterStrategy::UserProvided(sites),
+                        length_scale: gam_terms::basis::MaternLengthScale::fixed(1e-6),
+                        nu: gam_terms::basis::MaternNu::FiveHalves,
+                        include_intercept: false,
+                        identifiability: gam_terms::basis::MaternIdentifiability::CenterSumToZero,
+                        aniso_log_scales: None,
+                    },
+                    input_scale: None,
+                },
+                shape: ShapeConstraint::None.into(),
+            }],
+            level: Default::default(),
+        };
+        let design = build_term_collection_design(data.view(), &spec).expect("a Matérn design");
+        // Every penalty has a start of its own, so none can take another's unnoticed.
+        let own = |place: usize| 1.0 / (place + 1) as f64;
+        let strengths: Vec<f64> = design
+            .penaltyinfo
+            .iter()
+            .enumerate()
+            .map(|(place, block)| own(place) - block.penalty.normalization_scale.ln())
+            .collect();
+        assert!(strengths.contains(&f64::INFINITY), "a scale must be zero here: {strengths:?}");
+        assert!(strengths.iter().any(|value| value.is_finite()), "none is known: {strengths:?}");
+        let start_of = |start_log_strengths: Option<Vec<f64>>| {
+            let seen: Arc<Mutex<Option<OuterSeedLayout>>> = Arc::new(Mutex::new(None));
+            let sink = Arc::clone(&seen);
+            observe_next_outer_seed(
+                0,
+                Box::new(
+                    move |probe: &mut dyn OuterSeedProbe| -> Result<(), EstimationError> {
+                        *sink.lock().expect("the observer sink lock is not poisoned") = Some(probe.layout().clone());
+                        Ok(())
+                    },
+                ),
+            );
+            let fitted = fit_term_collection_forspec(
+                data.view(),
+                y.view(),
+                weights.view(),
+                offset.view(),
+                &spec,
+                LikelihoodSpec::new(
+                    ResponseFamily::Gaussian,
+                    InverseLink::Standard(StandardLink::Identity),
+                ),
+                &FitOptions { start_log_strengths, ..FitOptions::default() },
+            );
+            let layout = seen
+                .lock().expect("the observer sink lock is not poisoned")
+                .take()
+                .expect("the outer search entered a seed");
+            (layout.native_seed.to_vec(), fitted.is_ok())
+        };
+        let ((cold, cold_ends), (carried, ends)) = (start_of(None), start_of(Some(strengths.clone())));
+        assert_eq!((ends, carried.len()), (cold_ends, strengths.len()));
+        for (place, strength) in strengths.iter().enumerate() {
+            let expected = if strength.is_finite() { own(place) } else { cold[place] };
+            let start = carried[place];
+            assert!((start - expected).abs() < 1e-9, "{place}: {start} instead of {expected}");
+        }
+    }
+
     /// #2902 row 9: a refit seeded from a converged fit starts the outer search at
     /// that fit's own `ρ*`, bit for bit and strictly inside the declared domain.
     /// The spatial refits after κ selection passed the physical `lambdas`, which
@@ -5322,7 +5068,6 @@ mod refit_seed_2902_tests {
                     },
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };

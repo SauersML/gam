@@ -22,36 +22,6 @@ name: Speed Gates
 #     added in a crate this file has never heard of is still run.
 
 on:
-  push:
-    branches: [main]
-    # Per-push runs are scoped to the files that change WHAT THE GATES MEASURE:
-    # the two jet compilers, the jet algebra, the harness and the runner.
-    # `main` receives a push every minute or two, and a run whose release build
-    # is still waiting for a runner is "pending" and is replaced by the next
-    # push, so a per-push trigger on every crate never produced a verdict at
-    # all (measured: every run of this lane's first hour was cancelled while
-    # queued). The nightly run below covers every family kernel regardless of
-    # which file moved.
-    paths:
-      - "crates/gam-row-macros/**"
-      - "crates/gam-math/src/paired_timing.rs"
-      - "crates/gam-math/src/jet_*.rs"
-      - "crates/gam-math/src/fast_channel.rs"
-      - "crates/gam-math/src/nested_dual.rs"
-      # The family lowerings the gates measure, and the gates themselves: a
-      # change to a row program, an atom, a jet channel consumer or a hand
-      # opponent runs its package's gates on the push that lands it, not on
-      # the next nightly (#932).
-      - "crates/gam-models/src/bms/**"
-      - "crates/gam-models/src/gamlss/**"
-      - "crates/gam-models/src/survival/**"
-      - "crates/gam-models/src/timepoint_exact/**"
-      - "crates/gam-models/src/multinomial_reml.rs"
-      - "crates/gam-models/src/row_math.rs"
-      - "crates/gam-models/src/tests.rs"
-      - "scripts/speed_gates.py"
-      - ".github/workflows/speed-gates.yml"
-      - ".github/actions/setup-rust-ci/**"
   schedule:
     # Nightly, so a host-image or toolchain change that moves a fine margin is
     # seen within a day even when nothing in the tree changed, and so every
@@ -68,13 +38,8 @@ on:
         required: false
         default: ""
 
-# Let a running build FINISH. `main` receives a push every minute or two, and
-# a release build of the gam-models test target takes tens of minutes; with
-# cancel-in-progress the first four runs of this lane were all cancelled by
-# the next push and no verdict was ever produced. Without it GitHub keeps at
-# most one PENDING run per group (the newest push replaces older pending
-# ones) while the in-progress run completes, so every completed run is a
-# verdict on a tree at most one build behind the tip.
+# A running build is never cancelled: it takes tens of minutes, and only a finished
+# one is a verdict.
 concurrency:
   group: speed-gates-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: false
@@ -123,8 +88,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          # build.rs's human-author gate needs real history.
-          fetch-depth: 0
+          fetch-depth: 2 # the root build.rs compares SPEC.md with the parent commit
 
       - name: Set up warm Rust toolchain
         uses: ./.github/actions/setup-rust-ci
@@ -150,6 +114,13 @@ jobs:
           python3 scripts/speed_gates.py --run --package "${{ matrix.package }}" \
             --summary "$GITHUB_STEP_SUMMARY" 2>&1 | tee "speed-gate-logs/${{ matrix.package }}.log"
           exit "${PIPESTATUS[0]}"
+
+      # The unoptimized profile overflows a small worker stack whatever the code
+      # does, so only this profile shows a kernel that outgrew it (#2967).
+      - name: Fit on default worker stacks in the release profile
+        if: ${{ matrix.package == 'gam-models' }}
+        shell: bash
+        run: cargo test --locked --release -p gam-models --test default_worker_stack_2967
 
       - name: Disassemble the requested symbols on this runner
         if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.disassemble != '' }}

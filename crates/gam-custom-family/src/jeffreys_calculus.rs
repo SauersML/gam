@@ -81,7 +81,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
             return Ok(None);
         };
         information
-            .into_term(family, states, specs, &basis, None)?
+            .term(family, states, specs, &basis, None)?
             .map(|term| Self::new(family, states, specs, term))
             .transpose()
     }

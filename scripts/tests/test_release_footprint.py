@@ -27,10 +27,9 @@ GIB = release_footprint.GIB
 MIB = release_footprint.MIB
 LIMIT = release_footprint.PYPI_DEFAULT_PROJECT_LIMIT
 # What gamfit's PyPI project held when this guard was written (69 releases),
-# and one full release's worth of files (seven abi3 wheels, the cp314t wheels
-# on the same seven platforms, the sdist).
+# and one full release's worth of files (seven wheels and the sdist).
 PUBLISHED_TODAY = 8_289_947_778
-FULL_RELEASE = {f"gamfit-0.2.0-{i}.whl": 32 * MIB for i in range(14)} | {"gamfit-0.2.0.tar.gz": 15 * MIB}
+FULL_RELEASE = {f"gamfit-0.2.0-{i}.whl": 32 * MIB for i in range(7)} | {"gamfit-0.2.0.tar.gz": 15 * MIB}
 
 
 class DepInfoTests(unittest.TestCase):
@@ -175,10 +174,13 @@ class StorageVerdictTests(unittest.TestCase):
         self.assertIn("of 10.00 GiB", usage)
 
     def test_a_release_past_the_threshold_is_refused(self):
-        published = {"gamfit-1.0.0.tar.gz": int(9.5e9)}
+        published = {"gamfit-1.0.0.tar.gz": int(10e9)}
         problems, _ = release_footprint.storage_verdict(published, FULL_RELEASE, LIMIT)
         self.assertEqual(len(problems), 1)
-        self.assertIn("past the 90% release threshold", problems[0])
+        self.assertIn("past the 95% release threshold", problems[0])
+
+    def test_the_threshold_leaves_room_for_one_more_release(self):
+        self.assertGreater((1 - release_footprint.HEADROOM) * LIMIT, sum(FULL_RELEASE.values()))
 
     def test_files_already_on_the_index_are_not_counted_twice(self):
         # The upload runs with --skip-existing, so a re-run adds nothing.
@@ -270,10 +272,10 @@ class ReleaseWorkflowDryRunTests(unittest.TestCase):
                 ["bash", "-c", release_guard_step()], cwd=work, env=env, capture_output=True, text=True
             )
 
-    def test_a_project_at_9_5_gb_stops_the_release_before_any_upload(self):
-        result = self.dry_run(int(9.5e9))
+    def test_a_project_at_10_gb_stops_the_release_before_any_upload(self):
+        result = self.dry_run(int(10e9))
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("past the 90% release threshold", result.stderr)
+        self.assertIn("past the 95% release threshold", result.stderr)
 
     def test_the_project_as_it_stands_today_releases(self):
         result = self.dry_run(PUBLISHED_TODAY)

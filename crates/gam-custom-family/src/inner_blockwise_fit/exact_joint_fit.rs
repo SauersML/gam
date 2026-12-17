@@ -12,27 +12,23 @@ use crate::face_model::FaceModel;
 fn stationarity_bands(
     mut data: Array1<f64>,
     s_lambdas: &[Array2<f64>],
-    states: &[ParameterBlockState],
+    beta: &Array1<f64>,
     joint_bundle: Option<&gam_problem::JointPenaltyBundle>,
     jeffreys_score_band: Option<&Array1<f64>>,
 ) -> Result<Array1<f64>, CustomFamilyError> {
     let growth = gam_linalg::roundoff::accumulation_growth;
-    let magnitude = |matrix: &Array2<f64>, beta: &Array1<f64>| {
-        matrix.mapv(f64::abs).dot(&beta.mapv(f64::abs))
-    };
+    let size = beta.mapv(f64::abs);
     let mut start = 0;
-    for (s_lambda, state) in s_lambdas.iter().zip(states) {
-        let end = start + state.beta.len();
-        data.slice_mut(s![start..end])
-            .scaled_add(growth(end - start + 1), &magnitude(s_lambda, &state.beta));
+    for s_lambda in s_lambdas {
+        let end = start + s_lambda.nrows();
+        let magnitude = s_lambda.mapv(f64::abs).dot(&size.slice(s![start..end]));
+        data.slice_mut(s![start..end]).scaled_add(growth(end - start + 1), &magnitude);
         start = end;
     }
     if let Some(bundle) = joint_bundle {
-        let beta: Array1<f64> =
-            states.iter().flat_map(|state| state.beta.iter().copied()).collect();
         let depth = beta.len() + bundle.specs().len() + 2;
         for (spec, lambda) in bundle.specs().iter().zip(bundle.lambdas()) {
-            data.scaled_add(growth(depth) * lambda, &magnitude(&spec.matrix, &beta));
+            data.scaled_add(growth(depth) * lambda, &spec.matrix.mapv(f64::abs).dot(&size));
         }
         if let Some(held) = bundle.held() {
             let direction = held.direction.mapv(f64::abs);
@@ -91,7 +87,7 @@ fn predictor_rounding_bands(hessian: &Array2<f64>, beta: &Array1<f64>) -> Array1
 #[cfg(test)]
 mod rounding_tests {
     use super::{inf_norm, predictor_rounding_bands, stationarity_bands};
-    use gam_problem::{JointPenaltyBundle, JointPenaltySpec, ParameterBlockState};
+    use gam_problem::{JointPenaltyBundle, JointPenaltySpec};
     use ndarray::{Array1, Array2, array};
     use std::sync::Arc;
 
@@ -112,8 +108,7 @@ mod rounding_tests {
             2,
         ).expect("rank-one difference penalty is valid");
         let band = |s_lambda: Array2<f64>, beta: &Array1<f64>, bundle: Option<&JointPenaltyBundle>| {
-            let state = ParameterBlockState { beta: beta.clone(), eta: Array1::zeros(1) };
-            let bands = stationarity_bands(Array1::zeros(2), &[s_lambda], &[state], bundle, None)
+            let bands = stationarity_bands(Array1::zeros(2), &[s_lambda], beta, bundle, None)
                 .expect("finite bands");
             inf_norm(&bands)
         };
@@ -175,7 +170,7 @@ enum DescendingRayReading {
     NoRay,
 }
 
-/// Read the direction the last accepted step was descending.
+/// Read the direction the last accepted step was descending, `delta` from `start`.
 ///
 /// Along `δ` the penalized objective changes to first order by `D = L + Σ_k P_k`, with the
 /// likelihood slope `L = −∇ℓ·δ` and the slope `P_k = (S_k β)·δ` of what one ratio of
@@ -187,8 +182,8 @@ enum DescendingRayReading {
 /// objective still falls by more than its tolerance. Below that the solve is parked at its
 /// resolution and the slope is rounding (gam#2977).
 fn descending_ray_reading(
-    from: &[Array1<f64>],
-    states: &[ParameterBlockState],
+    start: &Array1<f64>,
+    delta: &Array1<f64>,
     gradient: &Array1<f64>,
     ranges: &[(usize, usize)],
     s_lambdas: &[Array2<f64>],
@@ -197,9 +192,6 @@ fn descending_ray_reading(
     realized_decrease: f64,
     objective_tol: f64,
 ) -> DescendingRayReading {
-    let start: Array1<f64> = from.iter().flatten().copied().collect();
-    let end: Array1<f64> = states.iter().flat_map(|state| state.beta.iter().copied()).collect();
-    let delta = &end - &start;
     // The slope of `½βᵀSβ` along the step, zero where the products only round to it.
     let slope_of = |penalty: &Array2<f64>, first: usize, last: usize| {
         let (beta, step) = (start.slice(s![first..last]), delta.slice(s![first..last]));
@@ -221,7 +213,7 @@ fn descending_ray_reading(
     // The strengths of penalties across blocks follow those of the blocks.
     if let Some(bundle) = joint_bundle {
         for (spec, &lambda) in bundle.specs().iter().zip(bundle.lambdas()) {
-            let rise = spec.matrix.dot(&start) * &delta;
+            let rise = spec.matrix.dot(start) * delta;
             let share = |block: usize| rise.slice(s![ranges[block].0..ranges[block].1]).sum();
             let block = (0..ranges.len()).max_by(|&a, &b| share(a).total_cmp(&share(b)));
             let slope = lambda * slope_of(&spec.matrix, 0, start.len());
@@ -234,7 +226,7 @@ fn descending_ray_reading(
             penalties.push((0, rho_first, 0, held.strength * off_place * held.direction.dot(&delta)));
         }
     }
-    let likelihood_slope = -gradient.dot(&delta);
+    let likelihood_slope = -gradient.dot(delta);
     let penalty_slope = penalties.iter().map(|penalty| penalty.3).sum::<f64>();
     let objective_slope = likelihood_slope + penalty_slope;
     if !(objective_slope < 0.0) {
@@ -260,7 +252,7 @@ fn descending_ray_reading(
         None if realized_decrease > objective_tol => DescendingRayReading::Unpenalized {
             likelihood_slope,
             penalty_slope,
-            step_inf: inf_norm(&delta),
+            step_inf: inf_norm(delta),
         },
         None => DescendingRayReading::NoRay,
     }
@@ -292,17 +284,13 @@ mod descending_ray_reading_4592_tests {
 
     fn read(time_step: f64, slope_step: f64, realized_decrease: f64) -> DescendingRayReading {
         let (specs, ranges, s_lambdas) = fixture_specs();
-        let old_beta = vec![array![1.0, 0.0], array![0.0], array![0.0]];
-        let states = vec![
-            ParameterBlockState { beta: array![1.0 + time_step, 0.0], eta: Array1::zeros(1) },
-            ParameterBlockState { beta: array![0.0], eta: Array1::zeros(1) },
-            ParameterBlockState { beta: array![slope_step], eta: Array1::zeros(1) },
-        ];
-        // ∇ℓ at β_old: the time coordinate's likelihood rises toward smaller
+        let start = array![1.0, 0.0, 0.0, 0.0];
+        let delta = array![time_step, 0.0, 0.0, slope_step];
+        // ∇ℓ at the start: the time coordinate's likelihood rises toward smaller
         // coefficients, the slope's toward larger ones.
         let grad_joint = array![-0.5, 0.0, 0.0, 0.2];
         descending_ray_reading(
-            &old_beta, &states, &grad_joint, &ranges, &s_lambdas, &specs, None, realized_decrease, 1e-9,
+            &start, &delta, &grad_joint, &ranges, &s_lambdas, &specs, None, realized_decrease, 1e-9,
         )
     }
 
@@ -368,13 +356,9 @@ mod descending_ray_reading_4592_tests {
             .collect();
         let bundle = gam_problem::JointPenaltyBundle::new(Arc::new(penalties), strengths, 2)
             .expect("rank-one penalties");
-        let states = [0, 1].map(|b| ParameterBlockState {
-            beta: array![beta[b] + step[b]],
-            eta: Array1::zeros(1),
-        });
         descending_ray_reading(
-            &beta.map(|value| array![value]),
-            &states,
+            &Array1::from(beta.to_vec()),
+            &Array1::from(step.to_vec()),
             &array![10.0 * step[0].signum(), 0.0],
             &[(0, 1), (1, 2)],
             &[Array2::zeros((1, 1)), Array2::zeros((1, 1))],
@@ -531,20 +515,9 @@ const RATE_WINDOW: usize = 16;
 /// The trust radius before any step has been judged, in the metric of the curvature's diagonal.
 const START_RADIUS: f64 = 1.0;
 
-/// Where one cycle's steps come from.
-enum StepModel {
-    /// The exact spectrum on the pinned face, re-solved at every radius.
-    Dense(Box<FaceModel>),
-    /// A conjugate-gradient Newton step and the Cauchy point of the same model.
-    Iterative {
-        newton: Array1<f64>,
-        cauchy: Array1<f64>,
-    },
-}
-
 /// The last accepted step, for reading the ray a stalled solve descends.
 struct AcceptedStep {
-    from: Vec<Array1<f64>>,
+    from: Array1<f64>,
     gradient: Array1<f64>,
     decrease: f64,
 }
@@ -618,165 +591,454 @@ fn slow_contraction(
     missed.then(|| ((furthest.1 / furthest.0).powf(1.0 / RATE_WINDOW as f64), furthest.1))
 }
 
-/// The Newton step by preconditioned conjugate gradients, when that is the only
-/// affordable route or a measured spectrum prices it below a dense solve.
-fn conjugate_gradient_step(
-    source: &JointHessianSource,
-    ranges: &[(usize, usize)],
-    s_lambdas: &[Array2<f64>],
-    joint_bundle: Option<&gam_problem::JointPenaltyBundle>,
-    preconditioner: &Array1<f64>,
-    rhs: &Array1<f64>,
-    relative_tolerance: f64,
-    attempt: gam_linalg::pcg::PcgAttempt,
-    condition: &mut Option<JointPcgConditionRecord>,
-) -> Result<Option<Array1<f64>>, CustomFamilyError> {
-    let max_iterations = match attempt {
-        gam_linalg::pcg::PcgAttempt::Only => JOINT_PCG_MAX_ITER_MULTIPLIER * rhs.len().max(1),
-        gam_linalg::pcg::PcgAttempt::Budgeted { products } => {
-            let Some(iterations) = condition.as_ref().and_then(|record| {
-                record.cg_iterations(preconditioner, relative_tolerance, products)
-            }) else {
-                return Ok(None);
-            };
-            iterations
+/// The readings, the objective and whether the model was convex, of the last cycles.
+#[derive(Default)]
+struct Window(std::collections::VecDeque<([f64; 3], f64, bool)>);
+
+impl Window {
+    /// Add a cycle. Where the cycles left cannot reach a mode at the rate of the window, that rate
+    /// per cycle and how far the solve still is from its targets ([`slow_contraction`]).
+    ///
+    /// The distance to the certificate contracts only on the way into one basin. Over a window
+    /// with an indefinite model in it, the solve may have left one basin for another, so there a
+    /// falling `F` is the progress (gam#4592).
+    fn stalls(
+        &mut self,
+        reading: [f64; 3],
+        targets: &[f64; 3],
+        objective: f64,
+        convex: bool,
+        remaining_cycles: usize,
+        resolution: f64,
+    ) -> Option<(f64, f64)> {
+        if self.0.len() > RATE_WINDOW {
+            self.0.pop_front();
         }
-    };
-    let scratch = RefCell::new(Array1::<f64>::zeros(rhs.len()));
-    let failure = RefCell::new(None::<CustomFamilyError>);
-    let solved = gam_linalg::utils::solve_spd_pcg_bounded_into(
-        |v, out| {
-            if let Err(error) = apply_joint_penalized_hessian_into(
-                source,
-                ranges,
-                s_lambdas,
-                v,
-                out,
-                &mut scratch.borrow_mut(),
-                joint_bundle,
-            ) {
-                failure.borrow_mut().get_or_insert(error);
-                out.fill(0.0);
-            }
-        },
-        rhs,
-        preconditioner,
-        relative_tolerance,
-        max_iterations,
-    );
-    if let Some(error) = failure.into_inner() {
-        return Err(error);
+        self.0.push_back((reading, objective, convex));
+        let &(oldest, oldest_objective, _) =
+            self.0.front().filter(|_| self.0.len() > RATE_WINDOW)?;
+        let falling = oldest_objective - objective > resolution;
+        let one_basin = self.0.iter().all(|&(_, _, convex)| convex);
+        if falling && !one_basin {
+            return None;
+        }
+        slow_contraction(&oldest, &reading, targets, remaining_cycles)
     }
-    let Some((mut solution, info, stop)) = solved else {
-        return Err(CustomFamilyError::trial_point(
-            "joint Newton: the conjugate-gradient solve of the penalized system returned no \
-             finite step"
-                .to_string(),
-        ));
-    };
-    if stop != gam_linalg::pcg::PcgStop::Converged {
-        if matches!(attempt, gam_linalg::pcg::PcgAttempt::Only) {
-            return Err(CustomFamilyError::trial_point(format!(
-                "joint Newton: the conjugate-gradient solve of the penalized system stopped with \
-                 {stop:?} after {} iterations (relative residual {:.3e}, target \
-                 {relative_tolerance:.3e}), and the dense Hessian exceeds the materialization cap",
-                info.iterations, info.relative_residual_norm,
-            )));
-        }
-        // The spectrum that priced this route no longer describes the system.
-        *condition = None;
-        if solution.iter().all(|value| *value == 0.0) {
-            solution = rhs / preconditioner;
-        }
-    }
-    Ok(Some(solution))
 }
 
-/// The Jeffreys information at `states`, `None` where the conditioning gate holds the term at
-/// zero. Where the information is the observed Hessian it is read off `source`, which often
-/// shows without a dense matrix that the gate is shut.
-fn acting_information<F: CustomFamily + ?Sized>(
-    family: &F,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    basis: &Array2<f64>,
-    source: &JointHessianSource,
+/// The trust radius, and how finely `F` can be read, as the trials so far have shown.
+struct Search {
+    radius: f64,
+    resolution: ObjectiveResolutionWitness,
+}
+
+impl Search {
+    /// Whether a step of metric length `length` lowers `F` as `predicted`, to what the two
+    /// values resolve. A step that does sets the next radius.
+    fn accepts(
+        &mut self,
+        from: &PenalizedObjective,
+        to: &PenalizedObjective,
+        predicted: f64,
+        length: f64,
+    ) -> bool {
+        let actual = from.value - to.value;
+        let accumulation = from.accumulation_with(to);
+        self.resolution.observe(length, actual, predicted, accumulation);
+        let measured = self.resolution.measured();
+        let band = joint_objective_evaluation_band(measured, accumulation.roundoff_ceiling());
+        let update =
+            update_joint_trust_region_radius(self.radius, length, actual, predicted, band);
+        let slack =
+            joint_objective_roundoff_slack(from.value, to.value, measured).max(2.0 * band);
+        let accepted = update.accepted && to.value <= from.value + slack;
+        if accepted {
+            self.radius = update.new_radius;
+        }
+        accepted
+    }
+}
+
+/// One coefficient vector and what is known of `F` there.
+struct Iterate {
+    states: Vec<ParameterBlockState>,
+    log_likelihood: f64,
+    /// `∇ℓ`.
+    gradient: Array1<f64>,
+    eval: Option<FamilyEvaluation>,
+    workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
+    /// The likelihood curvature, where judging the iterate already took it.
+    hessian: Option<Array2<f64>>,
+    penalty: PenaltyValue,
+    /// The Jeffreys information, where the conditioning gate lets the term act.
+    information: Option<JeffreysInformation>,
+    objective: PenalizedObjective,
+}
+
+/// What one solve minimizes.
+struct Problem<'a, F> {
+    family: &'a F,
+    specs: &'a [ParameterBlockSpec],
+    options: &'a BlockwiseFitOptions,
+    roots: BlockPenaltyRoots,
+    ranges: Vec<(usize, usize)>,
+    total_p: usize,
+    total_n: usize,
+    use_workspace: bool,
+    jeffreys_basis: Option<Array2<f64>>,
+    /// Whether the Jeffreys information is the observed Hessian, so that one matrix serves both.
     shares_hessian: bool,
-) -> Result<Option<JeffreysInformation>, CustomFamilyError> {
-    let total_p = basis.nrows();
-    let information = if !shares_hessian {
-        JeffreysInformation::at(family, states, specs, basis)?
-    } else if jeffreys_term_skippable_for_source(source, total_p).unwrap_or(false) {
-        None
-    } else {
-        let matrix = materialize_joint_hessian_source(
-            source,
-            total_p,
-            "joint Newton Jeffreys information",
-        )?;
-        Some(JeffreysInformation::of(matrix, family, states, specs, basis)?)
-    };
-    Ok(information.filter(JeffreysInformation::is_active))
 }
 
-/// The likelihood curvature at `states`. The exact-Newton working sets of a separable
-/// likelihood already hold it, so such a family is not evaluated again. The caller
-/// decides what a non-finite entry means: a refusal at the start, a stop later.
-fn joint_hessian_source_at<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    states: &[ParameterBlockState],
-    ranges: &[(usize, usize)],
-    workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    eval: Option<&FamilyEvaluation>,
-) -> Result<JointHessianSource, CustomFamilyError> {
-    let total_p = ranges.last().map_or(0, |range| range.1);
-    if let Some(workspace) = workspace {
-        return exact_newton_joint_hessian_source_from_workspace(
+impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
+    fn objective(
+        &self,
+        log_likelihood: f64,
+        penalty: &PenaltyValue,
+        information: Option<&JeffreysInformation>,
+    ) -> PenalizedObjective {
+        let phi = information.map(JeffreysInformation::value).unwrap_or_default();
+        PenalizedObjective::new(log_likelihood, self.total_n, penalty, phi)
+    }
+
+    /// The iterate at `states`, with the `workspace` and Jeffreys `information` already built there.
+    fn iterate(
+        &self,
+        states: Vec<ParameterBlockState>,
+        workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
+        information: Option<JeffreysInformation>,
+    ) -> Result<Iterate, CustomFamilyError> {
+        let (log_likelihood, gradient, eval, workspace) = load_joint_gradient_evaluation(
+            self.family,
+            self.specs,
+            self.options,
+            &states,
+            self.use_workspace,
             workspace,
-            total_p,
-            "joint Newton Hessian source",
-        )?
-        .ok_or_else(|| {
-            CustomFamilyError::from(
-                "joint Newton exact Hessian workspace supplied no inner-solve curvature source"
-                    .to_string(),
-            )
-        });
+        )?;
+        let penalty = self.roots.value(&states);
+        let shared = information.as_ref().filter(|_| self.shares_hessian);
+        let hessian = shared.map(|information| information.matrix.clone());
+        let information = information.filter(JeffreysInformation::is_active);
+        let objective = self.objective(log_likelihood, &penalty, information.as_ref());
+        Ok(Iterate {
+            states,
+            log_likelihood,
+            gradient,
+            eval,
+            workspace,
+            hessian,
+            penalty,
+            information,
+            objective,
+        })
     }
-    let separable = specs.len() == 1 || family.likelihood_blocks_uncoupled();
-    let blocks = eval.filter(|_| separable).and_then(|eval| {
-        eval.blockworking_sets
-            .iter()
-            .map(|block| match block {
-                BlockWorkingSet::ExactNewton { hessian, .. } => Some(hessian),
-                BlockWorkingSet::Diagonal { .. } | BlockWorkingSet::NaturalDiagonal { .. } => None,
-            })
-            .collect::<Option<Vec<_>>>()
-    });
-    let context = "joint Newton Hessian source";
-    let Some(blocks) = blocks else {
-        return exact_newton_joint_hessian_symmetrized(family, states, specs, total_p, context)
-            .map(JointHessianSource::Dense);
-    };
-    let mut hessian = Array2::<f64>::zeros((total_p, total_p));
-    for (block, &(start, end)) in blocks.into_iter().zip(ranges) {
-        let block = block.to_dense();
-        if block.dim() != (end - start, end - start) {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "{context}: got {:?} for a block of {} coefficients",
-                    block.dim(),
-                    end - start
-                ),
-            });
+
+    /// `at` with its Hessian, which decides where the Jeffreys term acts. Where the information
+    /// is that Hessian, one factorization of it often shows that the gate is shut.
+    fn with_curvature(
+        &self,
+        mut at: Iterate,
+        hessian: Array2<f64>,
+    ) -> Result<Iterate, CustomFamilyError> {
+        if let Some(basis) = self.jeffreys_basis.as_ref() {
+            let gate_is_shut = || {
+                gam_solve::estimate::reml::jeffreys_subspace::jeffreys_term_skippable(
+                    self.total_p,
+                    || Ok(Some(hessian.clone())),
+                )
+                .unwrap_or(false)
+            };
+            let (family, states, specs) = (self.family, &at.states, self.specs);
+            let information = if !self.shares_hessian {
+                JeffreysInformation::at(family, states, specs, basis)?
+            } else if gate_is_shut() {
+                None
+            } else {
+                Some(JeffreysInformation::of(hessian.clone(), family, states, specs, basis)?)
+            };
+            at.information = information.filter(JeffreysInformation::is_active);
+            at.objective =
+                self.objective(at.log_likelihood, &at.penalty, at.information.as_ref());
         }
-        hessian
-            .slice_mut(s![start..end, start..end])
-            .assign(&block);
+        at.hessian = Some(hessian);
+        Ok(at)
     }
-    symmetrize_dense_in_place(&mut hessian);
-    Ok(JointHessianSource::Dense(hessian))
+
+    /// The likelihood curvature at `at`. The exact-Newton working sets of a separable
+    /// likelihood already hold it, so such a family is not evaluated again.
+    fn hessian(&self, at: &Iterate) -> Result<Array2<f64>, CustomFamilyError> {
+        let context = "joint Newton Hessian source";
+        if let Some(workspace) = at.workspace.as_ref() {
+            return exact_newton_joint_hessian_from_workspace(workspace, self.total_p, context)?
+                .ok_or_else(|| {
+                    CustomFamilyError::from(
+                        "joint Newton exact Hessian workspace supplied no inner-solve curvature source"
+                            .to_string(),
+                    )
+                });
+        }
+        let separable = self.specs.len() == 1 || self.family.likelihood_blocks_uncoupled();
+        let blocks = at.eval.as_ref().filter(|_| separable).and_then(|eval| {
+            eval.blockworking_sets
+                .iter()
+                .map(|block| match block {
+                    BlockWorkingSet::ExactNewton { hessian, .. } => Some(hessian),
+                    BlockWorkingSet::Diagonal { .. } | BlockWorkingSet::NaturalDiagonal { .. } => {
+                        None
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        let Some(blocks) = blocks else {
+            return exact_newton_joint_hessian_symmetrized(
+                self.family,
+                &at.states,
+                self.specs,
+                self.total_p,
+                context,
+            );
+        };
+        let mut hessian = Array2::<f64>::zeros((self.total_p, self.total_p));
+        for (block, &(start, end)) in blocks.into_iter().zip(&self.ranges) {
+            let block = block.to_dense();
+            if block.dim() != (end - start, end - start) {
+                return Err(CustomFamilyError::DimensionMismatch {
+                    reason: format!(
+                        "{context}: got {:?} for a block of {} coefficients",
+                        block.dim(),
+                        end - start
+                    ),
+                });
+            }
+            hessian
+                .slice_mut(s![start..end, start..end])
+                .assign(&block);
+        }
+        symmetrize_dense_in_place(&mut hessian);
+        Ok(hessian)
+    }
+
+    fn jeffreys_term(&self, at: &Iterate) -> Result<Option<JeffreysTerm>, CustomFamilyError> {
+        let (Some(basis), Some(information)) = (&self.jeffreys_basis, &at.information) else {
+            return Ok(None);
+        };
+        let full_data = self.options.outer_score_subsample.is_none();
+        let workspace = at.workspace.as_ref().filter(|_| full_data);
+        information.term(self.family, &at.states, self.specs, basis, workspace)
+    }
+
+    /// Try the step `delta` from `at`, which a family barrier may shorten in place. The `first`
+    /// trial of a cycle is usually accepted, so its likelihood is read off a workspace that its
+    /// gradient then reads too.
+    fn try_step(
+        &self,
+        at: &Iterate,
+        model: &FaceModel,
+        block_constraints: &[Option<ConstraintSet>],
+        delta: &mut Array1<f64>,
+        search: &mut Search,
+        first: bool,
+    ) -> Result<Result<Iterate, Refusal>, CustomFamilyError> {
+        // A family barrier it does not state as linear rows. A step of the
+        // face model already satisfies the rows.
+        match compute_joint_feasibility_alpha(self.family, &at.states, &self.ranges, delta) {
+            Ok((fraction, block)) if fraction <= 0.0 => {
+                let stated_as_rows = block
+                    .and_then(|index| block_constraints.get(index))
+                    .is_some_and(Option::is_some);
+                if !stated_as_rows {
+                    return Ok(Err(Refusal::Feasibility));
+                }
+            }
+            Ok((fraction, _)) if fraction < 1.0 => *delta *= fraction,
+            Ok(_) => {}
+            Err(_) => return Ok(Err(Refusal::Feasibility)),
+        }
+        let length = model.length(delta);
+        let predicted = model.reduction(delta);
+        if !(predicted.is_finite() && predicted > 0.0) {
+            return Ok(Err(Refusal::Model));
+        }
+        let mut states = at.states.clone();
+        for (b, &(start, end)) in self.ranges.iter().enumerate() {
+            let raw = &at.states[b].beta + &delta.slice(s![start..end]);
+            let updated =
+                self.family.post_update_block_beta(&states, b, &self.specs[b], raw.clone())?;
+            reject_constrained_post_update_repair(
+                b,
+                &self.specs[b],
+                &raw,
+                &updated,
+                block_constraints[b].as_ref(),
+            )?;
+            states[b].beta.assign(&updated);
+        }
+        refresh_all_block_etas(self.family, self.specs, &mut states)?;
+        let penalty = self.roots.value(&states);
+        let mut information = None;
+        if at.information.is_some()
+            && let Some(basis) = self.jeffreys_basis.as_ref()
+        {
+            match JeffreysInformation::at(self.family, &states, self.specs, basis) {
+                Ok(found) => information = found,
+                Err(_) => return Ok(Err(Refusal::Likelihood)),
+            }
+        }
+
+        // The likelihood, which may stop early once `F` is resolvably above the iterate's.
+        let without_likelihood = self.objective(0.0, &penalty, information.as_ref());
+        let level = PenalizedObjective { value: at.objective.value, ..without_likelihood };
+        let highest = level.value
+            + joint_objective_roundoff_slack(
+                level.value,
+                level.value,
+                search.resolution.measured(),
+            )
+            .max(at.objective.accumulation_with(&level).roundoff_ceiling());
+        let fused = if first && self.use_workspace {
+            joint_line_search_log_likelihood_with_workspace(
+                self.family,
+                self.options,
+                self.specs,
+                &states,
+            )
+        } else {
+            Ok(None)
+        };
+        let evaluated = fused.and_then(|fused| match fused {
+            Some((value, workspace)) => Ok((value, Some(workspace))),
+            None => joint_line_search_log_likelihood(
+                self.family,
+                &coefficient_line_search_options(self.options, highest - without_likelihood.value),
+                &states,
+            ),
+        });
+        let refuse = |error: CustomFamilyError| {
+            log::debug!("[joint-newton] trial refused: {error}");
+            Ok(Err(Refusal::Likelihood))
+        };
+        let (log_likelihood, workspace) = match evaluated {
+            Ok(evaluated) => evaluated,
+            Err(error) => return refuse(error),
+        };
+        if self.jeffreys_basis.is_none() || at.information.is_some() {
+            let objective = self.objective(log_likelihood, &penalty, information.as_ref());
+            return if search.accepts(&at.objective, &objective, predicted, length) {
+                self.iterate(states, workspace, information).map(Ok)
+            } else {
+                Ok(Err(Refusal::Objective))
+            };
+        }
+
+        // Where the gate holds the term at zero at the iterate, it can still act at the
+        // trial. The Hessian there decides, and an accepted step needs it next anyway.
+        if -log_likelihood + penalty.value > highest {
+            return Ok(Err(Refusal::Objective));
+        }
+        let loaded = self.iterate(states, workspace, None).and_then(|trial| {
+            let hessian = self.hessian(&trial)?;
+            Ok((trial, hessian))
+        });
+        let (trial, hessian) = match loaded {
+            Ok(loaded) => loaded,
+            // The step is not taken yet: a point without a curvature is refused as
+            // one without a likelihood is.
+            Err(error)
+                if error.is_trial_point_infeasible()
+                    || matches!(error, CustomFamilyError::NumericalFailure { .. }) =>
+            {
+                return refuse(error);
+            }
+            Err(error) => return Err(error),
+        };
+        let trial = match self.with_curvature(trial, hessian) {
+            Ok(trial) => trial,
+            Err(error) => return refuse(error),
+        };
+        Ok(if search.accepts(&at.objective, &trial.objective, predicted, length) {
+            Ok(trial)
+        } else {
+            Err(Refusal::Objective)
+        })
+    }
+
+    /// What the solve returns at its last iterate, where `∇F` is `gradient`. A certified mode
+    /// comes with the residual target it met.
+    fn result(
+        self,
+        at: Iterate,
+        gradient: Array1<f64>,
+        certified: Option<(f64, CertifiedCurvature, Option<JeffreysTerm>)>,
+        terminal_convergence_state: Option<gam_problem::InnerConvergenceTerminalState>,
+        cycles: usize,
+    ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
+        let block_constraints =
+            collect_block_linear_constraints(self.family, &at.states, self.specs)?;
+        let constraints =
+            assemble_joint_linear_constraints(&block_constraints, &self.ranges, self.total_p)?;
+        let active_constraints = match constraints {
+            Some(constraints) => {
+                tight_face(&constraints, &flatten_state_betas(&at.states, self.specs))?.map(Arc::new)
+            }
+            None => None,
+        };
+        let working = match at.eval.map(|eval| eval.blockworking_sets).as_deref() {
+            Some([BlockWorkingSet::Diagonal { working_response, working_weights }]) => {
+                Some(WorkingGeometry {
+                    weights: working_weights.clone(),
+                    response: working_response.clone(),
+                })
+            }
+            _ => None,
+        };
+        let converged = certified.is_some();
+        let (mut kkt_residual, mut terminal_carrying_block) = (None, None);
+        let (mut curvature, mut jeffreys) = (None, None);
+        if let Some((residual_tol, certified, term)) = certified {
+            curvature = Some(certified);
+            jeffreys = term;
+            let active_rows = active_constraints.as_ref().map_or(0, |face| face.a.nrows());
+            kkt_residual = Some(
+                exact_newton_joint_kkt_residual_for_ift(
+                    gradient.clone(),
+                    &at.states,
+                    &block_constraints,
+                )?
+                .with_metadata(residual_tol, self.total_p.saturating_sub(active_rows)),
+            );
+        } else {
+            let projected =
+                projected_stationarity(gradient.clone(), &at.states, &block_constraints);
+            terminal_carrying_block = self
+                .ranges
+                .iter()
+                .map(|&(start, end)| inf_norm(&projected.slice(s![start..end]).to_owned()))
+                .zip(self.specs)
+                .max_by(|(left, _), (right, _)| left.total_cmp(right))
+                .map(|(_, spec)| spec.name.clone());
+        }
+        Ok(BlockwiseInnerResult {
+            cone_normalizer: None,
+            solved_inner_tol: self.options.inner_tol,
+            block_states: at.states,
+            working,
+            gradient,
+            curvature,
+            jeffreys,
+            log_likelihood: at.log_likelihood,
+            penalty_value: at.penalty.value,
+            objective: at.objective,
+            cycles,
+            converged,
+            terminal_convergence_state,
+            penalties: self.roots,
+            joint_workspace: at.workspace,
+            terminal_carrying_block,
+            kkt_residual,
+            active_constraints,
+        })
+    }
 }
 
 /// Name a solve that cannot reach a mode with the cycles it has left, from the ray
@@ -842,142 +1104,92 @@ fn stalled_reason(
 /// resolvable negative curvature. Otherwise the radius shrinks until a step of
 /// that same model is accepted.
 ///
-/// The solve gives up when the cycles left cannot reach a mode at the rate its
-/// distance to the certificate contracts, or when no step is accepted down to the
-/// smallest radius. That distance contracts only on the way into one basin. Over a
-/// window with an indefinite model in it, the solve may have left one basin for
-/// another, so there a falling `F` is the progress (gam#4592).
+/// The solve gives up when the cycles left cannot reach a mode at the rate it nears
+/// one ([`Window::stalls`]), or when no step is accepted down to the smallest radius.
 pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
     options: &BlockwiseFitOptions,
-    mut states: Vec<ParameterBlockState>,
-    penalty_roots: BlockPenaltyRoots,
+    states: Vec<ParameterBlockState>,
+    roots: BlockPenaltyRoots,
 ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
     use gam_problem::JointNewtonTerminalReason as Reason;
     let inner_tol = options.inner_tol;
     let inner_max_cycles = options.inner_max_cycles.max(1);
     let joint_bundle = options.joint_penalties.as_deref();
-    let s_lambdas = penalty_roots.s_lambdas();
     let ranges = block_param_ranges(specs);
     let total_p = ranges.last().map_or(0, |range| range.1);
     let total_n = joint_observation_count(&states);
-    let use_workspace = family.inner_coefficient_hessian_hvp_available(specs);
-    // An operator-served solve tries preconditioned CG within the dense route's cost
-    // before it materializes the Hessian (gam#2900).
-    let pcg_attempt =
-        JointHessianWork::row_pullback(total_n as u64, total_p as u64).pcg_attempt(total_p);
-    let (mut log_likelihood, mut gradient, mut eval, mut workspace) =
-        load_joint_gradient_evaluation(family, specs, options, &states, use_workspace, None)?;
-    let mut hessian_source: Option<JointHessianSource> = None;
-    let jeffreys_basis = if family.joint_jeffreys_term_required() {
-        build_joint_jeffreys_subspace(family, total_p)?
-    } else {
-        None
+    let problem = Problem {
+        family,
+        specs,
+        options,
+        roots,
+        ranges,
+        total_p,
+        total_n,
+        use_workspace: family.inner_coefficient_hessian_hvp_available(specs),
+        jeffreys_basis: if family.joint_jeffreys_term_required() {
+            build_joint_jeffreys_subspace(family, total_p)?
+        } else {
+            None
+        },
+        shares_hessian: options.outer_score_subsample.is_none()
+            && family.joint_jeffreys_information_matches_observed_hessian(),
     };
-    let penalty_entries = penalty_roots.accumulation_depth();
-    let mut penalty = penalty_roots.value(&states);
-    // Where the Jeffreys information is the observed Hessian, one matrix serves both.
-    let shares_hessian = options.outer_score_subsample.is_none()
-        && family.joint_jeffreys_information_matches_observed_hessian();
-    // The information at the iterate where the gate lets the term act. `None` is not known yet.
-    let mut acting: Option<Option<JeffreysInformation>> = None;
-    let mut phi = JointJeffreysValue::default();
-    let mut trust_radius = START_RADIUS;
+    let (ranges, s_lambdas) = (problem.ranges.as_slice(), problem.roots.s_lambdas());
+    let start = problem.iterate(states, None, None)?;
+    let hessian = problem.hessian(&start)?;
+    joint_hessian_finite_check(&hessian)?;
+    let mut at = problem.with_curvature(start, hessian)?;
+    let mut search =
+        Search { radius: START_RADIUS, resolution: ObjectiveResolutionWitness::default() };
     // The objective where an escape was last sought from the start radius.
     let mut sought_escape_at: Option<f64> = None;
-    let mut resolution = ObjectiveResolutionWitness::default();
-    let mut pcg_condition: Option<JointPcgConditionRecord> = None;
-    let mut previous_residual: Option<f64> = None;
     let mut best_residual = f64::INFINITY;
     let mut best_residual_cycle = 0usize;
     let mut step_inf = f64::INFINITY;
     let mut last_step: Option<AcceptedStep> = None;
-    // The readings, the objective and whether the model was convex, of each cycle.
-    let mut window =
-        std::collections::VecDeque::<([f64; 3], f64, bool)>::with_capacity(RATE_WINDOW + 1);
-    let mut window_reads_decrements = false;
+    let mut window = Window::default();
     let mut terminal: Option<gam_problem::InnerConvergenceTerminalState> = None;
     let mut reason = Reason::CycleBudget;
     let mut saddle = false;
-    let mut kkt_gradient = gradient.clone();
-    // The residual target the certified mode met, and its curvature.
-    let mut certified: Option<(f64, CertifiedCurvature)> = None;
-    let mut certified_jeffreys: Option<JeffreysTerm> = None;
+    // `−∇F` at the iterate.
+    let mut rhs = at.gradient.clone();
+    let mut certified = None;
     let mut cycles = 0usize;
 
     for cycle in 0..=inner_max_cycles {
         cycles = cycle;
         // ---- the model at this iterate
-        let block_constraints = collect_block_linear_constraints(family, &states, specs)?;
-        let constraints = assemble_joint_linear_constraints(&block_constraints, &ranges, total_p)?;
-        let beta = flatten_state_betas(&states, specs);
-        let source = match hessian_source.take() {
-            Some(source) => source,
-            None => joint_hessian_source_at(
-                family,
-                specs,
-                &states,
-                &ranges,
-                workspace.as_ref(),
-                eval.as_ref(),
-            )?,
+        let objective = at.objective.value;
+        let beta = flatten_state_betas(&at.states, specs);
+        let block_constraints = collect_block_linear_constraints(family, &at.states, specs)?;
+        let constraints = assemble_joint_linear_constraints(&block_constraints, ranges, total_p)?;
+        let penalty_score = joint_penalty_gradient(ranges, s_lambdas, &beta, joint_bundle);
+        rhs = &at.gradient - &penalty_score;
+        let likelihood = match at.hessian.take() {
+            Some(hessian) => hessian,
+            None => problem.hessian(&at)?,
         };
-        if let Err(error) = joint_hessian_source_finite_check(&source) {
-            if cycle == 0 {
-                return Err(error);
-            }
+        if joint_hessian_finite_check(&likelihood).is_err() {
             reason = Reason::NonFiniteCurvature { cycle };
             break;
         }
-        let diagonal = match &source {
-            JointHessianSource::Dense(hessian) => hessian.diag().to_owned(),
-            JointHessianSource::Operator(operator) => operator.diagonal.clone(),
-        };
-        let metric =
-            joint_penalty_preconditioner_diag(&diagonal, &ranges, s_lambdas, joint_bundle);
-        let information = match (jeffreys_basis.as_ref(), acting.take()) {
-            (Some(_), Some(information)) => information,
-            (Some(basis), None) => {
-                acting_information(family, &states, specs, basis, &source, shares_hessian)?
-            }
-            (None, _) => None,
-        };
-        let jeffreys_acts = information.is_some();
-        phi = information.as_ref().map(JeffreysInformation::value).unwrap_or_default();
-        let jeffreys = match (jeffreys_basis.as_ref(), information) {
-            (Some(basis), Some(information)) => information.into_term(
-                family,
-                &states,
-                specs,
-                basis,
-                workspace.as_ref().filter(|_| options.outer_score_subsample.is_none()),
-            )?,
-            _ => None,
-        };
-        kkt_gradient = match jeffreys.as_ref() {
-            Some(jeffreys) => &gradient + &jeffreys.term.gradient,
-            None => gradient.clone(),
-        };
-        let objective = -log_likelihood + penalty.value - phi.phi;
-        let penalty_score =
-            joint_penalty_gradient(&ranges, s_lambdas, &beta, joint_bundle);
-        let rhs = &kkt_gradient - &penalty_score;
-        let residual = inf_norm(&projected_stationarity(-&rhs, &states, &block_constraints));
-        let gradient_inf = inf_norm(&gradient);
+        let jeffreys = problem.jeffreys_term(&at)?;
+        if let Some(jeffreys) = jeffreys.as_ref() {
+            rhs += &jeffreys.term.gradient;
+        }
+        let residual = inf_norm(&projected_stationarity(-&rhs, &at.states, &block_constraints));
+        let gradient_inf = inf_norm(&at.gradient);
         let stationarity_scale = gradient_inf.max(inf_norm(&penalty_score));
         let assembled_band = Array1::from_elem(
             total_p,
             gam_linalg::roundoff::accumulation_growth(total_n.max(1)) * gradient_inf,
         );
         let rounding_band = if gradient_inf.is_finite() {
-            inf_norm(&stationarity_bands(
-                assembled_band.clone(),
-                s_lambdas,
-                &states,
-                joint_bundle,
-                None,
-            )?)
+            let band = assembled_band.clone();
+            inf_norm(&stationarity_bands(band, s_lambdas, &beta, joint_bundle, None)?)
         } else {
             0.0
         };
@@ -999,487 +1211,180 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             termination_reason: Reason::CycleBudget,
         });
         if !(residual.is_finite() && objective.is_finite()) {
-            reason = Reason::NonFiniteInnerState {
-                residual,
-                objective,
-                log_likelihood,
-            };
+            let log_likelihood = at.log_likelihood;
+            reason = Reason::NonFiniteInnerState { residual, objective, log_likelihood };
             break;
         }
-        // A certificate needs the spectrum, so conjugate gradients serve only an
-        // iterate that is not yet stationary.
-        let iterative = if constraints.is_none()
-            && jeffreys.is_none()
-            && residual > residual_tol
-            && matches!(source, JointHessianSource::Operator(_))
-        {
-            conjugate_gradient_step(
-                &source,
-                &ranges,
-                s_lambdas,
-                joint_bundle,
-                &metric,
-                &rhs,
-                joint_pcg_eisenstat_walker_forcing(
-                    previous_residual,
-                    residual,
-                    joint_pcg_forcing_floor(rounding_band, rhs.dot(&rhs).sqrt(), total_p),
-                ),
-                pcg_attempt,
-                &mut pcg_condition,
-            )?
-        } else {
-            None
-        };
-        previous_residual = Some(residual);
-        let curvature_along = |delta: &Array1<f64>| -> Result<Array1<f64>, CustomFamilyError> {
-            let mut out = Array1::<f64>::zeros(total_p);
-            let mut scratch = Array1::<f64>::zeros(total_p);
-            apply_joint_penalized_hessian_into(
-                &source,
-                &ranges,
-                s_lambdas,
-                delta,
-                &mut out,
-                &mut scratch,
-                joint_bundle,
-            )?;
-            Ok(out)
-        };
-        let (model, measured) = match iterative {
-            Some(newton) => {
-                let descent = &rhs / &metric;
-                let cauchy = joint_cauchy_step(&rhs, &descent, &curvature_along(&descent)?);
-                (StepModel::Iterative { newton, cauchy }, None)
-            }
-            None => {
-                let likelihood = materialize_joint_hessian_source(
-                    &source,
-                    total_p,
-                    "joint Newton inner dense Hessian materialization",
-                )?;
-                let mut hessian = likelihood.clone();
-                add_joint_penalty_to_matrix(&mut hessian, &ranges, s_lambdas, joint_bundle);
-                if let Some(jeffreys) = jeffreys.as_ref() {
-                    hessian += &jeffreys.term.curvature;
-                    hessian += &jeffreys.completion;
-                }
-                let row_bands =
-                    row_sum_bands(workspace.as_ref(), total_p)?.unwrap_or(assembled_band);
-                let gradient_bands = stationarity_bands(
-                    row_bands + predictor_rounding_bands(&likelihood, &beta),
-                    s_lambdas,
-                    &states,
-                    joint_bundle,
-                    jeffreys.as_ref().map(|jeffreys| &jeffreys.term.score_rounding_band),
-                )?;
-                let model = FaceModel::new(
-                    hessian,
-                    rhs.clone(),
-                    &gradient_bands,
-                    &metric,
-                    &beta,
-                    constraints.as_ref(),
-                )?;
-                pcg_condition = if jeffreys.is_none() {
-                    JointPcgConditionRecord::from_spectrum(&model.spectrum)
-                } else {
-                    None
-                };
-                (StepModel::Dense(Box::new(model)), Some((likelihood, gradient_bands)))
-            }
-        };
+        let metric = joint_penalty_preconditioner_diag(
+            &likelihood.diag().to_owned(),
+            ranges,
+            s_lambdas,
+            joint_bundle,
+        );
+        let mut hessian = likelihood.clone();
+        add_joint_penalty_to_matrix(&mut hessian, ranges, s_lambdas, joint_bundle);
+        if let Some(jeffreys) = jeffreys.as_ref() {
+            hessian += &jeffreys.term.curvature;
+            hessian += &jeffreys.completion;
+        }
+        let row_bands = row_sum_bands(at.workspace.as_ref(), total_p)?.unwrap_or(assembled_band);
+        let gradient_bands = stationarity_bands(
+            row_bands + predictor_rounding_bands(&likelihood, &beta),
+            s_lambdas,
+            &beta,
+            joint_bundle,
+            jeffreys.as_ref().map(|jeffreys| &jeffreys.term.score_rounding_band),
+        )?;
+        let model = FaceModel::new(
+            hessian,
+            rhs.clone(),
+            &gradient_bands,
+            &metric,
+            &beta,
+            constraints.as_ref(),
+        )?;
 
         // ---- the certificate
-        let mut reading = [residual, 0.0, 0.0];
-        let mut targets = [residual_tol, 0.0, 0.0];
-        let mut nullity = 0;
-        saddle = false;
-        if let (StepModel::Dense(model), Some((likelihood, gradient_bands))) = (&model, measured) {
-            let spectrum = &model.spectrum;
-            // No trust region can referee a decrement below what one evaluation of the
-            // objective resolves (#2695).
-            let floor = joint_objective_roundoff_slack(objective, objective, resolution.measured());
-            let mut bands = spectrum.decrement_rounding_bands();
-            bands.identified = bands.identified.max(floor);
-            bands.weakly_identified = bands.weakly_identified.max(floor);
-            let decrement = spectrum.newton_decrement();
-            let weak_decrement = spectrum.weakly_identified_decrement();
-            nullity = spectrum
-                .gamma
-                .iter()
-                .filter(|curvature| curvature.abs() <= spectrum.null_cutoff)
-                .count();
-            reading = [residual, decrement, weak_decrement];
-            targets = [residual_tol, bands.identified, bands.weakly_identified];
-            // With both decrements at their resolution, a true gradient within the bands of the
-            // computed one may meet the target where the computed one does not (#2976). The band
-            // enters per coordinate: a norm would let one settle on another's rounding.
-            if residual > residual_tol
-                && decrement <= bands.identified
-                && weak_decrement <= bands.weakly_identified
-            {
-                let shrunk = ndarray::Zip::from(&rhs)
-                    .and(&gradient_bands)
-                    .map_collect(|&value, &band| (value.abs() - band).max(0.0).copysign(-value));
-                let shrunk = projected_stationarity(shrunk, &states, &block_constraints);
-                reading[0] = residual.min(inf_norm(&shrunk));
-            }
-            let distance = certificate_distance(&reading, &targets);
-            let escapes_within = |radius: f64| {
-                spectrum.negative_curvature_escape_is_resolvable(
-                    radius,
-                    (inner_tol * (1.0 + objective.abs())).max(resolution.measured()),
-                )
-            };
-            saddle = escapes_within(trust_radius);
-            // Refusals at earlier iterates can leave a radius that hides an escape. It is sought
-            // from the start radius once for every objective value the solve can tell apart.
-            if distance <= 1.0
-                && !saddle
-                && escapes_within(START_RADIUS)
-                && sought_escape_at.is_none_or(|value| value - objective > resolution.measured())
-            {
-                sought_escape_at = Some(objective);
-                trust_radius = START_RADIUS;
-                saddle = true;
-            }
-            log::debug!(
-                "[joint-newton] cycle={cycle} F={objective:.9e} residual={residual:.3e}/\
-                 {residual_tol:.3e} decrement={decrement:.3e}/{:.3e} weak={weak_decrement:.3e}/\
-                 {:.3e} distance={distance:.3e} saddle={saddle} radius={trust_radius:.3e} \
-                 step={step_inf:.3e}",
-                bands.identified,
-                bands.weakly_identified,
-            );
-            if distance <= 1.0 && !saddle {
-                let complete =
-                    jeffreys.as_ref().map(|value| &value.term.curvature + &value.completion);
-                certified =
-                    Some((residual_tol, CertifiedCurvature { likelihood, jeffreys: complete }));
-                certified_jeffreys = jeffreys;
-                break;
-            }
+        let spectrum = &model.spectrum;
+        // No trust region can referee a decrement below what one evaluation of the
+        // objective resolves (#2695).
+        let resolution = search.resolution.measured();
+        let floor = joint_objective_roundoff_slack(objective, objective, resolution);
+        let mut bands = spectrum.decrement_rounding_bands();
+        bands.identified = bands.identified.max(floor);
+        bands.weakly_identified = bands.weakly_identified.max(floor);
+        let decrement = spectrum.newton_decrement();
+        let weak_decrement = spectrum.weakly_identified_decrement();
+        let nullity = spectrum
+            .gamma
+            .iter()
+            .filter(|curvature| curvature.abs() <= spectrum.null_cutoff)
+            .count();
+        let mut reading = [residual, decrement, weak_decrement];
+        let targets = [residual_tol, bands.identified, bands.weakly_identified];
+        // With both decrements at their resolution, a true gradient within the bands of the
+        // computed one may meet the target where the computed one does not (#2976). The band
+        // enters per coordinate: a norm would let one settle on another's rounding.
+        if residual > residual_tol
+            && decrement <= bands.identified
+            && weak_decrement <= bands.weakly_identified
+        {
+            let shrunk = ndarray::Zip::from(&rhs)
+                .and(&gradient_bands)
+                .map_collect(|&value, &band| (value.abs() - band).max(0.0).copysign(-value));
+            let shrunk = projected_stationarity(shrunk, &at.states, &block_constraints);
+            reading[0] = residual.min(inf_norm(&shrunk));
+        }
+        let distance = certificate_distance(&reading, &targets);
+        let objective_tol = inner_tol * (1.0 + objective.abs());
+        let escapes_within = |radius: f64| {
+            spectrum.negative_curvature_escape_is_resolvable(radius, objective_tol.max(resolution))
+        };
+        saddle = escapes_within(search.radius);
+        // Refusals at earlier iterates can leave a radius that hides an escape. It is sought
+        // from the start radius once for every objective value the solve can tell apart.
+        if distance <= 1.0
+            && !saddle
+            && escapes_within(START_RADIUS)
+            && sought_escape_at.is_none_or(|value| value - objective > resolution)
+        {
+            sought_escape_at = Some(objective);
+            search.radius = START_RADIUS;
+            saddle = true;
+        }
+        log::debug!(
+            "[joint-newton] cycle={cycle} F={objective:.9e} residual={residual:.3e}/\
+             {residual_tol:.3e} decrement={decrement:.3e}/{:.3e} weak={weak_decrement:.3e}/\
+             {:.3e} distance={distance:.3e} saddle={saddle} radius={:.3e} step={step_inf:.3e}",
+            bands.identified,
+            bands.weakly_identified,
+            search.radius,
+        );
+        if distance <= 1.0 && !saddle {
+            let complete =
+                jeffreys.as_ref().map(|value| &value.term.curvature + &value.completion);
+            let curvature = CertifiedCurvature { likelihood, jeffreys: complete };
+            certified = Some((residual_tol, curvature, jeffreys));
+            break;
         }
         if cycle == inner_max_cycles {
             break;
         }
-
-        let convex = match &model {
-            StepModel::Dense(model) => !model.spectrum.has_resolvable_negative_curvature(),
-            StepModel::Iterative { .. } => true,
-        };
-
-        // ---- the rate
-        // An iterative step reads no decrements, so its readings are not comparable.
-        let reads_decrements = matches!(model, StepModel::Dense(_));
-        if reads_decrements != window_reads_decrements {
-            window.clear();
-            window_reads_decrements = reads_decrements;
-        }
-        if window.len() > RATE_WINDOW {
-            window.pop_front();
-        }
-        window.push_back((reading, objective, convex));
-        if window.len() > RATE_WINDOW
-            && let Some((oldest, oldest_objective, _)) = window.front()
-            && let Some(step) = last_step.as_ref()
+        let convex = !spectrum.has_resolvable_negative_curvature();
+        let remaining_cycles = inner_max_cycles - cycle;
+        if let Some((rate, distance)) =
+            window.stalls(reading, &targets, objective, convex, remaining_cycles, resolution)
         {
-            let remaining_cycles = inner_max_cycles - cycle;
-            let falling = oldest_objective - objective > resolution.measured();
-            let one_basin = window.iter().all(|&(_, _, convex)| convex);
-            if (one_basin || !falling)
-                && let Some((rate, distance)) =
-                    slow_contraction(oldest, &reading, &targets, remaining_cycles)
-            {
-                let ray = descending_ray_reading(
+            let ray = last_step.as_ref().map_or(DescendingRayReading::NoRay, |step| {
+                descending_ray_reading(
                     &step.from,
-                    &states,
+                    &(&beta - &step.from),
                     &step.gradient,
-                    &ranges,
+                    ranges,
                     s_lambdas,
                     specs,
                     joint_bundle,
                     step.decrease,
-                    inner_tol * (1.0 + objective.abs()),
-                );
-                reason = stalled_reason(ray, rate, distance, nullity, cycle, residual, residual_tol);
-                break;
-            }
+                    objective_tol,
+                )
+            });
+            reason = stalled_reason(ray, rate, distance, nullity, cycle, residual, residual_tol);
+            break;
         }
 
         // ---- the step
-        let step_within = |radius: f64| match &model {
-            StepModel::Dense(model) => model.step(&beta, constraints.as_ref(), radius),
-            StepModel::Iterative { newton, cauchy } => {
-                Ok(joint_dogleg_step(newton, cauchy, &metric, radius))
-            }
-        };
+        let step_within = |radius: f64| model.step(&beta, constraints.as_ref(), radius);
         // The first radius admits the whole step, unless a null mode sets its length.
         if cycle == 0 && nullity == 0 {
-            let whole = joint_trust_region_metric_step_norm(&step_within(f64::INFINITY)?, &metric);
+            let whole = model.length(&step_within(f64::INFINITY)?);
             if whole.is_finite() {
-                trust_radius = trust_radius.max(whole);
+                search.radius = search.radius.max(whole);
             }
         }
-        let radius_before = trust_radius;
-        let resolution_before = resolution.measured();
-        resolution.start_ladder();
+        let radius_before = search.radius;
+        search.resolution.start_ladder();
         let mut refusals = [0usize; 4];
-        let mut attempt = 0usize;
-        let accepted = 'attempts: loop {
-            let mut delta = step_within(trust_radius)?;
-            let mut step_norm = joint_trust_region_metric_step_norm(&delta, &metric);
-            let refusal = 'trial: {
-                // A family barrier it does not state as linear rows. A step of the
-                // face model already satisfies the rows.
-                match compute_joint_feasibility_alpha(family, &states, &ranges, &delta) {
-                    Ok((fraction, block)) if fraction <= 0.0 => {
-                        let stated_as_rows = block
-                            .and_then(|index| block_constraints.get(index))
-                            .is_some_and(Option::is_some);
-                        if !stated_as_rows {
-                            break 'trial Refusal::Feasibility;
-                        }
-                    }
-                    Ok((fraction, _)) if fraction < 1.0 => delta *= fraction,
-                    Ok(_) => {}
-                    Err(_) => break 'trial Refusal::Feasibility,
-                }
-                step_norm = joint_trust_region_metric_step_norm(&delta, &metric);
-                let curvature = match &model {
-                    StepModel::Dense(model) => model.curvature_along(&delta),
-                    StepModel::Iterative { .. } => curvature_along(&delta)?,
-                };
-                let predicted = joint_quadratic_predicted_reduction(&rhs, &curvature, &delta);
-                if !(predicted.is_finite() && predicted > 0.0) {
-                    break 'trial Refusal::Model;
-                }
-                let mut trial = states.clone();
-                for (b, &(start, end)) in ranges.iter().enumerate() {
-                    let raw = &states[b].beta + &delta.slice(s![start..end]);
-                    let updated =
-                        family.post_update_block_beta(&trial, b, &specs[b], raw.clone())?;
-                    reject_constrained_post_update_repair(
-                        b,
-                        &specs[b],
-                        &raw,
-                        &updated,
-                        block_constraints[b].as_ref(),
-                    )?;
-                    trial[b].beta.assign(&updated);
-                }
-                refresh_all_block_etas(family, specs, &mut trial)?;
-                let trial_penalty = penalty_roots.value(&trial);
-                let mut trial_information = None;
-                if jeffreys_acts && let Some(basis) = jeffreys_basis.as_ref() {
-                    match JeffreysInformation::at(family, &trial, specs, basis) {
-                        Ok(information) => trial_information = information,
-                        Err(_) => break 'trial Refusal::Likelihood,
-                    }
-                }
-                let value_of = |information: &Option<JeffreysInformation>| {
-                    information.as_ref().map(JeffreysInformation::value).unwrap_or_default()
-                };
-                let mut trial_phi = value_of(&trial_information);
-                let accumulation_to = |other: f64, trial_phi: JointJeffreysValue| {
-                    ObjectiveAccumulation::between_endpoints(
-                        total_n,
-                        penalty_entries,
-                        [objective, other],
-                        [penalty.magnitude, trial_penalty.magnitude],
-                        [phi.roundoff, trial_phi.roundoff],
-                    )
-                };
-                let early_exit_slack =
-                    joint_objective_roundoff_slack(objective, objective, resolution.measured())
-                        .max(accumulation_to(objective, trial_phi).roundoff_ceiling());
-                let fused = if attempt == 0 && use_workspace {
-                    joint_line_search_log_likelihood_with_workspace(family, options, specs, &trial)
-                } else {
-                    Ok(None)
-                };
-                let evaluated = match fused {
-                    Ok(Some((value, workspace))) => Ok((value, Some(workspace))),
-                    Ok(None) => joint_line_search_log_likelihood(
-                        family,
-                        &coefficient_line_search_options(
-                            options,
-                            objective + early_exit_slack - trial_penalty.value + trial_phi.phi,
-                        ),
-                        &trial,
-                    ),
-                    Err(error) => Err(error),
-                };
-                let (trial_log_likelihood, trial_workspace) = match evaluated {
-                    Ok(evaluated) => evaluated,
-                    Err(error) => {
-                        log::debug!("[joint-newton] cycle={cycle} trial refused: {error}");
-                        break 'trial Refusal::Likelihood;
-                    }
-                };
-                // Where the gate holds the term at zero at the iterate, it can still act at the
-                // trial. The Hessian there decides, and an accepted step needs it next anyway.
-                let mut trial_source = None;
-                let mut trial_evaluation = None;
-                let mut trial_workspace = trial_workspace;
-                if !jeffreys_acts && let Some(basis) = jeffreys_basis.as_ref() {
-                    if -trial_log_likelihood + trial_penalty.value > objective + early_exit_slack {
-                        break 'trial Refusal::Objective;
-                    }
-                    let curvature = load_joint_gradient_evaluation(
-                        family,
-                        specs,
-                        options,
-                        &trial,
-                        use_workspace,
-                        trial_workspace.take(),
-                    )
-                    .and_then(|evaluation| {
-                        let source = joint_hessian_source_at(
-                            family,
-                            specs,
-                            &trial,
-                            &ranges,
-                            evaluation.3.as_ref(),
-                            evaluation.2.as_ref(),
-                        )?;
-                        Ok((evaluation, source))
-                    });
-                    let (evaluation, source) = match curvature {
-                        Ok(curvature) => curvature,
-                        // The step is not taken yet: a point without a curvature is refused as
-                        // one without a likelihood is.
-                        Err(error)
-                            if error.is_trial_point_infeasible()
-                                || matches!(error, CustomFamilyError::NumericalFailure { .. }) =>
-                        {
-                            log::debug!("[joint-newton] cycle={cycle} trial refused: {error}");
-                            break 'trial Refusal::Likelihood;
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    match acting_information(family, &trial, specs, basis, &source, shares_hessian) {
-                        Ok(information) => trial_information = information,
-                        Err(_) => break 'trial Refusal::Likelihood,
-                    }
-                    trial_phi = value_of(&trial_information);
-                    trial_source = Some(source);
-                    trial_evaluation = Some(evaluation);
-                }
-                let trial_objective =
-                    -trial_log_likelihood + trial_penalty.value - trial_phi.phi;
-                let actual = objective - trial_objective;
-                let accumulation = accumulation_to(trial_objective, trial_phi);
-                resolution.observe(step_norm, actual, predicted, accumulation);
-                let ceiling = accumulation.roundoff_ceiling();
-                let band = joint_objective_evaluation_band(resolution.measured(), ceiling);
-                let update = update_joint_trust_region_radius(
-                    trust_radius,
-                    step_norm,
-                    actual,
-                    predicted,
-                    band,
-                );
-                let slack = joint_objective_roundoff_slack(
-                    objective,
-                    trial_objective,
-                    resolution.measured(),
-                )
-                .max(2.0 * band);
-                if !(update.accepted && trial_objective <= objective + slack) {
-                    break 'trial Refusal::Objective;
-                }
-                trust_radius = update.new_radius;
-                step_inf = inf_norm(&delta);
-                break 'attempts Some((
-                    trial,
-                    trial_workspace,
-                    trial_evaluation,
-                    trial_source,
-                    trial_penalty,
-                    trial_information,
-                    actual,
-                ));
-            };
-            refusals[refusal as usize] += 1;
-            attempt += 1;
-            if trust_radius <= JOINT_TRUST_RADIUS_FLOOR {
+        let accepted = loop {
+            let mut delta = step_within(search.radius)?;
+            let first = refusals == [0; 4];
+            match problem.try_step(&at, &model, &block_constraints, &mut delta, &mut search, first)?
+            {
+                Ok(next) => break Some((next, inf_norm(&delta))),
+                Err(refusal) => refusals[refusal as usize] += 1,
+            }
+            if search.radius <= JOINT_TRUST_RADIUS_FLOOR {
                 break None;
             }
-            trust_radius = shrunk_trust_radius(trust_radius, step_norm);
+            search.radius = shrunk_trust_radius(search.radius, model.length(&delta));
         };
         // The ladder measured how finely F can be read, so shrinks that rested on a
         // finer reading did not happen.
-        let resolution_rose = resolution.measured() > resolution_before;
+        let resolution_rose = search.resolution.measured() > resolution;
         if resolution_rose {
-            trust_radius = radius_before;
+            search.radius = radius_before;
         }
-        let Some((
-            trial,
-            trial_workspace,
-            trial_evaluation,
-            trial_source,
-            trial_penalty,
-            trial_information,
-            decrease,
-        )) = accepted
-        else {
+        let Some((next, length)) = accepted else {
             // No radius down to the floor gave the escape sought here, so the next cycle judges
             // this iterate without it.
             if resolution_rose || sought_escape_at == Some(objective) {
-                hessian_source = Some(source);
+                at.hessian = Some(likelihood);
                 continue;
             }
             reason = Reason::FullyRejectedAtTrustRegionFloor {
-                joint_trust_radius: trust_radius,
+                joint_trust_radius: search.radius,
                 rejection_counts: refusals,
             };
             break;
         };
-        let from = states.iter().map(|state| state.beta.clone()).collect();
-        states = trial;
-        penalty = trial_penalty;
-        hessian_source = match (trial_source, trial_information.as_ref()) {
-            (Some(source), _) => Some(source),
-            (None, Some(information)) if shares_hessian => {
-                Some(JointHessianSource::Dense(information.matrix.clone()))
-            }
-            _ => None,
-        };
-        acting = Some(trial_information.filter(JeffreysInformation::is_active));
-        let (value, loaded_gradient, loaded_eval, loaded_workspace) = match trial_evaluation {
-            Some(evaluation) => evaluation,
-            None => load_joint_gradient_evaluation(
-                family,
-                specs,
-                options,
-                &states,
-                use_workspace,
-                trial_workspace,
-            )?,
-        };
-        log_likelihood = value;
-        eval = loaded_eval;
-        workspace = loaded_workspace;
+        step_inf = length;
         last_step = Some(AcceptedStep {
-            from,
-            gradient: std::mem::replace(&mut gradient, loaded_gradient),
-            decrease,
+            from: beta,
+            gradient: at.gradient,
+            decrease: objective - next.objective.value,
         });
+        at = next;
     }
 
-    // ---- the result at the last iterate
-    let block_constraints = collect_block_linear_constraints(family, &states, specs)?;
-    let beta = flatten_state_betas(&states, specs);
-    let active_constraints =
-        match assemble_joint_linear_constraints(&block_constraints, &ranges, total_p)? {
-            Some(constraints) => tight_face(&constraints, &beta)?.map(Arc::new),
-            None => None,
-        };
-    let stationarity =
-        joint_penalty_gradient(&ranges, s_lambdas, &beta, joint_bundle) - &kkt_gradient;
-    let converged = certified.is_some();
     if let Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
         resolvable_negative_curvature,
         termination_reason,
@@ -1490,62 +1395,10 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         *termination_reason = reason;
     }
     log::debug!(
-        "[joint-newton] terminal converged={converged} cycles={cycles}/{inner_max_cycles} \
+        "[joint-newton] terminal converged={} cycles={cycles}/{inner_max_cycles} \
          best_residual={best_residual:.3e} refused_resolution={:?} state={terminal:?}",
-        resolution.refused(),
+        certified.is_some(),
+        search.resolution.refused(),
     );
-    let mut kkt_residual = None;
-    let mut terminal_carrying_block = None;
-    let mut curvature = None;
-    let working = match eval.map(|eval| eval.blockworking_sets).as_deref() {
-        Some([BlockWorkingSet::Diagonal { working_response, working_weights }]) => {
-            Some(WorkingGeometry {
-                weights: working_weights.clone(),
-                response: working_response.clone(),
-            })
-        }
-        _ => None,
-    };
-    let gradient = stationarity.clone();
-    if let Some((residual_tol, certified)) = certified {
-        curvature = Some(certified);
-        let active_rows = active_constraints.as_ref().map_or(0, |face| face.a.nrows());
-        kkt_residual = Some(
-            exact_newton_joint_kkt_residual_for_ift(stationarity, &states, &block_constraints)?
-                .with_metadata(residual_tol, total_p.saturating_sub(active_rows)),
-        );
-    } else {
-        let projected = projected_stationarity(stationarity, &states, &block_constraints);
-        terminal_carrying_block = ranges
-            .iter()
-            .map(|&(start, end)| inf_norm(&projected.slice(s![start..end]).to_owned()))
-            .zip(specs)
-            .max_by(|(left, _), (right, _)| left.total_cmp(right))
-            .map(|(_, spec)| spec.name.clone());
-    }
-    Ok(BlockwiseInnerResult {
-        cone_normalizer: None,
-        solved_inner_tol: inner_tol,
-        block_states: states,
-        working,
-        gradient,
-        curvature,
-        jeffreys: certified_jeffreys,
-        log_likelihood,
-        penalty_value: penalty.value,
-        objective: PenalizedObjective::new(
-            log_likelihood,
-            total_n,
-            &penalty,
-            phi,
-        ),
-        cycles,
-        converged,
-        terminal_convergence_state: terminal,
-        penalties: penalty_roots,
-        joint_workspace: workspace,
-        terminal_carrying_block,
-        kkt_residual,
-        active_constraints,
-    })
+    problem.result(at, -rhs, certified, terminal, cycles)
 }

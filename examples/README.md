@@ -27,6 +27,6 @@ python examples/gaussian.py
 | [`response_geometry.py`](response_geometry.py) | Compositions |
 | [`smooths.py`](smooths.py) | One example of each main smooth |
 
-The other files here cover lower-level parts of the library: latent coordinates,
-custom penalties, streaming bases and GPU timing. Some of them do not run at the
-moment.
+The other files here cover lower-level parts of the library: PCA scores read
+from disk, a metric for directions, a mean on a sphere, and the choice between
+topologies.

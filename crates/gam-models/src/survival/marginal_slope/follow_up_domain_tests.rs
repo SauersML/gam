@@ -130,13 +130,12 @@ fn family(frame_is_follow_up_varying: bool) -> SurvivalMarginalSlopeFamily {
         slope_layout,
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -717,14 +716,8 @@ fn blocks_for(
                 design.to_dense().to_owned(),
             )),
             offset: Array1::zeros(N_ROWS),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(block_state.beta),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         })
         .collect()
 }

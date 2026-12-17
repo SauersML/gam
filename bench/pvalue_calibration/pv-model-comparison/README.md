@@ -3,7 +3,7 @@
 pyGAM audit lane `pv-model-comparison`. The study covers two surfaces:
 
 1. **`basis_check`.** This is the penalized score (Rao) lack-of-fit p-value in
-   `Summary.basis_checks` and `Model.basis_check`.
+   `Summary.basis_checks`.
    - With an adequate basis, it must be U(0, 1) across its whole range. A
      conservative p-value is as miscalibrated as an anti-conservative one, so
      every null cell is read in both tails: the size at 0.10, 0.05 and 0.01
@@ -186,12 +186,8 @@ flag structure the data cannot resolve.
 
 The check draws on no random state. The enrichment, the row selection and the
 reference are all deterministic:
-- A refit of the same rows publishes bit-identical `basis_checks`.
-- `Model.basis_check(data)` recomputes from the training rows by re-solving the
-  inner problem at the stored smoothing parameters. It agrees with the persisted
-  row to solver tolerance (about 1e-9 relative), not to the bit.
-
-`test_basis_check_is_deterministic_and_matches_the_summary` pins both.
+- A refit of the same rows publishes bit-identical `basis_checks`, which
+  `test_basis_check_is_deterministic` pins.
 
 ## `compare_models`: no nested p-value
 
@@ -210,7 +206,7 @@ the comparison document names a p-value.
 
 **The SE of the AIC difference is not added either.** A Vuong-style SE needs
 each fit's per-row log-likelihood contributions. A saved model does not carry
-those, and `compare_models` accepts saved bytes. For *nested* models under the
+those, and a loaded model has to rank like a fresh one. For *nested* models under the
 null the per-row differences also tend to zero, so the Vuong variance
 degenerates in exactly the case this lane is about. The ranking reports
 `delta_aic` and the Akaike evidence ratio, with no sampling-error claim.

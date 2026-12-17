@@ -11,7 +11,7 @@
 //!   flat-namespace `crate::*` API is unchanged.
 //! - `psi_design`       — ψ design-derivative operators (now in `gam-problem`).
 //! - `blockwise_solve`  — per-block penalties, constraints and numeric kernels.
-//! - `joint_newton`     — joint (cross-block) Newton + trust region + PCG + KKT.
+//! - `joint_newton`     — joint (cross-block) Newton + trust region + KKT.
 //! - `outer_objective`  — the outer (ρ) objective and inner-fit driver.
 //! - `assembly`, `inner_blockwise_fit`, `joint_derivatives`, `warm_start`
 //!   — the #1145 split of `outer_objective`.
@@ -22,8 +22,6 @@
 //! - `covariance`       — joint covariance/geometry + stationarity/KKT residuals.
 //! - `fit`              — the public fit entry points + result assembly.
 //! - `penalty_labels`   — penalty-label layout + labeled log-λ (de)aggregation.
-//! - `custom_family_persistent_warm_start` — the persistent warm-start cache
-//!   (hosted at crate root since #1521; re-exported into the prelude here).
 //!
 //! Cross-submodule items are `pub(crate)`; each submodule pulls the shared
 //! crate-internal imports below in via `use super::*;`.
@@ -35,16 +33,9 @@
 pub(crate) use gam_problem::{bail_dim_custom, bail_invalid_estim};
 
 // --- crate-internal (gam-solve) imports ---------------------------------
-pub(crate) use crate::custom_family_persistent_warm_start::{
-    capture_fit_artifact,
-    consume_fit_artifact,
-    load_persistent_custom_family_warm_start,
-    store_persistent_custom_family_warm_start,
-};
 pub(crate) use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
 pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     ActiveConstraintTangentGeometry,
-    BlockCoupledOperator,
     CompositeHyperOperator,
     DenseSpectralOperator,
     DispersionHandling,
@@ -52,11 +43,12 @@ pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     HessianDerivativeProvider,
     HessianFactorization,
     InnerModeFold,
-    OuterHessianDerivativeKernel,
+    ModeResponseRhsCorrectionFn,
+    PenaltyLogdetDerivs,
     PenaltySubspaceTrace,
     active_constraint_tangent_geometry,
-    compute_block_penalty_logdet_derivs,
     compute_efs_update,
+    factor_joint_hessian,
     hessian_factorization_geometric_scale,
     positive_eigenvalue_threshold,
 };
@@ -73,14 +65,13 @@ pub(crate) use gam_solve::model_types::{
 
 // --- lower-crate imports -------------------------------------------------
 pub(crate) use faer::Side;
-pub(crate) use gam_linalg::faer_ndarray::{FaerEigh, fast_atb};
+pub(crate) use gam_linalg::faer_ndarray::FaerEigh;
 pub(crate) use gam_linalg::matrix::{
     DesignMatrix,
     LinearOperator,
 };
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, s};
 pub(crate) use std::any::Any;
-pub(crate) use std::cell::RefCell;
 pub(crate) use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub(crate) use std::sync::{Arc, Mutex, OnceLock};
 
@@ -124,16 +115,6 @@ pub use gam_problem::{
     SharedCustomFamilyHyperLayout,
 };
 
-// #1521 carve: the persistent (on-disk) warm-start cache descended into this
-// crate alongside the carrier (was crate-root `custom_family_persistent_warm_start`
-// in gam-solve). Its three entry points are re-imported into the prelude above
-// via `crate::custom_family_persistent_warm_start::{...}`.
-mod custom_family_persistent_warm_start;
-// The one design-matrix hash of the persistent warm-start key, for families
-// whose `persistent_warm_start_fingerprint` covers designs held outside the
-// block specs (gam#3002).
-pub use crate::custom_family_persistent_warm_start::hash_cf_design_matrix;
-
 mod anchored_continuation;
 mod assembly;
 mod block_spec;
@@ -168,10 +149,9 @@ pub use assembly::*;
 pub use blockwise_solve::BlockPenaltyRoots;
 pub(crate) use blockwise_solve::*;
 pub(crate) use covariance::*;
-pub use covariance::{
-    CertifiedPosterior, SmoothingCorrection, projected_linear_constraint_stationarity_vector,
-    smoothing_correction,
-};
+// Public beside the crate's own glob above: what the relocated families call, and the corrected
+// law a fit's parts carry.
+pub use covariance::{SmoothingCorrected, projected_linear_constraint_stationarity_vector};
 pub use fit::*;
 pub use fit_result::*;
 pub(crate) use inner_blockwise_fit::*;
@@ -197,7 +177,6 @@ pub use psi_calculus::*;
 pub use psi_hyper::*;
 pub use rho_domain::*;
 pub use warm_start::*;
-pub(crate) use whitened_spectrum::*;
 
 #[cfg(test)]
 mod jeffreys_arming_979_tests;

@@ -9,7 +9,7 @@
 //! three properties (uniform on covered data, nested in `K`, the bulk resolved
 //! on the outlier design) and the issue's end-to-end reproducer.
 
-use super::entry::fit_from_formula;
+use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;

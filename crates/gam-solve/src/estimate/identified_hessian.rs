@@ -86,6 +86,11 @@ impl IdentifiedHessianInverse {
         }
     }
 
+    /// `Z`, one column a direction, with `Z·Zᵀ = H⁺`.
+    pub(crate) fn root(&self) -> Array2<f64> {
+        &self.basis * &self.reduced_inverse.diag().mapv(f64::sqrt)
+    }
+
     /// The IFT sensitivity operator `U·M⁻¹·Uᵀ`.
     pub(crate) fn sensitivity(&self) -> crate::sensitivity::FitSensitivity<'_> {
         crate::sensitivity::FitSensitivity::from_projected(&self.basis, &self.reduced_inverse)
@@ -749,12 +754,10 @@ pub(crate) fn certificate_newton_displacement(
     }
 }
 
-/// The identified rank of a penalized Hessian, certified constant over a step,
-/// with the spectrum numbers it was judged at.
+/// The spectrum numbers at which the identified rank of a penalized Hessian was
+/// certified constant over a step.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IdentifiedRankCertificate {
-    /// The number of identified coefficient directions.
-    pub(crate) rank: usize,
     /// The smallest identified eigenvalue `σ_r`.
     pub(crate) smallest_identified: f64,
     /// The largest unidentified eigenvalue `σ_{r+1}`; `None` at full rank.
@@ -785,10 +788,18 @@ pub(crate) struct IdentifiedRankCertificate {
 /// with that one `λ_k`, their ratio stays put, and the decoupled bounds refuse
 /// a rank that cannot change (#4578). [`CoMotion::dropped_set_stays_under_band`]
 /// bounds the ratio itself, and the dropped set holds if either bound does.
+///
+/// `root_rows` is the number of rows of the root `B`, `H' = BᵀB`, where every `H'` the step
+/// reaches has one. The criterion prices `H'` from `B` wherever the assembled spectrum leaves a
+/// mode out, and `B` resolves a singular value above `root_rows·ε·σ_max(B)`
+/// (`reml::laml_logdet`). So a full rank holds as long as `σ_p(H₋)` stays above the square of
+/// that, however far one flat `λ_k` lifts `p·ε·‖H'‖₂`. What the assembled arithmetic owes
+/// `σ_p(H₋)` is charged: the band of `H`, which `H₋` is formed from, and its own.
 pub(crate) fn certify_identified_rank_locally_constant(
     eigenvalues: &[f64],
     rank: usize,
     penalty_rank: usize,
+    root_rows: Option<usize>,
     bounds: &HessianSpectrumBounds,
 ) -> Result<IdentifiedRankCertificate, EstimationError> {
     let coefficients = eigenvalues.len();
@@ -821,8 +832,15 @@ pub(crate) fn certify_identified_rank_locally_constant(
     );
     let reachable_smallest_identified = bounds.lower[rank - 1];
     let reachable_largest_unidentified = largest_unidentified.map(|_| bounds.upper[rank]);
+    let root_resolves = root_rows.is_some_and(|rows| {
+        let singular_band = rows.max(coefficients) as f64 * f64::EPSILON;
+        let charge = band + resolution * bounds.lower[0].max(-bounds.lower[coefficients - 1]);
+        rank == coefficients
+            && reachable_smallest_identified - charge > singular_band.powi(2) * bounds.upper[0]
+    });
     let kept_set_holds = (rank == penalty_rank && bounds.weights_stay_nonnegative)
-        || reachable_smallest_identified > reachable_band.1;
+        || reachable_smallest_identified > reachable_band.1
+        || root_resolves;
     let dropped_set_holds = match reachable_largest_unidentified {
         Some(sigma) => {
             sigma <= reachable_band.0
@@ -834,7 +852,6 @@ pub(crate) fn certify_identified_rank_locally_constant(
     };
     if kept_set_holds && dropped_set_holds {
         Ok(IdentifiedRankCertificate {
-            rank,
             smallest_identified,
             largest_unidentified,
             band,
@@ -1085,7 +1102,11 @@ pub(crate) fn certify_fitted_identified_rank(
         up.view(),
         motion,
     )?;
-    certify_identified_rank_locally_constant(eigenvalues, rank, penalty_rank, &bounds)
+    // `B` stacks the triangular factor of `√W·X` and the penalties' roots.
+    let root_rows = bounds.weights_stay_nonnegative.then(|| {
+        eigenvalues.len() + penalties.iter().map(|penalty| penalty.root.nrows()).sum::<usize>()
+    });
+    certify_identified_rank_locally_constant(eigenvalues, rank, penalty_rank, root_rows, &bounds)
         .map(|certificate| (certificate, step_radius))
 }
 
@@ -1094,18 +1115,16 @@ mod tests {
     use super::*;
     use ndarray::array;
 
-    /// The certificate at the rank the identified-subspace predicate prices.
+    /// The rank the identified-subspace predicate prices, and its certificate, for a Hessian
+    /// without a root.
     fn certify_at_identified_rank(
         eigenvalues: &[f64],
         penalty_rank: usize,
         bounds: &HessianSpectrumBounds,
-    ) -> Result<IdentifiedRankCertificate, EstimationError> {
-        certify_identified_rank_locally_constant(
-            eigenvalues,
-            DenseSpectralOperator::identified_rank(eigenvalues, penalty_rank),
-            penalty_rank,
-            bounds,
-        )
+    ) -> Result<(usize, IdentifiedRankCertificate), EstimationError> {
+        let rank = DenseSpectralOperator::identified_rank(eigenvalues, penalty_rank);
+        certify_identified_rank_locally_constant(eigenvalues, rank, penalty_rank, None, bounds)
+            .map(|certificate| (rank, certificate))
     }
 
     /// A rank-2 PSD Hessian in three dimensions, rotated off the axes: the
@@ -1192,8 +1211,8 @@ mod tests {
     fn a_resolved_spectrum_certifies_its_rank_over_the_step() {
         let spectrum = [3.0, 1.0, 0.5, 0.0];
         let bounds = diagonal_bounds(&spectrum, &[(&[0.0, 1.0, 0.5, 0.0], 0.1)]);
-        let certificate = certify_at_identified_rank(&spectrum, 2, &bounds).unwrap();
-        assert_eq!(certificate.rank, 3);
+        let (rank, certificate) = certify_at_identified_rank(&spectrum, 2, &bounds).unwrap();
+        assert_eq!(rank, 3);
         assert_eq!(certificate.largest_unidentified, Some(0.0));
     }
 
@@ -1204,13 +1223,13 @@ mod tests {
         let band = 3.0 * f64::EPSILON;
         let spectrum = [1.0, 0.3, 0.6 * band];
         let penalty: &[f64] = &[0.0, 0.3, 0.6 * band];
-        let pointwise = certify_at_identified_rank(
+        let (rank, _) = certify_at_identified_rank(
             &spectrum,
             2,
             &diagonal_bounds(&spectrum, &[(penalty, 0.0)]),
         )
         .unwrap();
-        assert_eq!(pointwise.rank, 2);
+        assert_eq!(rank, 2);
         let refusal = certify_at_identified_rank(
             &spectrum,
             2,
@@ -1249,8 +1268,8 @@ mod tests {
             co_moving.upper[2] > 3.0 * f64::EPSILON * co_moving.lower[0],
             "the decoupled bounds alone must refuse this step"
         );
-        let certificate = certify_at_identified_rank(&spectrum, 1, &co_moving).unwrap();
-        assert_eq!(certificate.rank, 2);
+        let (rank, _) = certify_at_identified_rank(&spectrum, 1, &co_moving).unwrap();
+        assert_eq!(rank, 2);
         for step in [-3.5, -1.0, 0.0, 2.0, 3.5] {
             let scale = f64::exp(step);
             let displaced = [norm * scale, 33.4, leak * scale];
@@ -1296,8 +1315,8 @@ mod tests {
             still_weights(),
         )
         .unwrap();
-        let certificate = certify_at_identified_rank(&spectrum, 1, &bounds).unwrap();
-        assert_eq!(certificate.rank, 2);
+        let (rank, _) = certify_at_identified_rank(&spectrum, 1, &bounds).unwrap();
+        assert_eq!(rank, 2);
     }
 
     /// The certificate judges the rank it is handed, the one the criterion priced,
@@ -1312,11 +1331,10 @@ mod tests {
         let penalty: &[f64] = &[0.0, 0.3, 0.6 * band];
         let bounds = diagonal_bounds(&spectrum, &[(penalty, 0.0)]);
         assert_eq!(DenseSpectralOperator::identified_rank(&spectrum, 2), 2);
-        let dropped = certify_identified_rank_locally_constant(&spectrum, 2, 2, &bounds).unwrap();
-        assert_eq!(dropped.rank, 2);
+        let dropped = certify_identified_rank_locally_constant(&spectrum, 2, 2, None, &bounds).unwrap();
         assert_eq!(dropped.largest_unidentified, Some(0.6 * band));
         let priced_in_full =
-            certify_identified_rank_locally_constant(&spectrum, 3, 2, &bounds).unwrap_err();
+            certify_identified_rank_locally_constant(&spectrum, 3, 2, None, &bounds).unwrap_err();
         assert!(
             matches!(
                 priced_in_full,
@@ -1334,13 +1352,13 @@ mod tests {
         let band = 3.0 * f64::EPSILON;
         let spectrum = [1.0, 1.5 * band, 0.0];
         let penalty: &[f64] = &[0.0, 1.5 * band, 0.0];
-        let pointwise = certify_at_identified_rank(
+        let (rank, _) = certify_at_identified_rank(
             &spectrum,
             1,
             &diagonal_bounds(&spectrum, &[(penalty, 0.0)]),
         )
         .unwrap();
-        assert_eq!(pointwise.rank, 2);
+        assert_eq!(rank, 2);
         let refusal = certify_at_identified_rank(
             &spectrum,
             1,
@@ -1363,8 +1381,8 @@ mod tests {
     fn a_railed_penalty_does_not_charge_the_directions_it_does_not_reach() {
         let spectrum = [1.0e15, 5.0e14, 1.0e3, 0.0];
         let bounds = diagonal_bounds(&spectrum, &[(&[1.0e15, 5.0e14, 0.0, 0.0], 0.05)]);
-        let certificate = certify_at_identified_rank(&spectrum, 2, &bounds).unwrap();
-        assert_eq!(certificate.rank, 3);
+        let (rank, _) = certify_at_identified_rank(&spectrum, 2, &bounds).unwrap();
+        assert_eq!(rank, 3);
     }
 
     /// #2901 V22: a coordinate's step is charged to its own penalty, so a large
@@ -1380,10 +1398,10 @@ mod tests {
     fn a_step_is_charged_only_to_the_directions_its_penalty_reaches_2901() {
         let spectrum = [4.9713e12, 1.0e5, 132.36];
         let flat: (&[f64], f64) = (&[0.0, 4.68e3, 0.0], 5.48);
-        let certificate =
+        let (rank, _) =
             certify_at_identified_rank(&spectrum, 1, &diagonal_bounds(&spectrum, &[flat]))
                 .unwrap();
-        assert_eq!(certificate.rank, 3);
+        assert_eq!(rank, 3);
         let reaching: (&[f64], f64) = (&[0.0, 0.0, 132.36], 14.66);
         let refusal = certify_at_identified_rank(
             &spectrum,
@@ -1398,6 +1416,56 @@ mod tests {
             ),
             "{refusal}"
         );
+    }
+
+    /// A flat coordinate's long step lifts `p·ε·‖H‖₂` over a data direction it does not reach.
+    /// The assembled spectrum loses that direction there, and the criterion takes the root, which
+    /// keeps it. So the full rank holds over the step. Without a root it does not, and neither does
+    /// it with one once a step takes the direction itself below what the root resolves.
+    #[test]
+    fn a_full_rank_is_judged_at_the_band_of_the_root_that_prices_it() {
+        use crate::estimate::reml::laml_logdet::{HessianRootInputs, root_scale_hessian_operator};
+        let (stiff, flat, soft) = (1.0e10_f64, 1.0e9_f64, 131.0_f64);
+        let spectrum = [stiff, flat, soft];
+        let reach = 20.0;
+        let lifted = [stiff, flat * f64::exp(reach), soft];
+        assert_eq!(DenseSpectralOperator::identified_rank(&lifted, 1), 2);
+        let design = gam_linalg::matrix::DesignMatrix::from(diagonal_root(&[stiff, 0.0, soft]));
+        let weights = Array1::from_elem(3, 1.0);
+        let penalty = gam_terms::construction::CanonicalPenalty::from_dense_root(
+            array![[0.0, flat.sqrt(), 0.0]],
+            3,
+        );
+        let inputs = HessianRootInputs {
+            design: &design,
+            weights: weights.view(),
+            penalties: &[penalty],
+            lambdas: &[f64::exp(reach)],
+            data_root: None,
+        };
+        let root = root_scale_hessian_operator(&inputs, &diagonal(&lifted), None)
+            .expect("the root resolves every mode at the far end of the step");
+        assert!(root.active_mask.iter().all(|&active| active));
+
+        let step: (&[f64], f64) = (&[0.0, flat, 0.0], reach);
+        let bounds = diagonal_bounds(&spectrum, &[step]);
+        certify_identified_rank_locally_constant(&spectrum, 3, 1, Some(6), &bounds).unwrap();
+        let sinking: (&[f64], f64) = (&[0.0, 0.0, soft], 60.0);
+        for (root_rows, bounds) in [
+            (None, bounds),
+            (Some(6), diagonal_bounds(&spectrum, &[step, sinking])),
+        ] {
+            let refusal =
+                certify_identified_rank_locally_constant(&spectrum, 3, 1, root_rows, &bounds)
+                    .unwrap_err();
+            assert!(
+                matches!(
+                    refusal,
+                    EstimationError::IdentifiedRankNotLocallyConstant { rank: 3, .. }
+                ),
+                "{refusal}"
+            );
+        }
     }
 
     /// A flat coordinate just inside the λ→∞ face of its
@@ -1432,8 +1500,8 @@ mod tests {
             ),
             "{refusal}"
         );
-        let certificate = certify_at_identified_rank(&spectrum, 1, &bounds_for(11.0, 1.9)).unwrap();
-        assert_eq!(certificate.rank, 2);
+        let (rank, _) = certify_at_identified_rank(&spectrum, 1, &bounds_for(11.0, 1.9)).unwrap();
+        assert_eq!(rank, 2);
     }
 
     /// #2901 V22: a rotated penalty root can leak onto the structural null
@@ -1468,9 +1536,9 @@ mod tests {
             )
             .unwrap()
         };
-        let certificate =
+        let (rank, _) =
             certify_at_identified_rank(&spectrum, 1, &bounds_for(&projected)).unwrap();
-        assert_eq!(certificate.rank, 2);
+        assert_eq!(rank, 2);
         let refusal =
             certify_at_identified_rank(&spectrum, 1, &bounds_for(&leaking)).unwrap_err();
         assert!(
@@ -1502,9 +1570,9 @@ mod tests {
             )
             .unwrap()
         };
-        let matching = certify_at_identified_rank(&spectrum, 1, &bounds_for(&[0.0, 0.2]))
+        let (rank, _) = certify_at_identified_rank(&spectrum, 1, &bounds_for(&[0.0, 0.2]))
             .unwrap();
-        assert_eq!(matching.rank, 2);
+        assert_eq!(rank, 2);
         let charged = bounds_for(&[0.0, 0.6]);
         let charge = 0.6 - 0.2;
         let band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&charged.upper);
@@ -1545,8 +1613,7 @@ mod tests {
     #[test]
     fn the_engines_split_is_where_its_penalty_vanishes_2901() {
         use gam_terms::construction::{
-            CanonicalPenalty, precompute_reparam_invariant_from_canonical,
-            stable_reparameterizationwith_invariant,
+            CanonicalPenalty, PenaltyFrame, stable_reparameterization,
         };
         let p = 20;
         let difference_root = |start: usize, end: usize, stencil: &[f64]| {
@@ -1564,9 +1631,9 @@ mod tests {
             difference_root(8, 20, &[1.0, -2.0, 1.0]),
         ];
         let lambdas = [1.0e6, 3.0];
-        let invariant = precompute_reparam_invariant_from_canonical(&canonical, p).unwrap();
         let reparam =
-            stable_reparameterizationwith_invariant(&canonical, &lambdas, p, &invariant).unwrap();
+            stable_reparameterization(&canonical, &lambdas, p, None, PenaltyFrame::Transformed)
+                .unwrap();
         assert_eq!(reparam.null_split().declared_null_dim(), 1);
         let engine = &reparam.s_transformed;
         let engine_band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(
@@ -1763,7 +1830,7 @@ mod tests {
             .unwrap();
             certify_at_identified_rank(&spectrum, 0, &bounds)
         };
-        assert_eq!(certify([1.0, 0.1], [0.5, 0.2], true).unwrap().rank, 2);
+        assert_eq!(certify([1.0, 0.1], [0.5, 0.2], true).unwrap().0, 2);
         for refused in [
             certify([1.0, 0.1], [0.5, 0.2], false),
             certify([1e3, 1e2], [705e3, 705e2], true),
@@ -1803,9 +1870,9 @@ mod tests {
             )
             .unwrap()
         };
-        let still = certify_at_identified_rank(&spectrum, 1, &bounds_for(array![0.0, 0.0]))
+        let (rank, _) = certify_at_identified_rank(&spectrum, 1, &bounds_for(array![0.0, 0.0]))
             .unwrap();
-        assert_eq!(still.rank, 2);
+        assert_eq!(rank, 2);
         let displaced = [1.0, -0.4 - 0.1 + 0.5];
         assert_eq!(DenseSpectralOperator::identified_rank(&displaced, 1), 1);
         let refusal =

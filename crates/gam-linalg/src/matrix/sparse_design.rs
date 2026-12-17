@@ -35,6 +35,18 @@ impl SparseDesignMatrix {
         }
     }
 
+    /// The same design with each `(column, _, divisor)` of `columns` divided.
+    pub fn with_columns_divided(&self, columns: &[(usize, f64, f64)]) -> Self {
+        let mut matrix = (*self.matrix).clone();
+        let (symbolic, values) = matrix.parts_mut();
+        for &(column, _, divisor) in columns {
+            for value in &mut values[symbolic.col_range(column)] {
+                *value /= divisor;
+            }
+        }
+        Self::new(matrix)
+    }
+
     fn gram_parts(&self) -> Result<(&GramPattern, &SparseRowMat<usize, f64>), String> {
         let rows = self
             .csr_ref()
@@ -153,7 +165,7 @@ impl SparseDesignMatrix {
     ///
     /// An admitted copy is memoized on `dense_cache` and the ledger charge
     /// lives exactly as long as that memo — the contract the operator-backed
-    /// sibling already states on [`LazyDense`]. `matrix` is immutable after
+    /// sibling already states on `LazyDense`. `matrix` is immutable after
     /// construction, so a memoized image can never go stale, and every clone
     /// of the design shares one dense copy. Materializing a fresh copy per
     /// call instead made the two dense-regime `XᵀWX` routes pay an O(n·p)
@@ -278,7 +290,7 @@ impl AsRef<SparseColMat<usize, f64>> for SparseDesignMatrix {
 impl SparseDesignMatrix {
     /// A 64-bit fingerprint of this sparse design's VALUES: shape, column
     /// pointers, row indices and every stored value's bit pattern. The sparse
-    /// analogue of [`array2_bits_fingerprint`], for the same reason: a cache
+    /// analogue of `array2_bits_fingerprint`, for the same reason: a cache
     /// token that was this struct's address named an allocation, not a matrix
     /// (gam#2515).
     pub fn value_fingerprint(&self) -> u64 {

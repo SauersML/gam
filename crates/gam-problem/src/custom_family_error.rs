@@ -642,8 +642,7 @@ pub enum CustomFamilyError {
     BasisDecompositionFailed { reason: String },
     /// Pre-fit cross-block identifiability audit refused the fit. The
     /// joint design across `ParameterBlockSpec`s carries a rank
-    /// deficiency that the post-`joint_null_rotation` absorption did
-    /// not resolve: two or more blocks contribute the same direction,
+    /// deficiency: two or more blocks contribute the same direction,
     /// or a structural >2-way alias was detected without per-pair
     /// attribution. The full `IdentifiabilityAudit` is held so
     /// consumers (logs, structured-error sinks, the seed driver's
@@ -666,13 +665,13 @@ pub enum CustomFamilyError {
     /// untrue.
     #[error("inner solve refused this trial point: {reason}")]
     TrialPointRefused { reason: String },
-    /// The family proves that the fitted mode is not a mode of its posterior:
-    /// the objective falls below it along a boundary the coefficient space
-    /// approaches without reaching, so these data do not identify the fitted
-    /// point (gam#3003). Its own variant because a caller acting on the verdict
-    /// (a study reporting a model as not identified) reads the type, not the
-    /// text (gam#4577).
-    #[error("the fitted mode is not identified: {reason}")]
+    /// The family proves that the fitted point is not the optimum of its
+    /// objective: the objective falls below it along a boundary the coefficient
+    /// space approaches without reaching (gam#3003). Another point may still be a
+    /// proper optimum below that boundary, so this is no verdict on the data
+    /// (gam#3209). Its own variant because a caller acting on the verdict reads
+    /// the type, not the text (gam#4577).
+    #[error("the fitted point is not the optimum: {reason}")]
     ModeNotIdentified { reason: String },
     /// The outer smoothing search ended without a certified optimum after
     /// every strategy fallback, so no fit was assembled.
@@ -1428,7 +1427,7 @@ mod tests {
         assert!(
             refusal()
                 .to_string()
-                .starts_with("the fitted mode is not identified: the fitted objective")
+                .starts_with("the fitted point is not the optimum: the fitted objective")
         );
     }
 }

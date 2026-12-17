@@ -3,11 +3,11 @@ drawn from *its own model class*, leaving ~2x the irreducible noise variance
 unexplained, while the sibling ``bs="fs"`` factor smooth recovers the same data
 to the noise floor.
 
-``docs/difference-smooths.md`` recommends the idiom
+The idiom
 
     y ~ s(x) + s(group, x, bs=sz)
 
-as "the recommended symmetric default" for estimating coefficient-wise group
+is meant for estimating coefficient-wise group
 deviations that sum to zero across levels. That is exactly the model class
 
     E[y | x, g] = f0(x) + d_g(x),    with   sum_g d_g(x) = 0  for all x,
@@ -30,9 +30,8 @@ smooth, whose span is a superset, recovers the identical data to ``sd ~ 0.20``
 ~0.8x the truth with a misshapen curve, while ``fs`` recovers it at ~0.99x.
 
 Root-cause read (no patch — see ``crates/gam-terms/src/smooth/term_specs.rs``):
-the ``Sz`` flavour of ``build_factor_smooth`` (lines ~6491-6561) delegates to the
-``SmoothBasisSpec::FactorSumToZero`` construction with a cubic-regression
-marginal, whereas the ``Fs`` flavour (lines ~6451-6455) is built as a proper
+the ``Sz`` flavour of ``build_factor_smooth`` was built on a cubic-regression
+marginal, whereas the ``Fs`` flavour was built as a proper
 full-rank random effect carrying both its wiggliness penalty *and* a null-space
 ridge (the double-penalty ``I_L ⊗ S_j`` structure). The ``sz`` deviation blocks
 are over-penalized / under-fit relative to ``fs`` even though both spans contain

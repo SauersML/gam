@@ -40,7 +40,7 @@ impl FitRequestDocument {
         Ok(document)
     }
 
-    pub(crate) fn from_json(raw: &str) -> Result<Self, String> {
+    pub fn from_json(raw: &str) -> Result<Self, String> {
         let document = serde_json::from_str::<Self>(raw)
             .map_err(|error| format!("invalid fit request document: {error}"))?;
         document.validate()?;
@@ -108,8 +108,6 @@ pub struct FitRequestConfigDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub firth: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub flexible_link: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub frailty_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frailty_sd: Option<f64>,
@@ -119,8 +117,6 @@ pub struct FitRequestConfigDocument {
     pub group_metadata: Option<BTreeMap<String, JsonValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hazard_loading: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub latent_coordinates: Option<LatentCoordinatesDocument>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -133,8 +129,6 @@ pub struct FitRequestConfigDocument {
     pub noise_offset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub analytic_penalties: Option<AnalyticPenaltiesDocument>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub precision_hyperpriors: Option<BTreeMap<String, PrecisionHyperpriorDocument>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -156,16 +150,6 @@ pub struct FitRequestConfigDocument {
     pub survival_distribution: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub survival_likelihood: Option<String>,
-    /// Explicit centering anchor for the survival baseline time basis, in the
-    /// data's own time units. Omit to let the fit pick it from the likelihood
-    /// mode and the truncation shape of the data — the robust interior median
-    /// exit for marginal-slope and for any genuinely left-truncated dataset
-    /// (#751/#1790), the earliest entry age otherwise.
-    ///
-    /// Until #2631 this document had no field for the anchor, so a complete
-    /// request could not carry it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub survival_time_anchor: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threshold_time_degree: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,8 +165,6 @@ pub struct FitRequestConfigDocument {
     /// model payload for the predict-time output-container fallback (#394).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub training_table_kind: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub transformation_normal: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weights: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,76 +211,6 @@ pub struct DeclaredLatentLawDocument {
 pub struct PrecisionHyperpriorDocument {
     pub shape: f64,
     pub rate: f64,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct LatentCoordinatesDocument(pub BTreeMap<String, LatentCoordinateDocument>);
-
-impl LatentCoordinatesDocument {
-    pub(crate) fn to_json_value(&self) -> Result<JsonValue, String> {
-        for (symbol, coordinate) in &self.0 {
-            if symbol.trim().is_empty() {
-                return Err("latent_coordinates keys must be non-empty symbols".to_string());
-            }
-            if coordinate.n == 0 || coordinate.d == 0 {
-                return Err(format!(
-                    "latent_coordinates['{symbol}'] requires positive n and d"
-                ));
-            }
-            if coordinate
-                .name
-                .as_deref()
-                .is_some_and(|name| name.trim().is_empty())
-            {
-                return Err(format!(
-                    "latent_coordinates['{symbol}'].name must be non-empty"
-                ));
-            }
-        }
-        serde_json::to_value(self)
-            .map_err(|error| format!("failed to serialize latent coordinates: {error}"))
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct LatentCoordinateDocument {
-    pub n: usize,
-    pub d: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub init: Option<JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aux_prior: Option<JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dim_selection: Option<JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aux_outcome: Option<JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id_mode: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct AnalyticPenaltiesDocument(pub Vec<JsonValue>);
-
-impl AnalyticPenaltiesDocument {
-    pub(crate) fn to_json_value(&self) -> Result<JsonValue, String> {
-        for (index, descriptor) in self.0.iter().enumerate() {
-            let descriptor = descriptor
-                .as_object()
-                .ok_or_else(|| format!("analytic_penalties[{index}] must be an object"))?;
-            if !descriptor.get("target").is_some_and(JsonValue::is_string) {
-                return Err(format!(
-                    "analytic_penalties[{index}].target must be a latent-coordinate name"
-                ));
-            }
-        }
-        serde_json::to_value(self)
-            .map_err(|error| format!("failed to serialize analytic penalties: {error}"))
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

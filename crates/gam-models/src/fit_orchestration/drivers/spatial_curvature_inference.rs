@@ -337,7 +337,7 @@ where
     } else if ci_hi < 0.0 {
         gam_geometry::curvature_estimand::CurvatureVerdict::Hyperbolic
     } else {
-        gam_geometry::curvature_estimand::CurvatureVerdict::Flat
+        gam_geometry::curvature_estimand::CurvatureVerdict::Undetermined
     };
     Ok(gam_geometry::curvature_estimand::KappaProfileCi {
         kappa_hat,
@@ -900,7 +900,7 @@ mod curvature_profile_score_tests {
         assert!(ci.lo_at_bound && ci.hi_at_bound);
         assert_eq!(
             ci.verdict,
-            gam_geometry::curvature_estimand::CurvatureVerdict::Flat
+            gam_geometry::curvature_estimand::CurvatureVerdict::Undetermined
         );
         // κ̂ only. A single evaluation is what distinguishes the certificate
         // from an endpoint search that happened to walk out to the same walls.

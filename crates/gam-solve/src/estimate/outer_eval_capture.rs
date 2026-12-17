@@ -43,14 +43,12 @@ pub enum OuterSeedOrder {
 ///
 /// The layout is published from inside the runner's search frame, so on a route
 /// whose structural keys permute ρ (#1538/#1539) `seed`, `lower`, `upper` and the
-/// θ a probe evaluates are in canonical order, not the caller's. That is inert
-/// today: keys come only from standard REML (estimate/optimizer.rs:1349) and
-/// exact block Gaussian REML (gaussian_reml.rs:778), and no observer is installed
-/// on either. The first keyed consumer maps the layout through the same
-/// permutation that `outer_result_to_native` uses (#2902).
+/// θ a probe evaluates are in canonical order, not the caller's. `native_seed` is
+/// `seed` in the caller's order (#2902).
 #[derive(Clone, Debug)]
 pub struct OuterSeedLayout {
     pub seed: Array1<f64>,
+    pub native_seed: Array1<f64>,
     pub lower: Array1<f64>,
     pub upper: Array1<f64>,
     pub rho_dim: usize,
@@ -292,22 +290,25 @@ pub struct RhoGradientParts {
     /// `rank(S_k)` as the outer penalty coordinate represents it (rows of its
     /// root), and the ambient dimension it acts on.
     pub rank: usize,
+    /// `λ_k·tr(S_λ⁺S_k)`: how much of its rank this penalty holds against the others on the same
+    /// directions, from none where they dominate to `rank` where it does. `None` where the
+    /// criterion prices no `log|S_λ|₊`.
+    pub penalty_share: Option<f64>,
     pub dim: usize,
     pub fixed_beta: f64,
     pub logdet_h: f64,
     /// `logdet_h` split at the drift: `½ tr(K · λ_k S_k)`, the half that does
     /// not read the coefficient mode response. Both `K` and `S_k` are PSD, so a
-    /// NEGATIVE value here is a defect with no oracle required.
+    /// NEGATIVE value here is a defect with no oracle required. Formed only under the audit.
     pub frozen_logdet_h: f64,
-    /// The other half, `½ tr(K · D_β H[v_k])`.
+    /// The other half, `½ tr(K · D_β H[v_k])`, of either sign.
     pub mode_response_logdet_h: f64,
     pub logdet_s: f64,
     pub total: f64,
 }
 
 /// The two floating-point spellings of the penalty energy `β̂ᵀS(λ)β̂` that the
-/// criterion and its ρ-gradient respectively read, plus the profiled-Gaussian
-/// scalars that connect them to `fixed_beta`.
+/// criterion and its ρ-gradient respectively read.
 ///
 /// `stable` is the inner solve's stable-basis emission (what the criterion
 /// VALUE uses); `block_sum` is `Σ_k λ_k q_k` rebuilt from the outer penalty
@@ -315,64 +316,29 @@ pub struct RhoGradientParts {
 /// per-block projection of). They are the same mathematical quantity, so any
 /// disagreement is a floating-point one; the ρ-derivative multiplies it by
 /// `λ_k`, which is why it must be measured rather than assumed small.
-///
-/// Recorded on BOTH dispersion arms (#2644). The channel reconstruction
-/// `dp_cgrad · (½λ_k q_k) / phi` is what the three scalars are for, and it is
-/// kept true on both: the profiled-Gaussian arm supplies the smooth
-/// deviance-floor chain factor and the profiled scale, while fixed dispersion
-/// — where the channel is bare `½λ_k q_k` — supplies `dp_cgrad = phi = 1.0`.
-/// `dp_raw`/`dp_floored` are the penalized deviance; on the fixed arm no
-/// criterion term reads them and they are equal.
 #[derive(Clone, Copy, Debug)]
 pub struct PenaltyEnergyAudit {
     pub stable: f64,
     pub block_sum: f64,
-    pub dp_raw: f64,
-    pub dp_floored: f64,
-    pub dp_cgrad: f64,
-    pub phi: f64,
 }
 
-/// The same penalty energy spelled from the ORIGINAL-frame canonical penalty
-/// roots and from the TRANSFORMED-frame (post-`Qs`) ones, both evaluated at the
-/// coefficient vector the outer evaluator will actually use.
-///
-/// Recorded at the assembly site, where both root sets and the inner solve's
-/// own `stable_penalty_term` are simultaneously in scope.
+/// The penalized subspace the inner solve and `H` use, beside the one
+/// `log|S(λ)|₊` is taken on (#2454).
 #[derive(Clone, Debug)]
 pub struct PenaltyFrameAudit {
-    pub stable_penalty_term: f64,
-    pub original_frame_blocks: Vec<f64>,
-    pub transformed_frame_blocks: Vec<f64>,
-    /// `‖Qs − I‖_max`; zero exactly when the reparameterization is the identity.
-    pub qs_deviation_from_identity: f64,
-    /// Which coefficient frame the inner solve reports `beta` in.
-    pub coordinate_frame: &'static str,
-    /// `βᵀ S_transformed β` from the reparameterization's rebuilt (rank-truncated)
-    /// penalty, at `β` as handed to the outer evaluator and at `Qsᵀβ`.
-    pub s_transformed_quadratic: f64,
-    pub s_transformed_quadratic_rotated: f64,
-    /// `‖E_transformed β‖²` and `‖E_transformed Qsᵀβ‖²`.
-    pub e_transformed_quadratic: f64,
-    pub e_transformed_quadratic_rotated: f64,
-    /// `p`, the reconstruction's row count (`structural_rank`), and the
-    /// dimension of the λ-invariant DECLARED-NULL subspace the split excludes.
-    pub p: usize,
+    /// The reconstruction's row count (`structural_rank`), and the dimension of
+    /// the λ-invariant DECLARED-NULL subspace the split excludes.
     pub e_rows: usize,
     pub null_dim: usize,
     /// `‖U_⊥ᵀ β_t‖²` — how much of β̂ lives in the declared-null subspace.
     pub beta_null_energy: f64,
-    /// Per-block `(Πβ_t)ᵀ S_k^t (Πβ_t)` with `Π = I − U_⊥U_⊥ᵀ`: the block
-    /// quadratic restricted to the subspace the criterion actually penalizes.
-    pub projected_frame_blocks: Vec<f64>,
     /// The rank the criterion's own `−½ log|S(λ)|₊` term ranges over, and its
-    /// value. This is the OTHER half of the same-penalty question (#2454): the
-    /// `fixed_beta` channel and `H` both carry the split-projected `S̃`, whose
-    /// rank is `e_rows`, while `log|S|₊` is taken on `Σ_k λ_k S_k` and can
-    /// therefore charge MORE directions than `½log|H|` will ever inflate. The
-    /// asymptotic slope of the criterion in ρ is `½(rank(S̃) − penalty_rank)`,
-    /// so any gap between these two integers is a linear-in-ρ ramp with no
-    /// interior optimum.
+    /// value. The `fixed_beta` channel and `H` both carry the split-projected
+    /// `S̃`, whose rank is `e_rows`, while `log|S|₊` is taken on `Σ_k λ_k S_k`
+    /// and can therefore charge MORE directions than `½log|H|` will ever
+    /// inflate. The asymptotic slope of the criterion in ρ is
+    /// `½(rank(S̃) − penalty_rank)`, so any gap between these two integers is a
+    /// linear-in-ρ ramp with no interior optimum.
     pub penalty_logdet_rank: usize,
     pub penalty_logdet_value: f64,
 }
@@ -387,10 +353,6 @@ pub struct PenaltyFrameAudit {
 /// the raw values is the whole point: the sign question this decides is which
 /// side of `d(cost)/dρ = −d(Δ_b)/dρ` each channel already lives on, and a record
 /// that pre-applied a sign would assume the answer.
-///
-/// `spliced` is the entry the assembly actually adds to the cost gradient, so
-/// `spliced` vs `−(explicit_a + trace_bc + mode_d)` is the disagreement itself,
-/// readable without re-deriving it.
 #[derive(Clone, Debug)]
 pub struct QuadratureMarginalAudit {
     /// `Δ_b` as the corrector reports it: added to the block marginal
@@ -409,10 +371,8 @@ pub struct QuadratureMarginalAudit {
     /// Per-axis quadrature errors: a Gauss–Hermite axis's paired difference with
     /// the rule one order lower, or a composite axis's Gauss–Kronrod error.
     pub axis_quadrature_errors: Vec<f64>,
-    /// The activation evidence: `max|γ_r|` over curvature directions and the
-    /// threshold `τ(n_eff)` it had to exceed.
+    /// The activation evidence: `max|γ_r|` over curvature directions.
     pub max_abs_skewness: f64,
-    pub skewness_threshold: f64,
     /// Which `H` eigenvector indices form the integrated block, ascending.
     ///
     /// An FD stencil must compare this ACROSS its points. The block is selected
@@ -436,8 +396,6 @@ pub struct QuadratureMarginalAudit {
     pub trace_bc: Vec<f64>,
     /// Channel (d), `g_dᵀ · dβ̂/dρ_j`.
     pub mode_d: Vec<f64>,
-    /// The gradient entry the assembly writes into the cost gradient.
-    pub spliced: Vec<f64>,
 }
 
 /// One outer evaluation's ρ-block audit: the criterion value decomposition and
@@ -720,11 +678,14 @@ pub enum InnerResidualSource {
     NormalEquations,
 }
 
-/// The inner Hessian factor behind an evaluation's `log|H_β|` (#2954): the
-/// first-order forward error its own backward error carries into `log|H_β|`.
+/// The factors behind an evaluation's two log-determinants (#2954): the first-order
+/// forward error each one's own backward error carries into its log-determinant.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InnerFactorCondition {
+    /// Of the inner Hessian's `log|H_β|`.
     pub logdet_forward_error: f64,
+    /// Of the penalty's `log|S_λ|₊`.
+    pub penalty_forward_error: f64,
 }
 
 thread_local! {
@@ -830,6 +791,7 @@ pub fn fold_certificate_parts(to_outer: &[Option<usize>], coordinates: usize) {
             };
             sum.block_quadratic += part.block_quadratic;
             sum.rank += part.rank;
+            sum.penalty_share = sum.penalty_share.zip(part.penalty_share).map(|(a, b)| a + b);
             sum.dim = sum.dim.max(part.dim);
             sum.fixed_beta += part.fixed_beta;
             sum.logdet_h += part.logdet_h;
@@ -923,6 +885,7 @@ mod tests {
             lambda: 2.0,
             block_quadratic: 2.0 * fixed_beta,
             rank,
+            penalty_share: Some(rank as f64),
             dim: 9,
             fixed_beta,
             logdet_h: 0.25,
@@ -939,6 +902,7 @@ mod tests {
             panic!("one coordinate, got {:?}", evidence.parts);
         };
         assert_eq!((sum.index, sum.rank, sum.dim), (0, 8, 9));
+        assert_eq!(sum.penalty_share, Some(8.0));
         assert_eq!((sum.fixed_beta, sum.logdet_h, sum.logdet_s), (5.0, 0.5, -4.0));
         assert_eq!(sum.total, 1.5);
     }

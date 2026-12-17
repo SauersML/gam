@@ -15,10 +15,10 @@
 //!   and `N` from here, with bounds from the proven constants.
 //!
 //! The coefficients are gam-2928's 48-node Chebyshev interpolants at 50 digits (`phi_fit.py 0.75 16 14 12 10 0.5`),
-//! rounded to `f64`. `N`'s come from the same generator fitting `1 − t·M(t)` (fr-kernel's `n_fit.py`, MSI job 1252825). This module's tests PROVE the published constants [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and
-//! [`NORMAL_CDF_RELATIVE_ERROR`] from IEEE-754 semantics and the cited `libm::exp` contract. They do not rely on a
-//! grid of measurements. Each piece's approximation error is bounded by a certified Taylor model of `Q` minus the
-//! stored polynomial, over a covering of the piece. The evaluation's rounding is propagated a priori through the same
+//! rounded to `f64`. `N`'s come from the same generator fitting `1 − t·M(t)`. This module's tests PROVE the published
+//! constants [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and [`NORMAL_CDF_RELATIVE_ERROR`] from IEEE-754 semantics and the
+//! cited `libm::exp` contract. They do not rely on a grid of measurements. Each piece's approximation error is bounded
+//! by a certified Taylor model of `Q` minus the stored polynomial, over a covering of the piece. The evaluation's rounding is propagated a priori through the same
 //! operation tree.
 
 use super::{normal_density_parts, finish_normal_density, square_residual};
@@ -526,11 +526,20 @@ pub fn normal_cdf_and_pdf(x: f64) -> (f64, f64) {
     (if x < 0.0 { lower } else { 1.0 - lower }, density)
 }
 
-/// Double-double arithmetic with a rigorous bound on its error, for the reference values of the tests.
+/// The bounded arithmetic of the certified Taylor models.
 #[cfg(test)]
 mod test_support {
-    use crate::double_double::{DoubleDouble, SMALLEST_SUBNORMAL, two_product};
+    use crate::double_double::{DoubleDouble, SMALLEST_SUBNORMAL};
     use crate::roundoff::{UNIT_ROUNDOFF, inflated};
+
+    /// `p = fl(ab)` and the remainder `e = fma(a, b, −p)`: `|p + e − ab| ≤ η/2`.
+    fn two_product(a: f64, b: f64) -> DoubleDouble {
+        let product = a * b;
+        DoubleDouble {
+            high: product,
+            low: a.mul_add(b, -product),
+        }
+    }
 
     /// A double-double value with a rigorous bound on its distance from the exact result.
     #[derive(Clone, Copy, Debug)]
@@ -699,8 +708,8 @@ mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::test_support::BoundedDoubleDouble;
+    use super::*;
     use crate::double_double::DoubleDouble;
     use crate::probability::{normal_left_tail_ratios, normal_pdf, normal_pdf_bounded};
     use crate::roundoff::{UNIT_ROUNDOFF, inflated};

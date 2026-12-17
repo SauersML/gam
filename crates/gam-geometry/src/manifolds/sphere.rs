@@ -19,8 +19,7 @@ impl SphereManifold {
 
     /// Reject points that are not on the unit sphere. This guards the maps
     /// that are only meaningful at a genuine manifold point — `log_map`,
-    /// `metric_tensor`, `parallel_transport`, `tangent_basis`, `project_tangent`
-    /// — where a non-unit `p` makes `v − p(pᵀv)` not even tangent. It is
+    /// `metric_tensor`, `tangent_basis`, `project_tangent` — where a non-unit `p` makes `v − p(pᵀv)` not even tangent. It is
     /// deliberately *not* applied to `exp_map` / `exp_map_vjp`, the forward and
     /// adjoint pair used by reverse-mode autodiff: they accept any nonzero
     /// ambient `point`, so finite-difference probes can step off the sphere
@@ -137,7 +136,7 @@ impl RiemannianManifold for SphereManifold {
         check_len("Sphere tangent", tangent_vec.len(), m)?;
         // `point` need not satisfy ‖p‖ = 1: this is the forward whose reverse
         // mode [`exp_map_vjp`](Self::exp_map_vjp) differentiates, and the
-        // finite-difference pins (`tests/sphere_exp_map_vjp_matches_finite_difference.rs`)
+        // finite-difference pins (`tests/manifolds/geometry.rs`)
         // step `point` off the unit sphere on purpose, so the map must stay
         // smooth in the raw ambient coordinates rather than reject them. With
         // `c = p·v` the tangent component is `ξ = v − c·p` (the orthogonal
@@ -215,44 +214,6 @@ impl RiemannianManifold for SphereManifold {
         Ok(u)
     }
 
-    fn parallel_transport(
-        &self,
-        point_along: ArrayView2<'_, f64>,
-        vec: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        let m = self.ambient_dim();
-        check_len("Sphere path width", point_along.ncols(), m)?;
-        check_len("Sphere transported vector", vec.len(), m)?;
-        if point_along.nrows() < 2 {
-            return Ok(vec.to_owned());
-        }
-        let from = point_along.row(0);
-        let to = point_along.row(point_along.nrows() - 1);
-        self.require_unit(from)?;
-        self.require_unit(to)?;
-        let denom = 1.0 + dot(from, to);
-        // `1 + from·to` accumulates an m-term inner product and one addition, so
-        // it rounds within `γ_{m+1}·(1 + Σ|from_i·to_i|)`. A denominator inside
-        // that band leaves the endpoints antipodal to rounding.
-        let mut absolute_terms = 1.0_f64;
-        for i in 0..m {
-            absolute_terms += (from[i] * to[i]).abs();
-        }
-        if !(denom.abs() > gam_linalg::roundoff::accumulation_growth(m + 1) * absolute_terms) {
-            // from ≈ −to: parallel transport across the cut locus depends on
-            // which geodesic is chosen (transporting along the great circle
-            // through e₂ versus e₃ gives different results), so with only the
-            // endpoints there is no well-defined answer. The previous fallback
-            // merely projected `vec` into T_to S, which is not parallel
-            // transport. Require the caller to supply an actual path instead.
-            return Err(GeometryError::Singular(
-                "sphere parallel transport across antipodal endpoints is path-dependent",
-            ));
-        }
-        let scale = dot(vec, to) / denom;
-        Ok(vec.to_owned() - &(from.to_owned() + to.to_owned()) * scale)
-    }
-
     fn metric_tensor(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Array2<f64>> {
         check_len("Sphere metric point", point.len(), self.ambient_dim())?;
         self.require_unit(point)?;
@@ -271,63 +232,6 @@ impl RiemannianManifold for SphereManifold {
         Ok(tangent.to_owned())
     }
 
-    fn sectional_curvature(
-        &self,
-        point: ArrayView1<'_, f64>,
-        tangent_pair: (ArrayView1<'_, f64>, ArrayView1<'_, f64>),
-    ) -> GeometryResult<f64> {
-        check_len("Sphere curvature point", point.len(), self.ambient_dim())?;
-        check_len(
-            "Sphere curvature tangent u",
-            tangent_pair.0.len(),
-            self.ambient_dim(),
-        )?;
-        check_len(
-            "Sphere curvature tangent v",
-            tangent_pair.1.len(),
-            self.ambient_dim(),
-        )?;
-        // Sectional curvature is the curvature of a *2-plane* in the tangent
-        // space. The intrinsic tangent space of S^d has dimension d, so no such
-        // plane exists for d < 2 (S^1 is a single tangent line) — returning the
-        // constant +1 would assert a curvature on a plane that does not exist.
-        if self.dim() < 2 {
-            return Err(GeometryError::Unsupported(
-                "sectional curvature is undefined on a sphere of dimension below 2",
-            ));
-        }
-        // A non-unit base point has no well-defined tangent projection, so the
-        // 2-plane is meaningless; reject before projecting.
-        self.require_unit(point)?;
-        // K(u, v) = ⟨R(u,v)v, u⟩ / (‖u‖²‖v‖² − ⟨u,v⟩²). On the unit sphere the
-        // numerator equals the squared parallelogram area of the *tangential*
-        // components, so K = +1 — but only when that area is nonzero. A zero,
-        // collinear, or purely-radial pair gives 0/0, which is undefined, not 1.
-        // Strip the radial component so the area is computed on genuine tangent
-        // vectors (a pair that is collinear only after projection still spans no
-        // tangent plane).
-        let pu = dot(point, tangent_pair.0);
-        let pv = dot(point, tangent_pair.1);
-        let u_t = tangent_pair.0.to_owned() - &(point.to_owned() * pu);
-        let v_t = tangent_pair.1.to_owned() - &(point.to_owned() * pv);
-        let uu = dot(u_t.view(), u_t.view());
-        let vv = dot(v_t.view(), v_t.view());
-        let uv = dot(u_t.view(), v_t.view());
-        let area_sq = uu * vv - uv * uv;
-        // The area cancels exactly on a collinear pair. After the radial
-        // projections and the `m`-term inner products, two products and one
-        // subtraction, it rounds by at most `γ_{4m+3}·(uu·vv + uv²)`; an area
-        // inside that band spans no tangent plane.
-        let area_band = gam_linalg::roundoff::accumulation_growth(4 * point.len() + 3)
-            * (uu * vv + uv * uv);
-        if !area_sq.is_finite() || area_sq <= area_band {
-            return Err(GeometryError::Singular(
-                "sectional curvature undefined for collinear/degenerate tangent pair",
-            ));
-        }
-        Ok(1.0)
-    }
-
     fn project_tangent(
         &self,
         point: ArrayView1<'_, f64>,
@@ -337,19 +241,6 @@ impl RiemannianManifold for SphereManifold {
         check_len("Sphere projection vector", vec.len(), self.ambient_dim())?;
         self.require_unit(point)?;
         Ok(vec.to_owned() - &(point.to_owned() * dot(point, vec)))
-    }
-
-    /// The round sphere carries the metric *induced* from the ambient Euclidean
-    /// inner product, so the Riemannian gradient is the orthogonal projection of
-    /// the ambient gradient onto the tangent space `T_pS = p^⊥` — exactly
-    /// [`Self::project_tangent`]. (The metric-raising default would give the same
-    /// vector but only after building the dense `m×m` identity metric.)
-    fn riemannian_gradient(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        self.project_tangent(point, euclidean_grad)
     }
 
     fn exp_map_vjp(
@@ -1104,80 +995,6 @@ mod tests {
         assert!(mean[0] > 0.9, "expected near-e1 mean, got {mean:?}");
     }
 
-    #[test]
-    fn sectional_curvature_is_one_on_nondegenerate_plane() {
-        // S^2 has constant sectional curvature +1 on any genuine tangent plane.
-        let m = SphereManifold::new(2);
-        let point = array![1.0, 0.0, 0.0];
-        // Two orthogonal tangent vectors at e1.
-        let u = array![0.0, 1.0, 0.0];
-        let v = array![0.0, 0.0, 1.0];
-        let k = m
-            .sectional_curvature(point.view(), (u.view(), v.view()))
-            .expect("unit sphere has defined curvature on a nondegenerate plane");
-        assert!((k - 1.0).abs() < 1.0e-12, "expected +1, got {k}");
-    }
-
-    #[test]
-    fn sectional_curvature_is_singular_for_collinear_pair() {
-        let m = SphereManifold::new(2);
-        let point = array![1.0, 0.0, 0.0];
-        let u = array![0.0, 1.0, 0.0];
-        // v parallel to u in the tangent space: zero parallelogram area.
-        let v = array![0.0, 2.0, 0.0];
-        match m.sectional_curvature(point.view(), (u.view(), v.view())) {
-            Err(GeometryError::Singular(_)) => {}
-            other => panic!("expected Singular for collinear pair, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn sectional_curvature_is_singular_for_purely_radial_pair() {
-        // Vectors that vanish after projecting off the radial direction span no
-        // tangent plane, even though they look independent in ambient space.
-        let m = SphereManifold::new(2);
-        let point = array![1.0, 0.0, 0.0];
-        let u = array![1.0, 0.0, 0.0];
-        let v = array![2.0, 0.0, 0.0];
-        match m.sectional_curvature(point.view(), (u.view(), v.view())) {
-            Err(GeometryError::Singular(_)) => {}
-            other => panic!("expected Singular for radial pair, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn sectional_curvature_is_unsupported_below_two_dimensions() {
-        // S^1 has a one-dimensional tangent space — no 2-plane exists.
-        let m = SphereManifold::new(1);
-        let point = array![1.0, 0.0];
-        let u = array![0.0, 1.0];
-        let v = array![0.0, 1.0];
-        match m.sectional_curvature(point.view(), (u.view(), v.view())) {
-            Err(GeometryError::Unsupported(_)) => {}
-            other => panic!("expected Unsupported on S^1, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn sectional_curvature_rejects_non_unit_base_point() {
-        let m = SphereManifold::new(2);
-        let point = array![2.0, 0.0, 0.0];
-        let u = array![0.0, 1.0, 0.0];
-        let v = array![0.0, 0.0, 1.0];
-        match m.sectional_curvature(point.view(), (u.view(), v.view())) {
-            Err(GeometryError::PointOffUnitSphere {
-                squared_norm_defect,
-                band,
-                ..
-            }) => {
-                // ‖(2, 0, 0)‖² − 1 = 3 exactly.
-                assert_eq!(squared_norm_defect, 3.0);
-                assert_eq!(band, gam_math::roundoff::unit_normalization_band(3));
-            }
-            other => panic!("expected PointOffUnitSphere on non-unit base, got {other:?}"),
-        }
-    }
-
     /// The entry rule is the f64 normalization band. An f64 normalization of an
     /// arbitrary vector passes. A point 1e-5 off the sphere, the size an f32 or
     /// 6-digit normalization leaves, is refused with its measured defect, the
@@ -1225,112 +1042,5 @@ mod tests {
         );
         assert!(m.log_map(point.view(), point.view()).is_ok());
         assert!(m.project_tangent(point.view(), tangent.view()).is_ok());
-    }
-}
-
-#[cfg(test)]
-mod parallel_transport_tests {
-    use super::*;
-    use ndarray::array;
-
-    /// Non-antipodal fixture with a genuinely 3-D geodesic (both endpoints
-    /// have nonzero components on all three axes, so `parallel_transport`'s
-    /// `v − (⟨v,to⟩/(1+⟨from,to⟩))(from+to)` formula is exercised in full,
-    /// not on a degenerate in-plane special case). `[`SphereManifold`]`'s
-    /// `parallel_transport` had no direct test anywhere in this crate before
-    /// this module — `grassmann.rs`'s transport delegates straight to it
-    /// (see [`GrassmannManifold::parallel_transport`]) and was likewise
-    /// untested.
-    fn fixture() -> (SphereManifold, Array1<f64>, Array1<f64>) {
-        let m = SphereManifold::new(2);
-        let p = array![1.0, 0.0, 0.0];
-        let raw = array![1.0, 1.0, 1.0];
-        let q = &raw / norm(raw.view());
-        (m, p, q)
-    }
-
-    fn path2(a: &Array1<f64>, b: &Array1<f64>) -> Array2<f64> {
-        let mut out = Array2::<f64>::zeros((2, a.len()));
-        out.row_mut(0).assign(a);
-        out.row_mut(1).assign(b);
-        out
-    }
-
-    /// Parallel transport is a linear isometry between tangent spaces:
-    /// `⟨Γ(u), Γ(v)⟩ = ⟨u, v⟩`. The sphere carries the embedded (identity)
-    /// metric, so the plain ambient dot product is the Riemannian one.
-    #[test]
-    fn parallel_transport_preserves_inner_product() {
-        let (m, p, q) = fixture();
-        let path = path2(&p, &q);
-        // Tangent at p: orthogonal to p, i.e. zero first coordinate.
-        let u = array![0.0, 1.0, 0.4];
-        let v = array![0.0, -0.3, 1.2];
-
-        let tu = m.parallel_transport(path.view(), u.view()).expect("Γ(u)");
-        let tv = m.parallel_transport(path.view(), v.view()).expect("Γ(v)");
-
-        // Transported vectors must land back in the tangent space at q.
-        assert!(
-            dot(tu.view(), q.view()).abs() <= 1e-10,
-            "Γ(u) not tangent at q"
-        );
-        assert!(
-            dot(tv.view(), q.view()).abs() <= 1e-10,
-            "Γ(v) not tangent at q"
-        );
-
-        let before = dot(u.view(), v.view());
-        let after = dot(tu.view(), tv.view());
-        assert!(
-            (before - after).abs() <= 1e-10 * before.abs().max(1.0),
-            "parallel transport is not an isometry: ⟨u,v⟩={before:.12e}, ⟨Γu,Γv⟩={after:.12e}"
-        );
-    }
-
-    /// Transporting the initial velocity of the `p→q` geodesic gives the
-    /// negative of the `q→p` geodesic's initial velocity:
-    /// `Γ_{p→q}(log_p q) = −log_q p`.
-    #[test]
-    fn parallel_transport_matches_geodesic_velocity_identity() {
-        let (m, p, q) = fixture();
-        let forward = path2(&p, &q);
-        let v_p_to_q = m.log_map(p.view(), q.view()).expect("log_p(q)");
-        let v_q_to_p = m.log_map(q.view(), p.view()).expect("log_q(p)");
-
-        let transported = m
-            .parallel_transport(forward.view(), v_p_to_q.view())
-            .expect("Γ(log_p q)");
-        for (i, (&t, &v)) in transported.iter().zip(v_q_to_p.iter()).enumerate() {
-            assert!(
-                (t + v).abs() <= 1e-9 * v.abs().max(1.0),
-                "component {i}: Γ(log_p q)={t:.12e}, −log_q p={:.12e}",
-                -v
-            );
-        }
-    }
-
-    /// Transporting forward `p→q` then back `q→p` recovers the original
-    /// tangent vector exactly.
-    #[test]
-    fn parallel_transport_round_trip_is_identity() {
-        let (m, p, q) = fixture();
-        let forward = path2(&p, &q);
-        let backward = path2(&q, &p);
-        let u = array![0.0, 0.6, -0.2];
-
-        let out = m
-            .parallel_transport(forward.view(), u.view())
-            .expect("Γ_{p→q}(u)");
-        let back = m
-            .parallel_transport(backward.view(), out.view())
-            .expect("Γ_{q→p}(Γ_{p→q}(u))");
-
-        for (i, (&b, &orig)) in back.iter().zip(u.iter()).enumerate() {
-            assert!(
-                (b - orig).abs() <= 1e-9 * orig.abs().max(1.0),
-                "component {i}: round-trip {b:.12e} vs original {orig:.12e}"
-            );
-        }
     }
 }

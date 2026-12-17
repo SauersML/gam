@@ -28,11 +28,9 @@ pub struct ExternalOptimResult {
     pub outer_converged: bool,
     pub pirls_status: crate::pirls::PirlsStatus,
     pub deviance: f64,
-    /// Stable quadratic penalty term βᵀSβ, including any solver ridge quadratic.
+    /// The quadratic penalty `βᵀSβ` of the published coefficients.
     pub stable_penalty_term: f64,
-    pub used_device: bool,
     pub max_abs_eta: f64,
-    pub constraint_kkt: Option<crate::pirls::ConstraintKktDiagnostics>,
     pub artifacts: FitArtifacts,
     pub geometry: Option<FitGeometry>,
     pub inference: Option<FitInference>,
@@ -65,36 +63,17 @@ pub struct ExternalOptimResult {
     pub inner_pirls_solves: usize,
 }
 
+/// The likelihood of a fit on a design the caller built, and the options every
+/// fit takes.
 #[derive(Clone)]
 pub struct ExternalOptimOptions {
     pub family: gam_problem::LikelihoodSpec,
-    pub latent_cloglog: Option<LatentCLogLogState>,
-    pub mixture_link: Option<MixtureLinkSpec>,
-    pub optimize_mixture: bool,
-    pub sas_link: Option<SasLinkSpec>,
-    pub optimize_sas: bool,
-    pub compute_inference: bool,
-    pub max_iter: usize,
-    pub tol: f64,
-    pub nullspace_dims: Vec<usize>,
-    pub linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
-    /// Optional explicit Firth override for external fitting families that
-    /// support Jeffreys/Firth bias reduction.
-    /// - `Some(true)`: force Firth on
-    /// - `Some(false)`: force Firth off
-    /// - `None`: use family default behavior
-    pub firth_bias_reduction: Option<bool>,
-    /// Prior on the smoothing parameters, added to the criterion. `Flat` leaves
-    /// it plain REML/LAML.
-    pub rho_prior: gam_problem::RhoPrior,
-    /// Explicit cross-process warm-start capability for this fit. `None` is
-    /// disk-silent; clones share one caller-configured store handle.
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
+    pub fit: FitOptions,
 }
 
 pub(crate) fn resolve_external_family(
     family: &gam_problem::LikelihoodSpec,
-    firth_override: Option<bool>,
+    firth: bool,
 ) -> Result<(GlmLikelihoodSpec, bool), EstimationError> {
     // The external GLM route fits every legal cell of the one likelihood
     // legality table (`LikelihoodSpec::is_legal_cell`) except the
@@ -115,8 +94,7 @@ pub(crate) fn resolve_external_family(
         );
     }
 
-    let supports_firth = family.supports_firth();
-    if firth_override == Some(true) && !supports_firth {
+    if firth && !family.supports_firth() {
         crate::bail_invalid_estim!(
             "firth_bias_reduction requires a Binomial inverse link with a Fisher-weight jet; {} does not support it",
             family.pretty_name(),
@@ -131,7 +109,7 @@ pub(crate) fn resolve_external_family(
     }
     Ok((
         GlmLikelihoodSpec::canonical(family.clone()),
-        firth_override.unwrap_or(false) && supports_firth,
+        firth,
     ))
 }
 
@@ -189,29 +167,30 @@ pub(crate) fn resolved_external_inverse_link(
 pub(crate) fn resolved_external_config(
     opts: &ExternalOptimOptions,
 ) -> Result<(RemlConfig, Option<SasLinkSpec>), EstimationError> {
-    if opts.latent_cloglog.is_some() && (opts.mixture_link.is_some() || opts.sas_link.is_some()) {
+    let fit = &opts.fit;
+    if fit.latent_cloglog.is_some() && (fit.mixture_link.is_some() || fit.sas_link.is_some()) {
         crate::bail_invalid_estim!(
             "latent_cloglog cannot be combined with mixture_link or sas_link"
         );
     }
-    if opts.mixture_link.is_some() && opts.sas_link.is_some() {
+    if fit.mixture_link.is_some() && fit.sas_link.is_some() {
         crate::bail_invalid_estim!("mixture_link and sas_link are mutually exclusive");
     }
-    if opts.family.is_latent_cloglog() && opts.latent_cloglog.is_none() {
+    if opts.family.is_latent_cloglog() && fit.latent_cloglog.is_none() {
         crate::bail_invalid_estim!("BinomialLatentCLogLog requires latent_cloglog state");
     }
-    if opts.latent_cloglog.is_some() && !opts.family.is_latent_cloglog() {
+    if fit.latent_cloglog.is_some() && !opts.family.is_latent_cloglog() {
         crate::bail_invalid_estim!("latent_cloglog is only supported with BinomialLatentCLogLog");
     }
-    let effective_sas_link = effective_sas_link_for_family(&opts.family, opts.sas_link);
+    let effective_sas_link = effective_sas_link_for_family(&opts.family, fit.sas_link);
     let (likelihood, firth_active) =
-        resolve_external_family(&opts.family, opts.firth_bias_reduction)?;
+        resolve_external_family(&opts.family, fit.firth_bias_reduction)?;
     let link = likelihood.link_function();
-    let mut cfg = RemlConfig::external(likelihood, opts.tol, firth_active);
+    let mut cfg = RemlConfig::external(likelihood, fit.tol, firth_active);
     cfg.link_kind = resolved_external_inverse_link(
         link,
-        opts.latent_cloglog,
-        opts.mixture_link.as_ref(),
+        fit.latent_cloglog,
+        fit.mixture_link.as_ref(),
         effective_sas_link,
     )?;
     Ok((cfg, effective_sas_link))

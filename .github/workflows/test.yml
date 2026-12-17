@@ -29,9 +29,8 @@ env:
   CARGO_INCREMENTAL: "0"
   SCCACHE_GHA_ENABLED: "true"
   # Shared by the build job's listing and the shards, so the listing is exactly
-  # what should run. The parity test needs gamfit installed (python-tests), and
-  # the quality binary has its own workflow.
-  NEXTEST_SHARD_FILTERSET: "not test(python_rust_ffi_parity_gaussian) and not binary(=quality)"
+  # what should run. The parity test needs gamfit installed (python-tests).
+  NEXTEST_SHARD_FILTERSET: "not test(python_rust_ffi_parity_gaussian)"
 
 jobs:
   changed:
@@ -76,7 +75,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          fetch-depth: 0 # the root build.rs reads who last edited it
+          fetch-depth: 2 # the root build.rs compares SPEC.md with the parent commit
 
       - name: Setup Rust CI
         uses: ./.github/actions/setup-rust-ci
@@ -224,22 +223,9 @@ jobs:
         with:
           tool: nextest
 
-      - name: Free disk space for the reference stack
-        shell: bash
-        run: |
-          set -uo pipefail
-          df -h /
-          sudo rm -rf /usr/share/dotnet || true
-          sudo rm -rf /usr/local/lib/android || true
-          sudo rm -rf /opt/ghc || true
-          sudo rm -rf /opt/hostedtoolcache/CodeQL || true
-          sudo rm -rf /usr/local/share/boost || true
-          sudo rm -rf "${AGENT_TOOLSDIRECTORY:-}" || true
-          df -h /
-
-      # A few tests outside the quality binary compare against R or Python too.
-      - name: Install reference tool stack (R + Python mature comparators)
-        uses: ./.github/actions/install-reference-tools
+      # The penguins test of gam-models compares with nnet, which comes with R.
+      - name: Install R
+        uses: ./.github/actions/setup-bench-r
 
       - name: Download workspace test archive
         uses: actions/download-artifact@v4
@@ -569,7 +555,7 @@ jobs:
               for label, fired in (
                   (f'the Python job reported `{python_tests_result or "?"}`', not python_ran),
                   ('the Python job went red without recording a single failing test — '
-                   'a step before pytest (wheel build, CLI integration script) most '
+                   'a step before pytest (the wheel build) most '
                    'likely died; read the job log',
                    python_ran and python_tests_result != 'success' and not python_fails),
                   ('no Python log was collected at all', python_ran and not python_logs),
@@ -796,7 +782,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          fetch-depth: 0 # the root build.rs reads who last edited it
+          fetch-depth: 0 # gamfit's version counts commits
 
       - name: Install Rust 1.97.1
         uses: dtolnay/rust-toolchain@stable
@@ -845,7 +831,7 @@ jobs:
           mkdir -p python-logs
           status=0
           cargo nextest run --all-features \
-            --test pyffi \
+            --test suite \
             -E 'test(python_rust_ffi_parity_gaussian)' \
             2>&1 | tee python-logs/parity.log || status="${PIPESTATUS[0]}"
           exit "$status"
@@ -858,19 +844,7 @@ jobs:
           python -m pytest \
             tests/test_python_api.py \
             tests/test_survival_api_regressions.py \
-            tests/test_survival_save_load_roundtrip.py \
-            tests/test_bug_hunt_2026_tweedie_estimated_power_conditional_coverage.py \
             -v --tb=short --junitxml=python-reports/long.xml
-
-      - name: Build gam release binary
-        if: ${{ !cancelled() }}
-        run: cargo build --release -p gam-cli
-
-      - name: Run CLI integration scripts (numeric contract checks)
-        if: ${{ !cancelled() }}
-        run: |
-          python tests/integration_marginal_slope.py
-          python tests/integration_pit_pipeline.py
 
       - name: Collect Python failure identities
         if: always()
@@ -897,7 +871,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          fetch-depth: 0 # the root build.rs reads who last edited it
+          fetch-depth: 0 # gamfit's version counts commits
 
       - name: Install Rust 1.97.1
         uses: dtolnay/rust-toolchain@stable

@@ -158,6 +158,26 @@ def test_backtick_columns_match_plain_names():
         )
 
 
+def test_a_response_that_is_no_identifier_is_quoted_wherever_the_library_writes_it():
+    x, y = _linear_data()
+    table = {"body mass": y, "flipper (mm)": x}
+    formula = "`body mass` ~ s(`flipper (mm)`)"
+    expected = _predict(gamfit.fit(table, formula, family="gaussian"), table)
+    automatic = gamfit.fit(table, "`body mass` ~ .", family="gaussian")
+    assert automatic.formula == formula
+    np.testing.assert_allclose(_predict(automatic, table), expected, rtol=1e-10)
+    gamfit.fit(table, formula, family="gaussian", noise_formula="1").predict(table)
+    with pytest.raises(gamfit.errors.FormulaError, match="noise_formula expects only the terms"):
+        gamfit.fit(table, formula, family="gaussian", noise_formula="y ~ 1")
+
+    sklearn = pytest.importorskip("gamfit.sklearn")
+    pandas = pytest.importorskip("pandas")
+    estimator = sklearn.GAMRegressor(family="gaussian").fit(pandas.DataFrame(table), "body mass")
+    assert estimator.formula_ == formula
+    with pytest.raises(gamfit.errors.ColumnNotFoundError, match="body mas"):
+        sklearn.GAMRegressor().fit(pandas.DataFrame(table), "body mas")
+
+
 def test_domain_must_contain_the_data():
     x, y = _linear_data()
     with pytest.raises(gamfit.errors.FormulaError, match=r"in term s\(x, domain=\[0.5, 1.0\]\).*does not contain the data"):
@@ -202,15 +222,19 @@ def test_scalar_bs_on_te_applies_to_every_margin():
     z = x[::-1] ** 2
     model = gamfit.fit({"y": y, "x": x, "z": z}, "y ~ te(x, z, bs=cr)", family="gaussian")
     assert np.all(np.isfinite(_predict(model, {"x": x, "z": z})))
-    with pytest.raises(gamfit.errors.FormulaError, match="not a supported penalized-spline margin"):
+    with pytest.raises(gamfit.errors.FormulaError, match="is not a penalized-spline margin"):
         gamfit.fit({"y": y, "x": x, "z": z}, "y ~ te(x, z, bs=re)", family="gaussian")
 
 
 @pytest.mark.parametrize(
-    "formula",
-    ["y ~ s(x, k=10", "y ~ s(x))", "y s(x)"],
+    ("formula", "message"),
+    [
+        ("y ~ s(x, k=10", "^invalid formula syntax"),
+        ("y ~ s(x))", "^invalid formula syntax"),
+        ("y s(x)", "^invalid formula syntax: `y s\\(x\\)` has no `~`"),
+    ],
 )
-def test_formula_syntax_error_raises_formula_error(formula):
+def test_formula_syntax_error_raises_formula_error(formula, message):
     x, y = _linear_data()
-    with pytest.raises(gamfit.errors.FormulaError, match="invalid formula syntax"):
+    with pytest.raises(gamfit.errors.FormulaError, match=message):
         gamfit.fit({"y": y, "x": x}, formula, family="gaussian")

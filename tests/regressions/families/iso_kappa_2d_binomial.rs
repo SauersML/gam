@@ -77,7 +77,6 @@ fn matern_2d_spec(num_centers: usize) -> TermCollectionSpec {
                     length_scale: gam::terms::basis::MaternLengthScale::auto_resolved(1.0),
                     nu: MaternNu::ThreeHalves,
                     include_intercept: false,
-                    double_penalty: false,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     // Isotropic κ path (the #1066 subject): aniso_log_scales = None.
                     aniso_log_scales: None,
@@ -85,7 +84,6 @@ fn matern_2d_spec(num_centers: usize) -> TermCollectionSpec {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }
@@ -105,7 +103,7 @@ fn fit_geo_matern(n: usize, num_centers: usize) -> Result<Array1<f64>, String> {
     let offset = Array1::zeros(n);
     let kappa_options = SpatialLengthScaleOptimizationOptions::default();
     let result = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(x),
+        data: x.view(),
         y: std::sync::Arc::new(y),
         weights: std::sync::Arc::new(weights),
         offset: std::sync::Arc::new(offset),
@@ -117,9 +115,7 @@ fn fit_geo_matern(n: usize, num_centers: usize) -> Result<Array1<f64>, String> {
         options: fit_options(),
         kappa_options,
         wiggle: None,
-        coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }))
     .map_err(|e| format!("{e:?}"))?;
     match result {

@@ -145,4 +145,5 @@ nav:
     - Errors: exceptions.md
     - Threads and GPUs: performance.md
     - Speed against mgcv and pyGAM: benchmarks.md
+    - Accuracy against mgcv: accuracy.md
   - Changelog: changelog.md

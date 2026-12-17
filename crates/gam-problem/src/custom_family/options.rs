@@ -21,8 +21,7 @@ pub use crate::validate_blockspec_consistency;
 /// must validate the *consistency* of the specs they are handed — never the
 /// fit-level "at least one block" precondition, which belongs to the fit entry
 /// points (`validate_blockspecs`). An empty, self-consistent argument set is a
-/// valid no-op probe of the operator path (the operator may ignore the specs
-/// entirely), so it must not panic here.
+/// valid no-op probe, so it must not panic here.
 pub(crate) fn assert_valid_blockspecs(specs: &[ParameterBlockSpec], context: &str) {
     assert!(
         validate_blockspec_consistency(specs).is_ok(),
@@ -264,62 +263,12 @@ impl OuterDerivativePolicy {
     }
 }
 
-/// Declared work of the two routes for solving with the joint coefficient
-/// Hessian, in flops.
-///
-/// The dense route assembles the `p × p` Hessian once (`build`) and factors it
-/// (`p³/3`). The matrix-free route runs preconditioned CG, one operator product
-/// (`apply`) per iteration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct JointHessianWork {
-    /// Flops to assemble the dense joint Hessian once.
-    pub build: u64,
-    /// Flops of one operator Hessian-vector product.
-    pub apply: u64,
-}
-
-impl JointHessianWork {
-    /// Work of a row pullback `H = Σ_i J_iᵀ W_i J_i` over `n` rows and `p`
-    /// coefficients: assembly is `n·p²`, and one product streams the rows
-    /// forward and back, `2·n·p`.
-    pub fn row_pullback(n: u64, p: u64) -> Self {
-        Self {
-            build: n.saturating_mul(p.saturating_mul(p)),
-            apply: n.saturating_mul(p).saturating_mul(2),
-        }
-    }
-
-    /// How the inner Newton step may solve with preconditioned CG before the
-    /// dense route: the same attempt the penalized normal equations make
-    /// ([`gam_linalg::pcg::DenseRouteWork::pcg_attempt`]), priced by this work.
-    ///
-    /// CG may spend what the dense route costs, `(build + p³/3) / apply`
-    /// products, and the dense route takes over if CG has not converged by then,
-    /// so no CG iteration count has to be predicted. Past the memory governor's
-    /// single-materialization cap CG is the only solve.
-    pub fn pcg_attempt(&self, p: usize) -> gam_linalg::pcg::PcgAttempt {
-        gam_linalg::pcg::DenseRouteWork {
-            build: self.build,
-            apply: self.apply,
-        }
-        .pcg_attempt(p)
-    }
-}
-
 /// Compute β-block column ranges from a slice of `ParameterBlockSpec`s.
 ///
 /// Returns one `Range<usize>` per spec, covering the spec's columns in the
 /// concatenated β vector (i.e. `offset .. offset + p_block` where `p_block =
 /// spec.design.ncols()`). The ranges are non-overlapping, sorted, and their
 /// union covers `0..Σ p_block`.
-///
-/// This is the canonical source of `block_offsets` for every
-/// `crate::solver::arrow_schur::ArrowSchurSystem` built for a custom family
-/// (survival, GAMLSS, transformation-normal, latent-survival, marginal-slope,
-/// …). Pass the result to
-/// `crate::solver::arrow_schur::ArrowSchurSystem::set_block_offsets` before
-/// calling `solve` or `solve_with_options` whenever the system will use
-/// `crate::solver::arrow_schur::ArrowSolverMode::InexactPCG`.
 ///
 /// Specs with zero columns produce a zero-width range; callers that want to
 /// skip trivial blocks may filter on `r.start < r.end` after calling this
@@ -472,35 +421,10 @@ pub struct BlockwiseFitOptions {
     /// When `outer_score_subsample` is already `Some(...)` the auto
     /// path is bypassed entirely (caller-provided masks always win).
     pub auto_outer_subsample: bool,
-    /// Optional persistent warm-start cache session. When `Some`, the
-    /// outer smoothing optimizer consults the on-disk cache before
-    /// starting (to seed θ from the last accepted iterate) and writes
-    /// checkpoints + a final entry on completion. When `None`, the fit
-    /// runs cold and writes nothing — the default for unit tests and
-    /// any caller that pinned a deterministic optimum.
-    ///
-    /// Callers that need cross-process reuse must supply the session
-    /// explicitly; ordinary workflow fits leave this empty so refit-heavy
-    /// loops do not touch the shared on-disk store.
-    pub cache_session: Option<Arc<gam_runtime::warm_start::Session>>,
     /// A prior fit's certified outer point to start from (`warm_start_from`,
     /// gam#3002). Every outer driver that reads options takes it through
     /// `OuterProblem::with_warm_start`; see [`WarmStart`].
     pub warm_start: Option<WarmStart>,
-    /// Explicit fit-owned cross-process store. Unlike `cache_session`, which is
-    /// one caller-keyed outer-iterate stream, this capability owns the shared
-    /// response-keyed record and descriptor-keyed artifact namespaces too.
-    ///
-    /// `None` is disk-silent. The high-level configuration constructs this
-    /// lazily from an explicit root; no custom-family fit discovers ambient
-    /// temp/cache state.
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
-    /// Optional mirror sessions that receive a copy of the final-result
-    /// finalize() write. Callers can use this to broadcast a converged ρ to
-    /// additional keyspace(s) so future fits with related structure can
-    /// warm-start from this run. Writes still pass through the session rate
-    /// limiter, so mirroring checkpoints does not add unbounded I/O.
-    pub cache_mirror_sessions: Vec<Arc<gam_runtime::warm_start::Session>>,
     /// Optional bundle of cross-block (full-width) penalties, paired with
     /// their current `log λ` values from the outer ρ vector. When `Some`,
     /// the inner joint-Newton primitives add the contributions
@@ -590,10 +514,7 @@ impl Default for BlockwiseFitOptions {
             early_exit_threshold: None,
             outer_score_subsample: None,
             auto_outer_subsample: true,
-            cache_session: None,
             warm_start: None,
-            persistent_warm_start_store: None,
-            cache_mirror_sessions: Vec::new(),
             joint_penalties: None,
         }
     }

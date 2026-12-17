@@ -33,7 +33,9 @@ use std::collections::{BTreeSet, HashSet};
 
 use gam_data::{ColumnKindTag, EncodedDataset, canonical_level_bits};
 
-use super::formula_dsl::{AUTOMATIC_REST_TERM, FormulaDslError, formula_rhs_terms};
+use super::formula_dsl::{
+    AUTOMATIC_REST_TERM, FormulaDslError, FormulaDslParse, column_reference, parse_formula_dsl,
+};
 
 /// Distinct values at which a numeric column identifies a curvature direction
 /// beyond the intercept and slope: the dimension of the second-order
@@ -68,6 +70,7 @@ pub enum AutomaticColumnTerm {
 }
 
 impl AutomaticColumnTerm {
+    /// The term on the column that `column` references.
     fn term_text(&self, column: &str) -> Option<String> {
         match self {
             Self::Smooth => Some(format!("s({column})")),
@@ -123,37 +126,30 @@ pub fn automatic_column_term(dataset: &EncodedDataset, column_index: usize) -> A
 /// This is the first parse a fit makes, so a formula that does not parse fails
 /// here, and it fails as the parser's error.
 pub fn formula_has_automatic_term(formula: &str) -> Result<bool, FormulaDslError> {
-    let (_, terms) = formula_rhs_terms(formula)?;
-    Ok(terms.iter().any(|term| term.trim() == AUTOMATIC_REST_TERM))
+    let parsed = parse_formula_dsl(formula)?;
+    Ok(parsed.rhs_terms.iter().any(|term| term == AUTOMATIC_REST_TERM))
 }
 
 /// `formula` with the `.` term removed (an empty right-hand side becomes the
 /// intercept `1`). Its columns are the ones the expansion must not re-add.
 pub fn formula_without_automatic_term(formula: &str) -> Result<String, FormulaDslError> {
-    let (response, terms) = formula_rhs_terms(formula)?;
-    let explicit: Vec<&str> = terms
-        .iter()
-        .map(|term| term.trim())
-        .filter(|term| *term != AUTOMATIC_REST_TERM)
-        .collect();
-    Ok(assemble_formula(&response, &explicit))
+    Ok(with_rest_terms(&parse_formula_dsl(formula)?, &[]))
 }
 
-pub(crate) fn assemble_formula(response: &str, terms: &[&str]) -> String {
-    if terms.is_empty() {
-        format!("{response} ~ 1")
-    } else {
-        format!("{response} ~ {}", terms.join(" + "))
+/// The formula with `rest` in the place of its `.` term.
+fn with_rest_terms(parsed: &FormulaDslParse, rest: &[String]) -> String {
+    let mut terms = Vec::<&str>::new();
+    for term in &parsed.rhs_terms {
+        if term == AUTOMATIC_REST_TERM {
+            terms.extend(rest.iter().map(String::as_str));
+        } else {
+            terms.push(term);
+        }
     }
-}
-
-/// Whether `name` can appear as a bare column reference in a formula.
-fn is_formula_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    if terms.is_empty() {
+        terms.push("1");
+    }
+    format!("{} ~ {}", parsed.response_expr, terms.join(" + "))
 }
 
 /// Replace the `.` term of `formula` with one term per column of `dataset` that
@@ -166,10 +162,11 @@ pub fn expand_automatic_formula(
     dataset: &EncodedDataset,
     reserved: &BTreeSet<String>,
 ) -> Result<AutomaticFormula, String> {
-    let (response, terms) = formula_rhs_terms(formula)?;
-    let dot_count = terms
+    let parsed = parse_formula_dsl(formula)?;
+    let dot_count = parsed
+        .rhs_terms
         .iter()
-        .filter(|term| term.trim() == AUTOMATIC_REST_TERM)
+        .filter(|term| *term == AUTOMATIC_REST_TERM)
         .count();
     if dot_count == 0 {
         return Ok(AutomaticFormula {
@@ -187,30 +184,13 @@ pub fn expand_automatic_formula(
         if reserved.contains(name) {
             continue;
         }
-        if !is_formula_identifier(name) {
-            return Err(format!(
-                "the `.` term cannot reference column '{name}': a formula column name must \
-                 start with a letter or '_' and contain only letters, digits, '_' and '.'; \
-                 rename the column or write the formula explicitly"
-            ));
-        }
         let rule = automatic_column_term(dataset, column_index);
-        match rule.term_text(name) {
-            Some(term) => automatic_terms.push(term),
-            None => notes.extend(rule.drop_note(name)),
+        match rule.drop_note(name) {
+            Some(note) => notes.push(note),
+            None => automatic_terms.extend(rule.term_text(&column_reference(name)?)),
         }
     }
-
-    let mut expanded = Vec::<&str>::new();
-    for term in &terms {
-        let term = term.trim();
-        if term == AUTOMATIC_REST_TERM {
-            expanded.extend(automatic_terms.iter().map(String::as_str));
-        } else {
-            expanded.push(term);
-        }
-    }
-    let formula = assemble_formula(&response, &expanded);
+    let formula = with_rest_terms(&parsed, &automatic_terms);
     notes.insert(0, format!("automatic formula: {formula}"));
     Ok(AutomaticFormula { formula, notes })
 }
@@ -306,14 +286,24 @@ mod tests {
     }
 
     #[test]
-    fn repeated_dot_and_unaddressable_columns_are_refused() {
+    fn a_repeated_dot_is_refused() {
         assert!(expand_automatic_formula("y ~ . + .", &mixed(), &reserved(&["y"])).is_err());
-        let bad = dataset(&[
-            ("y", ColumnKindTag::Continuous, vec![1.0, 2.0, 3.0]),
+    }
+
+    #[test]
+    fn columns_and_responses_that_are_not_identifiers_are_quoted() {
+        let data = dataset(&[
+            ("my y", ColumnKindTag::Continuous, vec![1.0, 2.0, 3.0]),
             ("0", ColumnKindTag::Continuous, vec![1.0, 2.0, 3.0]),
         ]);
+        let out = expand_automatic_formula("`my y` ~ .", &data, &reserved(&["my y"])).unwrap();
+        assert_eq!(out.formula, "`my y` ~ s(`0`)");
+        let bad = dataset(&[
+            ("y", ColumnKindTag::Continuous, vec![1.0, 2.0, 3.0]),
+            ("a`b", ColumnKindTag::Continuous, vec![1.0, 2.0, 3.0]),
+        ]);
         let err = expand_automatic_formula("y ~ .", &bad, &reserved(&["y"])).unwrap_err();
-        assert!(err.contains("'0'") && err.contains("rename"), "{err}");
+        assert!(err.contains("a`b"), "{err}");
     }
 
     #[test]

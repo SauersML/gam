@@ -6,36 +6,31 @@
 //! `FitError`. On main 666558f622 this fixture reported
 //! `variant=FitFailure::Unclassified category=Unclassified` with the message
 //! "REML smoothing optimization failed to converge: survival transformation
-//! smoothing-parameter selection (dim=3): ..." (job 1217032). The outer search's
-//! `EstimationError` now reaches the boundary whole, so the class names
-//! convergence and the message is the engine's.
+//! smoothing-parameter selection (dim=3): ...". The outer search's
+//! `EstimationError` now reaches the boundary whole, so the class names where the
+//! search stopped and the message is the engine's.
 //!
-//! Which convergence refusal ends the search is the engine's choice. By
-//! 19143a1511 it had become `EstimationError::TrialPointRefused` ("survival
-//! transformation inner P-IRLS at this trial rho ended with status
-//! LmStepSearchExhausted ...", sw1a job 1277503), so the pin names the category,
-//! the typed variant and the route's own words, not one verdict's text.
+//! The fixture needs a fit without an optimum. Every row has its event, at a time
+//! whose logarithm is `x` itself, so a baseline that rises as `c·log t` and a slope
+//! `−c` of `x` give all rows the same cumulative hazard. The likelihood then grows
+//! as `n·log c` for ever. Neither penalty holds it back: a straight line in `log t`
+//! is not rough, and the slope of `x` is not penalized. With `s(x, k=8)`, which this
+//! test used before, every direction is penalized and the fit has an optimum. The
+//! first point of the search already has no curvature left along that direction, so
+//! the search is refused at its start and the category is `StartupSeeds`. The pin
+//! names the category, the typed variant and the route's own words, not one
+//! verdict's text.
 
 use csv::StringRecord;
-use gam::{
-    FailureCategory, FitConfig, encode_recordswith_inferred_schema, fit_from_formula,
-    init_parallelism,
-};
+use gam::{FailureCategory, FitConfig, encode_recordswith_inferred_schema, fit_from_formula};
 
-/// Events at short times and censoring at long times: the time effect separates
-/// the outcome, and the smoothing search cannot certify an optimum.
-fn separable_survival_rows(n: usize) -> gam::data::EncodedDataset {
+/// Every row has its event at `exp(x)`.
+fn rows_without_scatter(n: usize) -> gam::data::EncodedDataset {
     let headers = vec!["time".to_string(), "event".to_string(), "x".to_string()];
     let rows = (0..n)
         .map(|i| {
-            let time = if i < n / 2 {
-                1.0 + i as f64 * 0.01
-            } else {
-                50.0 + i as f64
-            };
-            let event = u8::from(i < n / 2);
             let x = -1.0 + 2.0 * (i as f64) / ((n - 1) as f64);
-            StringRecord::from(vec![time.to_string(), event.to_string(), x.to_string()])
+            StringRecord::from(vec![x.exp().to_string(), "1".to_string(), x.to_string()])
         })
         .collect::<Vec<_>>();
     encode_recordswith_inferred_schema(headers, rows).expect("encode the #2937 fixture")
@@ -43,14 +38,14 @@ fn separable_survival_rows(n: usize) -> gam::data::EncodedDataset {
 
 #[test]
 fn survival_transformation_search_failure_raises_its_category_2937() {
-    init_parallelism();
-    let data = separable_survival_rows(80);
+    let data = rows_without_scatter(80);
     let config = FitConfig {
         survival_likelihood: Some("transformation".to_string()),
         ..FitConfig::default()
     };
-    let error = match fit_from_formula("Surv(time, event) ~ s(x, k=8)", &data, &config) {
-        Ok(_) => panic!("#2937: the separable fixture must refuse, not mint a fit"),
+    let formula = "Surv(time, event) ~ linear(x, double_penalty=false)";
+    let error = match fit_from_formula(formula, &data, &config) {
+        Ok(_) => panic!("#2937: a likelihood without a maximum must be refused, not fitted"),
         Err(error) => error,
     };
     eprintln!(
@@ -60,13 +55,13 @@ fn survival_transformation_search_failure_raises_its_category_2937() {
     );
     assert_eq!(
         error.failure_category(),
-        FailureCategory::Convergence,
+        FailureCategory::StartupSeeds,
         "{error}"
     );
-    assert!(
-        error.variant_name().starts_with("EstimationError::"),
-        "the engine error must reach the boundary typed, got {}",
-        error.variant_name()
+    assert_eq!(
+        error.variant_name(),
+        "EstimationError::StartupSeedsRefused",
+        "the engine error must reach the boundary typed"
     );
     assert!(
         error.to_string().contains("survival transformation"),

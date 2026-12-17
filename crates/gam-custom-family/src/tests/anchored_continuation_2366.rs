@@ -323,6 +323,41 @@ fn double_well_options() -> BlockwiseFitOptions {
     }
 }
 
+/// A penalty over all coefficients takes part in the solve of a family with one block and no
+/// Hessian workspace: the mode is the stationary point with that penalty, and the reported penalty
+/// counts it. With both penalties the tilted wells have a single minimum.
+#[test]
+fn a_joint_penalty_takes_part_in_the_solve_of_a_single_block() {
+    let strength = 6.0_f64;
+    let penalty = gam_problem::JointPenaltySpec {
+        label: None,
+        matrix: array![[1.0]],
+        initial_log_lambda: strength.ln(),
+        nullspace_dim: 0,
+        group: None,
+    };
+    let bundle = gam_problem::JointPenaltyBundle::new(Arc::new(vec![penalty]), vec![strength.ln()], 1)
+        .expect("a penalty on one coefficient");
+    let options = BlockwiseFitOptions {
+        joint_penalties: Some(Arc::new(bundle)),
+        ..double_well_options()
+    };
+    let inner = inner_blockwise_fit(
+        &TiltedDoubleWellFamily::new(TILT),
+        &[double_well_spec(-2.0)],
+        &[array![0.0]],
+        &options,
+        None,
+    )
+    .expect("one minimum");
+    assert!(inner.converged);
+    let beta = inner.block_states[0].beta[0];
+    let slope = 4.0 * beta * (beta * beta - 1.0) + TILT + (1.0 + strength) * beta;
+    assert!(slope.abs() < 1e-7, "at {beta} the objective with both penalties still has slope {slope}");
+    let expected = 0.5 * (1.0 + strength) * beta * beta;
+    assert!((inner.penalty_value - expected).abs() < 1e-9, "{} against {expected}", inner.penalty_value);
+}
+
 /// A coefficient solve assembles no determinant curvature, and the criterion at the mode it
 /// returns assembles it once: a continuation waypoint, which only needs the mode, pays for
 /// nothing else.
@@ -565,10 +600,10 @@ fn a_missing_second_curvature_derivative_is_named() {
 /// The end-to-end property: a whole production fit is a function of the model
 /// and the data, not of the coefficients the caller happened to pass in.
 ///
-/// This is the statement #2363 wants for cache state, obtained here from the
-/// definition rather than from a per-family patch: the persistent cache seeds β,
-/// and once β is selected by the continuation instead of by the seed, a warm
-/// cache can change how fast the fit is reached but not where it lands.
+/// This is the statement #2363 wants, obtained here from the definition rather
+/// than from a per-family patch: once β is selected by the continuation instead
+/// of by the seed, a start can change how fast the fit is reached but not where
+/// it lands.
 /// The measured residual across seeds, `3.4e-14` relative, is far below what the
 /// inner corrector resolves and far above zero. The cross-seed bound is stated
 /// as the inner tolerance for that reason; a repeat-run control pins down which
@@ -1235,6 +1270,13 @@ fn a_search_follows_the_mode_its_starts_agree_on_3173() {
     assert!(mode.was_followed());
     assert_eq!(step(&mut mode, 2.4), 2, "a followed mode is checked at its own θ");
     assert!(!mode.was_followed());
+    // A search that evaluates each point twice checks at every step. The stretch then grows with
+    // the steps made and not with the number of checks.
+    for k in 1..=70 {
+        let rho = 2.4 - 1e-3 * f64::from(k);
+        assert_eq!([step(&mut mode, rho), step(&mut mode, rho)], [1, 2]);
+    }
+    assert_eq!(mode.agreement, Some(StartAgreement { followed: 0, span: 4 + 1 + 70 }));
 
     incumbent_refuses.set(true);
     assert_eq!(step(&mut mode, 2.3), 2, "a refused solve brings the other start back");
@@ -1264,7 +1306,6 @@ fn nothing_is_followed_before_the_walk_has_accepted_a_step_3173() {
         layout: &layout,
         rho_prior: &gam_problem::RhoPrior::Flat,
         canonical_start: None,
-        store: None,
         hessian_declared: true,
     };
     let accepted_steps = Arc::new(AtomicUsize::new(0));
@@ -1311,7 +1352,6 @@ fn a_cold_evaluation_keeps_the_walk_s_mode_and_gives_ties_to_the_canonical_start
         layout: &layout,
         rho_prior: &gam_problem::RhoPrior::Flat,
         canonical_start: Some(&shallow),
-        store: None,
         hessian_declared: true,
     };
     let evaluate = |state: &mut CustomOuterState, rho: f64| {

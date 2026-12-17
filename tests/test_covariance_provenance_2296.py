@@ -68,17 +68,15 @@ def test_default_uncertainty_uses_and_reports_smoothing_corrected_covariance(tmp
         "covariance despite reporting smoothing-corrected provenance"
     )
 
-    # The published corrected covariance is the first-order estimand
-    # V_beta + J V_rho J^T (`UnifiedFitResult::beta_covariance_corrected`); the
-    # added term is positive semidefinite, so every corrected SE is at least the
-    # conditional one. Pin the method the fit publishes, so a change of method
-    # reopens that question instead of passing silently (#2627).
-    assert np.all(default_se >= conditional_se - 1e-10 * np.maximum(1.0, conditional_se))
+    # Pin the method the fit publishes, so a change of method does not pass
+    # silently (#2627). An average over the smoothing parameters promises no
+    # order: where the best one smooths less than most of the others, the
+    # corrected standard error lies below the conditional one.
     path = tmp_path / "model.gam"
     model.save(path)
     saved = json.loads(path.read_text())
     method = saved["model"]["fit_result"]["inference"]["smoothing_correction_method"]
-    assert set(method) == {"FirstOrderIdentifiedSubspace"}, method
+    assert set(method) == {"AveragedOverStrengths"}, method
 
 
 def test_default_uncertainty_publishes_conditional_when_no_correction_exists() -> None:
@@ -194,10 +192,22 @@ def test_single_cause_survival_interval_labels_exact_fixed_outer_covariance() ->
         conditional_se,
     )
 
+    # The band interpolates as the curve does: it holds the curve at every time,
+    # on and off the grid, and closes on S(0) = 1.
+    grid = np.asarray(default.times, dtype=float)
+    times = np.concatenate([[0.0], grid, 0.5 * (grid[1:] + grid[:-1])])
+    lower, upper = default.survival_interval_at(times)
+    curve = default.survival_at(times)
+    assert lower.shape == upper.shape == curve.shape
+    assert np.all((0.0 <= lower) & (lower <= curve) & (curve <= upper) & (upper <= 1.0))
+    np.testing.assert_array_equal(lower[:, 0], np.ones(2))
+    assert np.any(upper - lower > 1e-3)
+
     # A point-only survival prediction consults no coefficient covariance and
     # must not claim one.
     plain = model.predict(new_data)
     assert plain.covariance_source is None
+    assert plain.survival_interval_at(times) is None
 
 
 def test_curved_link_interval_reports_point_and_band_sources_separately() -> None:

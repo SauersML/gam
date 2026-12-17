@@ -474,10 +474,7 @@ pub(crate) fn inner_block_accepts_penalty_improving_step_even_if_loglik_drops() 
         early_exit_threshold: None,
         outer_score_subsample: None,
         auto_outer_subsample: false,
-        cache_session: None,
         warm_start: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         joint_penalties: None,
     };
     let per_block_log_lambdas = vec![array![10.0_f64.ln()]];
@@ -1660,89 +1657,6 @@ pub(crate) fn quadratic_linear_constraints_refuse_a_metric_with_no_unique_minimi
         vec![0],
         "β=0 sits exactly on x+y>=0, so the row is on the returned face"
     );
-}
-
-#[test]
-pub(crate) fn rank_reduce_drops_exactly_dependent_row() {
-    // Row 3 = Row 1 + Row 2 exactly. Rank reduction should drop it. It is a
-    // GENERAL-POSITION dependent (cos = 1/√2 with each representative, parallel
-    // to neither), so under the (A)-strict `ReducedFace` contract it is dropped
-    // outright with NO group entry — it carries no phantom distributed dual and
-    // re-enters via the next feasibility scan (#2378). The former loose merge
-    // folded it into whichever kept row it was most positively aligned with.
-    let a = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0],];
-    let b = array![0.0, 0.0, 0.0];
-    let member_constraint_ids = vec![vec![0], vec![1], vec![2]];
-    let (a_out, b_out, member_constraint_ids_out, _) =
-        gam_solve::active_set::rank_reduce_rows_pivoted_qr_with_dependence(
-            a,
-            b,
-            member_constraint_ids,
-        );
-    assert_eq!(
-        a_out.nrows(),
-        2,
-        "should keep 2 independent rows, got {}",
-        a_out.nrows()
-    );
-    assert_eq!(b_out.len(), 2);
-    // The general-position third row carries NO group entry: only the two
-    // independent representatives remain.
-    let total_constraint_ids: usize = member_constraint_ids_out.iter().map(|g| g.len()).sum();
-    assert_eq!(
-        total_constraint_ids, 2,
-        "a general-position dependent must be dropped, not merged into a group"
-    );
-}
-
-/// A parallel dependent (Row 3 = 2·Row 1) IS still folded into its
-/// representative's group under the (A)-strict contract — it is the same
-/// half-space up to positive scale, so its whole-group release is well defined.
-#[test]
-pub(crate) fn rank_reduce_merges_parallel_dependent_row() {
-    let a = array![[1.0, 0.0], [0.0, 1.0], [2.0, 0.0],];
-    let b = array![0.0, 0.0, 0.0];
-    let member_constraint_ids = vec![vec![0], vec![1], vec![2]];
-    let (a_out, _b_out, member_constraint_ids_out, _) =
-        gam_solve::active_set::rank_reduce_rows_pivoted_qr_with_dependence(
-            a,
-            b,
-            member_constraint_ids,
-        );
-    assert_eq!(a_out.nrows(), 2, "rank is 2");
-    // Row 2 is parallel to row 0, so all three ids survive in the groups.
-    let total_constraint_ids: usize = member_constraint_ids_out.iter().map(|g| g.len()).sum();
-    assert_eq!(
-        total_constraint_ids, 3,
-        "an exactly-parallel dependent stays grouped with its representative"
-    );
-    // Its group holds both {0, 2}.
-    assert!(
-        member_constraint_ids_out
-            .iter()
-            .any(|g| g.contains(&0) && g.contains(&2)),
-        "parallel rows 0 and 2 share a group: {member_constraint_ids_out:?}"
-    );
-}
-
-#[test]
-pub(crate) fn rank_reduce_preserves_full_rank_matrix() {
-    let a = array![[1.0, 0.0], [0.0, 1.0], [1.0, 1.0],];
-    let b = array![0.0, 0.0, 0.0];
-    let member_constraint_ids = vec![vec![0], vec![1], vec![2]];
-    let (a_out, b_out, member_constraint_ids_out, _) =
-        gam_solve::active_set::rank_reduce_rows_pivoted_qr_with_dependence(
-            a,
-            b,
-            member_constraint_ids,
-        );
-    // All three rows are independent in R^2 (but we only have rank 2).
-    // The first two span R^2, so row 3 = row 1 + row 2 is dependent — and
-    // general-position (parallel to neither rep), so it is dropped with no group.
-    assert_eq!(a_out.nrows(), 2);
-    assert_eq!(b_out.len(), 2);
-    let total_constraint_ids: usize = member_constraint_ids_out.iter().map(|g| g.len()).sum();
-    assert_eq!(total_constraint_ids, 2);
 }
 
 /// gam#1088. A NaN in an exact-Newton block Hessian breaks the family's own contract. The
@@ -3220,7 +3134,7 @@ fn unit_weight_structural_edf_rejects_noncanonical_log_strengths() {
 /// the optimizer's lower wall is the independent default `-10`; a term whose
 /// edf=1 crossing ρ* fell in `(-12, -10)` got an upper bound at ρ* < -10,
 /// inverting the box and panicking in `project_to_bounds`' `f64::clamp(min, max)`
-/// with `min > max` across the FFI (the binomial `flexible_link=True` fit).
+/// with `min > max` across the FFI (the binomial fit with a flexible link).
 ///
 /// This constructs exactly that term: two range directions with generalized
 /// eigenvalues γ = 2e-5, so edf(ρ) = 2·γ/(γ+e^ρ) crosses 1 at
@@ -3249,13 +3163,8 @@ fn the_domain_edges_are_where_the_term_is_unpenalized_or_switched_off_2812() {
         design,
         offset: Array1::zeros(2),
         penalties: vec![penalty],
-        nullspace_dims: vec![],
         initial_log_lambdas: array![0.0],
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let specs = vec![spec];
     let layout = crate::penalty_labels::PenaltyLabelLayout {
@@ -3314,7 +3223,7 @@ fn the_domain_edges_are_where_the_term_is_unpenalized_or_switched_off_2812() {
 
 /// gam#1854: the multinomial Firth/Jeffreys separation fallback assembles the outer
 /// joint Hessian `H_unpen + S_λ + scale·H_Φ` and realizes its `0.5·log|H|` Laplace
-/// term through `BlockCoupledOperator::from_joint_hessian_with_mode` →
+/// term through `factor_joint_hessian` →
 /// `DenseSpectralOperator::from_symmetric_with_mode` → `eigh(Side::Lower)`. That
 /// eigensolver reads ONLY the lower triangle and ASSUMES the input is symmetric.
 ///
@@ -3324,10 +3233,10 @@ fn the_domain_edges_are_where_the_term_is_unpenalized_or_switched_off_2812() {
 /// that is *large in absolute terms*. Reading the raw lower triangle then yields a
 /// materially different spectrum — and logdet — than the symmetrized matrix, which
 /// is why `joint_outer_evaluate` symmetrizes the assembled joint Hessian in place
-/// before constructing the `BlockCoupledOperator`.
+/// before factoring it.
 ///
 /// This test pins both halves at the operator boundary: on the symmetrized input the
-/// `BlockCoupledOperator` route IS the dense spectral operator (bit-identical logdet),
+/// `factor_joint_hessian` route IS the dense spectral operator (bit-identical logdet),
 /// while the raw asymmetric matrix shifts the logdet by the closed-form `ln 4` of the
 /// fixture below.
 #[test]
@@ -3354,9 +3263,9 @@ fn multinomial_firth_joint_hessian_logdet_needs_symmetrization_1854() {
         "reference logdet must be finite: {reference_logdet}"
     );
 
-    // Assembly route: `BlockCoupledOperator` on the SAME symmetrized matrix.
-    let assembled = BlockCoupledOperator::from_joint_hessian_with_mode(&symmetric, mode)
-        .expect("assembled BlockCoupledOperator on the symmetrized joint Hessian");
+    // Assembly route: `factor_joint_hessian` on the SAME symmetrized matrix.
+    let assembled = factor_joint_hessian(&symmetric, mode)
+        .expect("factorization of the symmetrized joint Hessian");
     assert_eq!(
         assembled.logdet().to_bits(),
         reference_logdet.to_bits(),
@@ -3369,8 +3278,8 @@ fn multinomial_firth_joint_hessian_logdet_needs_symmetrization_1854() {
     // 2×2 determinant is `5e10 − 1e10`; the lower triangle alone reads 2e5 and gives
     // `5e10 − 4e10`. Skipping the symmetrization therefore moves the logdet by
     // `ln 4`, an O(1) shift that factorization roundoff cannot produce.
-    let unsymmetrized = BlockCoupledOperator::from_joint_hessian_with_mode(&raw, mode)
-        .expect("BlockCoupledOperator on the raw asymmetric joint Hessian");
+    let unsymmetrized = factor_joint_hessian(&raw, mode)
+        .expect("factorization of the raw asymmetric joint Hessian");
     let unsymmetrized_logdet = unsymmetrized.logdet();
     let shift = reference_logdet - unsymmetrized_logdet;
     assert!(
@@ -3394,33 +3303,6 @@ pub(crate) fn a_refused_step_is_excluded_from_the_next_radius() {
         shrunk_trust_radius(JOINT_TRUST_RADIUS_FLOOR, JOINT_TRUST_RADIUS_FLOOR),
         JOINT_TRUST_RADIUS_FLOOR
     );
-}
-
-/// The dogleg is Newton's step inside the ball, the scaled Cauchy step in a small
-/// one, and sits on the boundary with a decreasing model in between.
-#[test]
-pub(crate) fn the_dogleg_follows_the_radius_from_newton_to_steepest_descent() {
-    let hessian = array![[4.0, 1.0], [1.0, 9.0]];
-    let rhs = array![1.0, -20.0];
-    let metric = hessian.diag().to_owned();
-    let newton = array![
-        (9.0 * rhs[0] - rhs[1]) / 35.0,
-        (4.0 * rhs[1] - rhs[0]) / 35.0
-    ];
-    let descent = &rhs / &metric;
-    let cauchy = joint_cauchy_step(&rhs, &descent, &hessian.dot(&descent));
-    let norm = |step: &Array1<f64>| joint_trust_region_metric_step_norm(step, &metric);
-    let gain = |step: &Array1<f64>| rhs.dot(step) - 0.5 * step.dot(&hessian.dot(step));
-    assert!(norm(&cauchy) < norm(&newton), "the fixture has a second leg");
-
-    assert_eq!(joint_dogleg_step(&newton, &cauchy, &metric, norm(&newton)), newton);
-    let middle = 0.5 * (norm(&cauchy) + norm(&newton));
-    let bent = joint_dogleg_step(&newton, &cauchy, &metric, middle);
-    assert!((norm(&bent) - middle).abs() <= 1e-13 * middle);
-    assert!(gain(&bent) > gain(&cauchy) && gain(&bent) < gain(&newton));
-    let short = joint_dogleg_step(&newton, &cauchy, &metric, 1e-3);
-    assert!((norm(&short) - 1e-3).abs() <= 1e-16);
-    assert!((short[0] * descent[1] - short[1] * descent[0]).abs() <= 1e-15);
 }
 
 /// `−ℓ(β) = w·s²·(√(1 + (β/s)²) − 1) − c·β` with an armed Jeffreys term. The information

@@ -21,8 +21,8 @@ Docs: <https://gamfit.readthedocs.io/>
 pip install "gamfit[pandas,plot]"
 ```
 
-Wheels cover Linux, macOS and Windows, so no Rust toolchain is needed. For the
-command line:
+Wheels cover Linux, macOS and Windows, so no Rust toolchain is needed, except on
+free-threaded Python, where `pip` builds from source. For the command line:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/SauersML/gam/main/install.sh | bash
@@ -42,7 +42,7 @@ data = pd.read_csv("https://vincentarelbundock.github.io/Rdatasets/csv/MASS/mcyc
 model = gamfit.fit(data, "accel ~ s(times)")               # fit
 
 print(model.summary())                                     # check the terms
-print(model.basis_check(data))                             # is each basis large enough?
+print(model.summary().basis_checks)                        # is each basis large enough?
 model.plot_terms()
 
 new = pd.DataFrame({"times": [10.0, 20.0, 30.0]})
@@ -148,10 +148,9 @@ Note, this README was written mostly by Claude, with some feedback from the huma
 
 AGPL-3.0-or-later. See [LICENSE](https://github.com/SauersML/gam/blob/main/LICENSE).
 
-## Live codebase city
+## The codebase as a city
 
-[![Latest GAM Codebase City: files become buildings, failures become fires, and repository relationships become roads](https://raw.githubusercontent.com/SauersML/gam/main/docs/images/codebase-city-latest.png)](https://gam-codebase-city.sauerslabs.chatgpt.site)
+![The repository drawn as a city: files become buildings, failures become fires, and repository relationships become roads](https://raw.githubusercontent.com/SauersML/gam/main/docs/images/codebase-city-latest.png)
 
-The city is rebuilt from the repository's files, crates, issues, commits,
-tests, failures, Actions runs, and measurement history. The preview is checked
-and refreshed every two hours. [Explore the live 3D city.](https://gam-codebase-city.sauerslabs.chatgpt.site)
+Files are buildings, failures are fires, and roads join related parts of the
+repository.

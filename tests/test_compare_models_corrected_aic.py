@@ -205,3 +205,36 @@ def test_cli_compare_prints_the_python_comparison(tmp_path: Path) -> None:
     cli_result = json.loads(completed.stdout)
     # One Rust function behind both front ends: the documents are identical.
     assert cli_result == python_result
+
+
+def test_survival_models_with_different_baselines_compare() -> None:
+    """Both have the likelihood of the same event times, whatever their names."""
+    rng = np.random.default_rng(42)
+    n = 400
+    age = rng.uniform(40.0, 75.0, n)
+    time = 20.0 * rng.weibull(1.5, n) * np.exp(-0.03 * (age - 55.0))
+    censored = rng.uniform(5.0, 40.0, n)
+    data = {
+        "entry": np.zeros(n),
+        "exit": np.minimum(time, censored),
+        "event": (time <= censored).astype(float),
+        "age": age,
+    }
+    formula = "Surv(entry, exit, event) ~ s(age)"
+    weibull = gamfit.fit(data, formula, survival_likelihood="weibull")
+    flexible = gamfit.fit(data, formula)
+    assert weibull.family_name != flexible.family_name
+    comparison = gamfit.compare_models([weibull, flexible], names=["weibull", "flexible"])
+    assert len(comparison["ranking"]) == 2
+    # The curve the times were drawn from. A fit's likelihood exceeds its by about half the
+    # effective degrees of freedom; one of log times would be off by the sum of log(time).
+    scaled = data["exit"] / (20.0 * np.exp(-0.03 * (age - 55.0)))
+    log_hazard = np.log(1.5 / data["exit"]) + 1.5 * np.log(scaled)
+    truth = float(np.sum(data["event"] * log_hazard - scaled**1.5))
+    for model in (weibull, flexible):
+        summary = model.summary()
+        assert abs(summary.log_likelihood - truth) < 10.0
+        assert summary.edf_corrected >= summary.edf_total
+        assert summary.aic_corrected == pytest.approx(
+            -2.0 * summary.log_likelihood + 2.0 * summary.edf_corrected
+        )

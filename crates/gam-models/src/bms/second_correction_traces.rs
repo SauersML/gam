@@ -10,34 +10,30 @@
 //! `d_i = J_i·d`. Per row, `t_i = T3_i[G_i, ·]` is the third-order trace
 //! gradient, and `N_i = T4_i[G_i, ·, ·] = Σ_c T4_i[f_c, f_c, ·, ·]` over the
 //! projected factor columns `f_c = J_i·F·e_c`; every pair is then
-//! `t_i·u_i + d_a,iᵀ·N_i·d_b,i`. That is one fourth contraction per row and
-//! factor column, each at a repeated direction and so needing no symmetrizing
-//! second orientation. `N_i` depends on `F` only through `G_i`, so a factor
-//! wider than the row's `r` primaries is replaced by the `r` columns
+//! `t_i·u_i + d_a,iᵀ·N_i·d_b,i`. `N_i` depends on `F` only through `G_i`, so a
+//! factor wider than the row's `r` primaries is replaced by the `r` columns
 //! `√λ_k·v_k` of `G_i`'s eigenpairs. Forming the drifts instead takes two fourth
 //! contractions and one third per row and pair.
 //!
-//! Both latent laws form `N_i` from the row's calibration cells (gam#3290):
-//! each fourth contraction costs the cells' active columns and one `r²`
-//! finalizer, not a pass of the row program's dense jets.
+//! A block of rows projects `F` and the directions with one matrix product per
+//! surface. The third-order part needs no projection of the `u`: with
+//! `s = Σ_i J_iᵀ·t_i` it is `s·u`, for every pair.
 
 use super::exact_eval_cache::*;
 use super::family::*;
-use super::gradient_paths::*;
-use crate::custom_family::BlockwiseFitOptions;
+use super::flex_row::FOURTH_DEGREE;
 use gam_problem::ParameterBlockState;
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, ArrayView2, s};
+use std::ops::Range;
 
 impl BernoulliMarginalSlopeFamily {
     /// `tr(Fᵀ·(D_β H[u_i] + D²_β H[d_a, d_b])·F)` for each `i`, with `u_i` the
     /// `i`-th column of `second_modes`, `(a, b) = pairs[i]` and `d_a` the `a`-th
-    /// column of `directions`, over the rows (and Horvitz-Thompson weights) the
-    /// joint-Hessian derivative operators visit under `options`.
+    /// column of `directions`.
     pub(super) fn batched_second_correction_logdet_traces(
         &self,
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        options: &BlockwiseFitOptions,
         factor: &Array2<f64>,
         second_modes: &Array2<f64>,
         directions: &Array2<f64>,
@@ -80,32 +76,9 @@ impl BernoulliMarginalSlopeFamily {
         if pairs.is_empty() || n == 0 || rank == 0 {
             return Ok(Array1::zeros(pairs.len()));
         }
-        // Warm the lazily built caches serially, before the row fan-out, exactly
-        // as the per-pair operator builder does (a lazy cache first filled under
-        // Rayon can deadlock).
         let flex = self.effective_flex_active(block_states)?;
-        if flex {
-            self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
-        } else {
-            let warmed = self.rigid_fourth_full_cached(block_states, cache, 0)?;
-            ensure_finite_fourth_full_cache_row(
-                warmed,
-                "bernoulli marginal-slope second correction traces rigid fourth-cache warm-up",
-            )?;
-        }
-        let mode_columns: Vec<Array1<f64>> = second_modes
-            .columns()
-            .into_iter()
-            .map(|column| column.to_owned())
-            .collect();
-        let direction_columns: Vec<Array1<f64>> = directions
-            .columns()
-            .into_iter()
-            .map(|column| column.to_owned())
-            .collect();
-        let weighted_rows = cache.outer_weighted_rows_cached(options, n);
+        self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
         let m = directions.ncols();
-        let started = std::time::Instant::now();
         // `N_i` is linear in the row's gram `G_i`, so its seeds may be the
         // columns of any root of `G_i`. Past `r` factor columns they are the
         // gram's own eigendirections, `r` of them (gam#2922).
@@ -114,115 +87,102 @@ impl BernoulliMarginalSlopeFamily {
         // work and its leaves fan across the pool even at a few hundred rows.
         // The tree is a function of the row count and seed count alone.
         let traces = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
-            weighted_rows.len(),
+            n,
             seed_rank,
-            |index_range| -> Result<Vec<f64>, String> {
+            |rows| -> Result<(Array1<f64>, Array2<f64>), String> {
                 // Each block runs on a Rayon worker: keep the row kernels' own
                 // parallelism sequential so they do not re-fan the pool.
-                gam_problem::with_nested_parallel(|| -> Result<Vec<f64>, String> {
+                gam_problem::with_nested_parallel(|| -> Result<_, String> {
                     let r = primary.total;
-                    let mut acc = vec![0.0; pairs.len()];
-                    let mut projection = vec![0.0; r * rank];
+                    let mut slope = Array1::<f64>::zeros(slices.total);
+                    let mut curvature = Array2::<f64>::zeros((m, m));
                     let mut gram_root = vec![0.0; r * r];
-                    let mut seed = Array1::<f64>::zeros(r);
-                    for weighted_row in &weighted_rows[index_range] {
-                        let row = weighted_row.index;
-                        let row_ctx = Self::row_ctx(cache, row);
-                        self.row_factor_primary_projection(
-                            row,
-                            slices,
-                            primary,
-                            factor,
-                            &mut projection,
-                        )?;
-                        let gram = Self::row_primary_gram_from_projection(r, rank, &projection);
+                    let projections = self.primary_image_rows(rows.clone(), slices, factor.view())?;
+                    let steps = self.primary_image_rows(rows.clone(), slices, directions.view())?;
+                    for (local, row) in rows.enumerate() {
+                        let projection = projections.row(local);
+                        let projection = projection.to_slice().expect("an image block is row-major");
+                        let gram = Self::row_primary_gram_from_projection(r, rank, projection);
                         let seeds: &[f64] = if rank > r {
                             Self::row_primary_gram_root(r, &gram, &mut gram_root)?;
                             &gram_root
                         } else {
-                            &projection
+                            projection
                         };
-                        let trace_gradient = self.row_primary_third_trace_gradient_with_moments(
+                        let trace_gradient = self.row_third_trace_gradient(row, block_states, cache, &gram)?;
+                        self.pullback_primary_vector_add_into(
                             row,
-                            block_states,
-                            cache,
-                            row_ctx,
-                            &gram,
+                            slices,
+                            trace_gradient.view(),
+                            &mut slope.view_mut(),
                         )?;
-                        let row_directions = direction_columns
-                            .iter()
-                            .map(|direction| {
-                                self.row_primary_direction_from_flat(
-                                    row, slices, primary, direction,
-                                )
-                            })
-                            .collect::<Result<Vec<_>, String>>()?;
-                        let traced = if flex {
-                            self.with_empirical_flex_row(row, block_states, row_ctx, |lowered| {
+                        let contracted = if flex {
+                            self.with_flex_row(row, block_states, cache, FOURTH_DEGREE, |lowered| {
                                 lowered.fourth_trace(seeds, seed_rank)
                             })?
                         } else {
-                            None
+                            let seeds = (0..seed_rank)
+                                .map(|column| {
+                                    Array1::from_shape_fn(r, |axis| seeds[axis * seed_rank + column])
+                                })
+                                .collect::<Vec<_>>();
+                            let pairs = seeds.iter().map(|seed| (seed, seed)).collect::<Vec<_>>();
+                            self.row_fourths(row, block_states, cache, &pairs)?
+                                .iter()
+                                .fold(Array2::zeros((r, r)), |sum, fourth| sum + fourth)
                         };
-                        let contracted = if let Some(traced) = traced {
-                            traced
-                        } else {
-                            let mut contracted = Array2::<f64>::zeros((r, r));
-                            for column in 0..seed_rank {
-                                for (axis, value) in seed.iter_mut().enumerate() {
-                                    *value = seeds[axis * seed_rank + column];
-                                }
-                                if seed.iter().all(|value| *value == 0.0) {
-                                    continue;
-                                }
-                                contracted += &self.row_primary_fourth_contracted_ordered(
-                                    row,
-                                    block_states,
-                                    cache,
-                                    row_ctx,
-                                    &seed,
-                                    &seed,
-                                )?;
-                            }
-                            contracted
-                        };
-                        let applied: Vec<Array1<f64>> = row_directions
-                            .iter()
-                            .map(|direction| contracted.dot(direction))
-                            .collect();
-                        let fourth = Array2::from_shape_fn((m, m), |(a, b)| {
-                            row_directions[a].dot(&applied[b])
-                        });
-                        for ((value, &(a, b)), mode) in acc.iter_mut().zip(pairs).zip(&mode_columns)
-                        {
-                            let row_mode =
-                                self.row_primary_direction_from_flat(row, slices, primary, mode)?;
-                            *value += weighted_row.weight
-                                * (trace_gradient.dot(&row_mode) + fourth[[a, b]]);
-                        }
+                        let step = steps.row(local);
+                        let step = step.to_slice().expect("an image block is row-major");
+                        let step = ArrayView2::from_shape((r, m), step).map_err(|error| error.to_string())?;
+                        curvature += &step.t().dot(&contracted.dot(&step));
                     }
-                    Ok(acc)
+                    Ok((slope, curvature))
                 })
             },
-            |mut left, right| -> Result<Vec<f64>, String> {
-                for (left, right) in left.iter_mut().zip(right.iter()) {
-                    *left += *right;
-                }
+            |mut left, right| -> Result<_, String> {
+                left.0 += &right.0;
+                left.1 += &right.1;
                 Ok(left)
             },
-        )?
-        .unwrap_or_else(|| vec![0.0; pairs.len()]);
-        log::debug!(
-            "[BMS second-correction traces] rows={} p={} rank={} directions={} pairs={} \
-             elapsed={:.3}s",
-            weighted_rows.len(),
-            slices.total,
-            rank,
-            directions.ncols(),
-            pairs.len(),
-            started.elapsed().as_secs_f64(),
-        );
-        Ok(Array1::from_vec(traces))
+        )?;
+        let Some((slope, curvature)) = traces else {
+            return Ok(Array1::zeros(pairs.len()));
+        };
+        Ok(pairs
+            .iter()
+            .zip(second_modes.columns())
+            .map(|(&(a, b), mode)| slope.dot(&mode) + curvature[[a, b]])
+            .collect())
+    }
+
+    /// `J_i·C` for the rows `rows` and a coefficient-space matrix `C`: a line for
+    /// each row, holding the `r × C.ncols()` image row by row.
+    fn primary_image_rows(
+        &self,
+        rows: Range<usize>,
+        slices: &BlockSlices,
+        columns: ArrayView2<'_, f64>,
+    ) -> Result<Array2<f64>, String> {
+        let width = columns.ncols();
+        let deviations = columns.slice(s![slices.deviations(), ..]);
+        let mut images = Array2::<f64>::zeros((rows.len(), 2 * width + deviations.len()));
+        for (surface, design, block) in [
+            (0, &self.marginal_design, slices.marginal.clone()),
+            (1, &self.slope_design, slices.slope.clone()),
+        ] {
+            let mut image = Array2::<f64>::zeros((rows.len(), width));
+            design
+                .row_chunk_matmul_into(rows.clone(), columns.slice(s![block, ..]), image.view_mut())
+                .map_err(|error| error.to_string())?;
+            images.slice_mut(s![.., surface * width..(surface + 1) * width]).assign(&image);
+        }
+        for mut line in images.rows_mut() {
+            // A deviation's primary is its coefficient, the same in every row.
+            for (value, &coefficient) in line.slice_mut(s![2 * width..]).iter_mut().zip(&deviations) {
+                *value = coefficient;
+            }
+        }
+        Ok(images)
     }
 
     /// A root `R` of the row gram, `R·Rᵀ = G`, written row-major `r × r` into
@@ -353,7 +313,6 @@ mod tests {
             .batched_second_correction_logdet_traces(
                 states,
                 &cache,
-                &BlockwiseFitOptions::default(),
                 &factor,
                 &second_modes,
                 &directions,

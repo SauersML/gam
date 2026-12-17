@@ -237,25 +237,16 @@ pub fn build_marginal_slope_local_auxiliary_matrix(
         out.column_mut(local_col)
             .assign(&data.column(prediction_col));
     }
-    if let Some(scales) = input_scales.as_ref() {
-        if scales.len() != d {
-            return Err(PredictInputError::DimensionMismatch {
-                reason: format!(
-                    "local empirical marginal-slope prediction input scale dimension mismatch: scales={}, features={d}",
-                    scales.len()
-                ),
-            });
-        }
-        for (col, &scale) in scales.iter().enumerate() {
-            if !(scale.is_finite() && scale > 0.0) {
-                return Err(PredictInputError::InvalidInput {
-                    reason: format!(
-                        "local empirical marginal-slope prediction input scale {col} must be finite and positive, got {scale}"
-                    ),
-                });
-            }
-            out.column_mut(col).mapv_inplace(|value| value / scale);
-        }
+    if input_scales.len() != d {
+        return Err(PredictInputError::DimensionMismatch {
+            reason: format!(
+                "local empirical marginal-slope prediction input scale dimension mismatch: scales={}, features={d}",
+                input_scales.len()
+            ),
+        });
+    }
+    for (mut column, &scale) in out.columns_mut().into_iter().zip(input_scales) {
+        column /= scale;
     }
     if out.iter().any(|value| !value.is_finite()) {
         return Err(PredictInputError::InvalidInput {
@@ -498,7 +489,7 @@ fn build_predict_input_for_model_inner(
     }
 }
 
-/// Build a `PredictInput` for model types backed directly by `PredictableModel`.
+/// Build a `PredictInput` for model types with one response per row.
 ///
 /// Survival prediction has its own design assembly because it needs entry/exit
 /// time geometry before it can call the same predictor/output machinery.
@@ -620,12 +611,12 @@ mod tests {
         };
         payload.latent_measure = Some(LatentMeasureKind::LocalEmpirical {
             feature_cols: vec![1],
-            input_scales: Some(vec![2.0]),
+            input_scales: vec![2.0],
             centers: vec![vec![-1.0], vec![1.0]],
-            grids: vec![grid.clone(), grid],
+            grids: vec![grid.clone(), grid.clone(), grid],
             top_k: 1,
             bandwidth: 0.25,
-            mixture: crate::bms::LocalLawMixture::default(),
+            floor: 0.05,
             train_row_mixtures: std::sync::Arc::new(Vec::new()),
         });
         FittedModel::from_payload(payload)

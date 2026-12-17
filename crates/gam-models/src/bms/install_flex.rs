@@ -21,7 +21,7 @@ pub enum FlexCompileOutcome {
     FullyAliased { reason: String },
 }
 
-/// Structured warning surfaced by the BMS family when a candidate flex
+/// Structured warning surfaced by a marginal-slope fit when a candidate flex
 /// block is fully aliased by its anchor union and gets dropped.
 #[derive(Clone, Debug)]
 pub struct CrossBlockIdentifiabilityWarning {
@@ -83,8 +83,7 @@ fn rebuild_reparameterised_block(
 /// so a basis carrying a per-row anchor subtraction would not be the function
 /// the objective evaluates. Identifiability of the kept directions against the
 /// anchors is the rank statement of the residual, not a subtraction. The survival
-/// marginal-slope rows read the basis the same way; that family passes the
-/// basis at the pilot's own arguments as the Jacobian.
+/// marginal-slope rows read the basis the same way, at their exit index.
 ///
 /// * `candidate_jacobian` — `∂η/∂β_candidate` at the training rows (n × p).
 /// * `anchor_jacobians` — the same for every anchor block.
@@ -320,21 +319,6 @@ pub(super) fn validate_spec(
     }
     if spec.slope_offset.iter().any(|&value| !value.is_finite()) {
         return Err("bernoulli-marginal-slope requires finite slope offsets".to_string());
-    }
-    if let Some(jac) = spec.score_influence_jacobian.as_ref() {
-        // #461: the absorbed Stage-1 influence Jacobian J = ∂z/∂θ₁ must be an
-        // n×p₁ matrix of finite entries co-indexed with the training rows.
-        if jac.nrows() != n {
-            return Err(format!(
-                "bernoulli-marginal-slope score_influence_jacobian has {} rows, expected {n}",
-                jac.nrows()
-            ));
-        }
-        if jac.iter().any(|&value| !value.is_finite()) {
-            return Err(
-                "bernoulli-marginal-slope score_influence_jacobian must be finite".to_string(),
-            );
-        }
     }
     require_probit_marginal_slope_link(&spec.base_link, "bernoulli-marginal-slope")?;
     spec.frailty.validate_for_marginal_slope()?;

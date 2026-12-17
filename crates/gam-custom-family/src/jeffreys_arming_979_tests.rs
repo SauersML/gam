@@ -52,11 +52,12 @@ impl CustomFamily for ArmableQuarticFamily {
         specs: &[ParameterBlockSpec],
         states: &[ParameterBlockState],
         log_likelihood: f64,
-        penalty_value: f64,
+        block_penalties: Option<&[f64]>,
         s_lambdas: &[Array2<f64>],
     ) -> Result<Option<CoefficientModeRefusal>, String> {
         assert_eq!((specs.len(), s_lambdas.len()), (1, 1), "the quartic family has one block");
-        assert!(log_likelihood.is_finite() && penalty_value > 0.0);
+        assert!(log_likelihood.is_finite());
+        assert!(matches!(block_penalties, Some([share]) if *share > 0.0));
         self.asked.lock().expect("the list of modes").push(states[0].beta[0]);
         Ok(self.refuses.then(|| CoefficientModeRefusal::NotIdentified {
             reason: "a lower limit at infinity".to_string(),

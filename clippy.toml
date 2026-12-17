@@ -1,0 +1,16 @@
+allow-print-in-tests = true
+allow-unwrap-in-tests = true
+disallowed-macros = [
+  { path = "std::debug_assert", reason = "release builds skip it: return an error or assert" },
+  { path = "std::debug_assert_eq", reason = "release builds skip it: return an error or assert" },
+  { path = "std::debug_assert_ne", reason = "release builds skip it: return an error or assert" },
+]
+disallowed-methods = [
+  { path = "std::env::var", reason = "a fit is a function of its arguments, not of the environment" },
+  { path = "std::env::var_os", reason = "a fit is a function of its arguments, not of the environment" },
+  { path = "std::env::vars", reason = "a fit is a function of its arguments, not of the environment" },
+  { path = "std::env::vars_os", reason = "a fit is a function of its arguments, not of the environment" },
+  { path = "std::hint::spin_loop", reason = "wait on the event itself" },
+  { path = "std::process::abort", reason = "return the error" },
+  { path = "std::thread::yield_now", reason = "wait on the event itself" },
+]

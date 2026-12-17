@@ -1,12 +1,5 @@
-mod boundary_formula_integration;
-mod residual_cascade_auto_route_quality;
-mod residual_cascade_certification;
-mod residual_cascade_workflow_detection;
-mod synthbug_repro;
-mod bug_hunt_2301_diagnose_alo_multiclass_test;
-mod derived_index_vs_emitted_layout_sweep_2315;
-mod no_production_finite_differences;
-mod owed_1440;
-mod owed_cli_categorical_roles;
-mod quality_workflow_classifier_test;
-mod row_chunk_target_bytes_single_source_2704;
+mod residual_cascade;
+mod penalty_candidates;
+mod thread_count_reproducibility;
+mod categorical_columns;
+mod publish_action_failed_steps;

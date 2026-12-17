@@ -78,36 +78,6 @@ pub trait SymmetricQuadraticCoefficients {
     /// One symmetric coefficient `A[row, column]`.
     fn coefficient(&self, row: usize, column: usize) -> f64;
 
-    /// Visit the operator's input-space upper triangle without materializing a
-    /// dense matrix. The default probes one basis direction at a time through
-    /// [`Self::multiply`], preserving matrix-free operators. Representations
-    /// with direct structure should override this hook so a packed curvature
-    /// lowering is O(K), O(K²), or O(K²R) as appropriate instead of performing
-    /// K full operator applications.
-    ///
-    /// `direction` and `projected` are caller-owned scratch of exact length
-    /// [`Self::dimension`]. Every `(row, column)` with `row <= column` is
-    /// visited exactly once, including structural zeros.
-    fn visit_upper_triangle(
-        &self,
-        direction: &mut [f64],
-        projected: &mut [f64],
-        mut visit: impl FnMut(usize, usize, f64),
-    ) {
-        let dimension = self.dimension();
-        assert_eq!(direction.len(), dimension);
-        assert_eq!(projected.len(), dimension);
-        direction.fill(0.0);
-        for column in 0..dimension {
-            direction[column] = 1.0;
-            self.multiply(direction, projected);
-            direction[column] = 0.0;
-            for row in 0..=column {
-                visit(row, column, projected[row]);
-            }
-        }
-    }
-
     /// Evaluate the primal quadratic form without materializing the input as a
     /// separate `f64` vector. Structured operators should override this to
     /// preserve their representation's natural complexity (for example O(KR)
@@ -194,41 +164,6 @@ fn multiply_add_default<T>(
     add(&mul(left, right), addend)
 }
 
-fn composed_sum_default<T>(
-    inputs: &[T],
-    derivative_stacks: &[[f64; 5]],
-    constant: impl Fn(f64) -> T,
-    add: impl Fn(&T, &T) -> T,
-    compose: impl Fn(&T, [f64; 5]) -> T,
-) -> T {
-    assert_eq!(
-        inputs.len(),
-        derivative_stacks.len(),
-        "composed-sum term-count mismatch"
-    );
-    inputs
-        .iter()
-        .zip(derivative_stacks)
-        .fold(constant(0.0), |sum, (input, &stack)| {
-            add(&sum, &compose(input, stack))
-        })
-}
-
-fn affine_compose_default<T>(
-    input: &T,
-    input_scale: f64,
-    input_shift: f64,
-    derivative_stack: [f64; 5],
-    scale: impl Fn(&T, f64) -> T,
-    add_constant: impl Fn(&T, f64) -> T,
-    compose: impl Fn(&T, [f64; 5]) -> T,
-) -> T {
-    compose(
-        &add_constant(&scale(input, input_scale), input_shift),
-        derivative_stack,
-    )
-}
-
 fn affine_composed_sum_default<T>(
     inputs: &[T],
     input_scales: &[f64],
@@ -236,7 +171,6 @@ fn affine_composed_sum_default<T>(
     constant: impl Fn(f64) -> T,
     add: impl Fn(&T, &T) -> T,
     scale: impl Fn(&T, f64) -> T,
-    add_constant: impl Fn(&T, f64) -> T,
     compose: impl Fn(&T, [f64; 5]) -> T,
 ) -> T {
     assert_eq!(inputs.len(), input_scales.len());
@@ -244,109 +178,9 @@ fn affine_composed_sum_default<T>(
     inputs.iter().zip(input_scales).zip(derivative_stacks).fold(
         constant(0.0),
         |sum, ((input, &input_scale), &stack)| {
-            add(
-                &sum,
-                &affine_compose_default(
-                    input,
-                    input_scale,
-                    0.0,
-                    stack,
-                    &scale,
-                    &add_constant,
-                    &compose,
-                ),
-            )
+            add(&sum, &compose(&scale(input, input_scale), stack))
         },
     )
-}
-
-fn shared_multiply_add_affine_composed_sum_default<T, const N: usize>(
-    lefts: &[&T; N],
-    right: &T,
-    addend: &T,
-    addend_scales: &[f64; N],
-    input_scales: &[f64; N],
-    derivative_stacks: &[[f64; 5]; N],
-    constant: impl Fn(f64) -> T,
-    add: impl Fn(&T, &T) -> T,
-    mul: impl Fn(&T, &T) -> T,
-    scale: impl Fn(&T, f64) -> T,
-    multiply_add: impl Fn(&T, &T, &T) -> T,
-    affine_compose: impl Fn(&T, f64, f64, [f64; 5]) -> T,
-) -> T {
-    let (representatives, term_sources, source_count) =
-        canonical_shared_source_schedule(|term, representative| {
-            std::ptr::eq(lefts[term], lefts[representative])
-                && addend_scales[term] == addend_scales[representative]
-        });
-    let (value, source_derivatives) =
-        aggregate_shared_source_derivatives(&term_sources, input_scales, derivative_stacks);
-    (0..source_count).fold(constant(value), |sum, source| {
-        let term = representatives[source];
-        let inner = if addend_scales[term] == 0.0 {
-            mul(lefts[term], right)
-        } else if addend_scales[term] == 1.0 {
-            multiply_add(lefts[term], right, addend)
-        } else {
-            multiply_add(lefts[term], right, &scale(addend, addend_scales[term]))
-        };
-        let composed = affine_compose(&inner, 1.0, 0.0, source_derivatives[source]);
-        add(&sum, &composed)
-    })
-}
-
-/// Canonical representatives for repeated inner sources in a shared composed sum.
-///
-/// Backends define source identity at their representation boundary: eager jets
-/// use reference identity, while compiled graphs use node identity. Terms are
-/// equivalent only when their left operand and structural addend coefficient
-/// name the same inner expression. The returned term-to-source map lets every
-/// backend sum outer first/second coefficients before propagating that source.
-#[inline(always)]
-pub(crate) fn canonical_shared_source_schedule<const N: usize>(
-    mut equivalent: impl FnMut(usize, usize) -> bool,
-) -> ([usize; N], [usize; N], usize) {
-    let mut representatives = [0; N];
-    let mut term_sources = [0; N];
-    let mut source_count = 0;
-    for term in 0..N {
-        let mut source = 0;
-        while source < source_count && !equivalent(term, representatives[source]) {
-            source += 1;
-        }
-        if source == source_count {
-            representatives[source] = term;
-            source_count += 1;
-        }
-        term_sources[term] = source;
-    }
-    (representatives, term_sources, source_count)
-}
-
-/// Sum each source's affine-scaled derivative stack through fourth order.
-///
-/// For a term `f(s*x)`, derivative order `r` contributes `f^(r) * s^r`.
-/// The primal value is accumulated once in original term order, while source
-/// stacks deliberately keep a zero value channel so adding their composed jets
-/// cannot perturb that authoritative primal sum.
-#[inline(always)]
-pub(crate) fn aggregate_shared_source_derivatives<const N: usize>(
-    term_sources: &[usize; N],
-    input_scales: &[f64; N],
-    derivative_stacks: &[[f64; 5]; N],
-) -> (f64, [[f64; 5]; N]) {
-    let mut value = 0.0;
-    let mut source_derivatives = [[0.0; 5]; N];
-    for term in 0..N {
-        value += derivative_stacks[term][0];
-        let source = term_sources[term];
-        let mut scale_power = input_scales[term];
-        for order in 1..5 {
-            source_derivatives[source][order] += derivative_stacks[term][order] * scale_power;
-            scale_power *= input_scales[term];
-        }
-    }
-    (value, source_derivatives)
 }
 
 /// A truncated-Taylor scalar carrying derivatives in `K` primaries.
@@ -366,9 +200,7 @@ pub trait JetScalar<const K: usize>: crate::nested_dual::JetField + Copy {
     /// the scalar-specific [`OneSeed::seed_direction`] / [`TwoSeed::seed`].)
     fn variable(x: f64, axis: usize) -> Self;
 
-    /// Evaluate `inputs' A inputs` from one universal semantic primitive.
-    /// Order-specific scalars may lower the mechanically derived channels
-    /// directly; the default is the exact scalar program over `mul/add/scale`.
+    /// `inputsᵀ A inputs`, from `mul`, `add` and `scale`.
     fn symmetric_quadratic_form<C: SymmetricQuadraticCoefficients>(
         inputs: &[Self],
         coefficients: &C,
@@ -433,41 +265,6 @@ pub trait JetScalar<const K: usize>: crate::nested_dual::JetField + Copy {
         sum
     }
 
-    /// Sum unary compositions directly from certified derivative stacks.
-    fn composed_sum(inputs: &[Self], derivative_stacks: &[[f64; 5]]) -> Self {
-        composed_sum_default(
-            inputs,
-            derivative_stacks,
-            Self::constant,
-            crate::nested_dual::JetField::add,
-            crate::nested_dual::JetField::compose_unary,
-        )
-    }
-
-    /// Exact product as an explicit compiled graph node.
-    fn product(&self, right: &Self) -> Self {
-        self.mul(right)
-    }
-
-    /// Compose a certified outer stack after the affine map
-    /// `u = input_scale * self + input_shift`.
-    fn affine_compose(
-        &self,
-        input_scale: f64,
-        input_shift: f64,
-        derivative_stack: [f64; 5],
-    ) -> Self {
-        affine_compose_default(
-            self,
-            input_scale,
-            input_shift,
-            derivative_stack,
-            crate::nested_dual::JetField::scale,
-            Self::add_constant,
-            crate::nested_dual::JetField::compose_unary,
-        )
-    }
-
     /// Sum unary compositions whose inputs each carry an affine scale.
     fn affine_composed_sum(
         inputs: &[Self],
@@ -481,40 +278,7 @@ pub trait JetScalar<const K: usize>: crate::nested_dual::JetField + Copy {
             Self::constant,
             crate::nested_dual::JetField::add,
             crate::nested_dual::JetField::scale,
-            Self::add_constant,
             crate::nested_dual::JetField::compose_unary,
-        )
-    }
-
-    /// Evaluate
-    /// `Σ_i f_i(input_scale_i · (left_i · right + addend_scale_i · addend))`
-    /// from the certified derivative stack of each `f_i`. The shared operands
-    /// make expression-level common subexpressions explicit, so optimized
-    /// backends apply their inherited derivative channels once. Expression
-    /// arity is part of the type, and borrowed operands never copy a full tower.
-    /// An exact-zero addend scale (either sign of IEEE zero) removes that addend
-    /// from the corresponding term entirely.
-    fn shared_multiply_add_affine_composed_sum<const N: usize>(
-        lefts: &[&Self; N],
-        right: &Self,
-        addend: &Self,
-        addend_scales: &[f64; N],
-        input_scales: &[f64; N],
-        derivative_stacks: &[[f64; 5]; N],
-    ) -> Self {
-        shared_multiply_add_affine_composed_sum_default(
-            lefts,
-            right,
-            addend,
-            addend_scales,
-            input_scales,
-            derivative_stacks,
-            Self::constant,
-            crate::nested_dual::JetField::add,
-            crate::nested_dual::JetField::mul,
-            crate::nested_dual::JetField::scale,
-            Self::multiply_add,
-            Self::affine_compose,
         )
     }
 
@@ -524,15 +288,6 @@ pub trait JetScalar<const K: usize>: crate::nested_dual::JetField + Copy {
     // flex jets also extend), so it is not re-declared here. The value/composition
     // convention is identical (`u = self.value()`, the `[f64; 5]` stack shape
     // [`crate::jet_tower::Tower4`] consumes). The helpers below build on it.
-
-    /// Compose with a unary special-function whose derivative stack is built from
-    /// the scalar base value through `stack_fn`. This evaluates
-    /// `stack_fn(self.value())` once and forwards to
-    /// [`compose_unary`](crate::nested_dual::JetField::compose_unary), so it is bit-identical to the
-    /// explicit `self.compose_unary(stack_fn(self.value()))` form.
-    fn compose_unary_with(&self, stack_fn: impl Fn(f64) -> [f64; 5]) -> Self {
-        self.compose_unary(stack_fn(self.value()))
-    }
 
     /// `e^self`. Convenience for tame arguments (see module stability note).
     fn exp(&self) -> Self {
@@ -569,17 +324,17 @@ pub trait JetScalar<const K: usize>: crate::nested_dual::JetField + Copy {
 
     /// `ln Γ(self)`. Caller guarantees a positive argument. Uses the SAME
     /// hand-certified derivative stack [`crate::jet_tower::Tower4::ln_gamma`]
-    /// consumes (`crate::jet_tower::ln_gamma_derivative_stack`), so any
+    /// consumes (`crate::polygamma::ln_gamma_derivative_stack`), so any
     /// program written over both matches term-for-term.
     fn ln_gamma(&self) -> Self {
-        self.compose_unary(crate::jet_tower::ln_gamma_derivative_stack(self.value()))
+        self.compose_unary(crate::polygamma::ln_gamma_derivative_stack(self.value()))
     }
 
     /// `ψ(self) = d/dx ln Γ(x)` (digamma). Caller guarantees a positive
     /// argument. Same hand-certified stack
-    /// `crate::jet_tower::digamma_derivative_stack`.
+    /// `crate::polygamma::polygamma_stack`.
     fn digamma(&self) -> Self {
-        self.compose_unary(crate::jet_tower::digamma_derivative_stack(self.value()))
+        self.compose_unary(crate::polygamma::polygamma_stack(self.value(), 5))
     }
 }
 
@@ -635,24 +390,6 @@ pub trait RuntimeJetScalar<'arena>: Clone {
     fn constant_like(&self, c: f64) -> Self;
     /// Replace only the primal value, preserving every derivative channel.
     fn with_value(&self, value: f64) -> Self;
-
-    /// Evaluate `inputs' A inputs` from the same universal semantic primitive
-    /// as [`JetScalar::symmetric_quadratic_form`].
-    fn symmetric_quadratic_form<C: SymmetricQuadraticCoefficients>(
-        inputs: &[Self],
-        coefficients: &C,
-        dimension: usize,
-        workspace: &'arena Self::Workspace,
-    ) -> Self {
-        symmetric_quadratic_form_default(
-            inputs,
-            coefficients,
-            |value| Self::constant(value, dimension, workspace),
-            Self::add,
-            Self::mul,
-            Self::scale,
-        )
-    }
 
     /// Evaluate `sum_i weights[i] * inputs[i]` in one semantic primitive.
     fn linear_combination(
@@ -715,45 +452,6 @@ pub trait RuntimeJetScalar<'arena>: Clone {
         sum
     }
 
-    /// Sum unary compositions directly from certified derivative stacks.
-    fn composed_sum(
-        inputs: &[Self],
-        derivative_stacks: &[[f64; 5]],
-        dimension: usize,
-        workspace: &'arena Self::Workspace,
-    ) -> Self {
-        composed_sum_default(
-            inputs,
-            derivative_stacks,
-            |value| Self::constant(value, dimension, workspace),
-            Self::add,
-            Self::compose_unary,
-        )
-    }
-
-    /// Exact product as an explicit compiled graph node.
-    fn product(&self, right: &Self) -> Self {
-        self.mul(right)
-    }
-
-    /// Compose a certified outer stack after an affine input map.
-    fn affine_compose(
-        &self,
-        input_scale: f64,
-        input_shift: f64,
-        derivative_stack: [f64; 5],
-    ) -> Self {
-        affine_compose_default(
-            self,
-            input_scale,
-            input_shift,
-            derivative_stack,
-            Self::scale,
-            |value, constant| value.add_constant(constant),
-            Self::compose_unary,
-        )
-    }
-
     /// Sum unary compositions whose inputs each carry an affine scale.
     fn affine_composed_sum(
         inputs: &[Self],
@@ -769,43 +467,10 @@ pub trait RuntimeJetScalar<'arena>: Clone {
             |value| Self::constant(value, dimension, workspace),
             Self::add,
             Self::scale,
-            |value, constant| value.add_constant(constant),
             Self::compose_unary,
         )
     }
 
-    /// Runtime-dimension lowering of
-    /// `Σ_i f_i(input_scale_i · (left_i · right + addend_scale_i · addend))`
-    /// from certified derivative stacks. Const expression arity replaces an
-    /// implementation-specific term cap, while shared operands expose universal
-    /// common-subexpression elimination. If every addend scale is exact zero
-    /// (including `-0.0`), the addend has no dimension, workspace, or
-    /// derivative-channel obligations.
-    fn shared_multiply_add_affine_composed_sum<const N: usize>(
-        lefts: &[&Self; N],
-        right: &Self,
-        addend: &Self,
-        addend_scales: &[f64; N],
-        input_scales: &[f64; N],
-        derivative_stacks: &[[f64; 5]; N],
-        dimension: usize,
-        workspace: &'arena Self::Workspace,
-    ) -> Self {
-        shared_multiply_add_affine_composed_sum_default(
-            lefts,
-            right,
-            addend,
-            addend_scales,
-            input_scales,
-            derivative_stacks,
-            |value| Self::constant(value, dimension, workspace),
-            Self::add,
-            Self::mul,
-            Self::scale,
-            Self::multiply_add,
-            |input, scale, shift, stack| input.affine_compose(scale, shift, stack),
-        )
-    }
     /// Number of primary derivative axes carried by this scalar.
     fn dimension(&self) -> usize;
     /// Value channel.
@@ -899,21 +564,6 @@ impl<'arena> RuntimeJetScalar<'arena> for RuntimeValue {
     }
 
     #[inline(always)]
-    fn symmetric_quadratic_form<C: SymmetricQuadraticCoefficients>(
-        inputs: &[Self],
-        coefficients: &C,
-        dimension: usize,
-        &(): &'arena Self::Workspace,
-    ) -> Self {
-        assert_eq!(inputs.len(), coefficients.dimension());
-        assert!(inputs.iter().all(|input| input.dimension == dimension));
-        Self {
-            value: coefficients.quadratic_value(inputs, |input| input.value),
-            dimension,
-        }
-    }
-
-    #[inline(always)]
     fn linear_combination(
         inputs: &[Self],
         weights: &[f64],
@@ -938,49 +588,6 @@ impl<'arena> RuntimeJetScalar<'arena> for RuntimeValue {
             value: self.value * right.value + addend.value,
             dimension: self.dimension,
         }
-    }
-
-    #[inline(always)]
-    fn composed_sum(
-        inputs: &[Self],
-        derivative_stacks: &[[f64; 5]],
-        dimension: usize,
-        &(): &'arena Self::Workspace,
-    ) -> Self {
-        assert_eq!(inputs.len(), derivative_stacks.len());
-        assert!(inputs.iter().all(|input| input.dimension == dimension));
-        Self {
-            value: derivative_stacks.iter().map(|stack| stack[0]).sum(),
-            dimension,
-        }
-    }
-
-    #[inline(always)]
-    fn product(&self, right: &Self) -> Self {
-        self.mul(right)
-    }
-
-    #[inline(always)]
-    fn affine_compose(
-        &self,
-        input_scale: f64,
-        input_shift: f64,
-        derivative_stack: [f64; 5],
-    ) -> Self {
-        // Route the affine pre-composition through the shared default instead
-        // of hand-rolling the zero-order shortcut: `compose_unary` already
-        // reduces to `derivative_stack[0]` for this scalar, so the result is
-        // unchanged, but the scale and shift now travel the same path every
-        // other implementation uses rather than being dropped on the floor.
-        affine_compose_default(
-            self,
-            input_scale,
-            input_shift,
-            derivative_stack,
-            Self::scale,
-            |value, constant| value.add_constant(constant),
-            Self::compose_unary,
-        )
     }
 
     #[inline(always)]
@@ -1130,27 +737,6 @@ impl<'arena, S: JetScalar<K>, const K: usize> RuntimeJetScalar<'arena> for Fixed
     }
 
     #[inline(always)]
-    fn symmetric_quadratic_form<C: SymmetricQuadraticCoefficients>(
-        inputs: &[Self],
-        coefficients: &C,
-        dimension: usize,
-        &(): &'arena Self::Workspace,
-    ) -> Self {
-        assert_eq!(dimension, K, "fixed jet dimension mismatch");
-        assert_eq!(inputs.len(), coefficients.dimension());
-        // SAFETY: `FixedRuntimeJet<S, K>` is `repr(transparent)` with exactly one
-        // non-zero-sized field of type `S`. Therefore each element has the same
-        // layout and alignment as `S`; the cast preserves the allocation,
-        // provenance, element count, and shared lifetime of `inputs`, and no
-        // mutable reference is created while the original slice is borrowed.
-        let inner =
-            unsafe { std::slice::from_raw_parts(inputs.as_ptr().cast::<S>(), inputs.len()) };
-        Self {
-            inner: S::symmetric_quadratic_form(inner, coefficients),
-        }
-    }
-
-    #[inline(always)]
     fn linear_combination(
         inputs: &[Self],
         weights: &[f64],
@@ -1200,45 +786,6 @@ impl<'arena, S: JetScalar<K>, const K: usize> RuntimeJetScalar<'arena> for Fixed
     }
 
     #[inline(always)]
-    fn composed_sum(
-        inputs: &[Self],
-        derivative_stacks: &[[f64; 5]],
-        dimension: usize,
-        &(): &'arena Self::Workspace,
-    ) -> Self {
-        assert_eq!(dimension, K, "fixed jet dimension mismatch");
-        // SAFETY: `FixedRuntimeJet<S, K>` is `repr(transparent)` over its sole
-        // non-zero-sized `S` field, so the shared slice has identical element
-        // layout, alignment, provenance, length, and lifetime after the cast.
-        let inner =
-            unsafe { std::slice::from_raw_parts(inputs.as_ptr().cast::<S>(), inputs.len()) };
-        Self {
-            inner: S::composed_sum(inner, derivative_stacks),
-        }
-    }
-
-    #[inline(always)]
-    fn product(&self, right: &Self) -> Self {
-        Self {
-            inner: self.inner.product(&right.inner),
-        }
-    }
-
-    #[inline(always)]
-    fn affine_compose(
-        &self,
-        input_scale: f64,
-        input_shift: f64,
-        derivative_stack: [f64; 5],
-    ) -> Self {
-        Self {
-            inner: self
-                .inner
-                .affine_compose(input_scale, input_shift, derivative_stack),
-        }
-    }
-
-    #[inline(always)]
     fn affine_composed_sum(
         inputs: &[Self],
         input_scales: &[f64],
@@ -1254,31 +801,6 @@ impl<'arena, S: JetScalar<K>, const K: usize> RuntimeJetScalar<'arena> for Fixed
             unsafe { std::slice::from_raw_parts(inputs.as_ptr().cast::<S>(), inputs.len()) };
         Self {
             inner: S::affine_composed_sum(inner, input_scales, derivative_stacks),
-        }
-    }
-
-    #[inline(always)]
-    fn shared_multiply_add_affine_composed_sum<const N: usize>(
-        lefts: &[&Self; N],
-        right: &Self,
-        addend: &Self,
-        addend_scales: &[f64; N],
-        input_scales: &[f64; N],
-        derivative_stacks: &[[f64; 5]; N],
-        dimension: usize,
-        &(): &'arena Self::Workspace,
-    ) -> Self {
-        assert_eq!(dimension, K, "fixed jet dimension mismatch");
-        let left_inner: [&S; N] = std::array::from_fn(|term| &lefts[term].inner);
-        Self {
-            inner: S::shared_multiply_add_affine_composed_sum(
-                &left_inner,
-                &right.inner,
-                &addend.inner,
-                addend_scales,
-                input_scales,
-                derivative_stacks,
-            ),
         }
     }
 
@@ -1518,7 +1040,7 @@ impl DynamicOrder2<'_> {
 /// Every jet operation below builds its result this way rather than zeroing a
 /// buffer and overwriting it. On the flex row programs the zero pass was the
 /// single largest cost measured (54% of samples in `memset`): each operation
-/// writes a fresh `(1 + lanes)·(d + d²)` block of arena memory, and streaming
+/// writes a fresh `d + d²` block of arena memory, and streaming
 /// it twice doubles the memory traffic of the whole evaluation.
 #[inline(always)]
 fn arena_vector<'arena>(
@@ -1536,11 +1058,8 @@ fn arena_vector<'arena>(
 ///
 /// The block is reserved unwritten (an uninitialized fill stores nothing) and
 /// the formula runs in this function's own row/column loop. Handed to
-/// `alloc_slice_fill_with` as a per-entry closure, that closure is LLVM's to
-/// outline: once 79ea1f0e7a gave `product_pair_sum_plus` and
-/// `scaled_product_sum` two-seed callers, both closures were emitted out of line
-/// and the one-seed flex row program paid a call per jet entry (gnomon#2359's
-/// 64-row CI fit: the gradient's third-trace pass 15% slower per call).
+/// `alloc_slice_fill_with` as a per-entry closure, the formula is LLVM's to
+/// outline, and a row program then pays a call per jet entry.
 #[inline(always)]
 fn arena_square<'arena>(
     arena: &'arena DynamicJetArena,
@@ -1586,94 +1105,6 @@ fn add_first_second_hessian(total: &mut [f64], input: &DynamicOrder2<'_>, first:
         let scaled = second * g_a;
         for ((entry, &h_ab), &g_b) in total_row.iter_mut().zip(h_row).zip(input.g) {
             *entry += first * h_ab + scaled * g_b;
-        }
-    }
-}
-
-impl<'arena> DynamicOrder2<'arena> {
-    /// `Σ_k scales[k] · lefts[k] · rights[k]` in one pass over the result.
-    ///
-    /// The one-seed batch's epsilon lanes are sums of products of order-two
-    /// jets; forming each product and each partial sum as its own jet would
-    /// allocate and stream `2k − 1` intermediate blocks for a result that is
-    /// one block.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn scaled_product_sum(scales: &[f64], lefts: &[Self], rights: &[Self]) -> Self {
-        assert!(
-            !lefts.is_empty() && lefts.len() == rights.len() && lefts.len() == scales.len(),
-            "dynamic product sum needs matching non-empty term lists"
-        );
-        let arena = lefts[0].arena;
-        let n = lefts[0].dimension();
-        for (left, right) in lefts.iter().zip(rights) {
-            left.assert_compatible(right);
-            assert!(
-                left.dimension() == n && std::ptr::eq(left.arena, arena),
-                "dynamic product sum jets must share dimension and arena"
-            );
-        }
-        let mut v = 0.0;
-        for ((left, right), &scale) in lefts.iter().zip(rights).zip(scales) {
-            v += scale * left.v * right.v;
-        }
-        let g = arena_vector(arena, n, |i| {
-            let mut total = 0.0;
-            for ((left, right), &scale) in lefts.iter().zip(rights).zip(scales) {
-                total += scale * (left.v * right.g[i] + left.g[i] * right.v);
-            }
-            total
-        });
-        let h = arena_square(arena, n, |i, j, ij| {
-            let mut total = 0.0;
-            for ((left, right), &scale) in lefts.iter().zip(rights).zip(scales) {
-                total += scale
-                    * (left.v * right.h[ij]
-                        + left.g[i] * right.g[j]
-                        + left.g[j] * right.g[i]
-                        + left.h[ij] * right.v);
-            }
-            total
-        });
-        Self {
-            arena,
-            v,
-            g,
-            h,
-            affine: false,
-        }
-    }
-
-    /// `a·b + c·d + e` in one pass over the result.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn product_pair_sum_plus(a: &Self, b: &Self, c: &Self, d: &Self, e: &Self) -> Self {
-        a.assert_compatible(b);
-        a.assert_compatible(c);
-        a.assert_compatible(d);
-        a.assert_compatible(e);
-        let arena = a.arena;
-        let n = a.dimension();
-        let g = arena_vector(arena, n, |i| {
-            a.v * b.g[i] + a.g[i] * b.v + c.v * d.g[i] + c.g[i] * d.v + e.g[i]
-        });
-        let h = arena_square(arena, n, |i, j, ij| {
-            a.v * b.h[ij]
-                + a.g[i] * b.g[j]
-                + a.g[j] * b.g[i]
-                + a.h[ij] * b.v
-                + c.v * d.h[ij]
-                + c.g[i] * d.g[j]
-                + c.g[j] * d.g[i]
-                + c.h[ij] * d.v
-                + e.h[ij]
-        });
-        Self {
-            arena,
-            v: a.v * b.v + c.v * d.v + e.v,
-            g,
-            h,
-            affine: false,
         }
     }
 }
@@ -1733,99 +1164,6 @@ impl<'arena> RuntimeJetScalar<'arena> for DynamicOrder2<'arena> {
     }
 
     #[inline(always)]
-    fn symmetric_quadratic_form<C: SymmetricQuadraticCoefficients>(
-        inputs: &[Self],
-        coefficients: &C,
-        dimension: usize,
-        arena: &'arena DynamicJetArena,
-    ) -> Self {
-        assert_eq!(inputs.len(), coefficients.dimension());
-        assert!(
-            inputs.iter().all(|input| {
-                input.dimension() == dimension && std::ptr::eq(input.arena, arena)
-            }),
-            "dynamic quadratic-form jets must share dimension and arena"
-        );
-        let input_dimension = inputs.len();
-        let values = arena.zeros(input_dimension);
-        for (value, input) in values.iter_mut().zip(inputs) {
-            *value = input.v;
-        }
-        let projected = arena.zeros(input_dimension);
-        coefficients.multiply(values, projected);
-
-        let mut value = 0.0;
-        for axis in 0..input_dimension {
-            value += values[axis] * projected[axis];
-        }
-        let gradient = arena.zeros(dimension);
-        for primary in 0..dimension {
-            let mut channel = 0.0;
-            for axis in 0..input_dimension {
-                channel += projected[axis] * inputs[axis].g[primary];
-            }
-            gradient[primary] = 2.0 * channel;
-        }
-        let hessian = arena.zeros(dimension * dimension);
-        let input_gradient = arena.zeros(input_dimension);
-        let projected_gradient = arena.zeros(input_dimension);
-        for primary_b in 0..dimension {
-            for row in 0..input_dimension {
-                input_gradient[row] = inputs[row].g[primary_b];
-            }
-            coefficients.multiply(input_gradient, projected_gradient);
-            for primary_a in 0..=primary_b {
-                let mut inherited = 0.0;
-                let mut curvature = 0.0;
-                for row in 0..input_dimension {
-                    inherited += projected[row] * inputs[row].h[primary_a * dimension + primary_b];
-                    curvature += inputs[row].g[primary_a] * projected_gradient[row];
-                }
-                let channel = 2.0 * (inherited + curvature);
-                hessian[primary_a * dimension + primary_b] = channel;
-                hessian[primary_b * dimension + primary_a] = channel;
-            }
-        }
-        Self {
-            arena,
-            v: value,
-            g: gradient,
-            h: hessian,
-            affine: false,
-        }
-    }
-
-    #[inline(always)]
-    fn product(&self, right: &Self) -> Self {
-        self.mul(right)
-    }
-
-    #[inline(always)]
-    fn affine_compose(
-        &self,
-        input_scale: f64,
-        input_shift: f64,
-        derivative_stack: [f64; 5],
-    ) -> Self {
-        assert!(input_shift.is_finite(), "affine input shift must be finite");
-        let arena = self.arena;
-        let dimension = self.dimension();
-        let first = derivative_stack[1] * input_scale;
-        let second = derivative_stack[2] * input_scale * input_scale;
-        let gradient = arena_vector(arena, dimension, |i| first * self.g[i]);
-        let hessian = arena_square(arena, dimension, |i, j, ij| {
-            first * self.h[ij] + second * self.g[i] * self.g[j]
-        });
-        Self {
-            arena,
-            v: derivative_stack[0],
-            g: gradient,
-            h: hessian,
-            affine: false,
-        }
-    }
-
-    #[inline(always)]
     fn affine_composed_sum(
         inputs: &[Self],
         input_scales: &[f64],
@@ -1860,103 +1198,6 @@ impl<'arena> RuntimeJetScalar<'arena> for DynamicOrder2<'arena> {
                 stack[1] * input_scale,
                 stack[2] * input_scale * input_scale,
             );
-        }
-        Self {
-            arena,
-            v: value,
-            g: gradient,
-            h: hessian,
-            affine: false,
-        }
-    }
-
-    #[inline(always)]
-    fn shared_multiply_add_affine_composed_sum<const N: usize>(
-        lefts: &[&Self; N],
-        right: &Self,
-        addend: &Self,
-        addend_scales: &[f64; N],
-        input_scales: &[f64; N],
-        derivative_stacks: &[[f64; 5]; N],
-        dimension: usize,
-        arena: &'arena DynamicJetArena,
-    ) -> Self {
-        assert!(
-            lefts.iter().all(|input| {
-                input.dimension() == dimension && std::ptr::eq(input.arena, arena)
-            }) && (N == 0 || (right.dimension() == dimension && std::ptr::eq(right.arena, arena))),
-            "dynamic fused product-composition jets must share dimension and arena"
-        );
-        let addend_live = addend_scales.iter().any(|&scale| scale != 0.0);
-        assert!(
-            !addend_live || (addend.dimension() == dimension && std::ptr::eq(addend.arena, arena)),
-            "live dynamic fused addends must share dimension and arena"
-        );
-        let (representatives, term_sources, source_count) =
-            canonical_shared_source_schedule::<N>(|term, representative| {
-                std::ptr::eq(lefts[term], lefts[representative])
-                    && addend_scales[term] == addend_scales[representative]
-            });
-        let (value, source_derivatives) =
-            aggregate_shared_source_derivatives(&term_sources, input_scales, derivative_stacks);
-        let source_gradients = arena.zeros(source_count * dimension);
-        let gradient = arena.zeros(dimension);
-        let hessian = arena.zeros(dimension * dimension);
-        let mut right_first = 0.0;
-        let mut addend_first = 0.0;
-        for source in 0..source_count {
-            let term = representatives[source];
-            let first = source_derivatives[source][1];
-            right_first += first * lefts[term].v;
-            addend_first += first * addend_scales[term];
-            for primary in 0..dimension {
-                let product_gradient =
-                    lefts[term].v * right.g[primary] + lefts[term].g[primary] * right.v;
-                let inner_gradient = if addend_scales[term] == 0.0 {
-                    product_gradient
-                } else if addend_scales[term] == 1.0 {
-                    product_gradient + addend.g[primary]
-                } else {
-                    product_gradient + addend_scales[term] * addend.g[primary]
-                };
-                source_gradients[source * dimension + primary] = inner_gradient;
-                gradient[primary] += first * lefts[term].g[primary] * right.v;
-            }
-        }
-        if N != 0 {
-            for primary in 0..dimension {
-                gradient[primary] += right_first * right.g[primary];
-            }
-        }
-        if addend_live {
-            for primary in 0..dimension {
-                gradient[primary] += addend_first * addend.g[primary];
-            }
-        }
-        for primary in 0..dimension {
-            for other in primary..dimension {
-                let index = primary * dimension + other;
-                let mut channel = if N == 0 {
-                    0.0
-                } else {
-                    right_first * right.h[index]
-                };
-                if addend_live {
-                    channel += addend_first * addend.h[index];
-                }
-                for source in 0..source_count {
-                    let term = representatives[source];
-                    let local_product_hessian = lefts[term].g[primary] * right.g[other]
-                        + lefts[term].g[other] * right.g[primary]
-                        + lefts[term].h[index] * right.v;
-                    channel += source_derivatives[source][1] * local_product_hessian
-                        + source_derivatives[source][2]
-                            * source_gradients[source * dimension + primary]
-                            * source_gradients[source * dimension + other];
-                }
-                hessian[index] = channel;
-                hessian[other * dimension + primary] = channel;
-            }
         }
         Self {
             arena,
@@ -2009,44 +1250,6 @@ impl<'arena> RuntimeJetScalar<'arena> for DynamicOrder2<'arena> {
         Self {
             arena: self.arena,
             v: self.v * right.v + addend.v,
-            g: gradient,
-            h: hessian,
-            affine: false,
-        }
-    }
-
-    #[inline(always)]
-    fn composed_sum(
-        inputs: &[Self],
-        derivative_stacks: &[[f64; 5]],
-        dimension: usize,
-        arena: &'arena DynamicJetArena,
-    ) -> Self {
-        assert_eq!(inputs.len(), derivative_stacks.len());
-        assert!(
-            inputs.iter().all(|input| {
-                input.dimension() == dimension && std::ptr::eq(input.arena, arena)
-            }),
-            "dynamic composed-sum jets must share dimension and arena"
-        );
-        let mut value = 0.0;
-        for stack in derivative_stacks {
-            value += stack[0];
-        }
-        // One input at a time over whole channels, adding the terms to each
-        // entry in the same order as a per-entry loop over the inputs, so the
-        // result is bit-identical to it but the inner loops vectorize.
-        let gradient = arena.zeros(dimension);
-        let hessian = arena.zeros(dimension * dimension);
-        for (input, stack) in inputs.iter().zip(derivative_stacks) {
-            for (total, &channel) in gradient.iter_mut().zip(input.g) {
-                *total += stack[1] * channel;
-            }
-            add_first_second_hessian(hessian, input, stack[1], stack[2]);
-        }
-        Self {
-            arena,
-            v: value,
             g: gradient,
             h: hessian,
             affine: false,
@@ -2485,1071 +1688,6 @@ impl<'arena> RuntimeJetScalar<'arena> for DynamicOneSeed<'arena> {
     }
 }
 
-/// Reusable arena plus lane count for runtime directional batches.
-///
-/// A caller resets this once per row/chunk and evaluates every requested
-/// third- or fourth-derivative contraction in one row-program pass. The bump
-/// retains its largest chunk, so warmed rows do not return to the global
-/// allocator.
-#[derive(Debug)]
-pub struct DynamicJetBatchWorkspace {
-    arena: DynamicJetArena,
-    lanes: usize,
-}
-
-impl DynamicJetBatchWorkspace {
-    /// Create a reusable workspace for `lanes` simultaneous directions.
-    #[must_use]
-    pub fn new(lanes: usize) -> Self {
-        Self {
-            arena: DynamicJetArena::new(),
-            lanes,
-        }
-    }
-
-    /// Reclaim all jet storage and select the next evaluation's lane count.
-    pub fn reset(&mut self, lanes: usize) {
-        self.arena.reset();
-        self.lanes = lanes;
-    }
-
-    /// Bytes retained by the bump allocator after the largest evaluation.
-    #[must_use]
-    pub fn allocated_bytes(&self) -> usize {
-        self.arena.allocated_bytes()
-    }
-
-    /// Allocate a primary array in the same arena as every scalar channel.
-    #[inline(always)]
-    pub fn alloc_slice_fill_with<T>(&self, len: usize, fill: impl FnMut(usize) -> T) -> &mut [T] {
-        self.arena.alloc_slice_fill_with(len, fill)
-    }
-}
-
-/// Runtime-sized batch of one-seed contractions sharing one order-two base.
-///
-/// Lane `l` is algebraically identical to a standalone [`DynamicOneSeed`]
-/// seeded by direction `u_l`, but the value/gradient/Hessian base is evaluated
-/// once rather than once per direction. The output lane's epsilon Hessian is
-/// `sum_c d³f/(dx_a dx_b dx_c) u_l[c]`.
-#[derive(Clone, Copy, Debug)]
-pub struct DynamicOneSeedBatch<'arena> {
-    /// Shared value/gradient/Hessian channels.
-    pub base: DynamicOrder2<'arena>,
-    /// One nilpotent epsilon coefficient per contraction direction.
-    eps: &'arena [DynamicOrder2<'arena>],
-}
-
-impl<'arena> DynamicOneSeedBatch<'arena> {
-    /// Seed one primary across every direction lane.
-    #[inline(always)]
-    #[must_use]
-    pub fn seed_directions(
-        x: f64,
-        axis: usize,
-        dimension: usize,
-        workspace: &'arena DynamicJetBatchWorkspace,
-        mut direction_at: impl FnMut(usize) -> f64,
-    ) -> Self {
-        let eps = workspace
-            .arena
-            .alloc_slice_fill_with(workspace.lanes, |lane| {
-                DynamicOrder2::constant(direction_at(lane), dimension, &workspace.arena)
-            });
-        Self {
-            base: DynamicOrder2::variable(x, axis, dimension, &workspace.arena),
-            eps,
-        }
-    }
-
-    /// Number of simultaneous contraction directions.
-    #[inline(always)]
-    #[must_use]
-    pub fn lanes(&self) -> usize {
-        self.eps.len()
-    }
-
-    /// Row-major contracted-third matrix for one direction lane.
-    #[inline(always)]
-    #[must_use]
-    pub fn contracted_third(&self, lane: usize) -> &[f64] {
-        self.eps[lane].h()
-    }
-
-    #[inline(always)]
-    fn assert_compatible(&self, other: &Self) {
-        self.base.assert_compatible(&other.base);
-        assert_eq!(
-            self.eps.len(),
-            other.eps.len(),
-            "dynamic one-seed batch lane mismatch"
-        );
-    }
-}
-
-impl<'arena> RuntimeJetScalar<'arena> for DynamicOneSeedBatch<'arena> {
-    type Workspace = DynamicJetBatchWorkspace;
-
-    #[inline(always)]
-    fn constant(c: f64, dimension: usize, workspace: &'arena DynamicJetBatchWorkspace) -> Self {
-        let eps = workspace.arena.alloc_slice_fill_with(workspace.lanes, |_| {
-            DynamicOrder2::constant(0.0, dimension, &workspace.arena)
-        });
-        Self {
-            base: DynamicOrder2::constant(c, dimension, &workspace.arena),
-            eps,
-        }
-    }
-
-    #[inline(always)]
-    fn variable(
-        x: f64,
-        axis: usize,
-        dimension: usize,
-        workspace: &'arena DynamicJetBatchWorkspace,
-    ) -> Self {
-        let eps = workspace.arena.alloc_slice_fill_with(workspace.lanes, |_| {
-            DynamicOrder2::constant(0.0, dimension, &workspace.arena)
-        });
-        Self {
-            base: DynamicOrder2::variable(x, axis, dimension, &workspace.arena),
-            eps,
-        }
-    }
-
-    #[inline(always)]
-    fn constant_like(&self, c: f64) -> Self {
-        let eps = self
-            .base
-            .arena
-            .alloc_slice_fill_with(self.lanes(), |_| self.base.constant_like(0.0));
-        Self {
-            base: self.base.constant_like(c),
-            eps,
-        }
-    }
-
-    #[inline(always)]
-    fn with_value(&self, value: f64) -> Self {
-        Self {
-            base: self.base.with_value(value),
-            eps: self.eps,
-        }
-    }
-
-    #[inline(always)]
-    fn dimension(&self) -> usize {
-        self.base.dimension()
-    }
-
-    #[inline(always)]
-    fn value(&self) -> f64 {
-        self.base.value()
-    }
-
-    #[inline(always)]
-    fn add(&self, other: &Self) -> Self {
-        self.assert_compatible(other);
-        let eps = self
-            .base
-            .arena
-            .alloc_slice_fill_with(self.eps.len(), |lane| self.eps[lane].add(&other.eps[lane]));
-        Self {
-            base: self.base.add(&other.base),
-            eps,
-        }
-    }
-
-    #[inline(always)]
-    fn sub(&self, other: &Self) -> Self {
-        self.assert_compatible(other);
-        let eps = self
-            .base
-            .arena
-            .alloc_slice_fill_with(self.eps.len(), |lane| self.eps[lane].sub(&other.eps[lane]));
-        Self {
-            base: self.base.sub(&other.base),
-            eps,
-        }
-    }
-
-    #[inline(always)]
-    fn mul(&self, other: &Self) -> Self {
-        self.assert_compatible(other);
-        // Lane `l` of a product is `base·ε_l' + ε_l·base'`: one block written
-        // once, instead of two products and a sum each streaming their own.
-        let eps = self
-            .base
-            .arena
-            .alloc_slice_fill_with(self.eps.len(), |lane| {
-                DynamicOrder2::scaled_product_sum(
-                    &[1.0, 1.0],
-                    &[self.base, self.eps[lane]],
-                    &[other.eps[lane], other.base],
-                )
-            });
-        Self {
-            base: self.base.mul(&other.base),
-            eps,
-        }
-    }
-
-    /// `addend + Σ_i L_i · f_i(R)` with ONE shared composition point, lane by
-    /// lane, on top of the base type's fused form.
-    ///
-    /// The nilpotent part of `f_i(R)` is `f_i'(R.base)·R.eps_l`, so lane `l` is
-    ///
-    /// ```text
-    /// addend.eps_l + Σ_i L_i.base·f_i'(R.base)·R.eps_l + Σ_i L_i.eps_l·f_i(R.base)
-    ///              = R.eps_l · [Σ_i L_i.base·f_i'(R.base)]  +  Σ_i L_i.eps_l·f_i(R.base)
-    /// ```
-    ///
-    /// and BOTH bracketed sums are the base type's `weighted_compose_sum` at the
-    /// same point `R.base` — the first with the derivative stacks shifted by one,
-    /// the second with the stacks themselves. The first does not depend on the
-    /// lane, so it is formed once for the whole batch. The loop this replaces
-    /// wrote `2N` blocks in EVERY lane and in the base; this writes two shared
-    /// blocks plus three per lane (gam#979).
-    #[inline]
-    fn weighted_compose_sum(
-        lefts: &[Self],
-        right: &Self,
-        derivative_stacks: &[[f64; 5]],
-        addend: &Self,
-    ) -> Self {
-        assert_eq!(
-            lefts.len(),
-            derivative_stacks.len(),
-            "weighted compose sum needs one derivative stack per left factor"
-        );
-        for left in lefts {
-            addend.assert_compatible(left);
-        }
-        addend.assert_compatible(right);
-        let arena = addend.base.arena;
-        let terms = lefts.len();
-        let left_bases: &[DynamicOrder2<'arena>] =
-            arena.alloc_slice_fill_with(terms, |term| lefts[term].base);
-        // `f'` carries the stack shifted by one, exactly as the composed-sum
-        // lowering above derives a lane's multiplier jet.
-        let shifted: &[[f64; 5]] = arena.alloc_slice_fill_with(terms, |term| {
-            let stack = derivative_stacks[term];
-            [stack[1], stack[2], stack[3], stack[4], stack[4]]
-        });
-        let zero = addend.base.constant_like(0.0);
-        // Lane-independent: `Σ_i L_i.base · f_i'(R.base)`, formed once.
-        let derivative_sum =
-            DynamicOrder2::weighted_compose_sum(left_bases, &right.base, shifted, &zero);
-        let eps = arena.alloc_slice_fill_with(addend.eps.len(), |lane| {
-            let left_eps: &[DynamicOrder2<'arena>] =
-                arena.alloc_slice_fill_with(terms, |term| lefts[term].eps[lane]);
-            let carried = DynamicOrder2::weighted_compose_sum(
-                left_eps,
-                &right.base,
-                derivative_stacks,
-                &addend.eps[lane],
-            );
-            derivative_sum.multiply_add(&right.eps[lane], &carried)
-        });
-        Self {
-            base: DynamicOrder2::weighted_compose_sum(
-                left_bases,
-                &right.base,
-                derivative_stacks,
-                &addend.base,
-            ),
-            eps,
-        }
-    }
-
-    #[inline(always)]
-    fn multiply_add(&self, right: &Self, addend: &Self) -> Self {
-        self.assert_compatible(right);
-        self.assert_compatible(addend);
-        let eps = self
-            .base
-            .arena
-            .alloc_slice_fill_with(self.eps.len(), |lane| {
-                DynamicOrder2::product_pair_sum_plus(
-                    &self.base,
-                    &right.eps[lane],
-                    &self.eps[lane],
-                    &right.base,
-                    &addend.eps[lane],
-                )
-            });
-        Self {
-            base: self.base.multiply_add(&right.base, &addend.base),
-            eps,
-        }
-    }
-
-    #[inline(always)]
-    fn linear_combination(
-        inputs: &[Self],
-        weights: &[f64],
-        dimension: usize,
-        workspace: &'arena DynamicJetBatchWorkspace,
-    ) -> Self {
-        assert_eq!(inputs.len(), weights.len());
-        // An empty combination is the zero jet, which is what the generic
-        // default's fold over no terms returns; the fused body below needs a
-        // term to read its arena and lane count from.
-        if inputs.is_empty() {
-            return Self::constant(0.0, dimension, workspace);
-        }
-        let lanes = workspace.lanes;
-        assert!(
-            inputs
-                .iter()
-                .all(|input| input.eps.len() == lanes && input.dimension() == dimension),
-            "dynamic one-seed linear-combination jets must share lanes and dimension"
-        );
-        let arena = &workspace.arena;
-        let bases: &[DynamicOrder2<'arena>] =
-            arena.alloc_slice_fill_with(inputs.len(), |term| inputs[term].base);
-        let eps = arena.alloc_slice_fill_with(lanes, |lane| {
-            let lane_inputs: &[DynamicOrder2<'arena>] =
-                arena.alloc_slice_fill_with(inputs.len(), |term| inputs[term].eps[lane]);
-            DynamicOrder2::linear_combination(lane_inputs, weights, dimension, arena)
-        });
-        Self {
-            base: DynamicOrder2::linear_combination(bases, weights, dimension, arena),
-            eps,
-        }
-    }
-
-    #[inline(always)]
-    fn affine_composed_sum(
-        inputs: &[Self],
-        input_scales: &[f64],
-        derivative_stacks: &[[f64; 5]],
-        dimension: usize,
-        workspace: &'arena DynamicJetBatchWorkspace,
-    ) -> Self {
-        assert_eq!(inputs.len(), input_scales.len());
-        assert_eq!(inputs.len(), derivative_stacks.len());
-        // Same as above: a sum over no terms is the zero jet.
-        if inputs.is_empty() {
-            return Self::constant(0.0, dimension, workspace);
-        }
-        let lanes = workspace.lanes;
-        assert!(
-            inputs
-                .iter()
-                .all(|input| input.eps.len() == lanes && input.dimension() == dimension),
-            "dynamic one-seed composed-sum jets must share lanes and dimension"
-        );
-        let arena = &workspace.arena;
-        let bases: &[DynamicOrder2<'arena>] =
-            arena.alloc_slice_fill_with(inputs.len(), |term| inputs[term].base);
-        // `f_k(s_k x + c_k)` moves lane `l` by `f_k'(·)·s_k·ε_l`: the derivative
-        // jets, with the input scale folded into their stacks, are shared by
-        // every lane and each lane is one scaled product sum.
-        let fprimes: &[DynamicOrder2<'arena>] = arena.alloc_slice_fill_with(inputs.len(), |term| {
-            let scale = input_scales[term];
-            let stack = derivative_stacks[term];
-            inputs[term].base.compose_unary([
-                stack[1] * scale,
-                stack[2] * scale * scale,
-                stack[3] * scale * scale * scale,
-                stack[4] * scale * scale * scale * scale,
-                stack[4] * scale * scale * scale * scale,
-            ])
-        });
-        let ones: &[f64] = arena.alloc_slice_fill_with(inputs.len(), |_| 1.0);
-        let eps = arena.alloc_slice_fill_with(lanes, |lane| {
-            let lane_inputs: &[DynamicOrder2<'arena>] =
-                arena.alloc_slice_fill_with(inputs.len(), |term| inputs[term].eps[lane]);
-            DynamicOrder2::scaled_product_sum(ones, fprimes, lane_inputs)
-        });
-        Self {
-            base: DynamicOrder2::affine_composed_sum(
-                bases,
-                input_scales,
-                derivative_stacks,
-                dimension,
-                arena,
-            ),
-            eps,
-        }
-    }
-
-    #[inline(always)]
-    fn neg(&self) -> Self {
-        self.scale(-1.0)
-    }
-
-    #[inline(always)]
-    fn scale(&self, scale: f64) -> Self {
-        let eps = self
-            .base
-            .arena
-            .alloc_slice_fill_with(self.eps.len(), |lane| self.eps[lane].scale(scale));
-        Self {
-            base: self.base.scale(scale),
-            eps,
-        }
-    }
-
-    #[inline(always)]
-    fn compose_unary(&self, derivatives: [f64; 5]) -> Self {
-        let fprime = self.base.compose_unary([
-            derivatives[1],
-            derivatives[2],
-            derivatives[3],
-            derivatives[4],
-            derivatives[4],
-        ]);
-        let eps = self
-            .base
-            .arena
-            .alloc_slice_fill_with(self.eps.len(), |lane| fprime.mul(&self.eps[lane]));
-        Self {
-            base: self.base.compose_unary(derivatives),
-            eps,
-        }
-    }
-}
-
-/// Runtime-sized batch of two-seed contractions sharing one order-two base.
-///
-/// Lane `l` is algebraically identical to a standalone [`DynamicTwoSeed`]
-/// seeded by the direction pair `(u_l, v_l)`, while the base row expression is
-/// traversed once for the entire pair batch. Storage is `O(lanes * K^2)`; no
-/// dense fourth-order tensor is formed.
-#[derive(Clone, Copy, Debug)]
-pub struct DynamicTwoSeedBatch<'arena> {
-    /// Shared value/gradient/Hessian channels.
-    pub base: DynamicOrder2<'arena>,
-    eps: &'arena [DynamicOrder2<'arena>],
-    del: &'arena [DynamicOrder2<'arena>],
-    eps_del: &'arena [DynamicOrder2<'arena>],
-}
-
-impl<'arena> DynamicTwoSeedBatch<'arena> {
-    /// Seed one primary across every direction-pair lane.
-    #[inline(always)]
-    #[must_use]
-    pub fn seed_direction_pairs(
-        x: f64,
-        axis: usize,
-        dimension: usize,
-        workspace: &'arena DynamicJetBatchWorkspace,
-        mut direction_pair_at: impl FnMut(usize) -> (f64, f64),
-    ) -> Self {
-        let directions = workspace
-            .arena
-            .alloc_slice_fill_with(workspace.lanes, |lane| direction_pair_at(lane));
-        let eps = workspace
-            .arena
-            .alloc_slice_fill_with(workspace.lanes, |lane| {
-                DynamicOrder2::constant(directions[lane].0, dimension, &workspace.arena)
-            });
-        let del = workspace
-            .arena
-            .alloc_slice_fill_with(workspace.lanes, |lane| {
-                DynamicOrder2::constant(directions[lane].1, dimension, &workspace.arena)
-            });
-        let eps_del = workspace.arena.alloc_slice_fill_with(workspace.lanes, |_| {
-            DynamicOrder2::constant(0.0, dimension, &workspace.arena)
-        });
-        Self {
-            base: DynamicOrder2::variable(x, axis, dimension, &workspace.arena),
-            eps,
-            del,
-            eps_del,
-        }
-    }
-
-    /// Seed one primary that moves by `gradient[a]` along the `a`-th free axis,
-    /// across every direction-pair lane (gam#2922).
-    ///
-    /// [`Self::seed_direction_pairs`] takes the free axes to be the primaries
-    /// themselves. Here they are directions `d_1..d_m` of the primary space, with
-    /// `gradient[a]` this primary's component of `d_a`. Each lane's
-    /// [`Self::contracted_fourth`] is then the fourth contraction projected onto
-    /// those directions, `T4[u, v, d_a, d_b]`, carried at `m²` order-two
-    /// coefficients per node instead of one per pair of primaries.
-    #[inline(always)]
-    #[must_use]
-    pub fn seed_direction_pairs_along(
-        x: f64,
-        gradient: &[f64],
-        workspace: &'arena DynamicJetBatchWorkspace,
-        mut direction_pair_at: impl FnMut(usize) -> (f64, f64),
-    ) -> Self {
-        let dimension = gradient.len();
-        let directions = workspace
-            .arena
-            .alloc_slice_fill_with(workspace.lanes, |lane| direction_pair_at(lane));
-        let eps = workspace
-            .arena
-            .alloc_slice_fill_with(workspace.lanes, |lane| {
-                DynamicOrder2::constant(directions[lane].0, dimension, &workspace.arena)
-            });
-        let del = workspace
-            .arena
-            .alloc_slice_fill_with(workspace.lanes, |lane| {
-                DynamicOrder2::constant(directions[lane].1, dimension, &workspace.arena)
-            });
-        let eps_del = workspace.arena.alloc_slice_fill_with(workspace.lanes, |_| {
-            DynamicOrder2::constant(0.0, dimension, &workspace.arena)
-        });
-        Self {
-            base: DynamicOrder2::from_channel_functions(
-                x,
-                dimension,
-                &workspace.arena,
-                |axis| gradient[axis],
-                |_, _| 0.0,
-            ),
-            eps,
-            del,
-            eps_del,
-        }
-    }
-
-    /// Number of simultaneous contraction pairs.
-    #[inline(always)]
-    #[must_use]
-    pub fn lanes(&self) -> usize {
-        self.eps.len()
-    }
-
-    /// Row-major contracted-fourth matrix for one direction-pair lane.
-    #[inline(always)]
-    #[must_use]
-    pub fn contracted_fourth(&self, lane: usize) -> &[f64] {
-        self.eps_del[lane].h()
-    }
-
-    #[inline(always)]
-    fn assert_compatible(&self, other: &Self) {
-        self.base.assert_compatible(&other.base);
-        assert_eq!(
-            self.eps.len(),
-            other.eps.len(),
-            "dynamic two-seed batch lane mismatch"
-        );
-        assert_eq!(
-            self.del.len(),
-            self.eps.len(),
-            "dynamic two-seed batch delta mismatch"
-        );
-        assert_eq!(
-            self.eps_del.len(),
-            self.eps.len(),
-            "dynamic two-seed batch cross mismatch"
-        );
-    }
-}
-
-impl<'arena> RuntimeJetScalar<'arena> for DynamicTwoSeedBatch<'arena> {
-    type Workspace = DynamicJetBatchWorkspace;
-
-    #[inline(always)]
-    fn constant(c: f64, dimension: usize, workspace: &'arena Self::Workspace) -> Self {
-        let zero = workspace.arena.alloc_slice_fill_with(workspace.lanes, |_| {
-            DynamicOrder2::constant(0.0, dimension, &workspace.arena)
-        });
-        Self {
-            base: DynamicOrder2::constant(c, dimension, &workspace.arena),
-            eps: zero,
-            del: zero,
-            eps_del: zero,
-        }
-    }
-
-    #[inline(always)]
-    fn variable(x: f64, axis: usize, dimension: usize, workspace: &'arena Self::Workspace) -> Self {
-        let zero = workspace.arena.alloc_slice_fill_with(workspace.lanes, |_| {
-            DynamicOrder2::constant(0.0, dimension, &workspace.arena)
-        });
-        Self {
-            base: DynamicOrder2::variable(x, axis, dimension, &workspace.arena),
-            eps: zero,
-            del: zero,
-            eps_del: zero,
-        }
-    }
-
-    #[inline(always)]
-    fn constant_like(&self, c: f64) -> Self {
-        let zero = self
-            .base
-            .arena
-            .alloc_slice_fill_with(self.lanes(), |_| self.base.constant_like(0.0));
-        Self {
-            base: self.base.constant_like(c),
-            eps: zero,
-            del: zero,
-            eps_del: zero,
-        }
-    }
-
-    #[inline(always)]
-    fn with_value(&self, value: f64) -> Self {
-        Self {
-            base: self.base.with_value(value),
-            eps: self.eps,
-            del: self.del,
-            eps_del: self.eps_del,
-        }
-    }
-
-    #[inline(always)]
-    fn dimension(&self) -> usize {
-        self.base.dimension()
-    }
-
-    #[inline(always)]
-    fn value(&self) -> f64 {
-        self.base.value()
-    }
-
-    #[inline(always)]
-    fn add(&self, other: &Self) -> Self {
-        self.assert_compatible(other);
-        let arena = self.base.arena;
-        let eps =
-            arena.alloc_slice_fill_with(self.lanes(), |lane| self.eps[lane].add(&other.eps[lane]));
-        let del =
-            arena.alloc_slice_fill_with(self.lanes(), |lane| self.del[lane].add(&other.del[lane]));
-        let eps_del = arena.alloc_slice_fill_with(self.lanes(), |lane| {
-            self.eps_del[lane].add(&other.eps_del[lane])
-        });
-        Self {
-            base: self.base.add(&other.base),
-            eps,
-            del,
-            eps_del,
-        }
-    }
-
-    #[inline(always)]
-    fn sub(&self, other: &Self) -> Self {
-        self.assert_compatible(other);
-        let arena = self.base.arena;
-        let eps =
-            arena.alloc_slice_fill_with(self.lanes(), |lane| self.eps[lane].sub(&other.eps[lane]));
-        let del =
-            arena.alloc_slice_fill_with(self.lanes(), |lane| self.del[lane].sub(&other.del[lane]));
-        let eps_del = arena.alloc_slice_fill_with(self.lanes(), |lane| {
-            self.eps_del[lane].sub(&other.eps_del[lane])
-        });
-        Self {
-            base: self.base.sub(&other.base),
-            eps,
-            del,
-            eps_del,
-        }
-    }
-
-    #[inline(always)]
-    fn mul(&self, other: &Self) -> Self {
-        self.assert_compatible(other);
-        let arena = self.base.arena;
-        // Every lane of a product is a sum of order-two products, written as one
-        // block instead of a chain of products and sums that each stream their
-        // own `n + n²` block (gam#2922).
-        let eps = arena.alloc_slice_fill_with(self.lanes(), |lane| {
-            DynamicOrder2::scaled_product_sum(
-                &[1.0, 1.0],
-                &[self.base, self.eps[lane]],
-                &[other.eps[lane], other.base],
-            )
-        });
-        let del = arena.alloc_slice_fill_with(self.lanes(), |lane| {
-            DynamicOrder2::scaled_product_sum(
-                &[1.0, 1.0],
-                &[self.base, self.del[lane]],
-                &[other.del[lane], other.base],
-            )
-        });
-        let eps_del = arena.alloc_slice_fill_with(self.lanes(), |lane| {
-            DynamicOrder2::scaled_product_sum(
-                &[1.0, 1.0, 1.0, 1.0],
-                &[self.base, self.eps[lane], self.del[lane], self.eps_del[lane]],
-                &[
-                    other.eps_del[lane],
-                    other.del[lane],
-                    other.eps[lane],
-                    other.base,
-                ],
-            )
-        });
-        Self {
-            base: self.base.mul(&other.base),
-            eps,
-            del,
-            eps_del,
-        }
-    }
-
-    #[inline(always)]
-    fn neg(&self) -> Self {
-        self.scale(-1.0)
-    }
-
-    #[inline(always)]
-    fn scale(&self, scale: f64) -> Self {
-        let arena = self.base.arena;
-        let eps = arena.alloc_slice_fill_with(self.lanes(), |lane| self.eps[lane].scale(scale));
-        let del = arena.alloc_slice_fill_with(self.lanes(), |lane| self.del[lane].scale(scale));
-        let eps_del =
-            arena.alloc_slice_fill_with(self.lanes(), |lane| self.eps_del[lane].scale(scale));
-        Self {
-            base: self.base.scale(scale),
-            eps,
-            del,
-            eps_del,
-        }
-    }
-
-    #[inline(always)]
-    fn compose_unary(&self, derivatives: [f64; 5]) -> Self {
-        let arena = self.base.arena;
-        let fprime = self.base.compose_unary([
-            derivatives[1],
-            derivatives[2],
-            derivatives[3],
-            derivatives[4],
-            derivatives[4],
-        ]);
-        let fsecond = self.base.compose_unary([
-            derivatives[2],
-            derivatives[3],
-            derivatives[4],
-            derivatives[4],
-            derivatives[4],
-        ]);
-        let eps = arena.alloc_slice_fill_with(self.lanes(), |lane| fprime.mul(&self.eps[lane]));
-        let del = arena.alloc_slice_fill_with(self.lanes(), |lane| fprime.mul(&self.del[lane]));
-        let eps_del = arena.alloc_slice_fill_with(self.lanes(), |lane| {
-            let spread = self.eps[lane].mul(&self.del[lane]);
-            DynamicOrder2::scaled_product_sum(
-                &[1.0, 1.0],
-                &[fsecond, fprime],
-                &[spread, self.eps_del[lane]],
-            )
-        });
-        Self {
-            base: self.base.compose_unary(derivatives),
-            eps,
-            del,
-            eps_del,
-        }
-    }
-
-    #[inline(always)]
-    fn multiply_add(&self, right: &Self, addend: &Self) -> Self {
-        self.assert_compatible(right);
-        self.assert_compatible(addend);
-        let arena = self.base.arena;
-        let eps = arena.alloc_slice_fill_with(self.lanes(), |lane| {
-            DynamicOrder2::product_pair_sum_plus(
-                &self.base,
-                &right.eps[lane],
-                &self.eps[lane],
-                &right.base,
-                &addend.eps[lane],
-            )
-        });
-        let del = arena.alloc_slice_fill_with(self.lanes(), |lane| {
-            DynamicOrder2::product_pair_sum_plus(
-                &self.base,
-                &right.del[lane],
-                &self.del[lane],
-                &right.base,
-                &addend.del[lane],
-            )
-        });
-        let eps_del = arena.alloc_slice_fill_with(self.lanes(), |lane| {
-            let crossed = DynamicOrder2::product_pair_sum_plus(
-                &self.eps[lane],
-                &right.del[lane],
-                &self.del[lane],
-                &right.eps[lane],
-                &addend.eps_del[lane],
-            );
-            DynamicOrder2::product_pair_sum_plus(
-                &self.base,
-                &right.eps_del[lane],
-                &self.eps_del[lane],
-                &right.base,
-                &crossed,
-            )
-        });
-        Self {
-            base: self.base.multiply_add(&right.base, &addend.base),
-            eps,
-            del,
-            eps_del,
-        }
-    }
-
-    #[inline(always)]
-    fn linear_combination(
-        inputs: &[Self],
-        weights: &[f64],
-        dimension: usize,
-        workspace: &'arena DynamicJetBatchWorkspace,
-    ) -> Self {
-        assert_eq!(inputs.len(), weights.len());
-        // An empty combination is the zero jet, which is what the generic
-        // default's fold over no terms returns.
-        if inputs.is_empty() {
-            return Self::constant(0.0, dimension, workspace);
-        }
-        let lanes = workspace.lanes;
-        assert!(
-            inputs
-                .iter()
-                .all(|input| input.lanes() == lanes && input.dimension() == dimension),
-            "dynamic two-seed linear-combination jets must share lanes and dimension"
-        );
-        let arena = &workspace.arena;
-        let bases: &[DynamicOrder2<'arena>] =
-            arena.alloc_slice_fill_with(inputs.len(), |term| inputs[term].base);
-        let eps = arena.alloc_slice_fill_with(lanes, |lane| {
-            let terms: &[DynamicOrder2<'arena>] =
-                arena.alloc_slice_fill_with(inputs.len(), |term| inputs[term].eps[lane]);
-            DynamicOrder2::linear_combination(terms, weights, dimension, arena)
-        });
-        let del = arena.alloc_slice_fill_with(lanes, |lane| {
-            let terms: &[DynamicOrder2<'arena>] =
-                arena.alloc_slice_fill_with(inputs.len(), |term| inputs[term].del[lane]);
-            DynamicOrder2::linear_combination(terms, weights, dimension, arena)
-        });
-        let eps_del = arena.alloc_slice_fill_with(lanes, |lane| {
-            let terms: &[DynamicOrder2<'arena>] =
-                arena.alloc_slice_fill_with(inputs.len(), |term| inputs[term].eps_del[lane]);
-            DynamicOrder2::linear_combination(terms, weights, dimension, arena)
-        });
-        Self {
-            base: DynamicOrder2::linear_combination(bases, weights, dimension, arena),
-            eps,
-            del,
-            eps_del,
-        }
-    }
-
-    /// `addend + Σ_i L_i · f_i(R)` with ONE shared composition point, lane by
-    /// lane, on top of the base type's fused form.
-    ///
-    /// With `X = b + ε·e + δ·d + εδ·c`, `f(R)` carries `f'(R.b)·R.e` in ε and
-    /// `f''(R.b)·R.e·R.d + f'(R.b)·R.c` in εδ, so
-    ///
-    /// ```text
-    /// ε_l  = Σ_i L_i.e·f_i(R.b) + R.e·[Σ_i L_i.b·f_i'(R.b)]
-    /// εδ_l = Σ_i L_i.c·f_i(R.b) + R.d·[Σ_i L_i.e·f_i'(R.b)] + R.e·[Σ_i L_i.d·f_i'(R.b)]
-    ///      + R.e·R.d·[Σ_i L_i.b·f_i''(R.b)] + R.c·[Σ_i L_i.b·f_i'(R.b)]
-    /// ```
-    ///
-    /// and every bracket is the base type's `weighted_compose_sum` at `R.b`, with
-    /// the stacks shifted by one or two. The two brackets over `L_i.b` do not
-    /// depend on the lane, so they are formed once. The loop this replaces wrote
-    /// `O(N)` blocks in every channel of every lane: on the flexible
-    /// marginal-slope row's link-deviation loop that was 59.78% of an exact
-    /// Jeffreys completion cycle's samples, streaming blocks in memmove
-    /// (gam#2922).
-    #[inline]
-    fn weighted_compose_sum(
-        lefts: &[Self],
-        right: &Self,
-        derivative_stacks: &[[f64; 5]],
-        addend: &Self,
-    ) -> Self {
-        assert_eq!(
-            lefts.len(),
-            derivative_stacks.len(),
-            "weighted compose sum needs one derivative stack per left factor"
-        );
-        for left in lefts {
-            addend.assert_compatible(left);
-        }
-        addend.assert_compatible(right);
-        let arena = addend.base.arena;
-        let terms = lefts.len();
-        let left_bases: &[DynamicOrder2<'arena>] =
-            arena.alloc_slice_fill_with(terms, |term| lefts[term].base);
-        let first: &[[f64; 5]] = arena.alloc_slice_fill_with(terms, |term| {
-            let stack = derivative_stacks[term];
-            [stack[1], stack[2], stack[3], stack[4], stack[4]]
-        });
-        let second: &[[f64; 5]] = arena.alloc_slice_fill_with(terms, |term| {
-            let stack = derivative_stacks[term];
-            [stack[2], stack[3], stack[4], stack[4], stack[4]]
-        });
-        let zero = addend.base.constant_like(0.0);
-        let base_first = DynamicOrder2::weighted_compose_sum(left_bases, &right.base, first, &zero);
-        let base_second =
-            DynamicOrder2::weighted_compose_sum(left_bases, &right.base, second, &zero);
-        let lanes = addend.lanes();
-        let eps = arena.alloc_slice_fill_with(lanes, |lane| {
-            let left_eps: &[DynamicOrder2<'arena>] =
-                arena.alloc_slice_fill_with(terms, |term| lefts[term].eps[lane]);
-            let carried = DynamicOrder2::weighted_compose_sum(
-                left_eps,
-                &right.base,
-                derivative_stacks,
-                &addend.eps[lane],
-            );
-            base_first.multiply_add(&right.eps[lane], &carried)
-        });
-        let del = arena.alloc_slice_fill_with(lanes, |lane| {
-            let left_del: &[DynamicOrder2<'arena>] =
-                arena.alloc_slice_fill_with(terms, |term| lefts[term].del[lane]);
-            let carried = DynamicOrder2::weighted_compose_sum(
-                left_del,
-                &right.base,
-                derivative_stacks,
-                &addend.del[lane],
-            );
-            base_first.multiply_add(&right.del[lane], &carried)
-        });
-        let eps_del = arena.alloc_slice_fill_with(lanes, |lane| {
-            let left_eps: &[DynamicOrder2<'arena>] =
-                arena.alloc_slice_fill_with(terms, |term| lefts[term].eps[lane]);
-            let left_del: &[DynamicOrder2<'arena>] =
-                arena.alloc_slice_fill_with(terms, |term| lefts[term].del[lane]);
-            let left_eps_del: &[DynamicOrder2<'arena>] =
-                arena.alloc_slice_fill_with(terms, |term| lefts[term].eps_del[lane]);
-            let carried = DynamicOrder2::weighted_compose_sum(
-                left_eps_del,
-                &right.base,
-                derivative_stacks,
-                &addend.eps_del[lane],
-            );
-            let eps_first = DynamicOrder2::weighted_compose_sum(left_eps, &right.base, first, &zero);
-            let del_first = DynamicOrder2::weighted_compose_sum(left_del, &right.base, first, &zero);
-            let crossed = DynamicOrder2::product_pair_sum_plus(
-                &eps_first,
-                &right.del[lane],
-                &del_first,
-                &right.eps[lane],
-                &carried,
-            );
-            let spread = right.eps[lane].mul(&right.del[lane]);
-            DynamicOrder2::product_pair_sum_plus(
-                &base_second,
-                &spread,
-                &base_first,
-                &right.eps_del[lane],
-                &crossed,
-            )
-        });
-        Self {
-            base: DynamicOrder2::weighted_compose_sum(
-                left_bases,
-                &right.base,
-                derivative_stacks,
-                &addend.base,
-            ),
-            eps,
-            del,
-            eps_del,
-        }
-    }
-
-    #[inline(always)]
-    fn affine_composed_sum(
-        inputs: &[Self],
-        input_scales: &[f64],
-        derivative_stacks: &[[f64; 5]],
-        dimension: usize,
-        workspace: &'arena DynamicJetBatchWorkspace,
-    ) -> Self {
-        assert_eq!(inputs.len(), input_scales.len());
-        assert_eq!(inputs.len(), derivative_stacks.len());
-        // A sum over no terms is the zero jet.
-        if inputs.is_empty() {
-            return Self::constant(0.0, dimension, workspace);
-        }
-        let lanes = workspace.lanes;
-        assert!(
-            inputs
-                .iter()
-                .all(|input| input.lanes() == lanes && input.dimension() == dimension),
-            "dynamic two-seed composed-sum jets must share lanes and dimension"
-        );
-        let arena = &workspace.arena;
-        let terms = inputs.len();
-        let bases: &[DynamicOrder2<'arena>] =
-            arena.alloc_slice_fill_with(terms, |term| inputs[term].base);
-        // `g_k = f_k(s_k·x + c_k)` moves ε by `g_k'·ε` and εδ by
-        // `g_k''·ε·δ + g_k'·εδ`, with `g_k' = s_k·f_k'` and `g_k'' = s_k²·f_k''`
-        // as order-two jets of the base. Both are shared by every lane, and each
-        // lane channel is one scaled product sum.
-        let firsts: &[DynamicOrder2<'arena>] = arena.alloc_slice_fill_with(terms, |term| {
-            let scale = input_scales[term];
-            let stack = derivative_stacks[term];
-            inputs[term].base.compose_unary([
-                stack[1] * scale,
-                stack[2] * scale * scale,
-                stack[3] * scale * scale * scale,
-                stack[4] * scale * scale * scale * scale,
-                stack[4] * scale * scale * scale * scale,
-            ])
-        });
-        let seconds: &[DynamicOrder2<'arena>] = arena.alloc_slice_fill_with(terms, |term| {
-            let scale = input_scales[term];
-            let stack = derivative_stacks[term];
-            inputs[term].base.compose_unary([
-                stack[2] * scale * scale,
-                stack[3] * scale * scale * scale,
-                stack[4] * scale * scale * scale * scale,
-                stack[4] * scale * scale * scale * scale,
-                stack[4] * scale * scale * scale * scale,
-            ])
-        });
-        let ones: &[f64] = arena.alloc_slice_fill_with(terms, |_| 1.0);
-        let both_ones: &[f64] = arena.alloc_slice_fill_with(2 * terms, |_| 1.0);
-        let curvature_then_slope: &[DynamicOrder2<'arena>] =
-            arena.alloc_slice_fill_with(2 * terms, |slot| {
-                if slot < terms {
-                    seconds[slot]
-                } else {
-                    firsts[slot - terms]
-                }
-            });
-        let eps = arena.alloc_slice_fill_with(lanes, |lane| {
-            let lane_inputs: &[DynamicOrder2<'arena>] =
-                arena.alloc_slice_fill_with(terms, |term| inputs[term].eps[lane]);
-            DynamicOrder2::scaled_product_sum(ones, firsts, lane_inputs)
-        });
-        let del = arena.alloc_slice_fill_with(lanes, |lane| {
-            let lane_inputs: &[DynamicOrder2<'arena>] =
-                arena.alloc_slice_fill_with(terms, |term| inputs[term].del[lane]);
-            DynamicOrder2::scaled_product_sum(ones, firsts, lane_inputs)
-        });
-        let eps_del = arena.alloc_slice_fill_with(lanes, |lane| {
-            let lane_inputs: &[DynamicOrder2<'arena>] =
-                arena.alloc_slice_fill_with(2 * terms, |slot| {
-                    if slot < terms {
-                        inputs[slot].eps[lane].mul(&inputs[slot].del[lane])
-                    } else {
-                        inputs[slot - terms].eps_del[lane]
-                    }
-                });
-            DynamicOrder2::scaled_product_sum(both_ones, curvature_then_slope, lane_inputs)
-        });
-        Self {
-            base: DynamicOrder2::affine_composed_sum(
-                bases,
-                input_scales,
-                derivative_stacks,
-                dimension,
-                arena,
-            ),
-            eps,
-            del,
-            eps_del,
-        }
-    }
-}
-
 /// Runtime-sized two-seed scalar for a Hessian-contracted fourth derivative.
 #[derive(Clone, Copy, Debug)]
 pub struct DynamicTwoSeed<'arena> {
@@ -3723,267 +1861,6 @@ impl<'arena> RuntimeJetScalar<'arena> for DynamicTwoSeed<'arena> {
     }
 }
 
-/// Runtime-sized batch of three-seed contractions for a Hessian-contracted
-/// fifth derivative: one shared direction pair and one laned third direction.
-///
-/// ε, δ and γ are nilpotent (`ε² = δ² = γ² = 0`) with every mixed product
-/// retained. Seeding ε with `u`, δ with `v` and lane `l`'s γ with `w_l` makes
-/// lane `l`'s εδγ Hessian channel the contracted fifth
-/// `Σ_{cde} ℓ_{abcde} u_c v_d w_{l,e}`, and the shared εδ Hessian channel the
-/// contracted fourth `Σ_{cd} ℓ_{abcd} u_c v_d`. A channel without γ does not
-/// depend on the lane, so value, ε, δ and εδ are stored once and only the four
-/// γ-carrying channels are laned: `O((4 + 4·lanes)·K²)` storage, and the
-/// all-axes slab `{D³H[u, v, e_c]}` is one evaluation with `w_l = e_l`.
-///
-/// A unary composition at this order reads the outer function through `f⁽⁵⁾`,
-/// so the algebra composes only through [`Self::compose_unary_fifth`].
-#[derive(Clone, Copy, Debug)]
-pub struct DynamicThreeSeedBatch<'arena> {
-    /// Shared value/gradient/Hessian channels.
-    pub base: DynamicOrder2<'arena>,
-    eps: DynamicOrder2<'arena>,
-    del: DynamicOrder2<'arena>,
-    eps_del: DynamicOrder2<'arena>,
-    gam: &'arena [DynamicOrder2<'arena>],
-    eps_gam: &'arena [DynamicOrder2<'arena>],
-    del_gam: &'arena [DynamicOrder2<'arena>],
-    eps_del_gam: &'arena [DynamicOrder2<'arena>],
-}
-
-impl<'arena> DynamicThreeSeedBatch<'arena> {
-    /// Seed one primary with the shared pair `(u_axis, v_axis)` and one third
-    /// direction component per lane.
-    #[inline(always)]
-    #[must_use]
-    pub fn seed_direction_triples(
-        x: f64,
-        axis: usize,
-        dimension: usize,
-        workspace: &'arena DynamicJetBatchWorkspace,
-        u_axis: f64,
-        v_axis: f64,
-        mut third_at: impl FnMut(usize) -> f64,
-    ) -> Self {
-        let arena = &workspace.arena;
-        let zero = DynamicOrder2::constant(0.0, dimension, arena);
-        let zeros = arena.alloc_slice_fill_with(workspace.lanes, |_| zero);
-        Self {
-            base: DynamicOrder2::variable(x, axis, dimension, arena),
-            eps: DynamicOrder2::constant(u_axis, dimension, arena),
-            del: DynamicOrder2::constant(v_axis, dimension, arena),
-            eps_del: zero,
-            gam: arena.alloc_slice_fill_with(workspace.lanes, |lane| {
-                DynamicOrder2::constant(third_at(lane), dimension, arena)
-            }),
-            eps_gam: zeros,
-            del_gam: zeros,
-            eps_del_gam: zeros,
-        }
-    }
-
-    /// A constant with every derivative channel exactly zero.
-    #[inline(always)]
-    #[must_use]
-    pub fn constant(c: f64, dimension: usize, workspace: &'arena DynamicJetBatchWorkspace) -> Self {
-        let arena = &workspace.arena;
-        let zero = DynamicOrder2::constant(0.0, dimension, arena);
-        let zeros = arena.alloc_slice_fill_with(workspace.lanes, |_| zero);
-        Self {
-            base: DynamicOrder2::constant(c, dimension, arena),
-            eps: zero,
-            del: zero,
-            eps_del: zero,
-            gam: zeros,
-            eps_gam: zeros,
-            del_gam: zeros,
-            eps_del_gam: zeros,
-        }
-    }
-
-    /// Number of laned third directions.
-    #[inline(always)]
-    #[must_use]
-    pub fn lanes(&self) -> usize {
-        self.gam.len()
-    }
-
-    /// Row-major contracted fifth `Σ_{cde} ℓ_{abcde} u_c v_d w_{l,e}` of lane `l`.
-    #[inline(always)]
-    #[must_use]
-    pub fn contracted_fifth(&self, lane: usize) -> &[f64] {
-        self.eps_del_gam[lane].h()
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub fn dimension(&self) -> usize {
-        self.base.g.len()
-    }
-
-    #[inline(always)]
-    fn assert_compatible(&self, other: &Self) {
-        self.base.assert_compatible(&other.base);
-        assert_eq!(
-            self.gam.len(),
-            other.gam.len(),
-            "dynamic three-seed batch lane mismatch"
-        );
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub fn add(&self, other: &Self) -> Self {
-        self.assert_compatible(other);
-        let arena = self.base.arena;
-        let lanes = self.lanes();
-        Self {
-            base: self.base.add(&other.base),
-            eps: self.eps.add(&other.eps),
-            del: self.del.add(&other.del),
-            eps_del: self.eps_del.add(&other.eps_del),
-            gam: arena.alloc_slice_fill_with(lanes, |l| self.gam[l].add(&other.gam[l])),
-            eps_gam: arena.alloc_slice_fill_with(lanes, |l| self.eps_gam[l].add(&other.eps_gam[l])),
-            del_gam: arena.alloc_slice_fill_with(lanes, |l| self.del_gam[l].add(&other.del_gam[l])),
-            eps_del_gam: arena
-                .alloc_slice_fill_with(lanes, |l| self.eps_del_gam[l].add(&other.eps_del_gam[l])),
-        }
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub fn sub(&self, other: &Self) -> Self {
-        self.assert_compatible(other);
-        let arena = self.base.arena;
-        let lanes = self.lanes();
-        Self {
-            base: self.base.sub(&other.base),
-            eps: self.eps.sub(&other.eps),
-            del: self.del.sub(&other.del),
-            eps_del: self.eps_del.sub(&other.eps_del),
-            gam: arena.alloc_slice_fill_with(lanes, |l| self.gam[l].sub(&other.gam[l])),
-            eps_gam: arena.alloc_slice_fill_with(lanes, |l| self.eps_gam[l].sub(&other.eps_gam[l])),
-            del_gam: arena.alloc_slice_fill_with(lanes, |l| self.del_gam[l].sub(&other.del_gam[l])),
-            eps_del_gam: arena
-                .alloc_slice_fill_with(lanes, |l| self.eps_del_gam[l].sub(&other.eps_del_gam[l])),
-        }
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub fn scale(&self, s: f64) -> Self {
-        let arena = self.base.arena;
-        let lanes = self.lanes();
-        Self {
-            base: self.base.scale(s),
-            eps: self.eps.scale(s),
-            del: self.del.scale(s),
-            eps_del: self.eps_del.scale(s),
-            gam: arena.alloc_slice_fill_with(lanes, |l| self.gam[l].scale(s)),
-            eps_gam: arena.alloc_slice_fill_with(lanes, |l| self.eps_gam[l].scale(s)),
-            del_gam: arena.alloc_slice_fill_with(lanes, |l| self.del_gam[l].scale(s)),
-            eps_del_gam: arena.alloc_slice_fill_with(lanes, |l| self.eps_del_gam[l].scale(s)),
-        }
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub fn neg(&self) -> Self {
-        self.scale(-1.0)
-    }
-
-    /// Exact truncated product: every monomial of `{ε, δ, γ}` collects the
-    /// products of its complementary factor pairs.
-    #[inline(always)]
-    #[must_use]
-    pub fn mul(&self, other: &Self) -> Self {
-        self.assert_compatible(other);
-        let arena = self.base.arena;
-        let lanes = self.lanes();
-        let (xb, xe, xd, xed) = (&self.base, &self.eps, &self.del, &self.eps_del);
-        let (yb, ye, yd, yed) = (&other.base, &other.eps, &other.del, &other.eps_del);
-        Self {
-            base: xb.mul(yb),
-            eps: xb.mul(ye).add(&xe.mul(yb)),
-            del: xb.mul(yd).add(&xd.mul(yb)),
-            eps_del: xb
-                .mul(yed)
-                .add(&xe.mul(yd))
-                .add(&xd.mul(ye))
-                .add(&xed.mul(yb)),
-            gam: arena.alloc_slice_fill_with(lanes, |l| {
-                xb.mul(&other.gam[l]).add(&self.gam[l].mul(yb))
-            }),
-            eps_gam: arena.alloc_slice_fill_with(lanes, |l| {
-                xb.mul(&other.eps_gam[l])
-                    .add(&xe.mul(&other.gam[l]))
-                    .add(&self.gam[l].mul(ye))
-                    .add(&self.eps_gam[l].mul(yb))
-            }),
-            del_gam: arena.alloc_slice_fill_with(lanes, |l| {
-                xb.mul(&other.del_gam[l])
-                    .add(&xd.mul(&other.gam[l]))
-                    .add(&self.gam[l].mul(yd))
-                    .add(&self.del_gam[l].mul(yb))
-            }),
-            eps_del_gam: arena.alloc_slice_fill_with(lanes, |l| {
-                xb.mul(&other.eps_del_gam[l])
-                    .add(&xe.mul(&other.del_gam[l]))
-                    .add(&xd.mul(&other.eps_gam[l]))
-                    .add(&self.gam[l].mul(yed))
-                    .add(&xed.mul(&other.gam[l]))
-                    .add(&self.eps_gam[l].mul(yd))
-                    .add(&self.del_gam[l].mul(ye))
-                    .add(&self.eps_del_gam[l].mul(yb))
-            }),
-        }
-    }
-
-    /// Exact unary composition from the certified stack `[f, f′, f″, f‴, f⁗]`
-    /// and `f⁽⁵⁾`, by Faà di Bruno on the nilpotent part:
-    /// the εδγ coefficient is `f′·edc + f″·(e·dc + d·ec + c·ed) + f‴·e·d·c`.
-    #[inline(always)]
-    #[must_use]
-    pub fn compose_unary_fifth(&self, derivatives: [f64; 5], fifth: f64) -> Self {
-        let arena = self.base.arena;
-        let lanes = self.lanes();
-        let [_, d1, d2, d3, d4] = derivatives;
-        // An order-two composition reads only the first three stack entries.
-        let first = self.base.compose_unary([d1, d2, d3, 0.0, 0.0]);
-        let second = self.base.compose_unary([d2, d3, d4, 0.0, 0.0]);
-        let third = self.base.compose_unary([d3, d4, fifth, 0.0, 0.0]);
-        let (e, d, ed) = (&self.eps, &self.del, &self.eps_del);
-        let e_d = e.mul(d);
-        Self {
-            base: self.base.compose_unary(derivatives),
-            eps: first.mul(e),
-            del: first.mul(d),
-            eps_del: first.mul(ed).add(&second.mul(&e_d)),
-            gam: arena.alloc_slice_fill_with(lanes, |l| first.mul(&self.gam[l])),
-            eps_gam: arena.alloc_slice_fill_with(lanes, |l| {
-                first
-                    .mul(&self.eps_gam[l])
-                    .add(&second.mul(&e.mul(&self.gam[l])))
-            }),
-            del_gam: arena.alloc_slice_fill_with(lanes, |l| {
-                first
-                    .mul(&self.del_gam[l])
-                    .add(&second.mul(&d.mul(&self.gam[l])))
-            }),
-            eps_del_gam: arena.alloc_slice_fill_with(lanes, |l| {
-                let c = &self.gam[l];
-                let pairs = e
-                    .mul(&self.del_gam[l])
-                    .add(&d.mul(&self.eps_gam[l]))
-                    .add(&c.mul(ed));
-                first
-                    .mul(&self.eps_del_gam[l])
-                    .add(&second.mul(&pairs))
-                    .add(&third.mul(&e_d.mul(c)))
-            }),
-        }
-    }
-}
-
 // ── Order2<K> ergonomic operator overloads (doc §A.1) ───────────────────
 //
 // The dispersion-family row NLLs are written with `+`/`-`/`*` operators over
@@ -4049,15 +1926,11 @@ impl<const K: usize> std::ops::Neg for Order2<K> {
     }
 }
 
-/// Filtered Hensel lift of a SCALAR implicit state `a(θ)` defined by the
-/// constraint `F(a, θ) = 0`, evaluated in ANY [`JetScalar`] algebra `S` (doc
-/// §11, "A generic implicit-lift operator for every production scalar").
-///
-/// This is the perf-respecting alternative to lifting through a dense
-/// `Tower4<K+1>` (which carries the implicit variable as an extra dense axis):
-/// the state `a` lives directly in the consumer's own `K`-primary algebra
-/// `S` — `Order2<K>` for value/gradient/Hessian, `Tower4<K>` for the full
-/// `t3`/`t4` — never paying for an extra variable.
+/// Filtered Hensel lift of a scalar implicit state `a(θ)` defined by the
+/// constraint `F(a, θ) = 0`, in the caller's own [`RuntimeJetScalar`] algebra.
+/// One row expression serves a value/gradient/Hessian ([`DynamicOrder2`]), a
+/// contracted third ([`DynamicOneSeed`]) and a contracted fourth
+/// ([`DynamicTwoSeed`]), and the state never becomes an extra derivative axis.
 ///
 /// **Method.** Fixed-Jacobian Newton in the nilpotent algebra. By the
 /// filtered-lift theorem (doc §11.1), if `F_a := ∂F/∂a(a₀, θ₀)` is the primal
@@ -4065,39 +1938,14 @@ impl<const K: usize> std::ops::Neg for Order2<K> {
 /// `A ← A − inv_fa · F(A, θ)` raises the filtration degree of the residual by
 /// at least one per step: each step kills exactly one graded layer. Starting
 /// from `A = const(a₀)` (whose residual lies in `F¹` because `θ − θ₀ ∈ 𝔫`),
-/// `iters` equal to the algebra's nilpotency order returns the *exact* lifted
-/// jet (`Order2`: 2, `OneSeed`: 3, `Tower4`/`TwoSeed`: 4). The value channel of
-/// `A` never moves — `F(A, θ).value() = F(a₀, θ₀) = 0` at the certified root —
+/// `iters` equal to the algebra's nilpotency order (two, three and four for the
+/// scalars above) returns the *exact* lifted jet. The value channel of `A`
+/// never moves, because `F(A, θ).value() = F(a₀, θ₀) = 0` at the certified root,
 /// so a caller may precompute every primitive's derivative stack at the fixed
 /// base index once and let the cheap polynomial composition repeat per step.
 ///
 /// `f` evaluates the constraint `F(a, θ)` in `S` (capturing the seeded
 /// parameter jets `θ`); `a0` is the certified scalar root `F(a₀, θ₀) ≈ 0`.
-pub fn filtered_implicit_solve_scalar<const K: usize, S: JetScalar<K>>(
-    a0: f64,
-    inv_fa: f64,
-    iters: usize,
-    f: impl Fn(&S) -> S,
-) -> S {
-    let mut a = S::constant(a0);
-    for _ in 0..iters {
-        let residual = f(&a);
-        a = a.sub(&residual.scale(inv_fa));
-    }
-    a
-}
-
-// ── PatternedOrder2<P, K, H>: compile-time sparse Hessian ───────────────
-
-/// Runtime-dimension form of [`filtered_implicit_solve_scalar`].
-///
-/// The state is lifted directly in the caller's [`RuntimeJetScalar`] algebra,
-/// so one row expression can serve a runtime-sized value/gradient/Hessian
-/// evaluation (`DynamicOrder2`), a Hessian-contracted third derivative
-/// (`DynamicOneSeed`), and a Hessian-contracted fourth derivative
-/// (`DynamicTwoSeed`). `iters` is the algebra's nilpotency order: two, three,
-/// and four respectively. No implicit axis is appended to the derivative
-/// storage.
 pub fn filtered_implicit_solve_runtime_scalar<'arena, S: RuntimeJetScalar<'arena>>(
     a0: f64,
     inv_fa: f64,
@@ -4112,253 +1960,6 @@ pub fn filtered_implicit_solve_runtime_scalar<'arena, S: RuntimeJetScalar<'arena
         a = a.sub(&residual.scale(inv_fa));
     }
     a
-}
-
-/// Compile-time upper-triangle Hessian pattern for [`PatternedOrder2`].
-///
-/// `PAIRS` contains exactly the `(row, column)` channels a row program can
-/// produce, with `row <= column`.  Pointwise Taylor algebra never couples one
-/// Hessian pair through another: output `H[i,j]` depends only on the two input
-/// `H[i,j]` channels and their `g[i]`/`g[j]` channels.  It is therefore exact to
-/// omit structurally impossible pairs rather than multiplying their zeros.
-pub trait HessianPattern<const K: usize, const H: usize> {
-    const PAIRS: [(usize, usize); H];
-    const PAIR_BITS: [[u128; K]; K];
-}
-
-/// Build the symmetric axis-pair → patterned-slot lookup used by dependency
-/// propagation in [`PatternedOrder2`].
-pub const fn hessian_pair_bits<const K: usize, const H: usize>(
-    pairs: [(usize, usize); H],
-) -> [[u128; K]; K] {
-    let mut table = [[0u128; K]; K];
-    let mut slot = 0;
-    while slot < H {
-        let (i, j) = pairs[slot];
-        let bit = 1u128 << slot;
-        table[i][j] = bit;
-        table[j][i] = bit;
-        slot += 1;
-    }
-    table
-}
-
-/// Exact order-two jet with a dense gradient and a compile-time patterned
-/// upper-triangle Hessian.
-///
-/// This carries `1 + K + H` scalars instead of `1 + K + K²`.  Its arithmetic is
-/// the same Leibniz/Faà-di-Bruno algebra as [`Order2`], evaluated only for the
-/// Hessian pairs declared by `P`.  A family row NLL remains written once over
-/// [`JetScalar`]; the pattern is an execution schedule, not a second derivative
-/// formula.
-#[derive(Debug)]
-pub struct PatternedOrder2<P, const K: usize, const H: usize> {
-    v: f64,
-    g: [f64; K],
-    h: [f64; H],
-    gradient_mask: u128,
-    hessian_mask: u128,
-    pattern: std::marker::PhantomData<fn() -> P>,
-}
-
-impl<P, const K: usize, const H: usize> Copy for PatternedOrder2<P, K, H> {}
-
-impl<P, const K: usize, const H: usize> Clone for PatternedOrder2<P, K, H> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<P, const K: usize, const H: usize> PatternedOrder2<P, K, H>
-where
-    P: HessianPattern<K, H>,
-{
-    #[inline]
-    #[must_use]
-    pub fn g(&self) -> [f64; K] {
-        self.g
-    }
-
-    /// Expand the patterned upper triangle into the dense symmetric shape
-    /// required by the existing `RowKernel` interface. Missing pairs are exact
-    /// structural zeros.
-    #[inline]
-    #[must_use]
-    pub fn h(&self) -> [[f64; K]; K] {
-        let mut dense = [[0.0; K]; K];
-        for (slot, &(i, j)) in P::PAIRS.iter().enumerate() {
-            dense[i][j] = self.h[slot];
-            dense[j][i] = self.h[slot];
-        }
-        dense
-    }
-
-    #[inline]
-    fn pair_mask_between(left: u128, right: u128) -> u128 {
-        let mut result = 0u128;
-        let mut left_axes = left;
-        while left_axes != 0 {
-            let i = left_axes.trailing_zeros() as usize;
-            left_axes &= left_axes - 1;
-            let mut right_axes = right;
-            while right_axes != 0 {
-                let j = right_axes.trailing_zeros() as usize;
-                right_axes &= right_axes - 1;
-                result |= P::PAIR_BITS[i][j];
-            }
-        }
-        result
-    }
-}
-
-impl<P, const K: usize, const H: usize> JetScalar<K> for PatternedOrder2<P, K, H>
-where
-    P: HessianPattern<K, H>,
-{
-    #[inline]
-    fn constant(c: f64) -> Self {
-        Self {
-            v: c,
-            g: [0.0; K],
-            h: [0.0; H],
-            gradient_mask: 0,
-            hessian_mask: 0,
-            pattern: std::marker::PhantomData,
-        }
-    }
-
-    #[inline]
-    fn variable(x: f64, axis: usize) -> Self {
-        let mut out = Self::constant(x);
-        if axis < K {
-            out.g[axis] = 1.0;
-            out.gradient_mask = 1u128 << axis;
-        }
-        out
-    }
-}
-
-impl<P, const K: usize, const H: usize> crate::nested_dual::JetField for PatternedOrder2<P, K, H>
-where
-    P: HessianPattern<K, H>,
-{
-    #[inline]
-    fn value(&self) -> f64 {
-        self.v
-    }
-
-    #[inline]
-    fn add(&self, other: &Self) -> Self {
-        let mut out = Self::constant(self.v + other.v);
-        out.gradient_mask = self.gradient_mask | other.gradient_mask;
-        let mut gradient_mask = out.gradient_mask;
-        while gradient_mask != 0 {
-            let i = gradient_mask.trailing_zeros() as usize;
-            gradient_mask &= gradient_mask - 1;
-            out.g[i] = self.g[i] + other.g[i];
-        }
-        out.hessian_mask = self.hessian_mask | other.hessian_mask;
-        let mut hessian_mask = out.hessian_mask;
-        while hessian_mask != 0 {
-            let slot = hessian_mask.trailing_zeros() as usize;
-            hessian_mask &= hessian_mask - 1;
-            out.h[slot] = self.h[slot] + other.h[slot];
-        }
-        out
-    }
-
-    #[inline]
-    fn sub(&self, other: &Self) -> Self {
-        let mut out = Self::constant(self.v - other.v);
-        out.gradient_mask = self.gradient_mask | other.gradient_mask;
-        let mut gradient_mask = out.gradient_mask;
-        while gradient_mask != 0 {
-            let i = gradient_mask.trailing_zeros() as usize;
-            gradient_mask &= gradient_mask - 1;
-            out.g[i] = self.g[i] - other.g[i];
-        }
-        out.hessian_mask = self.hessian_mask | other.hessian_mask;
-        let mut hessian_mask = out.hessian_mask;
-        while hessian_mask != 0 {
-            let slot = hessian_mask.trailing_zeros() as usize;
-            hessian_mask &= hessian_mask - 1;
-            out.h[slot] = self.h[slot] - other.h[slot];
-        }
-        out
-    }
-
-    #[inline]
-    fn mul(&self, other: &Self) -> Self {
-        let mut out = Self::constant(self.v * other.v);
-        out.gradient_mask = self.gradient_mask | other.gradient_mask;
-        let mut gradient_mask = out.gradient_mask;
-        while gradient_mask != 0 {
-            let i = gradient_mask.trailing_zeros() as usize;
-            gradient_mask &= gradient_mask - 1;
-            out.g[i] = self.v * other.g[i] + self.g[i] * other.v;
-        }
-        out.hessian_mask = self.hessian_mask
-            | other.hessian_mask
-            | Self::pair_mask_between(self.gradient_mask, other.gradient_mask);
-        let mut hessian_mask = out.hessian_mask;
-        while hessian_mask != 0 {
-            let slot = hessian_mask.trailing_zeros() as usize;
-            hessian_mask &= hessian_mask - 1;
-            let (i, j) = P::PAIRS[slot];
-            out.h[slot] = self.v * other.h[slot]
-                + self.g[i] * other.g[j]
-                + self.g[j] * other.g[i]
-                + self.h[slot] * other.v;
-        }
-        out
-    }
-
-    #[inline]
-    fn neg(&self) -> Self {
-        self.scale(-1.0)
-    }
-
-    #[inline]
-    fn scale(&self, scale: f64) -> Self {
-        let mut out = Self::constant(self.v * scale);
-        out.gradient_mask = self.gradient_mask;
-        let mut gradient_mask = out.gradient_mask;
-        while gradient_mask != 0 {
-            let i = gradient_mask.trailing_zeros() as usize;
-            gradient_mask &= gradient_mask - 1;
-            out.g[i] = self.g[i] * scale;
-        }
-        out.hessian_mask = self.hessian_mask;
-        let mut hessian_mask = out.hessian_mask;
-        while hessian_mask != 0 {
-            let slot = hessian_mask.trailing_zeros() as usize;
-            hessian_mask &= hessian_mask - 1;
-            out.h[slot] = self.h[slot] * scale;
-        }
-        out
-    }
-
-    #[inline]
-    fn compose_unary(&self, derivatives: [f64; 5]) -> Self {
-        let mut out = Self::constant(derivatives[0]);
-        out.gradient_mask = self.gradient_mask;
-        let mut gradient_mask = out.gradient_mask;
-        while gradient_mask != 0 {
-            let i = gradient_mask.trailing_zeros() as usize;
-            gradient_mask &= gradient_mask - 1;
-            out.g[i] = derivatives[1] * self.g[i];
-        }
-        out.hessian_mask =
-            self.hessian_mask | Self::pair_mask_between(self.gradient_mask, self.gradient_mask);
-        let mut hessian_mask = out.hessian_mask;
-        while hessian_mask != 0 {
-            let slot = hessian_mask.trailing_zeros() as usize;
-            hessian_mask &= hessian_mask - 1;
-            let (i, j) = P::PAIRS[slot];
-            out.h[slot] = derivatives[2] * self.g[i] * self.g[j] + derivatives[1] * self.h[slot];
-        }
-        out
-    }
 }
 
 // ── Order2<K>: value / gradient / Hessian (doc §A.1) ────────────────────
@@ -4406,60 +2007,6 @@ impl<const K: usize> JetScalar<K> for Order2<K> {
     }
     fn variable(x: f64, axis: usize) -> Self {
         Order2(crate::jet_tower::Tower2::variable(x, axis))
-    }
-
-    #[inline(always)]
-    fn symmetric_quadratic_form<C: SymmetricQuadraticCoefficients>(
-        inputs: &[Self],
-        coefficients: &C,
-    ) -> Self {
-        assert_eq!(inputs.len(), coefficients.dimension());
-        let input_dimension = inputs.len();
-        assert!(input_dimension <= K);
-        let mut values = [0.0; K];
-        for axis in 0..input_dimension {
-            values[axis] = inputs[axis].0.v;
-        }
-        let mut projected = [0.0; K];
-        coefficients.multiply(
-            &values[..input_dimension],
-            &mut projected[..input_dimension],
-        );
-
-        let mut out = crate::jet_tower::Tower2::zero();
-        for axis in 0..input_dimension {
-            out.v += values[axis] * projected[axis];
-        }
-        for primary in 0..K {
-            let mut channel = 0.0;
-            for axis in 0..input_dimension {
-                channel += projected[axis] * inputs[axis].0.g[primary];
-            }
-            out.g[primary] = 2.0 * channel;
-        }
-        let mut input_gradient = [0.0; K];
-        let mut projected_gradient = [0.0; K];
-        for primary_b in 0..K {
-            for row in 0..input_dimension {
-                input_gradient[row] = inputs[row].0.g[primary_b];
-            }
-            coefficients.multiply(
-                &input_gradient[..input_dimension],
-                &mut projected_gradient[..input_dimension],
-            );
-            for primary_a in 0..=primary_b {
-                let mut inherited = 0.0;
-                let mut curvature = 0.0;
-                for row in 0..input_dimension {
-                    inherited += projected[row] * inputs[row].0.h[primary_a][primary_b];
-                    curvature += inputs[row].0.g[primary_a] * projected_gradient[row];
-                }
-                let channel = 2.0 * (inherited + curvature);
-                out.h[primary_a][primary_b] = channel;
-                out.h[primary_b][primary_a] = channel;
-            }
-        }
-        Order2(out)
     }
 
     #[inline(always)]
@@ -4511,24 +2058,6 @@ impl<const K: usize> JetScalar<K> for Order2<K> {
     }
 
     #[inline(always)]
-    fn product(&self, right: &Self) -> Self {
-        let mut out = crate::jet_tower::Tower2::zero();
-        out.v = self.0.v * right.0.v;
-        for primary in 0..K {
-            out.g[primary] = self.0.v * right.0.g[primary] + self.0.g[primary] * right.0.v;
-            for other in primary..K {
-                let channel = self.0.v * right.0.h[primary][other]
-                    + self.0.g[primary] * right.0.g[other]
-                    + self.0.g[other] * right.0.g[primary]
-                    + self.0.h[primary][other] * right.0.v;
-                out.h[primary][other] = channel;
-                out.h[other][primary] = channel;
-            }
-        }
-        Order2(out)
-    }
-
-    #[inline(always)]
     fn weighted_compose_sum(
         lefts: &[Self],
         right: &Self,
@@ -4543,30 +2072,6 @@ impl<const K: usize> JetScalar<K> for Order2<K> {
             0,
             &addend.0,
         ))
-    }
-
-    #[inline(always)]
-    fn affine_compose(
-        &self,
-        input_scale: f64,
-        input_shift: f64,
-        derivative_stack: [f64; 5],
-    ) -> Self {
-        assert!(input_shift.is_finite(), "affine input shift must be finite");
-        let first = derivative_stack[1] * input_scale;
-        let second = derivative_stack[2] * input_scale * input_scale;
-        let mut out = crate::jet_tower::Tower2::zero();
-        out.v = derivative_stack[0];
-        for primary in 0..K {
-            out.g[primary] = first * self.0.g[primary];
-            for other in primary..K {
-                let channel =
-                    first * self.0.h[primary][other] + second * self.0.g[primary] * self.0.g[other];
-                out.h[primary][other] = channel;
-                out.h[other][primary] = channel;
-            }
-        }
-        Order2(out)
     }
 
     #[inline(always)]
@@ -4588,106 +2093,6 @@ impl<const K: usize> JetScalar<K> for Order2<K> {
                 for other in primary..K {
                     out.h[primary][other] += first * input.0.h[primary][other]
                         + second * input.0.g[primary] * input.0.g[other];
-                }
-            }
-        }
-        for primary in 0..K {
-            for other in primary + 1..K {
-                out.h[other][primary] = out.h[primary][other];
-            }
-        }
-        Order2(out)
-    }
-
-    #[inline(always)]
-    fn shared_multiply_add_affine_composed_sum<const N: usize>(
-        lefts: &[&Self; N],
-        right: &Self,
-        addend: &Self,
-        addend_scales: &[f64; N],
-        input_scales: &[f64; N],
-        derivative_stacks: &[[f64; 5]; N],
-    ) -> Self {
-        let (representatives, term_sources, source_count) =
-            canonical_shared_source_schedule::<N>(|term, representative| {
-                std::ptr::eq(lefts[term], lefts[representative])
-                    && addend_scales[term] == addend_scales[representative]
-            });
-        let (value, source_derivatives) =
-            aggregate_shared_source_derivatives(&term_sources, input_scales, derivative_stacks);
-        let mut source_gradients = [[0.0; K]; N];
-        let mut out = crate::jet_tower::Tower2::zero();
-        out.v = value;
-        let mut right_first = 0.0;
-        let mut addend_first = 0.0;
-        for source in 0..source_count {
-            let term = representatives[source];
-            let first = source_derivatives[source][1];
-            right_first += first * lefts[term].0.v;
-            addend_first += first * addend_scales[term];
-            for primary in 0..K {
-                let product_gradient =
-                    lefts[term].0.v * right.0.g[primary] + lefts[term].0.g[primary] * right.0.v;
-                let inner_gradient = if addend_scales[term] == 0.0 {
-                    product_gradient
-                } else if addend_scales[term] == 1.0 {
-                    product_gradient + addend.0.g[primary]
-                } else {
-                    product_gradient + addend_scales[term] * addend.0.g[primary]
-                };
-                source_gradients[source][primary] = inner_gradient;
-                out.g[primary] += first * lefts[term].0.g[primary] * right.0.v;
-            }
-        }
-        if N != 0 {
-            for primary in 0..K {
-                out.g[primary] += right_first * right.0.g[primary];
-            }
-        }
-        let addend_live = addend_scales.iter().any(|&scale| scale != 0.0);
-        if addend_live {
-            for primary in 0..K {
-                out.g[primary] += addend_first * addend.0.g[primary];
-            }
-        }
-        for primary in 0..K {
-            for other in primary..K {
-                let mut channel = if N == 0 {
-                    0.0
-                } else {
-                    right_first * right.0.h[primary][other]
-                };
-                if addend_live {
-                    channel += addend_first * addend.0.h[primary][other];
-                }
-                for source in 0..source_count {
-                    let term = representatives[source];
-                    let local_product_hessian = lefts[term].0.g[primary] * right.0.g[other]
-                        + lefts[term].0.g[other] * right.0.g[primary]
-                        + lefts[term].0.h[primary][other] * right.0.v;
-                    channel += source_derivatives[source][1] * local_product_hessian
-                        + source_derivatives[source][2]
-                            * source_gradients[source][primary]
-                            * source_gradients[source][other];
-                }
-                out.h[primary][other] = channel;
-                out.h[other][primary] = channel;
-            }
-        }
-        Order2(out)
-    }
-
-    #[inline(always)]
-    fn composed_sum(inputs: &[Self], derivative_stacks: &[[f64; 5]]) -> Self {
-        assert_eq!(inputs.len(), derivative_stacks.len());
-        let mut out = crate::jet_tower::Tower2::zero();
-        for (input, stack) in inputs.iter().zip(derivative_stacks) {
-            out.v += stack[0];
-            for primary in 0..K {
-                out.g[primary] += stack[1] * input.0.g[primary];
-                for other in primary..K {
-                    out.h[primary][other] += stack[1] * input.0.h[primary][other]
-                        + stack[2] * input.0.g[primary] * input.0.g[other];
                 }
             }
         }
@@ -4857,97 +2262,6 @@ const fn low_mask(channels: usize) -> u128 {
     }
 }
 
-/// One inner scalar in a runtime-width additive order-two composition.
-///
-/// Implementors expose only the inner gradient and Hessian. The corresponding
-/// outer function's first and second derivatives live beside the source in the
-/// caller's term type, so several terms that share an inner scalar may be fused
-/// before entering [`DynamicOrder2Accumulator`].
-pub trait DynamicOrder2Term {
-    /// Outer first derivative `f'(q)` for this already-fused source.
-    fn outer_first(&self) -> f64;
-
-    /// Outer second derivative `f''(q)` for this already-fused source.
-    fn outer_second(&self) -> f64;
-
-    /// Inner first derivative `q_i`.
-    fn inner_gradient(&self, axis: usize) -> f64;
-
-    /// Inner second derivative `q_ij`.
-    fn inner_hessian(&self, row: usize, column: usize) -> f64;
-}
-
-/// Allocation-minimal runtime-width lowering of an additive order-two program.
-///
-/// A caller first reduces its mathematical row program to a scalar value plus `N`
-/// independent composed sources. This accumulator then performs the universal
-/// chain rule
-///
-/// ```text
-/// g_i  = sum_t (f_t' q_t,i)
-/// H_ij = sum_t (f_t'' q_t,i q_t,j + f_t' q_t,ij)
-/// ```
-///
-/// in one gradient pass and one upper-triangular Hessian pass. It owns exactly
-/// the two buffers that become the returned gradient and Hessian; no per-term
-/// derivative buffer or jet temporary is allocated. `N` is const-generic so a
-/// small fixed source set is visible to LLVM and can be unrolled.
-#[derive(Debug)]
-pub struct DynamicOrder2Accumulator {
-    value: f64,
-    gradient: Vec<f64>,
-    hessian: Vec<f64>,
-}
-
-impl DynamicOrder2Accumulator {
-    /// Lower a fused additive source set at runtime primary width `dimension`.
-    #[inline(always)]
-    #[must_use]
-    pub fn from_composed_sum<T: DynamicOrder2Term, const N: usize>(
-        dimension: usize,
-        value: f64,
-        terms: &[T; N],
-    ) -> Self {
-        let mut gradient = vec![0.0; dimension];
-        let mut hessian = vec![0.0; dimension * dimension];
-
-        for axis in 0..dimension {
-            let mut channel = 0.0;
-            for term in terms {
-                channel += term.outer_first() * term.inner_gradient(axis);
-            }
-            gradient[axis] = channel;
-        }
-
-        for row in 0..dimension {
-            for column in row..dimension {
-                let mut channel = 0.0;
-                for term in terms {
-                    let row_gradient = term.inner_gradient(row);
-                    let column_gradient = term.inner_gradient(column);
-                    channel += term.outer_second() * row_gradient * column_gradient
-                        + term.outer_first() * term.inner_hessian(row, column);
-                }
-                hessian[row * dimension + column] = channel;
-                hessian[column * dimension + row] = channel;
-            }
-        }
-
-        Self {
-            value,
-            gradient,
-            hessian,
-        }
-    }
-
-    /// Finish the lowering as `(value, gradient, row-major symmetric Hessian)`.
-    #[inline(always)]
-    #[must_use]
-    pub fn into_channels(self) -> (f64, Vec<f64>, Vec<f64>) {
-        (self.value, self.gradient, self.hessian)
-    }
-}
-
 // ── OneSeed<K>: one-seed directional, contracted third (doc §A.2) ───────
 
 /// One-seed directional scalar: an [`Order2`] base plus ONE nilpotent ε
@@ -5072,25 +2386,6 @@ impl<const K: usize> JetScalar<K> for OneSeed<K> {
     }
 
     #[inline(always)]
-    fn affine_compose(
-        &self,
-        input_scale: f64,
-        input_shift: f64,
-        derivative_stack: [f64; 5],
-    ) -> Self {
-        assert!(input_shift.is_finite(), "affine input shift must be finite");
-        let mut base = crate::jet_tower::Tower2::<K>::zero();
-        let mut eps = crate::jet_tower::Tower2::<K>::zero();
-        one_seed_add_scaled_composition(&mut base, &mut eps, self, &derivative_stack, input_scale);
-        mirror_upper_hessian(&mut base);
-        mirror_upper_hessian(&mut eps);
-        OneSeed {
-            base: Order2(base),
-            eps: Order2(eps),
-        }
-    }
-
-    #[inline(always)]
     fn affine_composed_sum(
         inputs: &[Self],
         input_scales: &[f64],
@@ -5103,22 +2398,6 @@ impl<const K: usize> JetScalar<K> for OneSeed<K> {
         for ((input, &input_scale), stack) in inputs.iter().zip(input_scales).zip(derivative_stacks)
         {
             one_seed_add_scaled_composition(&mut base, &mut eps, input, stack, input_scale);
-        }
-        mirror_upper_hessian(&mut base);
-        mirror_upper_hessian(&mut eps);
-        OneSeed {
-            base: Order2(base),
-            eps: Order2(eps),
-        }
-    }
-
-    #[inline(always)]
-    fn composed_sum(inputs: &[Self], derivative_stacks: &[[f64; 5]]) -> Self {
-        assert_eq!(inputs.len(), derivative_stacks.len());
-        let mut base = crate::jet_tower::Tower2::<K>::zero();
-        let mut eps = crate::jet_tower::Tower2::<K>::zero();
-        for (input, stack) in inputs.iter().zip(derivative_stacks) {
-            one_seed_add_scaled_composition(&mut base, &mut eps, input, stack, 1.0);
         }
         mirror_upper_hessian(&mut base);
         mirror_upper_hessian(&mut eps);
@@ -5473,26 +2752,6 @@ impl<const K: usize> JetScalar<K> for TwoSeed<K> {
     }
 
     #[inline(always)]
-    fn product(&self, right: &Self) -> Self {
-        let mut parts = [crate::jet_tower::Tower2::<K>::zero(); 4];
-        two_seed_add_product_upper(&mut parts, self, right);
-        two_seed_from_upper_parts(parts)
-    }
-
-    #[inline(always)]
-    fn affine_compose(
-        &self,
-        input_scale: f64,
-        input_shift: f64,
-        derivative_stack: [f64; 5],
-    ) -> Self {
-        assert!(input_shift.is_finite(), "affine input shift must be finite");
-        let mut parts = [crate::jet_tower::Tower2::<K>::zero(); 4];
-        two_seed_add_scaled_composition_upper(&mut parts, self, &derivative_stack, input_scale);
-        two_seed_from_upper_parts(parts)
-    }
-
-    #[inline(always)]
     fn affine_composed_sum(
         inputs: &[Self],
         input_scales: &[f64],
@@ -5504,16 +2763,6 @@ impl<const K: usize> JetScalar<K> for TwoSeed<K> {
         for ((input, &input_scale), stack) in inputs.iter().zip(input_scales).zip(derivative_stacks)
         {
             two_seed_add_scaled_composition_upper(&mut parts, input, stack, input_scale);
-        }
-        two_seed_from_upper_parts(parts)
-    }
-
-    #[inline(always)]
-    fn composed_sum(inputs: &[Self], derivative_stacks: &[[f64; 5]]) -> Self {
-        assert_eq!(inputs.len(), derivative_stacks.len());
-        let mut parts = [crate::jet_tower::Tower2::<K>::zero(); 4];
-        for (input, stack) in inputs.iter().zip(derivative_stacks) {
-            two_seed_add_scaled_composition_upper(&mut parts, input, stack, 1.0);
         }
         two_seed_from_upper_parts(parts)
     }
@@ -6153,91 +3402,6 @@ mod tests {
     use crate::nested_dual::JetField;
     use super::test_support::MappedOrder2Accumulator;
 
-    #[test]
-    fn runtime_fused_product_composition_preserves_tower4_channels() {
-        const K: usize = 2;
-        const N: usize = 9;
-        let vars = [
-            Tower4::<K>::variable(0.37, 0),
-            Tower4::<K>::variable(-0.61, 1),
-        ];
-        let upstream = [
-            vars[0].mul(&vars[1]).add(&vars[0].exp()),
-            vars[1].mul(&vars[1]).add(&vars[0].scale(0.3)),
-            vars[0].mul(&vars[0]).sub(&vars[1].scale(-0.2)),
-        ];
-        let mut lefts: [Tower4<K>; N] = std::array::from_fn(|term| upstream[term % upstream.len()]);
-        lefts[4] = lefts[0];
-        lefts[5] = lefts[0];
-        let right = upstream[1];
-        let addend = upstream[2];
-        let addend_scales: [f64; N] = std::array::from_fn(|term| [-0.0, 1.0, -0.7, 0.25][term % 4]);
-        let mut input_scales: [f64; N] =
-            std::array::from_fn(|term| [0.0, -1.3, 0.45, 1.1][term % 4]);
-        input_scales[0] = -1.1;
-        input_scales[4] = 1.1;
-        let stacks: [[f64; 5]; N] = std::array::from_fn(|term| {
-            let t = term as f64 + 1.0;
-            [0.17 * t, -0.11 * t, 0.07 * t, -0.03 * t, 0.013 * t]
-        });
-
-        let expected = (0..N).fold(Tower4::<K>::constant(0.0), |sum, term| {
-            let inner = if addend_scales[term] == 0.0 {
-                lefts[term].mul(&right)
-            } else if addend_scales[term] == 1.0 {
-                JetScalar::multiply_add(&lefts[term], &right, &addend)
-            } else {
-                JetScalar::multiply_add(&lefts[term], &right, &addend.scale(addend_scales[term]))
-            };
-            sum.add(&JetScalar::affine_compose(
-                &inner,
-                input_scales[term],
-                0.0,
-                stacks[term],
-            ))
-        });
-        let wrapped_lefts: [FixedRuntimeJet<Tower4<K>, K>; N] =
-            std::array::from_fn(|term| FixedRuntimeJet::from_inner(lefts[term]));
-        let wrapped_right = FixedRuntimeJet::from_inner(right);
-        let wrapped_addend = FixedRuntimeJet::from_inner(addend);
-        let mut wrapped_left_refs: [&FixedRuntimeJet<Tower4<K>, K>; N] =
-            std::array::from_fn(|term| &wrapped_lefts[term]);
-        wrapped_left_refs[4] = &wrapped_lefts[0];
-        wrapped_left_refs[5] = &wrapped_lefts[0];
-        let actual = FixedRuntimeJet::<Tower4<K>, K>::shared_multiply_add_affine_composed_sum(
-            &wrapped_left_refs,
-            &wrapped_right,
-            &wrapped_addend,
-            &addend_scales,
-            &input_scales,
-            &stacks,
-            K,
-            &(),
-        )
-        .into_inner();
-
-        let same = |label: &str, got: f64, want: f64| {
-            let tolerance = 2.0e-13 * got.abs().max(want.abs()).max(1.0);
-            assert!(
-                (got - want).abs() <= tolerance,
-                "{label}: got={got:+.17e}, want={want:+.17e}, tolerance={tolerance:.3e}"
-            );
-        };
-        same("value", actual.v, expected.v);
-        for a in 0..K {
-            same("gradient", actual.g[a], expected.g[a]);
-            for b in 0..K {
-                same("Hessian", actual.h[a][b], expected.h[a][b]);
-                for c in 0..K {
-                    same("third", actual.t3[a][b][c], expected.t3[a][b][c]);
-                    for d in 0..K {
-                        same("fourth", actual.t4[a][b][c][d], expected.t4[a][b][c][d]);
-                    }
-                }
-            }
-        }
-    }
-
     /// A small polynomial-plus-unary row expression written ONCE, generically
     /// over `S: JetScalar<2>`, so it can be evaluated against every scalar:
     /// `ℓ = (e^{p0·p1} + 2) · √(p0·p0 + 1) − p1·p1·0.5`.
@@ -6378,182 +3542,6 @@ mod tests {
         let atom = Order2::<1>::variable(0.2, 0);
         let mut lowered = MappedOrder2Accumulator::<2>::zero();
         lowered.add_composed(&atom, [2], [0.2, 1.0, 0.0], false, [false], [false]);
-    }
-
-    #[test]
-    fn dynamic_order2_accumulator_matches_dense_composed_sum() {
-        const K: usize = 4;
-
-        struct Term {
-            first: f64,
-            second: f64,
-            gradient: [f64; K],
-            hessian: [[f64; K]; K],
-        }
-
-        impl DynamicOrder2Term for Term {
-            fn outer_first(&self) -> f64 {
-                self.first
-            }
-
-            fn outer_second(&self) -> f64 {
-                self.second
-            }
-
-            fn inner_gradient(&self, axis: usize) -> f64 {
-                self.gradient[axis]
-            }
-
-            fn inner_hessian(&self, row: usize, column: usize) -> f64 {
-                self.hessian[row][column]
-            }
-        }
-
-        let p = [0.7, -0.3, 0.2, 0.8];
-        let vars: [Order2<K>; K] = std::array::from_fn(|axis| Order2::variable(p[axis], axis));
-        let first_atom = vars[0]
-            .mul(&vars[1])
-            .add(&vars[2].exp())
-            .add(&Order2::constant(1.5));
-        let second_atom = vars[1].mul(&vars[3]).sub(&vars[0]);
-        let first_value = first_atom.value();
-        let second_exp = second_atom.value().exp();
-        let first_stack = [
-            first_value.ln(),
-            first_value.recip(),
-            -1.0 / (first_value * first_value),
-            0.0,
-            0.0,
-        ];
-        let second_stack = [second_exp, second_exp, second_exp, second_exp, second_exp];
-        let dense = first_atom
-            .compose_unary(first_stack)
-            .add(&second_atom.compose_unary(second_stack));
-        let terms = [
-            Term {
-                first: first_stack[1],
-                second: first_stack[2],
-                gradient: *first_atom.g(),
-                hessian: *first_atom.h(),
-            },
-            Term {
-                first: second_stack[1],
-                second: second_stack[2],
-                gradient: *second_atom.g(),
-                hessian: *second_atom.h(),
-            },
-        ];
-        let (value, gradient, hessian) = DynamicOrder2Accumulator::from_composed_sum(
-            K,
-            first_stack[0] + second_stack[0],
-            &terms,
-        )
-        .into_channels();
-
-        close(value, dense.value(), "dynamic value");
-        for row in 0..K {
-            close(
-                gradient[row],
-                dense.g()[row],
-                &format!("dynamic gradient[{row}]"),
-            );
-            for column in 0..K {
-                close(
-                    hessian[row * K + column],
-                    dense.h()[row][column],
-                    &format!("dynamic Hessian[{row},{column}]"),
-                );
-            }
-        }
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    struct FullTwoPattern;
-
-    impl HessianPattern<2, 3> for FullTwoPattern {
-        const PAIRS: [(usize, usize); 3] = [(0, 0), (0, 1), (1, 1)];
-        const PAIR_BITS: [[u128; 2]; 2] = hessian_pair_bits(Self::PAIRS);
-    }
-
-    /// Patterned order-two arithmetic is channel-identical to dense `Order2`
-    /// when the pattern covers the expression's complete Hessian support.
-    #[test]
-    fn patterned_order2_matches_dense_order2() {
-        type Sparse = PatternedOrder2<FullTwoPattern, 2, 3>;
-        let dense_vars: [Order2<2>; 2] = std::array::from_fn(|a| Order2::variable(SEED[a], a));
-        let sparse_vars: [Sparse; 2] = std::array::from_fn(|a| Sparse::variable(SEED[a], a));
-        let dense = row_expr(&dense_vars);
-        let sparse = row_expr(&sparse_vars);
-        close(sparse.value(), dense.value(), "patterned value");
-        for i in 0..2 {
-            close(sparse.g()[i], dense.g()[i], &format!("patterned grad[{i}]"));
-            for j in 0..2 {
-                close(
-                    sparse.h()[i][j],
-                    dense.h()[i][j],
-                    &format!("patterned hess[{i}][{j}]"),
-                );
-            }
-        }
-    }
-
-    /// `compose_unary_with` is `to_bits`-identical to the explicit
-    /// `compose_unary(stack_fn(value))` form. Exercised on [`Order2`] across
-    /// `K ∈ {2,3,4,9}`, ≥ 4000 random seeded inputs.
-    #[test]
-    fn compose_unary_with_scalar_seam_bit_identical() {
-        fn rand_unit(state: &mut u64) -> f64 {
-            let mut x = *state;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *state = x;
-            2.0 * ((x >> 11) as f64 / ((1u64 << 53) as f64)) - 1.0
-        }
-        // A base-value-dependent finite stack standing in for a family stack.
-        fn stack(u: f64) -> [f64; 5] {
-            [
-                u.sin(),
-                u.cos(),
-                (2.0 * u).sin(),
-                (0.5 * u).cos(),
-                u * u - 0.3,
-            ]
-        }
-        fn run<const K: usize>(state: &mut u64, n: usize) -> usize {
-            for _ in 0..n {
-                // A non-trivial Order2<K> jet: a seeded variable pushed through a
-                // couple of algebra ops so g/h are dense, then exercise the seam.
-                let base = rand_unit(state);
-                let mut s = Order2::<K>::variable(base, 0);
-                for a in 1..K {
-                    s = crate::nested_dual::JetField::mul(
-                        &s,
-                        &Order2::<K>::variable(rand_unit(state), a),
-                    );
-                }
-                let with = s.compose_unary_with(stack);
-                let explicit = s.compose_unary(stack(s.value()));
-                assert_eq!(with.value().to_bits(), explicit.value().to_bits(), "value");
-                for a in 0..K {
-                    assert_eq!(with.g()[a].to_bits(), explicit.g()[a].to_bits(), "g[{a}]");
-                    for b in 0..K {
-                        assert_eq!(
-                            with.h()[a][b].to_bits(),
-                            explicit.h()[a][b].to_bits(),
-                            "h[{a}][{b}]"
-                        );
-                    }
-                }
-            }
-            n
-        }
-        let mut st = 0x9e37_79b9_7f4a_7c15u64;
-        let total = run::<2>(&mut st, 1100)
-            + run::<3>(&mut st, 1100)
-            + run::<4>(&mut st, 1100)
-            + run::<9>(&mut st, 1100);
-        assert_eq!(total, 4400);
     }
 
     /// The fused fixed-width OneSeed product/composition preserves every
@@ -6761,37 +3749,6 @@ mod tests {
             }
         }
 
-        let fixed_one_v: Vec<FixedRuntimeJet<OneSeed<K>, K>> = (0..K)
-            .map(|axis| FixedRuntimeJet {
-                inner: OneSeed::seed_direction(values[axis], axis, direction_v[axis]),
-            })
-            .collect();
-        let fixed_third_v = expression(&fixed_one_v).into_inner().contracted_third();
-        let batch_workspace = DynamicJetBatchWorkspace::new(2);
-        let directions = [direction_u, direction_v];
-        let batch_vars = batch_workspace.alloc_slice_fill_with(K, |axis| {
-            DynamicOneSeedBatch::seed_directions(values[axis], axis, K, &batch_workspace, |lane| {
-                directions[lane][axis]
-            })
-        });
-        let dynamic_batch = expression(batch_vars);
-        assert_eq!(dynamic_batch.lanes(), 2);
-        for lane in 0..2 {
-            let expected = if lane == 0 {
-                &fixed_third
-            } else {
-                &fixed_third_v
-            };
-            for a in 0..K {
-                for b in 0..K {
-                    close(
-                        dynamic_batch.contracted_third(lane)[a * K + b],
-                        expected[a][b],
-                    );
-                }
-            }
-        }
-
         let fixed_two: Vec<FixedRuntimeJet<TwoSeed<K>, K>> = (0..K)
             .map(|axis| FixedRuntimeJet {
                 inner: TwoSeed::seed(values[axis], axis, direction_u[axis], direction_v[axis]),
@@ -6817,281 +3774,6 @@ mod tests {
                 close(
                     dynamic_fourth.contracted_fourth()[a * K + b],
                     fixed_fourth[a][b],
-                );
-            }
-        }
-
-        let fixed_two_swapped: Vec<FixedRuntimeJet<TwoSeed<K>, K>> = (0..K)
-            .map(|axis| {
-                FixedRuntimeJet::from_inner(TwoSeed::seed(
-                    values[axis],
-                    axis,
-                    direction_v[axis],
-                    direction_u[axis],
-                ))
-            })
-            .collect();
-        let fixed_fourth_swapped = expression(&fixed_two_swapped)
-            .into_inner()
-            .contracted_fourth();
-        let pair_workspace = DynamicJetBatchWorkspace::new(2);
-        let direction_pairs = [(direction_u, direction_v), (direction_v, direction_u)];
-        let pair_vars = pair_workspace.alloc_slice_fill_with(K, |axis| {
-            DynamicTwoSeedBatch::seed_direction_pairs(
-                values[axis],
-                axis,
-                K,
-                &pair_workspace,
-                |lane| (direction_pairs[lane].0[axis], direction_pairs[lane].1[axis]),
-            )
-        });
-        let dynamic_pair_batch = expression(pair_vars);
-        assert_eq!(dynamic_pair_batch.lanes(), 2);
-        for lane in 0..2 {
-            let expected = if lane == 0 {
-                &fixed_fourth
-            } else {
-                &fixed_fourth_swapped
-            };
-            for a in 0..K {
-                for b in 0..K {
-                    close(
-                        dynamic_pair_batch.contracted_fourth(lane)[a * K + b],
-                        expected[a][b],
-                    );
-                }
-            }
-        }
-    }
-
-    /// gam#2922: the two-seed batch's fused `linear_combination`, `multiply_add`,
-    /// `weighted_compose_sum` and `affine_composed_sum`, with its fused `mul` and
-    /// `compose_unary` lanes, reproduce the fixed packed algebra lane by lane. The
-    /// fixed algebra's defaults fold the same algebra through its primitives, so it
-    /// is an independent oracle.
-    #[test]
-    fn dynamic_two_seed_batch_fused_primitives_match_fixed_packed_algebra_2922() {
-        fn expression<'arena, S: RuntimeJetScalar<'arena>>(
-            vars: &[S],
-            dimension: usize,
-            workspace: &'arena S::Workspace,
-        ) -> S {
-            let u = S::linear_combination(&vars[0..2], &[1.0, -0.6], dimension, workspace);
-            let score = S::linear_combination(&vars[2..4], &[0.8, 0.3], dimension, workspace);
-            let inside = vars[1].multiply_add(&score, &u);
-            let link_stacks = [
-                [0.4, -0.3, 0.2, -0.1, 0.05],
-                [-0.2, 0.5, -0.4, 0.3, -0.25],
-            ];
-            let warped = S::weighted_compose_sum(&vars[3..5], &u, &link_stacks, &inside);
-            let etas = [warped.clone(), u.clone()];
-            let calibrated = S::affine_composed_sum(
-                &etas,
-                &[0.7, -1.3],
-                &[
-                    [0.1, 0.6, -0.2, 0.15, -0.05],
-                    [0.3, -0.4, 0.25, -0.2, 0.1],
-                ],
-                dimension,
-                workspace,
-            );
-            calibrated.mul(&warped.compose_unary([0.2, -0.3, 0.45, -0.35, 0.3]))
-        }
-
-        const K: usize = 5;
-        let values = [0.2, -0.7, 0.4, 1.1, -0.3];
-        let direction_u = [0.5, -0.2, 0.7, -0.4, 0.1];
-        let direction_v = [-0.3, 0.8, 0.2, 0.6, -0.5];
-        let close = |actual: f64, expected: f64| {
-            let tolerance = 1.0e-12 * (1.0 + actual.abs().max(expected.abs()));
-            assert!(
-                (actual - expected).abs() <= tolerance,
-                "{actual:+.16e} vs {expected:+.16e}"
-            );
-        };
-        let fixed = |u: &[f64; K], v: &[f64; K]| {
-            let vars: Vec<FixedRuntimeJet<TwoSeed<K>, K>> = (0..K)
-                .map(|axis| FixedRuntimeJet {
-                    inner: TwoSeed::seed(values[axis], axis, u[axis], v[axis]),
-                })
-                .collect();
-            expression(&vars, K, &())
-        };
-        let fixed_uv = fixed(&direction_u, &direction_v);
-        let fixed_vu = fixed(&direction_v, &direction_u);
-
-        let workspace = DynamicJetBatchWorkspace::new(2);
-        let direction_pairs = [(direction_u, direction_v), (direction_v, direction_u)];
-        let vars = workspace.alloc_slice_fill_with(K, |axis| {
-            DynamicTwoSeedBatch::seed_direction_pairs(values[axis], axis, K, &workspace, |lane| {
-                (direction_pairs[lane].0[axis], direction_pairs[lane].1[axis])
-            })
-        });
-        let batch = expression(vars, K, &workspace);
-        assert_eq!(batch.lanes(), 2);
-        close(batch.value(), fixed_uv.value());
-        let expected_fourths = [
-            fixed_uv.into_inner().contracted_fourth(),
-            fixed_vu.into_inner().contracted_fourth(),
-        ];
-        for (lane, expected) in expected_fourths.iter().enumerate() {
-            for a in 0..K {
-                for b in 0..K {
-                    close(batch.contracted_fourth(lane)[a * K + b], expected[a][b]);
-                }
-            }
-        }
-    }
-
-    /// gam#2922: the two-seed batch's `weighted_compose_sum` writes a fixed number
-    /// of blocks, so the arena one call needs grows with its inputs, not with its
-    /// term count. Folded through `compose_unary`, `mul` and `add`, the call
-    /// streamed `O(terms)` fresh `(1 + 3·lanes)·(n + n²)` blocks: the copies that
-    /// took 59.78% of an exact Jeffreys completion cycle's samples on a flexible
-    /// marginal-slope fit (MSI job 1217186).
-    ///
-    /// The inputs are `terms + 2` jets of four `n + n²` blocks. The fused call
-    /// writes three shared blocks and ten per lane, under half the inputs' blocks
-    /// at 36 terms, and the bump allocator at most doubles what it is asked for.
-    #[test]
-    fn dynamic_two_seed_batch_weighted_compose_sum_arena_scales_with_inputs_2922() {
-        const N: usize = 20;
-        const TERMS: usize = 36;
-        let arena_bytes = |evaluate: bool| -> usize {
-            let workspace = DynamicJetBatchWorkspace::new(1);
-            let seed = |index: usize| {
-                DynamicTwoSeedBatch::seed_direction_pairs(
-                    0.05 * index as f64 - 0.4,
-                    index % N,
-                    N,
-                    &workspace,
-                    |_| (0.3 + 0.01 * index as f64, -0.2 + 0.02 * index as f64),
-                )
-            };
-            let lefts: Vec<DynamicTwoSeedBatch<'_>> = (0..TERMS).map(|index| seed(index)).collect();
-            let right = seed(TERMS + 7);
-            let addend = seed(TERMS + 11);
-            if evaluate {
-                let stacks: Vec<[f64; 5]> = (0..TERMS)
-                    .map(|term| {
-                        let t = term as f64;
-                        [0.1 * t, -0.2, 0.3, -0.05 * t, 0.07]
-                    })
-                    .collect();
-                let sum =
-                    DynamicTwoSeedBatch::weighted_compose_sum(&lefts, &right, &stacks, &addend);
-                assert!(sum.contracted_fourth(0).iter().all(|value| value.is_finite()));
-            }
-            workspace.allocated_bytes()
-        };
-        let inputs_only = arena_bytes(false);
-        let with_sum = arena_bytes(true);
-        assert!(
-            with_sum <= 3 * inputs_only,
-            "a {TERMS}-term two-seed weighted_compose_sum at width {N} grew the arena from {inputs_only} to {with_sum} bytes"
-        );
-    }
-
-    /// The laned three-seed batch reproduces the analytic fifth derivative of a
-    /// product of ridge functions `g(w·x)·h(z·x)` lane by lane, and its shared
-    /// εδ channel reproduces the two-seed batch's contracted fourth (#2898).
-    #[test]
-    fn dynamic_three_seed_batch_contracts_the_fifth_derivative_2898() {
-        const K: usize = 4;
-        let values = [0.3, -0.4, 0.7, 0.2];
-        let w = [0.6, -0.3, 0.2, 0.5];
-        let z = [0.4, 0.3, 0.5, 0.6];
-        let u = [0.5, -0.2, 0.7, -0.4];
-        let v = [-0.3, 0.8, 0.2, 0.6];
-        let dot = |a: &[f64; K], b: &[f64; K]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
-        let e = dot(&w, &values).exp();
-        let t = dot(&z, &values);
-        assert!(t > 0.0, "the ln ridge must be evaluated inside its domain");
-        let g = [e; 6];
-        let h = [
-            t.ln(),
-            1.0 / t,
-            -1.0 / t.powi(2),
-            2.0 / t.powi(3),
-            -6.0 / t.powi(4),
-            24.0 / t.powi(5),
-        ];
-        // Leibniz over the 2⁵ assignments of the five slots (a, b, u, v, e_l)
-        // to the g factor (weights w) or the h factor (weights z).
-        let analytic = |a: usize, b: usize, lane: usize| -> f64 {
-            let slot = |mask: u32, bit: u32, from_w: f64, from_z: f64| {
-                if mask & (1 << bit) != 0 { from_w } else { from_z }
-            };
-            (0u32..32)
-                .map(|mask| {
-                    let k = mask.count_ones() as usize;
-                    g[k] * h[5 - k]
-                        * slot(mask, 0, w[a], z[a])
-                        * slot(mask, 1, w[b], z[b])
-                        * slot(mask, 2, dot(&w, &u), dot(&z, &u))
-                        * slot(mask, 3, dot(&w, &v), dot(&z, &v))
-                        * slot(mask, 4, w[lane], z[lane])
-                })
-                .sum()
-        };
-        let close = |actual: f64, expected: f64| {
-            let tolerance = 1.0e-10 * (1.0 + actual.abs().max(expected.abs()));
-            assert!(
-                (actual - expected).abs() <= tolerance,
-                "{actual:+.16e} vs {expected:+.16e}"
-            );
-        };
-
-        let workspace = DynamicJetBatchWorkspace::new(K);
-        let vars = workspace.alloc_slice_fill_with(K, |axis| {
-            DynamicThreeSeedBatch::seed_direction_triples(
-                values[axis],
-                axis,
-                K,
-                &workspace,
-                u[axis],
-                v[axis],
-                |lane| f64::from(lane == axis),
-            )
-        });
-        let ridge = |weights: &[f64; K]| {
-            vars.iter().zip(weights).fold(
-                DynamicThreeSeedBatch::constant(0.0, K, &workspace),
-                |sum, (var, &weight)| sum.add(&var.scale(weight)),
-            )
-        };
-        let product = ridge(&w)
-            .compose_unary_fifth([g[0], g[1], g[2], g[3], g[4]], g[5])
-            .mul(&ridge(&z).compose_unary_fifth([h[0], h[1], h[2], h[3], h[4]], h[5]));
-        assert_eq!(product.lanes(), K);
-        for lane in 0..K {
-            for a in 0..K {
-                for b in 0..K {
-                    close(product.contracted_fifth(lane)[a * K + b], analytic(a, b, lane));
-                }
-            }
-        }
-
-        let pair_workspace = DynamicJetBatchWorkspace::new(1);
-        let pair_vars = pair_workspace.alloc_slice_fill_with(K, |axis| {
-            DynamicTwoSeedBatch::seed_direction_pairs(values[axis], axis, K, &pair_workspace, |_| {
-                (u[axis], v[axis])
-            })
-        });
-        let pair_ridge = |weights: &[f64; K]| {
-            pair_vars.iter().zip(weights).fold(
-                DynamicTwoSeedBatch::constant(0.0, K, &pair_workspace),
-                |sum, (var, &weight)| sum.add(&var.scale(weight)),
-            )
-        };
-        let pair_product = pair_ridge(&w)
-            .compose_unary([g[0], g[1], g[2], g[3], g[4]])
-            .mul(&pair_ridge(&z).compose_unary([h[0], h[1], h[2], h[3], h[4]]));
-        for a in 0..K {
-            for b in 0..K {
-                close(
-                    product.eps_del.h()[a * K + b],
-                    pair_product.contracted_fourth(0)[a * K + b],
                 );
             }
         }
@@ -7137,7 +3819,7 @@ mod tests {
 
 #[cfg(test)]
 mod unit_tests {
-    use super::{JetScalar, OneSeed, Order2, filtered_implicit_solve_scalar};
+    use super::{JetScalar, OneSeed, Order2, filtered_implicit_solve_runtime_scalar};
     use crate::nested_dual::{Dual2, JetField};
 
     // A deliberately mixed beta/family program. Its family derivatives below
@@ -7360,50 +4042,37 @@ mod unit_tests {
         assert!((roundtrip.value() - p0).abs() < 1e-14, "ln(exp(p)) ≈ p");
     }
 
-    // ── filtered_implicit_solve_scalar ────────────────────────────────────────
-
-    /// Lift the trivial linear constraint F(a, θ) = a - θ = 0 through `Order2<1>`.
-    /// The exact lifted jet is a(θ) = θ, so value=θ₀, gradient=1.
+    /// The lift on `F(a, θ) = a − θ`, whose root is `a = θ`, and on
+    /// `F(a, θ) = a² − θ`, whose root `a = √θ` has `da/dθ = 1/(2√θ)` and
+    /// `d²a/dθ² = −1/(4θ^{3/2})`.
     #[test]
-    fn filtered_implicit_solve_linear_constraint_gives_exact_jet() {
-        let theta0 = 3.0_f64;
-        let theta = Order2::<1>::variable(theta0, 0);
-        // a0 = theta0, F_a = 1, inv_fa = 1; 2 iters suffice for Order2.
-        let a = filtered_implicit_solve_scalar::<1, Order2<1>>(theta0, 1.0, 2, |a_jet| {
-            crate::nested_dual::JetField::sub(a_jet, &theta)
-        });
-        assert!((a.value() - theta0).abs() < 1e-14, "value = theta0");
-        // da/dtheta = 1 (identity)
-        assert!((a.g()[0] - 1.0).abs() < 1e-14, "gradient = 1");
-        // d²a/dtheta² = 0 (linear)
-        assert!(a.h()[0][0].abs() < 1e-14, "hessian = 0");
-    }
+    fn filtered_implicit_solve_matches_analytic_derivatives() {
+        use super::{DynamicJetArena, DynamicOrder2, RuntimeJetScalar};
 
-    /// `filtered_implicit_solve_scalar` on a quadratic constraint F(a,θ)=a²-θ=0
-    /// with primal root a₀=√θ₀, giving da/dθ = 1/(2√θ₀), d²a/dθ² = -1/(4θ₀^{3/2}).
-    #[test]
-    fn filtered_implicit_solve_quadratic_constraint_matches_analytic_derivatives() {
         let theta0 = 4.0_f64;
-        let a0 = theta0.sqrt();
-        let inv_fa = 1.0 / (2.0 * a0);
-        let theta = Order2::<1>::variable(theta0, 0);
-        // F(a,theta) = a*a - theta
-        let a = filtered_implicit_solve_scalar::<1, Order2<1>>(a0, inv_fa, 2, |a_jet| {
-            let aa = crate::nested_dual::JetField::mul(a_jet, a_jet);
-            crate::nested_dual::JetField::sub(&aa, &theta)
-        });
-        let tol = 1e-12;
-        assert!((a.value() - a0).abs() < tol, "value = sqrt(theta0)");
-        let expected_g = 0.5 / a0;
-        assert!(
-            (a.g()[0] - expected_g).abs() < tol,
-            "da/dtheta = 1/(2*sqrt)"
+        let root = theta0.sqrt();
+        let arena = DynamicJetArena::new();
+        let theta = DynamicOrder2::variable(theta0, 0, 1, &arena);
+        let linear =
+            filtered_implicit_solve_runtime_scalar(theta0, 1.0, 2, 1, &arena, |a: &DynamicOrder2<'_>| {
+                a.sub(&theta)
+            });
+        let quadratic = filtered_implicit_solve_runtime_scalar(
+            root,
+            0.5 / root,
+            2,
+            1,
+            &arena,
+            |a: &DynamicOrder2<'_>| a.mul(a).sub(&theta),
         );
-        let expected_h = -0.25 / (theta0 * a0);
-        assert!(
-            (a.h()[0][0] - expected_h).abs() < tol,
-            "d2a/dtheta2 = -1/(4*theta^1.5)"
-        );
+        for (lift, expected) in [
+            (linear, [theta0, 1.0, 0.0]),
+            (quadratic, [root, 0.5 / root, -0.25 / (theta0 * root)]),
+        ] {
+            for (got, want) in [lift.value(), lift.g()[0], lift.h()[0]].into_iter().zip(expected) {
+                assert!((got - want).abs() < 1e-14, "{got:+.17e} vs {want:+.17e}");
+            }
+        }
     }
 
     /// #932 correctness and release racer for the runtime shaped-value
@@ -7622,209 +4291,6 @@ mod weighted_compose_sum_979_tests {
 }
 
 #[cfg(test)]
-mod dynamic_batch_fused_979_tests {
-    //! The batched one-seed jet's FUSED operations against the generic ones
-    //! they replace.
-    //!
-    //! [`DynamicOneSeedBatch`] overrides `mul`, `multiply_add`,
-    //! `linear_combination`, `affine_composed_sum` and `weighted_compose_sum`
-    //! so each writes its result
-    //! block once instead of building it from a chain of primitive operations
-    //! whose intermediates are allocated, written and read once each (#979: on
-    //! the large-scale flex arm the zero-and-refill traffic those chains
-    //! generate was 54% of the profile). [`DynamicOneSeed`] overrides none of
-    //! them — it carries only the primitives and inherits every fused operation
-    //! from the trait's generic default.
-    //!
-    //! So evaluating ONE generic expression at both types compares the fused
-    //! path against the generic one on every channel, and lane `l` of the batch
-    //! must reproduce the standalone seed for direction `u_l` exactly as the
-    //! type's contract claims. The expression below is shaped like the flex row
-    //! program's inner index: a weighted combination of primaries, a
-    //! multiply-add against it, a composed sum over several outer functions, a
-    //! weighted sum of compositions at one shared point, and a unary
-    //! composition on top.
-
-    use super::{
-        DynamicJetArena, DynamicJetBatchWorkspace, DynamicOneSeed, DynamicOneSeedBatch,
-        RuntimeJetScalar,
-    };
-
-    const DIMENSION: usize = 5;
-    const LANES: usize = 3;
-
-    /// Point the jets are seeded at, and the direction of each lane.
-    fn point(axis: usize) -> f64 {
-        0.35 - 0.11 * (axis as f64)
-    }
-
-    fn direction(lane: usize, axis: usize) -> f64 {
-        // Dense and lane-dependent: a direction with zeros in it could hide a
-        // term that the fused and generic paths disagree about.
-        0.23 * ((lane + 1) as f64) - 0.07 * ((axis + 2) as f64) * ((lane + 1) as f64)
-    }
-
-    /// One generic expression over the runtime jet algebra, exercising every
-    /// operation the batch fuses.
-    fn expression<'arena, S: RuntimeJetScalar<'arena>>(
-        vars: &[S],
-        workspace: &'arena S::Workspace,
-    ) -> S {
-        let weights = [1.0, -0.4, 0.75, 0.2, -0.6];
-        let combined = S::linear_combination(vars, &weights, DIMENSION, workspace);
-        // A multiply-add against the combination, the shape the score block has.
-        let scored = vars[1].multiply_add(&combined, &vars[0]);
-        // A composed sum with distinct input scales and derivative stacks: the
-        // calibration grid's shape, where the scale is what the fused override
-        // folds into its multiplier jet.
-        let stacks = [
-            [0.31, 0.62, -0.24, 0.11, -0.05],
-            [-0.17, 0.45, 0.33, -0.28, 0.09],
-            [0.52, -0.38, 0.19, 0.07, -0.13],
-        ];
-        let scales = [0.8, -1.3, 0.45];
-        let inputs = [scored.clone(), combined.clone(), vars[2].clone()];
-        let summed = S::affine_composed_sum(&inputs, &scales, &stacks, DIMENSION, workspace);
-        // A product, as the observed index has.
-        let producted = summed.mul(&vars[3]);
-        // A weighted sum of compositions at ONE point: the link-deviation
-        // shape, where the batch's fused override forms the lane-independent
-        // derivative sum once and the standalone seed walks the trait default's
-        // composition-and-product loop. Distinct stacks and distinct left
-        // factors, so a lane that collapsed them would disagree here.
-        let deviation_stacks = [
-            [0.44, -0.21, 0.36, -0.12, 0.05],
-            [-0.29, 0.58, -0.17, 0.23, -0.08],
-        ];
-        let deviation_lefts = [vars[4].clone(), vars[0].clone()];
-        let warped =
-            S::weighted_compose_sum(&deviation_lefts, &producted, &deviation_stacks, &summed);
-        // A unary composition on top, as the observed index has.
-        warped.compose_unary([0.9, -0.5, 0.27, -0.14, 0.06])
-    }
-
-    fn assert_close(label: &str, fused: &[f64], generic: &[f64]) {
-        assert_eq!(
-            fused.len(),
-            generic.len(),
-            "{label}: fused length {} != generic length {}",
-            fused.len(),
-            generic.len()
-        );
-        for (index, (left, right)) in fused.iter().zip(generic).enumerate() {
-            let scale = left.abs().max(right.abs()).max(1.0);
-            assert!(
-                (left - right).abs() <= 1e-12 * scale,
-                "{label}[{index}]: fused {left:.17e} vs generic {right:.17e}"
-            );
-        }
-    }
-
-    /// Lane `l` of the fused batch reproduces the standalone one-seed jet
-    /// seeded by direction `u_l`, on the value, the gradient, the Hessian and
-    /// the contracted third derivative.
-    #[test]
-    fn the_fused_batch_reproduces_the_generic_one_seed_on_every_channel() {
-        let workspace = DynamicJetBatchWorkspace::new(LANES);
-        let batch_vars: Vec<DynamicOneSeedBatch<'_>> = (0..DIMENSION)
-            .map(|axis| {
-                DynamicOneSeedBatch::seed_directions(
-                    point(axis),
-                    axis,
-                    DIMENSION,
-                    &workspace,
-                    |lane| direction(lane, axis),
-                )
-            })
-            .collect();
-        let batch = expression(&batch_vars, &workspace);
-
-        for lane in 0..LANES {
-            let arena = DynamicJetArena::new();
-            let seed_vars: Vec<DynamicOneSeed<'_>> = (0..DIMENSION)
-                .map(|axis| {
-                    DynamicOneSeed::seed_direction(
-                        point(axis),
-                        axis,
-                        direction(lane, axis),
-                        DIMENSION,
-                        &arena,
-                    )
-                })
-                .collect();
-            let single = expression(&seed_vars, &arena);
-
-            assert!(
-                (batch.base.v - single.base.v).abs() <= 1e-12 * batch.base.v.abs().max(1.0),
-                "lane {lane} value: fused {:.17e} vs generic {:.17e}",
-                batch.base.v,
-                single.base.v
-            );
-            assert_close(&format!("lane {lane} gradient"), batch.base.g(), single.base.g());
-            assert_close(&format!("lane {lane} hessian"), batch.base.h(), single.base.h());
-            assert_close(
-                &format!("lane {lane} contracted third"),
-                batch.contracted_third(lane),
-                single.contracted_third(),
-            );
-        }
-    }
-
-    /// The expression must actually reach every fused operation with a
-    /// non-degenerate result: an expression whose contracted third derivative
-    /// vanished would compare zero against zero and pass whatever the fused
-    /// operations did.
-    #[test]
-    fn the_fused_batch_control_is_not_vacuous() {
-        let workspace = DynamicJetBatchWorkspace::new(LANES);
-        let batch_vars: Vec<DynamicOneSeedBatch<'_>> = (0..DIMENSION)
-            .map(|axis| {
-                DynamicOneSeedBatch::seed_directions(
-                    point(axis),
-                    axis,
-                    DIMENSION,
-                    &workspace,
-                    |lane| direction(lane, axis),
-                )
-            })
-            .collect();
-        let batch = expression(&batch_vars, &workspace);
-        assert!(batch.base.v.abs() > 1e-6, "value {:.3e}", batch.base.v);
-        let gradient_scale = batch
-            .base
-            .g()
-            .iter()
-            .fold(0.0f64, |worst, value| worst.max(value.abs()));
-        assert!(gradient_scale > 1e-6, "gradient scale {gradient_scale:.3e}");
-        let hessian_scale = batch
-            .base
-            .h()
-            .iter()
-            .fold(0.0f64, |worst, value| worst.max(value.abs()));
-        assert!(hessian_scale > 1e-6, "hessian scale {hessian_scale:.3e}");
-        for lane in 0..LANES {
-            let third_scale = batch
-                .contracted_third(lane)
-                .iter()
-                .fold(0.0f64, |worst, value| worst.max(value.abs()));
-            assert!(
-                third_scale > 1e-6,
-                "lane {lane} contracted-third scale {third_scale:.3e}"
-            );
-        }
-        // The lanes must differ, or one lane's agreement would stand in for all
-        // of them and a lane-indexing defect would be invisible.
-        let first = batch.contracted_third(0).to_vec();
-        let last = batch.contracted_third(LANES - 1).to_vec();
-        let separation = first
-            .iter()
-            .zip(&last)
-            .fold(0.0f64, |worst, (left, right)| worst.max((left - right).abs()));
-        assert!(separation > 1e-6, "lane separation {separation:.3e}");
-    }
-}
-
-#[cfg(test)]
 mod one_seed_fused_932_tests {
     //! The fused `OneSeed` lowerings, and the order-two weighted compose sum,
     //! against the field programs they replace (#932).
@@ -7951,38 +4417,16 @@ mod one_seed_fused_932_tests {
     }
 
     #[test]
-    fn fused_compositions_match_scale_shift_compose_932() {
-        let (lefts, right, _addend) = operands();
+    fn fused_affine_composed_sum_matches_scale_then_compose_932() {
+        let (lefts, _right, _addend) = operands();
         let derivative_stacks = stacks();
         let scales = [1.7, -0.6, 0.35, 2.2];
-        let scaled_composition = |input: &OneSeed<K>, scale: f64, shift: f64, stack: [f64; 5]| {
-            input
-                .scale(scale)
-                .add(&OneSeed::constant(shift))
-                .compose_unary(stack)
-        };
-        assert_one_seed_agrees(
-            "affine_compose",
-            &right.affine_compose(1.7, -0.3, derivative_stacks[0]),
-            &scaled_composition(&right, 1.7, -0.3, derivative_stacks[0]),
-        );
-        let composed = lefts
-            .iter()
-            .zip(derivative_stacks)
-            .fold(OneSeed::constant(0.0), |sum, (input, stack)| {
-                sum.add(&input.compose_unary(stack))
-            });
-        assert_one_seed_agrees(
-            "composed_sum",
-            &OneSeed::composed_sum(&lefts, &derivative_stacks),
-            &composed,
-        );
         let affine = lefts
             .iter()
             .zip(scales)
             .zip(derivative_stacks)
             .fold(OneSeed::constant(0.0), |sum, ((input, scale), stack)| {
-                sum.add(&scaled_composition(input, scale, 0.0, stack))
+                sum.add(&input.scale(scale).compose_unary(stack))
             });
         assert_one_seed_agrees(
             "affine_composed_sum",
@@ -8172,9 +4616,8 @@ mod two_seed_fused_932_tests {
         );
     }
 
-    /// The fused two-seed linear combination, multiply-add, product and
-    /// (affine) composed sums against the field program each one names
-    /// (#3473). The references use only `add`, `scale`, `mul` and
+    /// The fused two-seed linear combination, multiply-add and affine composed
+    /// sum against the field program each one names (#3473). The references use only `add`, `scale`, `mul` and
     /// `compose_unary`, so they share no lowering with the overrides.
     #[test]
     fn fused_two_seed_semantic_primitives_match_the_field_program_3473() {
@@ -8200,21 +4643,8 @@ mod two_seed_fused_932_tests {
             &lefts[0].multiply_add(&right, &addend),
             &lefts[0].mul(&right).add(&addend),
         );
-        assert_two_seed_agrees(
-            "product",
-            &lefts[1].product(&right),
-            &lefts[1].mul(&right),
-        );
 
         let shift = 0.27;
-        assert_two_seed_agrees(
-            "affine_compose",
-            &right.affine_compose(-0.8, shift, derivative_stacks[1]),
-            &right
-                .scale(-0.8)
-                .add(&TwoSeed::constant(shift))
-                .compose_unary(derivative_stacks[1]),
-        );
         assert_eq!(
             right.add_constant(shift).base.0.v,
             right.base.0.v + shift,
@@ -8233,18 +4663,6 @@ mod two_seed_fused_932_tests {
             &TwoSeed::affine_composed_sum(&lefts, &input_scales, &derivative_stacks),
             &affine_reference,
         );
-
-        let composed_reference = lefts
-            .iter()
-            .zip(derivative_stacks)
-            .fold(TwoSeed::constant(0.0), |sum, (input, stack)| {
-                sum.add(&input.compose_unary(stack))
-            });
-        assert_two_seed_agrees(
-            "composed_sum",
-            &TwoSeed::composed_sum(&lefts, &derivative_stacks),
-            &composed_reference,
-        );
     }
 }
 
@@ -8259,10 +4677,7 @@ mod affine_certificate_3290_tests {
     //! score coefficients) with genuinely curved jets whose Hessians are dense,
     //! so both branches of every kernel run and a kernel that skipped a curved
     //! input's Hessian would disagree on live channels.
-    use super::{
-        DynamicJetArena, DynamicJetBatchWorkspace, DynamicOneSeedBatch, DynamicOrder2,
-        RuntimeJetScalar,
-    };
+    use super::{DynamicJetArena, DynamicOrder2, RuntimeJetScalar};
     use crate::paired_timing::{SpeedGate, batched, paired_interleaved};
 
     const DIMENSION: usize = 12;
@@ -8274,18 +4689,6 @@ mod affine_certificate_3290_tests {
         DynamicOrder2 {
             affine: false,
             ..*x
-        }
-    }
-
-    fn dense_batch<'a>(
-        x: &DynamicOneSeedBatch<'a>,
-        workspace: &'a DynamicJetBatchWorkspace,
-    ) -> DynamicOneSeedBatch<'a> {
-        DynamicOneSeedBatch {
-            base: dense(&x.base),
-            eps: workspace
-                .arena
-                .alloc_slice_fill_with(x.eps.len(), |lane| dense(&x.eps[lane])),
         }
     }
 
@@ -8472,47 +4875,6 @@ mod affine_certificate_3290_tests {
             ("scale curved", right.scale(-1.7), dense(&right).scale(-1.7)),
         ] {
             assert_identical(label, &got, &want);
-        }
-    }
-
-    /// The one-seed batch lowers its link block to the order-two kernels on
-    /// its base and on every lane; every lane must equal the dense path.
-    #[test]
-    fn affine_certificate_one_seed_batch_equals_the_dense_path_3290() {
-        const LANES: usize = 3;
-        let workspace = DynamicJetBatchWorkspace::new(LANES);
-        let seeds: Vec<_> = (0..DIMENSION)
-            .map(|axis| {
-                DynamicOneSeedBatch::seed_directions(
-                    0.35 - 0.05 * axis as f64,
-                    axis,
-                    DIMENSION,
-                    &workspace,
-                    |lane| 0.2 + 0.07 * ((axis + 2 * lane) % 7) as f64 - 0.1 * lane as f64,
-                )
-            })
-            .collect();
-        let right = curved(&seeds, DIMENSION, &workspace, 0);
-        let addend = curved(&seeds, DIMENSION, &workspace, 1);
-        let mut lefts: Vec<_> = seeds[DIMENSION - LINK..].to_vec();
-        lefts.insert(3, curved(&seeds, DIMENSION, &workspace, 2));
-        let stacks: Vec<[f64; 5]> = (0..lefts.len()).map(stack).collect();
-        let dense_lefts: Vec<_> = lefts
-            .iter()
-            .map(|left| dense_batch(left, &workspace))
-            .collect();
-        let certified = DynamicOneSeedBatch::weighted_compose_sum(&lefts, &right, &stacks, &addend);
-        let reference = DynamicOneSeedBatch::weighted_compose_sum(
-            &dense_lefts,
-            &dense_batch(&right, &workspace),
-            &stacks,
-            &dense_batch(&addend, &workspace),
-        );
-        assert_live_hessian("one-seed base", &certified.base);
-        assert_identical("one-seed base", &certified.base, &reference.base);
-        for lane in 0..LANES {
-            assert_live_hessian("one-seed lane", &certified.eps[lane]);
-            assert_identical("one-seed lane", &certified.eps[lane], &reference.eps[lane]);
         }
     }
 

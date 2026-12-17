@@ -65,7 +65,6 @@ fn aniso_matern_recovers_signal_axis() {
                     length_scale: gam::terms::basis::MaternLengthScale::auto_resolved(1.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     // Sentinel zeros: will be replaced by knot-cloud initialization.
                     aniso_log_scales: Some(vec![0.0, 0.0]),
@@ -73,7 +72,6 @@ fn aniso_matern_recovers_signal_axis() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -88,7 +86,7 @@ fn aniso_matern_recovers_signal_axis() {
     };
 
     let result = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(x.to_owned()),
+        data: x.view(),
         y: std::sync::Arc::new(y),
         weights: std::sync::Arc::new(weights),
         offset: std::sync::Arc::new(offset),
@@ -104,9 +102,7 @@ fn aniso_matern_recovers_signal_axis() {
         },
         kappa_options,
         wiggle: None,
-        coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }))
     .expect("anisotropic Matérn fit should converge");
 

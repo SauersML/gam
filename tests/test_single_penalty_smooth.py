@@ -5,6 +5,7 @@ the data, and keeps its intervals and summary when it is saved."""
 from __future__ import annotations
 
 import importlib
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -40,8 +41,8 @@ def test_a_single_penalty_smooth_has_a_significance_test() -> None:
     x = np.sort(rng.uniform(0.0, 1.0, 200))
     data = {"x": x, "y": np.sin(2.0 * np.pi * x) + 0.2 * rng.standard_normal(200)}
     model = gamfit.fit(data, "y ~ s(x, double_penalty=False)", family="gaussian")
-    (term,) = model.smooth_significance(data)
-    assert term["p_value_corrected"] < 1.0e-6
+    (term,) = model.summary().smooth_terms
+    assert term["p_value"] < 1.0e-6
 
 
 def test_the_standard_error_is_largest_inside_a_gap_and_survives_saving(tmp_path: Path) -> None:
@@ -62,4 +63,4 @@ def test_the_standard_error_is_largest_inside_a_gap_and_survives_saving(tmp_path
     for name in band:
         np.testing.assert_array_equal(again[name], band[name])
     # repr, not ==: it writes every float exactly and treats a NaN as equal to itself.
-    assert repr(loaded.summary().to_dict()) == repr(model.summary().to_dict())
+    assert repr(asdict(loaded.summary())) == repr(asdict(model.summary()))

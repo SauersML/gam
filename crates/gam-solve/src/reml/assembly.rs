@@ -1,163 +1,35 @@
 //! Canonical `InnerSolution` assembler.
 //!
-//! No production code outside this module may construct
-//! `InnerSolutionBuilder::new(...)` or call `reml_laml_evaluate(...)`.
+//! No production code outside this module may construct an `InnerSolution` or
+//! call `reml_laml_evaluate(...)`.
 //! Tests are exempt.
 //!
 //! All families and runtime paths provide ingredients and call
 //! [`InnerAssembly::evaluate`] or [`InnerAssembly::build`].
 
 use super::reml_outer_engine::{
-    BarrierConfig, ConeNormalizerTerm, ContractedPsiSecondOrderFn, DenseSpectralOperator,
-    DispersionHandling, EvalMode, FixedDriftDerivFn, HessianDerivativeProvider,
-    HessianFactorization, HyperCoord, HyperCoordPairResult, InnerSolution, InnerSolutionBuilder,
+    ConeNormalizerTerm, ContractedPsiSecondOrderFn, DispersionHandling,
+    EvalMode, FixedDriftDerivFn, GaussianDerivatives, HessianDerivativeProvider,
+    HessianFactorization, HyperCoord, HyperCoordPairFn, HyperCoordPairResult, InnerSolution,
     PenaltyCoordinate, PenaltyLogdetDerivs, PenaltySubspaceTrace, PseudoLogdetMode, RemlLamlError,
-    RemlLamlResult, reml_laml_evaluate,
+    RemlLamlResult, SharedFixedDriftDerivFn, factor_joint_hessian, memoized_pair_fn,
+    reml_laml_evaluate,
 };
 use crate::model_types::ProjectedKktResidual;
-use gam_linalg::faer_ndarray::{fast_xt_diag_x, fast_xt_diag_y};
+use gam_linalg::faer_ndarray::fast_xt_diag_x;
 use ndarray::{Array1, Array2};
-use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
-use rayon::slice::ParallelSliceMut;
 use std::sync::Arc;
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  Streaming weighted dense-design products
+//  Weighted dense-design products
 // ═══════════════════════════════════════════════════════════════════════════
-
-pub(crate) const DENSE_ROW_SCALE_PAR_CELLS: usize = 64 * 1024;
-
-#[derive(Clone, Copy)]
-pub(crate) enum DenseRowScaleMode {
-    Direct,
-    InversePositiveOrZero,
-}
-
-/// Write `diag(scale) · x` into `out`, preserving `out`'s allocation when its
-/// shape already matches `x`.
-///
-/// This replaces the former clone-and-row-scale pattern used by REML assembly
-/// tests and Firth kernels. It is intentionally simple and deterministic for a
-/// fixed row order.
-pub(crate) fn row_scale_dense_into(x: &Array2<f64>, scale: &Array1<f64>, out: &mut Array2<f64>) {
-    assert_eq!(x.nrows(), scale.len(), "scale length must match row count");
-    if out.raw_dim() != x.raw_dim() {
-        *out = Array2::<f64>::zeros(x.raw_dim());
-    }
-    out.assign(x);
-    row_scale_dense_in_place(out, scale, DenseRowScaleMode::Direct);
-}
-
-/// Scale each row of `out` by `1 / scale[row]`, writing zero rows where
-/// `scale[row] <= 0`.
-pub(crate) fn row_scale_dense_in_place_by_inverse_positive_or_zero(
-    out: &mut Array2<f64>,
-    scale: &Array1<f64>,
-) {
-    row_scale_dense_in_place(out, scale, DenseRowScaleMode::InversePositiveOrZero);
-}
-
-pub(crate) fn row_scale_dense_in_place(
-    out: &mut Array2<f64>,
-    scale: &Array1<f64>,
-    mode: DenseRowScaleMode,
-) {
-    assert_eq!(
-        out.nrows(),
-        scale.len(),
-        "scale length must match row count"
-    );
-    let ncols = out.ncols();
-    if ncols == 0 {
-        return;
-    }
-
-    let cells = out.nrows().saturating_mul(ncols);
-    if cells >= DENSE_ROW_SCALE_PAR_CELLS
-        && rayon::current_num_threads() > 1
-        && out.is_standard_layout()
-        && let Some(slice) = out.as_slice_memory_order_mut()
-    {
-        slice
-            .par_chunks_mut(ncols)
-            .zip(
-                scale
-                    .as_slice()
-                    .expect("Array1 must be contiguous")
-                    .par_iter(),
-            )
-            .for_each(|(row_values, &w)| scale_dense_row_values(row_values, w, mode));
-        return;
-    }
-
-    ndarray::Zip::from(out.rows_mut())
-        .and(scale.view())
-        .for_each(|mut row, &w| {
-            if let Some(row_values) = row.as_slice_mut() {
-                scale_dense_row_values(row_values, w, mode);
-            } else {
-                match mode {
-                    DenseRowScaleMode::Direct => row *= w,
-                    DenseRowScaleMode::InversePositiveOrZero => {
-                        if w > 0.0 {
-                            row *= w.recip();
-                        } else {
-                            row.fill(0.0);
-                        }
-                    }
-                }
-            }
-        });
-}
-
-#[inline]
-pub(crate) fn scale_dense_row_values(row_values: &mut [f64], scale: f64, mode: DenseRowScaleMode) {
-    match mode {
-        DenseRowScaleMode::Direct => {
-            for value in row_values {
-                *value *= scale;
-            }
-        }
-        DenseRowScaleMode::InversePositiveOrZero => {
-            if scale > 0.0 {
-                let inv = scale.recip();
-                for value in row_values {
-                    *value *= inv;
-                }
-            } else {
-                for value in row_values {
-                    *value = 0.0;
-                }
-            }
-        }
-    }
-}
-
-/// Compute `leftᵀ diag(weights) right` through the shared streamed kernel
-/// ([`fast_xt_diag_y`]), which never materializes a weighted n×q copy.
-///
-/// There is one path at every size and every pool width. The kernel picks its
-/// row split from the shape alone, so the product's bits do not follow
-/// `RAYON_NUM_THREADS`; a separate "parallel" branch here, taken only when the
-/// pool had more than one worker, summed the rows in a different order than the
-/// one-worker GEMM and made every large fit's bits a function of the pool width.
-pub(crate) fn weighted_cross_dense(
-    left: &Array2<f64>,
-    right: &Array2<f64>,
-    weights: &Array1<f64>,
-) -> Array2<f64> {
-    assert_eq!(left.nrows(), right.nrows());
-    assert_eq!(left.nrows(), weights.len());
-    fast_xt_diag_y(left, weights, right)
-}
 
 /// Compute `xᵀ diag(diag) x` through the shared streamed symmetric kernel
 /// ([`fast_xt_diag_x`]), which accumulates the lower triangle and mirrors it, so
 /// the Gram is exactly symmetric: a full GEMM of `xᵀ·(diag·x)` rounds `[a, b]`
 /// and `[b, a]` along different accumulation orders. Signed `diag` is kept
-/// exactly (`Xᵀ·(D·X)`, never a square root). As with [`weighted_cross_dense`],
-/// one path serves every size and pool width, so the bits never depend on
-/// `RAYON_NUM_THREADS`.
+/// exactly (`Xᵀ·(D·X)`, never a square root). One path serves every size and pool
+/// width, so the bits never depend on `RAYON_NUM_THREADS`.
 pub(crate) fn xt_diag_x_dense(x: &Array2<f64>, diag: &Array1<f64>) -> Array2<f64> {
     assert_eq!(diag.len(), x.nrows(), "diag length must match row count");
     fast_xt_diag_x(x, diag)
@@ -170,8 +42,8 @@ pub(crate) fn xt_diag_x_dense(x: &Array2<f64>, diag: &Array1<f64>) -> Array2<f64
 /// All ingredients needed to assemble an `InnerSolution`.
 ///
 /// Callers fill in the required fields and override optional ones as needed.
-/// The assembler builds the `InnerSolution` via `InnerSolutionBuilder` and
-/// calls `reml_laml_evaluate` — the only production code path that does so.
+/// The assembler builds the `InnerSolution` and calls `reml_laml_evaluate` — the
+/// only production code path that does so.
 pub struct InnerAssembly<'dp> {
     // === Required core ===
     pub log_likelihood: f64,
@@ -194,14 +66,11 @@ pub struct InnerAssembly<'dp> {
 
     // === Optional decorations (sensible defaults when None/zero) ===
     pub deriv_provider: Option<Box<dyn HessianDerivativeProvider + 'dp>>,
-    /// Jeffreys/Firth scalar contribution to the LAML cost. Tier-A GLM callers
-    /// construct it from the dense operator (`ExactJeffreysTerm::new`); the
-    /// Tier-B coupled joint path installs the value-only carrier
-    /// (`ExactJeffreysTerm::value_only`) so the cost subtracts the same gated
-    /// `Φ(β̂)` its inner Newton optimized (gam#979).
+    /// What a Jeffreys-penalized fit adds to the criterion. The coupled joint
+    /// path installs `ExactJeffreysTerm::value_only`, so the cost subtracts the
+    /// same gated `Φ(β̂)` its inner Newton optimized (gam#979).
     pub firth: Option<crate::estimate::reml::reml_outer_engine::ExactJeffreysTerm>,
     pub nullspace_dim: Option<f64>,
-    pub barrier_config: Option<BarrierConfig>,
     pub kkt_residual: Option<ProjectedKktResidual>,
     /// Active linear-inequality constraint rows at the converged inner
     /// iterate. When `Some`, the unified evaluator builds the
@@ -218,9 +87,8 @@ pub struct InnerAssembly<'dp> {
     pub ext_coord_pair_fn: Option<Box<dyn Fn(usize, usize) -> HyperCoordPairResult + Send + Sync>>,
     pub rho_ext_pair_fn: Option<Box<dyn Fn(usize, usize) -> HyperCoordPairResult + Send + Sync>>,
     pub fixed_drift_deriv: Option<FixedDriftDerivFn>,
-    /// Direction-contracted ψψ second-order hook (#740). When set, the
-    /// outer-Hessian operator builder skips the `K²` per-pair ψψ assembly and
-    /// applies this once per matvec.
+    /// Direction-contracted ψψ second-order hook (#740). When set, the outer Hessian reads its ψψ
+    /// block from one call per ψ coordinate instead of the `K²` pairs.
     pub contracted_psi_second_order: Option<ContractedPsiSecondOrderFn>,
 }
 
@@ -321,19 +189,18 @@ impl<'dp> InnerAssembly<'dp> {
             lambda.mapv_inplace(|value| value * scale);
         }
         // `Λ` is positive definite at a strict cone minimum, which `ConeLaplace` has just
-        // certified, so the criterion prices its exact unregularized spectrum: no rank floor, no
-        // smooth eigenvalue regularization, and a refusal where the spectrum disagrees.
-        let lambda_op = DenseSpectralOperator::from_symmetric_with_mode(
-            &lambda,
-            PseudoLogdetMode::PositiveDefinite,
-        )
-        .map_err(|error| {
-            RemlLamlError::Failed(format!(
-                "the constrained Laplace term's precision Λ = M + AᵀT̃A is not a positive \
-                 definite operator: {error} (gam#2765)"
-            ))
-        })?;
-        let installed: Arc<dyn HessianFactorization> = Arc::new(lambda_op);
+        // certified, so one LLT serves its log-determinant, traces and solves, with no rank floor
+        // and no regularization. The LLT's error does not move with the units of a coefficient. An
+        // eigensolver's `p·ε·‖Λ‖₂·Σ1/σᵢ` does: where the smoothing strengths run apart it passed
+        // the criterion's statistical resolution, and the search stopped short of the optimum
+        // (gam#4567).
+        let installed = factor_joint_hessian(&lambda, PseudoLogdetMode::PositiveDefinite)
+            .map_err(|error| {
+                RemlLamlError::Failed(format!(
+                    "the constrained Laplace term's precision Λ = M + AᵀT̃A is not a positive \
+                     definite operator: {error} (gam#2765)"
+                ))
+            })?;
         let displaced = std::mem::replace(&mut self.hessian_op, installed);
         if self.mode_response_op.is_none() {
             self.mode_response_op = Some(displaced);
@@ -352,10 +219,42 @@ impl<'dp> InnerAssembly<'dp> {
         Ok(Some(Arc::new(term)))
     }
 
+    /// Every part has to describe the same coefficients and the same penalties.
+    fn assert_consistent(&self) {
+        let (p, k) = (self.beta.len(), self.penalty_coords.len());
+        assert_eq!(self.hessian_op.dim(), p, "InnerAssembly: Hessian dimension against beta");
+        for (idx, coord) in self.penalty_coords.iter().enumerate() {
+            assert_eq!(coord.dim(), p, "InnerAssembly: penalty coordinate {idx} against beta");
+        }
+        assert_eq!(
+            self.penalty_logdet.first.len(),
+            k,
+            "InnerAssembly: penalty logdet gradient against penalty coordinates"
+        );
+        if let Some(second) = self.penalty_logdet.second.as_ref() {
+            assert_eq!(
+                second.dim(),
+                (k, k),
+                "InnerAssembly: penalty logdet Hessian against penalty coordinates"
+            );
+        }
+        if let Some(active) = self.active_constraints.as_ref() {
+            assert_eq!(active.a.ncols(), p, "InnerAssembly: active constraints against beta");
+        }
+    }
+
     /// Build the `InnerSolution` from these ingredients.
     pub fn build(mut self) -> Result<InnerSolution<'dp>, RemlLamlError> {
-        let cone_term = self.price_cone_normalizer()?;
-        let mut builder = InnerSolutionBuilder::new(
+        self.assert_consistent();
+        let cone_normalizer = self.price_cone_normalizer()?;
+        // A criterion that prices the constrained Laplace term reads each fixed-β pair object twice,
+        // once in its own outer Hessian and once in the log-determinant's (gam#2765).
+        let priced = cone_normalizer.is_some();
+        let pairs = |f: Option<Box<dyn Fn(usize, usize) -> HyperCoordPairResult + Send + Sync>>| {
+            let f = f.map(HyperCoordPairFn::from);
+            if priced { f.map(memoized_pair_fn) } else { f }
+        };
+        let plain = InnerSolution::new(
             self.log_likelihood,
             self.penalty_quadratic,
             self.beta,
@@ -365,39 +264,25 @@ impl<'dp> InnerAssembly<'dp> {
             self.penalty_logdet,
             self.dispersion,
         );
-        builder = builder.mode_response_op(self.mode_response_op);
-        builder = builder.rho_curvature_scale(self.rho_curvature_scale);
-        builder = builder.rho_prior(self.rho_prior);
-        builder = builder.hessian_logdet_correction(self.hessian_logdet_correction);
-        builder = builder.penalty_subspace_trace(self.penalty_subspace_trace);
-
-        if let Some(dp) = self.deriv_provider {
-            builder = builder.deriv_provider(dp);
-        }
-        builder = builder.firth_term(self.firth);
-        if let Some(nd) = self.nullspace_dim {
-            builder = builder.nullspace_dim_override(nd);
-        }
-        builder = builder.barrier_config(self.barrier_config);
-        builder = builder.kkt_residual(self.kkt_residual);
-        builder = builder.active_constraints(self.active_constraints);
-        builder = builder.cone_normalizer(cone_term);
-
-        if !self.ext_coords.is_empty() {
-            builder = builder.ext_coords(self.ext_coords);
-        }
-        if let Some(f) = self.ext_coord_pair_fn {
-            builder = builder.ext_coord_pair_fn(f);
-        }
-        if let Some(f) = self.rho_ext_pair_fn {
-            builder = builder.rho_ext_pair_fn(f);
-        }
-        if let Some(f) = self.fixed_drift_deriv {
-            builder = builder.fixed_drift_deriv(f);
-        }
-        builder = builder.contracted_psi_second_order(self.contracted_psi_second_order);
-
-        Ok(builder.build())
+        Ok(InnerSolution {
+            mode_response_op: self.mode_response_op,
+            rho_curvature_scale: self.rho_curvature_scale,
+            rho_prior: self.rho_prior,
+            hessian_logdet_correction: self.hessian_logdet_correction,
+            penalty_subspace_trace: self.penalty_subspace_trace,
+            deriv_provider: self.deriv_provider.unwrap_or_else(|| Box::new(GaussianDerivatives)),
+            firth: self.firth,
+            nullspace_dim: self.nullspace_dim.unwrap_or(plain.nullspace_dim),
+            kkt_residual: self.kkt_residual,
+            active_constraints: self.active_constraints,
+            cone_normalizer,
+            ext_coords: self.ext_coords,
+            ext_coord_pair_fn: pairs(self.ext_coord_pair_fn),
+            rho_ext_pair_fn: pairs(self.rho_ext_pair_fn),
+            fixed_drift_deriv: self.fixed_drift_deriv.map(SharedFixedDriftDerivFn::from),
+            contracted_psi_second_order: self.contracted_psi_second_order,
+            ..plain
+        })
     }
 
     /// Build and evaluate in one step.
@@ -510,31 +395,6 @@ mod tests {
         out
     }
 
-    #[test]
-    pub(crate) fn row_scale_dense_into_reuses_buffer_and_matches_reference() {
-        let x = deterministic_matrix(37, 11, 0.3);
-        let weights = deterministic_weights(x.nrows());
-        let mut out = Array2::<f64>::zeros(x.raw_dim());
-        let ptr = out.as_ptr();
-        row_scale_dense_into(&x, &weights, &mut out);
-        assert_eq!(out.as_ptr(), ptr);
-        for i in 0..x.nrows() {
-            for j in 0..x.ncols() {
-                assert_relative_eq!(out[[i, j]], x[[i, j]] * weights[i], epsilon = 0.0);
-            }
-        }
-    }
-
-    #[test]
-    pub(crate) fn weighted_cross_dense_matches_rowwise_reference_at_large_scale_block_size() {
-        let left = deterministic_matrix(2048, 96, 0.1);
-        let right = deterministic_matrix(2048, 64, 0.7);
-        let weights = deterministic_weights(left.nrows());
-        let got = weighted_cross_dense(&left, &right, &weights);
-        let expected = weighted_cross_reference(&left, &right, &weights);
-        assert_matrix_close(&got, &expected, 5e-10, 5e-12);
-    }
-
     fn assert_bitwise_symmetric(got: &Array2<f64>) {
         for i in 0..got.nrows() {
             for j in 0..i {
@@ -573,35 +433,24 @@ mod tests {
         assert_matrix_close(&got, &expected, 1e-9, 5e-12);
     }
 
-    /// The dense weighted products every large fit forms carry the same bits at
-    /// every pool width. A branch that went parallel only when the pool had
-    /// more than one worker summed the rows in a different order from the
-    /// one-worker GEMM, so a fit's bits followed `RAYON_NUM_THREADS`.
+    /// The Gram every large fit forms carries the same bits at every pool width. A branch that
+    /// went parallel only when the pool had more than one worker summed the rows in a different
+    /// order from the one-worker GEMM, so a fit's bits followed `RAYON_NUM_THREADS`.
     #[test]
-    pub(crate) fn dense_weighted_products_are_bitwise_identical_across_pool_widths() {
+    pub(crate) fn the_dense_gram_is_bitwise_identical_across_pool_widths() {
         let x = deterministic_matrix(60_000, 20, 0.9);
-        let right = deterministic_matrix(60_000, 7, 0.2);
         let weights = deterministic_weights(x.nrows());
         let run = |threads: usize| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .expect("test pool")
-                .install(|| {
-                    (
-                        xt_diag_x_dense(&x, &weights),
-                        weighted_cross_dense(&x, &right, &weights),
-                    )
-                })
+                .install(|| xt_diag_x_dense(&x, &weights))
         };
-        let (gram_1, cross_1) = run(1);
+        let one = run(1);
         for threads in [2, 3, 8] {
-            let (gram_t, cross_t) = run(threads);
-            for (a, b) in gram_1.iter().zip(gram_t.iter()) {
+            for (a, b) in one.iter().zip(run(threads).iter()) {
                 assert_eq!(a.to_bits(), b.to_bits(), "Gram differs at {threads} threads");
-            }
-            for (a, b) in cross_1.iter().zip(cross_t.iter()) {
-                assert_eq!(a.to_bits(), b.to_bits(), "cross differs at {threads} threads");
             }
         }
     }

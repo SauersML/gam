@@ -17,11 +17,11 @@
 //! `"polars"` so a regression that reinstates the default cannot pass by making
 //! both sides agree on being wrong.
 
+use crate::support::Scratch;
 use gam::config_resolve::parse_fit_request_json;
 use gam::inference::model::FittedModel;
 use gam::inference::model_payload_builders::fit_formula_to_payload;
 use std::path::Path;
-use std::process::Command;
 
 /// The single canonical request both front ends are handed. `training_table_kind`
 /// is transport-neutral by construction: the document carries it precisely so a
@@ -56,35 +56,18 @@ fn write_training_fixture(path: &Path) {
 
 #[test]
 fn frontend_request_metadata_parity_2470() {
-    let scratch = tempfile::tempdir().expect("create isolated scratch directory");
-    let train_path = scratch.path().join("train.csv");
-    let request_path = scratch.path().join("request.json");
-    let model_path = scratch.path().join("cli_model.gam");
+    let scratch = Scratch::new();
+    let train_path = scratch.path("train.csv");
     write_training_fixture(&train_path);
-    std::fs::write(&request_path, REQUEST_JSON).expect("write fit request document");
+    scratch.write("request.json", REQUEST_JSON);
 
     // Route A: the CLI, as a fresh process, saving through `gam fit --out`.
-    let output = Command::new(gam_test_support::gam_binary!())
-        .current_dir(scratch.path())
-        .arg("fit")
-        .arg(&train_path)
-        .arg("--request")
-        .arg(&request_path)
-        .arg("--out")
-        .arg(&model_path)
-        .output()
-        .expect("spawn gam fit");
-    assert!(
-        output.status.success(),
-        "gam fit failed with status {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-    let cli_model = FittedModel::load_from_path(&model_path).expect("load CLI-saved model");
+    scratch.gam(&["fit", "train.csv", "--request", "request.json", "--out", "cli_model.gam"]);
+    let cli_model =
+        FittedModel::load_from_path(&scratch.path("cli_model.gam")).expect("load the model");
     let cli = cli_model.payload();
 
-    // Route B: the shared service the Python binding's `fit_dataset` calls, in
+    // Route B: the shared service the Python binding's `fit_table` calls, in
     // process, on the same document and the same table.
     let resolved = parse_fit_request_json(REQUEST_JSON).expect("resolve fit request document");
     let dataset =

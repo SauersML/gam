@@ -1,30 +1,6 @@
 use super::*;
 use crate::model_types::PosteriorCenter;
 
-const KAHAN_SWITCH_ELEMS: usize = 10_000;
-
-pub(crate) fn faer_frob_inner(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> f64 {
-    let (m, n) = (a.nrows(), a.ncols());
-    let elem_count = m.saturating_mul(n);
-    if elem_count < KAHAN_SWITCH_ELEMS {
-        let mut sum = 0.0_f64;
-        for j in 0..n {
-            for i in 0..m {
-                sum += a[(i, j)] * b[(i, j)];
-            }
-        }
-        sum
-    } else {
-        let mut sum = CompensatedSum::default();
-        for j in 0..n {
-            for i in 0..m {
-                sum.add(a[(i, j)] * b[(i, j)]);
-            }
-        }
-        sum.value()
-    }
-}
-
 pub(crate) fn kahan_sum<I>(iter: I) -> f64
 where
     I: IntoIterator<Item = f64>,
@@ -36,10 +12,14 @@ where
     acc.value()
 }
 
+/// Columns centred and scaled for the solve, and the way back. The intercept takes up the means;
+/// without one the columns are only scaled, and so is a column with a penalty of its own.
 #[derive(Clone, Debug)]
-pub(crate) struct ParametricColumnConditioning {
+pub struct ParametricColumnConditioning {
     pub(crate) intercept_idx: Option<usize>,
     pub(crate) columns: Vec<(usize, f64, f64)>,
+    /// Those of `columns` that have a penalty, which is scaled with them.
+    pub(crate) penalized: Vec<usize>,
 }
 
 impl ParametricColumnConditioning {
@@ -47,12 +27,13 @@ impl ParametricColumnConditioning {
     ///
     /// Reads only the specified columns from `x` (via `extract_column`) to
     /// compute per-column mean/variance — no full-design densification.
-    pub(crate) fn from_column_indices(x: &DesignMatrix, unpenalized_cols: &[usize]) -> Self {
+    pub fn from_column_indices(x: &DesignMatrix, unpenalized_cols: &[usize]) -> Self {
         let n = x.nrows();
         if n == 0 {
             return Self {
                 intercept_idx: None,
                 columns: Vec::new(),
+                penalized: Vec::new(),
             };
         }
         let mut intercept_idx = None;
@@ -99,21 +80,75 @@ impl ParametricColumnConditioning {
         Self {
             intercept_idx,
             columns,
+            penalized: Vec::new(),
         }
     }
 
-    /// Infer unpenalized columns from `PenaltySpec` slices.
-    pub(crate) fn infer_from_penalty_specs(x: &DesignMatrix, specs: &[PenaltySpec]) -> Self {
+    /// The columns of a fit, with the penalties of `specs` put in their scale.
+    ///
+    /// A fit factors matrices over all coefficients in the units of their columns, and a covariate
+    /// of size 1e8 makes them singular to rounding. So a column with penalties of its own is
+    /// divided by its size: `λ·s·β²` is `λ·(s/scale²)·(scale·β)²`, and the model, `λ` and the
+    /// criterion stay what they are. So do the limits of the search for `λ`, which are ratios of the
+    /// column's sum of squares to `s`; that is why it keeps its mean. A column that shares a penalty
+    /// with others is left as given.
+    pub(crate) fn for_fit(x: &DesignMatrix, specs: &mut [PenaltySpec]) -> Self {
         let p = x.ncols();
-        let mut penalized = vec![false; p];
-        for spec in specs {
-            let range = spec.col_range(p);
-            for j in range {
-                penalized[j] = true;
+        let (mut shared, mut own) = (vec![false; p], vec![false; p]);
+        for spec in specs.iter() {
+            match spec {
+                PenaltySpec::Block { local, col_range, .. } if col_range.len() == 1 => {
+                    own[col_range.start] |= local[[0, 0]] != 0.0;
+                }
+                _ => shared[spec.col_range(p)].fill(true),
             }
         }
-        let unpenalized: Vec<usize> = (0..p).filter(|&j| !penalized[j]).collect();
-        Self::from_column_indices(x, &unpenalized)
+        let (penalized, free): (Vec<usize>, Vec<usize>) =
+            (0..p).filter(|&j| !shared[j]).partition(|&j| own[j]);
+        let mut conditioning = Self::from_column_indices(x, &free);
+        for (column, &j) in x.extract_columns(&penalized).columns().into_iter().zip(&penalized) {
+            let size = (column.dot(&column) / x.nrows() as f64).sqrt();
+            // Dividing by a power of two rounds nothing, so a ridge and its strength come back to
+            // the last digit.
+            let scale = 2.0_f64.powi(size.log2().round() as i32);
+            if size > 0.0 && size.is_finite() && scale != 1.0 {
+                conditioning.columns.push((j, 0.0, scale));
+                conditioning.penalized.push(j);
+            }
+        }
+        conditioning.scale_penalties(specs);
+        conditioning
+    }
+
+    /// Put the penalties of the penalized columns in the scale of [`Self::apply_to_design`].
+    pub(crate) fn scale_penalties(&self, specs: &mut [PenaltySpec]) {
+        for spec in specs {
+            if let PenaltySpec::Block {
+                local,
+                col_range,
+                structure_hint,
+            } = spec
+                && col_range.len() == 1
+                && self.penalized.contains(&col_range.start)
+            {
+                *local /= self.scale_of(col_range.start).powi(2);
+                *structure_hint = None;
+            }
+        }
+    }
+
+    /// The divisor of `column`: 1 for a column that stays as it is.
+    pub fn scale_of(&self, column: usize) -> f64 {
+        self.columns.iter().find(|&&(j, ..)| j == column).map_or(1.0, |&(_, _, scale)| scale)
+    }
+
+    /// What the criterion of the design as given has over the one on
+    /// [`Self::apply_to_design`]'s. A criterion is minus the log of an integral
+    /// over the coefficients, and `β_orig = M·β_int` with `|M| = Π 1/scale_j`. The normal density
+    /// that is the penalty of a penalized column takes its factor up.
+    pub(crate) fn criterion_shift(&self) -> f64 {
+        let free = self.columns.iter().filter(|(j, ..)| !self.penalized.contains(j));
+        free.map(|&(_, _, scale)| scale.ln()).sum()
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -131,17 +166,18 @@ impl ParametricColumnConditioning {
             .all(|&(j, mean, _)| !support.contains(&j) && (mean == 0.0 || !intercept_in_support))
     }
 
-    /// Return a lazily-conditioned design matrix (no materialization).
-    ///
-    /// Wraps `x` in a `ConditionedDesign` operator that applies per-column
-    /// centering and scaling through matvec algebra, avoiding densification.
+    /// The design in conditioned columns. A sparse one that is only scaled stays sparse. Any other
+    /// is wrapped in a `ConditionedDesign`, which centres and scales in its products and forms no
+    /// dense copy.
     pub(crate) fn apply_to_design(&self, x: &DesignMatrix) -> DesignMatrix {
-        let conditioned = if self.is_active() {
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(
+        let conditioned = match x.as_sparse() {
+            _ if !self.is_active() => x.clone(),
+            Some(sparse) if self.columns.iter().all(|&(_, mean, _)| mean == 0.0) => {
+                DesignMatrix::Sparse(sparse.with_columns_divided(&self.columns))
+            }
+            _ => DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(
                 gam_linalg::matrix::ConditionedDesign::new(x.clone(), self.columns.clone()),
-            )))
-        } else {
-            x.clone()
+            ))),
         };
         // Every row pass of the solve reads this design, so it is held in the
         // form whose weighted Gram is cheapest.
@@ -193,7 +229,7 @@ impl ParametricColumnConditioning {
         })
     }
 
-    pub(crate) fn backtransform_beta(&self, beta_internal: &Array1<f64>) -> Array1<f64> {
+    pub fn backtransform_beta(&self, beta_internal: &Array1<f64>) -> Array1<f64> {
         let mut beta = beta_internal.clone();
         for &(j, mean, scale) in &self.columns {
             if let Some(intercept_idx) = self.intercept_idx {
@@ -204,7 +240,7 @@ impl ParametricColumnConditioning {
         beta
     }
 
-    pub(crate) fn transform_matrix_columnswith_a(&self, mat: &Array2<f64>) -> Array2<f64> {
+    pub fn transform_matrix_columnswith_a(&self, mat: &Array2<f64>) -> Array2<f64> {
         let mut out = mat.clone();
         self.transform_matrix_columnswith_a_inplace(&mut out);
         out
@@ -393,7 +429,7 @@ impl ParametricColumnConditioning {
     /// implementation) silently swapped the variance of every conditioned
     /// parametric column with the variance of the intercept, off by exactly
     /// the basis change the intercept absorbs when columns are centered.
-    pub(crate) fn backtransform_covariance(&self, cov_internal: &Array2<f64>) -> Array2<f64> {
+    pub fn backtransform_covariance(&self, cov_internal: &Array2<f64>) -> Array2<f64> {
         let right = self.right_multiply_by_m_transpose(cov_internal);
         self.left_multiply_by_m(&right)
     }
@@ -405,7 +441,7 @@ impl ParametricColumnConditioning {
     /// implementation multiplied the intercept entry of `M⁻¹` by `scale_j`,
     /// silently scaling the Hessian by `scale_j²` along every conditioned
     /// column whenever scaling (not just centering) was active.
-    pub(crate) fn backtransform_penalized_hessian(&self, h_internal: &Array2<f64>) -> Array2<f64> {
+    pub fn backtransform_penalized_hessian(&self, h_internal: &Array2<f64>) -> Array2<f64> {
         let right = self.right_multiply_by_m_inv(h_internal);
         self.left_multiply_by_m_inv_transpose(&right)
     }
@@ -418,9 +454,14 @@ impl ParametricColumnConditioning {
             return Ok(result);
         }
         result.beta = self.backtransform_beta(&result.beta);
-        if let PosteriorCenter::Shifted(shift) = &mut result.artifacts.posterior_center {
+        let step = |root: &Array2<f64>| self.left_multiply_by_m(root);
+        if let PosteriorCenter::Shifted { shift, roots } = &mut result.artifacts.posterior_center {
             *shift = self.backtransform_beta(shift);
+            if let Some(roots) = roots {
+                roots.carry(step);
+            }
         }
+        result.artifacts.covariance_roots.carry(step);
         result.covariance_conditional = result
             .covariance_conditional
             .take()
@@ -434,14 +475,7 @@ impl ParametricColumnConditioning {
                 .backtransform_penalized_hessian(geometry.penalized_hessian.as_array())
                 .into();
             if let Some(posterior) = geometry.constrained_posterior.as_mut() {
-                posterior.constraints.a = self.right_multiply_by_m_inv(&posterior.constraints.a);
-                posterior.mode = self.backtransform_beta(&posterior.mode);
-                if let Some((unconstrained_center, correction)) = posterior.available_parts_mut() {
-                    *unconstrained_center = self.backtransform_beta(unconstrained_center);
-                    if let Some(correction) = correction {
-                        correction.lift = self.left_multiply_by_m(&correction.lift);
-                    }
-                }
+                posterior.rebase(self);
             }
         }
         if let Some(inf) = result.inference.as_mut() {
@@ -519,33 +553,16 @@ impl ParametricColumnConditioning {
                 .weighted_gram
                 .take()
                 .map(|g| self.backtransform_penalized_hessian(&g));
-            inf.smoothing_correction = inf
-                .smoothing_correction
-                .take()
-                .map(|cov| self.backtransform_covariance(&cov));
-            // The RETAINED first-order correction `J·Var(ρ)·Jᵀ` is the same kind
-            // of object as the primary one above — a coefficient-space covariance
-            // — and takes the same congruence. It was left in the INTERNAL basis
-            // while every matrix it is contracted against (`weighted_gram`, the
-            // penalized Hessian) was carried to the original one, so
-            // `tr(X'WX · C)` mixed two frames on any conditioned model. The two
-            // corrections are read by different consumers — `model_comparison`'s
-            // WPS corrected EDF and, since #2672, the smooth-term LR reference
-            // d.f. — which is exactly why the primary being mapped did not imply
-            // this one was: nothing pairs them, so nothing compared them (#2672).
-            inf.smoothing_correction_first_order = inf
-                .smoothing_correction_first_order
-                .take()
-                .map(|cov| self.backtransform_covariance(&cov));
+            for correction in inf.smoothing_corrections_mut() {
+                *correction = self.backtransform_covariance(correction);
+            }
             // The unidentified directions are coefficient displacements, so they
             // map like β, `β_orig = M·β_int`: a direction `v` with `X_int·v = 0`
             // becomes `M·v`, and `X_orig·M·v = X_int·v = 0` (#2901 V22).
             if let Some(subspace) = inf.identified_subspace.as_mut() {
                 subspace.unidentified_basis = self.left_multiply_by_m(&subspace.unidentified_basis);
             }
-            inf.reparam_qs = None;
         }
-        result.constraint_kkt = None;
         // `result.artifacts.pirls` is a self-consistent geometric bundle in the
         // PIRLS internal basis (`x_transformed`, `beta_transformed`,
         // `penalized_hessian_transformed`, and the per-observation
@@ -830,10 +847,12 @@ mod factorized_standard_errors_2960_tests {
         let unconditioned = ParametricColumnConditioning {
             intercept_idx: None,
             columns: Vec::new(),
+            penalized: Vec::new(),
         };
         let conditioned = ParametricColumnConditioning {
             intercept_idx: Some(0),
             columns: vec![(1, 2.5, 1.7), (3, -0.8, 0.6)],
+            penalized: Vec::new(),
         };
         let qs = householder(&array![0.3, -1.1, 0.7, 0.4, 0.9]);
         let b = array![
@@ -850,7 +869,7 @@ mod factorized_standard_errors_2960_tests {
             removed_normal_variance: array![[0.2]],
             normal_mean_shift: array![0.1],
             rows: vec![0],
-            normal_upper_limits: vec![f64::INFINITY],
+            walls: gam_problem::LinearInequalityConstraints { a: Array2::zeros((0, 1)), b: Array1::zeros(0) },
         };
 
         // The fixture moves the intercept row: its internal-coordinate
@@ -1016,6 +1035,31 @@ mod weighted_gram_backtransform_tests {
             "back-transformed internal Gram must equal X_origᵀWX_orig; max |Δ| = {max_err:e}\n\
              actual=\n{gram_orig_actual:?}\nexpected=\n{gram_orig_expected:?}"
         );
+    }
+
+    /// The limits of the search for a ridge's strength are the ratio of its column's sum of squares
+    /// to the ridge. A scaling that moves them can end a fit in ordinary units at another optimum.
+    #[test]
+    fn a_column_and_its_ridge_keep_their_ratio_to_the_last_bit() {
+        let n = 40;
+        for unit in [1e-8, 0.25, 3.0, 1e8] {
+            let x = Array2::from_shape_fn((n, 2), |(i, j)| {
+                if j == 0 { 1.0 } else { unit * (4.0 + (i as f64 * 0.7).sin()) }
+            });
+            let squares = |x: &Array2<f64>| x.column(1).dot(&x.column(1));
+            let ridge = Array2::from_elem((1, 1), squares(&x) / n as f64);
+            let penalty = gam_terms::smooth::BlockwisePenalty::new(1..2, ridge.clone());
+            let mut specs = [PenaltySpec::from_blockwise_ref(&penalty)];
+            let cond =
+                ParametricColumnConditioning::for_fit(&DesignMatrix::from(x.clone()), &mut specs);
+            let PenaltySpec::Block { local, .. } = &specs[0] else {
+                panic!("a block stays a block")
+            };
+            let scaled = condition_design(&cond, &x);
+            assert_eq!(squares(&scaled) / local[[0, 0]], squares(&x) / ridge[[0, 0]], "unit {unit}");
+            let size = local[[0, 0]].sqrt();
+            assert!((0.7..1.5).contains(&size), "unit {unit}: the size is {size} after scaling");
+        }
     }
 
     /// Dense inverse of a small square matrix by Gauss–Jordan with partial

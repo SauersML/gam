@@ -121,7 +121,6 @@ fn build_fixture_with_penalties(
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -516,7 +515,7 @@ const CTN_16D_ROWS: usize = 700;
 
 /// The benchmark's own shape: sixteen PC axes, 24 farthest-point centers, and
 /// enough rows that the row-center sweeps take the certified radial-profile
-/// path. This is the chart `gam fit --transformation-normal` runs in
+/// path. This is the chart `gam fit --family transformation-normal` runs in
 /// `bench/large_scale`, where the shipped binary's line searches fail.
 #[test]
 fn ctn_exact_joint_gradient_matches_fd_duchon_order0_power9_16d() {

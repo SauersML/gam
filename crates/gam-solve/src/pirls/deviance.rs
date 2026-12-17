@@ -544,8 +544,8 @@ fn beta_log_normalizer_from_log_shapes(log_a: f64, log_b: f64, log_phi: f64) -> 
 /// then measured its 1e-12 non-increase guard against that noise, refused
 /// steps that cut the gradient 500-fold, and every beta fit whose precision
 /// refresh reached a large φ was refused at assembly as
-/// `StalledAtValidMinimum` (measured on both `beta_regression_reml_nonfinite`
-/// fixtures at φ ≈ 2.8e5 and 1.5e5).
+/// `StalledAtValidMinimum` (measured at φ ≈ 2.8e5 and 1.5e5 on the two samples of
+/// `a_rising_proportion_is_not_two_separated_classes_499`).
 ///
 /// Writing `δ = a − a_s` (so `b − b_s = −δ`), `lnΓ(a) − lnΓ(a_s)` in Stirling
 /// form is `δ·ln a_s + (a − ½)·ln1p(δ/a_s) − δ + C(a) − C(a_s)`; the same for
@@ -780,15 +780,14 @@ pub fn deviance_eta_row_with_log_measure_scale(
     )
 }
 
-/// Whether the family's rows are defined only on `η > 0`. A row of zero prior
-/// weight is outside this rule: the oracle returns zeros for it before any domain
-/// check.
-pub fn linear_predictor_positive_domain(
+/// The `η` the family's rows are defined on. A row of zero prior weight is
+/// outside this rule: the oracle returns zeros for it before any domain check.
+pub fn linear_predictor_domain(
     likelihood: &GlmLikelihoodSpec,
     inverse_link: &InverseLink,
-) -> bool {
+) -> gam_problem::EtaFeasibility {
     EdmCell::classify(&likelihood.spec.response, inverse_link)
-        .is_some_and(|cell| cell.feasibility == gam_problem::EtaFeasibility::Positive)
+        .map_or(gam_problem::EtaFeasibility::Unrestricted, |cell| cell.feasibility)
 }
 
 /// [`deviance_eta_row_with_log_measure_scale`] on a row measure formed once.
@@ -1660,7 +1659,7 @@ pub fn calculate_null_deviance(
     Ok(deviance)
 }
 
-fn eta_log_measure_scale(likelihood: &GlmLikelihoodSpec) -> Result<f64, EstimationError> {
+pub(crate) fn eta_log_measure_scale(likelihood: &GlmLikelihoodSpec) -> Result<f64, EstimationError> {
     let scale_error = |error: gam_problem::InvalidLikelihoodScale| {
         EstimationError::InvalidInput(format!(
             "{} eta log-likelihood scale: {error}",
@@ -2090,6 +2089,49 @@ fn poisson_saturated_log_likelihood(y: f64) -> f64 {
     }
 }
 
+/// What an estimated scale adds to a row's log-likelihood beside the half-deviance: the
+/// log-density at the best possible mean.
+fn scale_normalizer_row(
+    row: usize,
+    response: &ResponseFamily,
+    y: f64,
+    weight: f64,
+    log_measure_scale: f64,
+) -> Result<f64, EstimationError> {
+    Ok(match response {
+        ResponseFamily::Gaussian => -0.5 * (LN_2PI - log_measure_scale - weight.ln()),
+        ResponseFamily::Gamma => gamma_saturated_log_normalizer(log_measure_scale, weight, y),
+        // `−½ ln(2π φ y³ / w)`, with `log_measure_scale = −ln φ`.
+        ResponseFamily::InverseGaussian => {
+            -0.5 * (LN_2PI - log_measure_scale + 3.0 * y.ln() - weight.ln())
+        }
+        ResponseFamily::Tweedie { p } if y > 0.0 => {
+            tweedie_exact_series_loglik_from_eta(row, y, y.ln(), weight, *p, -log_measure_scale)?
+        }
+        _ => 0.0,
+    })
+}
+
+/// [`scale_normalizer_row`] over all rows. `calculate_loglikelihood_omitting_constants_from_eta`
+/// leaves it out, and without it a criterion ranks the noisier of two fits first, because each
+/// estimates its own scale.
+pub(crate) fn scale_log_normalizer(
+    y: ArrayView1<f64>,
+    likelihood: &GlmLikelihoodSpec,
+    priorweights: ArrayView1<f64>,
+) -> Result<f64, EstimationError> {
+    let log_measure_scale = eta_log_measure_scale(likelihood)?;
+    let response = &likelihood.spec.response;
+    let rows: Vec<f64> = super::par_certified_rows(y.len(), |row| {
+        let weight = priorweights[row];
+        if weight == 0.0 {
+            return Ok(0.0);
+        }
+        scale_normalizer_row(row, response, y[row], weight, log_measure_scale)
+    })?;
+    stable_finite_signed_sum(&rows, "scale normalizer")
+}
+
 #[inline]
 fn full_log_likelihood_row(
     row: usize,
@@ -2126,22 +2168,10 @@ fn full_log_likelihood_row(
     let link = &likelihood.spec.link;
     let omitted = omitted_log_likelihood_row(row, y, eta, weight, response, link, deviance)?;
     let normalizer = match response {
-        ResponseFamily::Gaussian => -0.5 * (LN_2PI - log_measure_scale - weight.ln()),
         // The continuous extension `ln C(w, wy)`, zero for a 0/1 response under any
         // real weight.
         ResponseFamily::Binomial => binomial_log_coefficient_from_proportion(weight, y),
-        ResponseFamily::Gamma => gamma_saturated_log_normalizer(log_measure_scale, weight, y),
-        // `−½ ln(2π φ y³ / w)`, with `log_measure_scale = −ln φ`.
-        ResponseFamily::InverseGaussian => {
-            -0.5 * (LN_2PI - log_measure_scale + 3.0 * y.ln() - weight.ln())
-        }
-        // Complete already in the omitted row or in the returns above.
-        ResponseFamily::Poisson
-        | ResponseFamily::Tweedie { .. }
-        | ResponseFamily::NegativeBinomial { .. }
-        | ResponseFamily::Beta { .. }
-        | ResponseFamily::StudentT { .. }
-        | ResponseFamily::RoystonParmar => 0.0,
+        _ => scale_normalizer_row(row, response, y, weight, log_measure_scale)?,
     };
     if !normalizer.is_finite() {
         return Err(EstimationError::pirls_row_geometry_unrepresentable(

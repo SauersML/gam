@@ -113,9 +113,6 @@ pub enum ResidualRepairRefusal {
     /// A learned frailty scale is an outer axis the residual kernel does not
     /// differentiate; pass a fixed `frailty_sd` instead.
     LearnedFrailtyUnsupported,
-    /// The CTN Stage-1 influence absorber widens the marginal block; the
-    /// residual kernel reads the marginal design at its raw width.
-    InfluenceAbsorberUnsupported,
     /// The centring test of a column could not be evaluated.
     CentringTestUnavailable { column: String, reason: String },
     /// The joint law of `(z, r)` could not be estimated on the fit rows.
@@ -160,10 +157,6 @@ impl std::fmt::Display for ResidualRepairRefusal {
                 "residual_columns requires a fixed frailty_sd (or none): a learned frailty scale is \
                  not differentiated by the residual row kernel"
             ),
-            Self::InfluenceAbsorberUnsupported => write!(
-                f,
-                "residual_columns cannot be combined with an absorbed CTN Stage-1 influence block"
-            ),
             Self::CentringTestUnavailable { column, reason } => write!(
                 f,
                 "the centring test of residual column '{column}' could not be evaluated: {reason}"
@@ -192,8 +185,7 @@ impl From<ResidualRepairRefusal> for crate::fit_orchestration::FitFailure {
             | ResidualRepairRefusal::Empty
             | ResidualRepairRefusal::RowCountMismatch { .. }
             | ResidualRepairRefusal::FlexBlocksUnsupported
-            | ResidualRepairRefusal::LearnedFrailtyUnsupported
-            | ResidualRepairRefusal::InfluenceAbsorberUnsupported => {
+            | ResidualRepairRefusal::LearnedFrailtyUnsupported => {
                 gam_problem::FailureCategory::Input
             }
             ResidualRepairRefusal::CentringTestUnavailable { .. }
@@ -513,8 +505,7 @@ impl ResidualBlockRuntime {
             initial_beta,
             gauge_priority: GAUGE_PRIORITY_RESIDUAL,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         })
     }
 }
@@ -1128,42 +1119,6 @@ impl BernoulliMarginalSlopeFamily {
     pub(super) fn residual_block_index(&self) -> Option<usize> {
         self.residual.as_ref().map(|_| 2)
     }
-
-    /// Block-diagonal working sets for the inner block-coordinate solver,
-    /// from the residual kernel's generic joint assembly.
-    pub(super) fn evaluate_residual_block_diagonals(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<FamilyEvaluation, String> {
-        let kern = super::residual_repair_kernel::ResidualDriveKernel::new(
-            self.clone(),
-            block_states.to_vec(),
-        )?;
-        let rows = crate::row_kernel::RowSet::All;
-        let cache = crate::row_kernel::build_row_kernel_cache(&kern, &rows)?;
-        let log_likelihood = crate::row_kernel::row_kernel_log_likelihood(&cache, &rows);
-        let gradient = crate::row_kernel::row_kernel_gradient(&kern, &cache, &rows);
-        let hessian = super::residual_repair_kernel::residual_hessian_dense(&kern, &cache)?;
-        let slices = super::hessian_paths::block_slices(self);
-        let residual = slices
-            .residual
-            .clone()
-            .ok_or("residual block diagonals requested without a residual range")?;
-        let block = |range: std::ops::Range<usize>| BlockWorkingSet::ExactNewton {
-            gradient: Self::exact_newton_score_from_objective_gradient(
-                gradient.slice(s![range.clone()]).to_owned(),
-            ),
-            hessian: SymmetricMatrix::Dense(hessian.slice(s![range.clone(), range]).to_owned()),
-        };
-        Ok(FamilyEvaluation {
-            log_likelihood,
-            blockworking_sets: vec![
-                block(slices.marginal.clone()),
-                block(slices.slope.clone()),
-                block(residual),
-            ],
-        })
-    }
 }
 
 #[cfg(test)]
@@ -1186,7 +1141,6 @@ mod residual_repair_kernel_tests {
         for refusal in [
             ResidualRepairRefusal::FlexBlocksUnsupported,
             ResidualRepairRefusal::LearnedFrailtyUnsupported,
-            ResidualRepairRefusal::InfluenceAbsorberUnsupported,
             ResidualRepairRefusal::ColumnConstant {
                 column: "r1".to_string(),
             },

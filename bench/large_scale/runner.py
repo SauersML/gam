@@ -557,13 +557,21 @@ def validate_method_spec(spec: MethodSpec) -> None:
             raise RuntimeError(
                 f"survival method '{spec.name}' requires survival_likelihood in {supported}"
             )
-        if (
-            spec.survival_likelihood != "marginal-slope"
-            and spec.survival_distribution not in SUPPORTED_LARGE_SCALE_SURVIVAL_DISTRIBUTIONS
-        ):
-            supported = "|".join(sorted(SUPPORTED_LARGE_SCALE_SURVIVAL_DISTRIBUTIONS))
+        if spec.survival_likelihood == "location-scale":
+            if spec.survival_distribution not in SUPPORTED_LARGE_SCALE_SURVIVAL_DISTRIBUTIONS:
+                supported = "|".join(sorted(SUPPORTED_LARGE_SCALE_SURVIVAL_DISTRIBUTIONS))
+                raise RuntimeError(
+                    f"survival method '{spec.name}' requires survival_distribution in {supported}"
+                )
+        elif spec.survival_distribution is not None:
             raise RuntimeError(
-                f"survival method '{spec.name}' requires survival_distribution in {supported}"
+                f"survival method '{spec.name}' must not set survival_distribution; "
+                "only survival_likelihood=location-scale reads it"
+            )
+        if spec.survival_likelihood != "marginal-slope" and spec.timewiggle_knots is not None:
+            raise RuntimeError(
+                f"survival method '{spec.name}' must not set timewiggle_knots; "
+                "only survival_likelihood=marginal-slope reads it"
             )
         if spec.survival_likelihood == "marginal-slope":
             if not spec.marginal_slope:
@@ -581,10 +589,6 @@ def validate_method_spec(spec: MethodSpec) -> None:
             if spec.timewiggle_knots is None:
                 raise RuntimeError(
                     f"survival marginal-slope method '{spec.name}' must set timewiggle_knots"
-                )
-            if spec.survival_distribution is not None:
-                raise RuntimeError(
-                    f"survival marginal-slope method '{spec.name}' must not set survival_distribution"
                 )
         if spec.include_sigma:
             raise RuntimeError(
@@ -672,7 +676,7 @@ def _large_scale_pc_smooth_term(spatial_basis: str, pc_count: int, centers: int)
     if spatial_basis == "duchon":
         return _large_scale_duchon_pc_term(pc_count, centers)
     if spatial_basis == "thinplate":
-        return f"thinplate({pc_cols}, knots={centers})"
+        return f"tps({pc_cols}, centers={centers})"
     if spatial_basis == "matern":
         return f"matern({pc_cols}, centers={centers})"
     raise RuntimeError(
@@ -817,7 +821,8 @@ def fit_conditional_pgs_ctn_for_marginal_slope(
     fit_cmd = [
         str(rust_bin),
         "fit",
-        "--transformation-normal",
+        "--family",
+        "transformation-normal",
         "--out",
         str(ctn_model_path),
         str(ctn_train_input_path),
@@ -995,7 +1000,7 @@ def survival_concordance(
         _f64_list(risk_score),
         _f64_list(events),
     )
-    return None if value is None else float(value)
+    return None if math.isnan(value) else value
 
 
 def _survival_null_curve(train_times: np.ndarray, train_events: np.ndarray, grid: np.ndarray) -> np.ndarray:
@@ -1405,19 +1410,16 @@ def run_cmd_stream(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, s
 # against a sample built from the live format string and fails when the
 # producer moves or disappears (gam#2617).
 #
-# Three families the previous version of this block parsed are NOT here,
+# Four families that earlier versions of this block parsed are NOT here,
 # because the engine no longer emits them:
 #   * `[OUTER guard] convergence-guard re-eval` — no emission site.
-#   * `[OUTER hessian-route] reason=subspace_forced_dense` — the routing
-#     reason set is now dense_workspace_fits / dense_memory_budget /
-#     kernel_absent / subspace_projected_operator / family_op, with no
-#     forced-dense label.
+#   * `[OUTER hessian-route] reason=...` — the engine assembles one dense
+#     outer Hessian unless the family supplies its own operator, so the
+#     choice is the whole route.
 #   * the biobank-family `declining analytic outer Hessian` tags — the
 #     engine no longer declines the analytic outer Hessian by row count.
-# Two `[IFT-QUALITY]` fields the previous version aggregated
-# (`drho_norm`, `h_pen_logdet`) are likewise absent from the current
-# marker, so the Δρ-magnitude and log|H_pen| distributions are not
-# reconstructed here.
+#   * the warm-start predictor's `[IFT-*]` and `[TANGENT-*]` lines — every
+#     inner solve starts from the last accepted mode, unpredicted.
 # ----------------------------------------------------------------------
 
 # A phase name is every token between `[PHASE]` and the event word, so the
@@ -1428,12 +1430,6 @@ _PHASE_START_PATTERN = re.compile(r"\[PHASE\]\s+(.+?)\s+(?:fit\s+)?start\b")
 _BFGS_SUMMARY_PATTERN = re.compile(
     r"\[OUTER summary\]\s+BFGS\s+(converged|hit max_iter|line-search failed|failed)(?:\s+in\s+(\d+)\s+iters)?\s+elapsed=([\d.]+)s"
 )
-
-# Inner-PIRLS cap transitions from the first-order bridge. The bare
-# transition count says the adaptive cap moved; the quality variant
-# additionally captures the feedback snapshot that drove the margin, so
-# the summary can report which policy branch fired (poor LM fidelity,
-# poor IFT prediction, or geometric backoff after a cap hit).
 
 # Per-iter inner-Newton wall-clock, and its split across the four
 # sub-phases that drive the cost: curvature assembly, the (H+λI)δ=-g
@@ -1481,96 +1477,36 @@ _PIRLS_SOLVE_END_PATTERN = re.compile(
     r"convergence_rate=([\deE.+\-nNaA]+)\s+status=(\w+)"
 )
 
-# Outer-Hessian routing decision and the wall-clock of the path it
-# chose. The route line always carries the crossover inputs; the
-# `family_op` early return reports `scale_prefers_operator=irrelevant`
-# because that branch never consults the (n,p,k) crossover.
+# Start of an outer-Hessian evaluation (`dense` assembly or the family's
+# own `operator`) and its wall-clock.
 _OUTER_HESSIAN_ROUTE_PATTERN = re.compile(
-    r"\[OUTER hessian-route\]\s+choice=(\w+)\s+reason=(\w+)\s+"
-    r"n=(\d+)\s+p=(\d+)\s+k=(\d+)\s+"
-    r"callback_kernel=(true|false)\s+subspace_trace=(true|false)\s+"
-    r"scale_prefers_operator=(true|false|irrelevant)"
+    r"\[OUTER hessian-route\]\s+choice=(\w+)\s+n=\d+\s+p=\d+\s+k=\d+"
 )
 _OUTER_HESSIAN_ELAPSED_PATTERN = re.compile(
-    r"\[OUTER hessian-elapsed\]\s+choice=(\w+)\s+reason=(\w+)\s+"
-    r"n=(\d+)\s+p=(\d+)\s+k=(\d+)\s+elapsed=([\d.]+)s"
+    r"\[OUTER hessian-elapsed\]\s+choice=(\w+)\s+"
+    r"n=\d+\s+p=\d+\s+k=\d+\s+elapsed=([\d.]+)s"
 )
 
 # Outer-eval wall-clock per evaluation order. The gap between the outer
 # eval total and (pirls_total + outer_h_total) is the remaining work —
-# score computation, gradient assembly, warm-start prediction.
+# score computation and gradient assembly.
 _OUTER_EVAL_END_PATTERN = re.compile(
     r"\[STAGE\] outer eval end order=(\w+) elapsed=([\d.]+)s"
 )
 
-# Seed-screening cascade summary: one per outer fit. `stages_used=1`
-# means the heuristic seeds passed at the tightest cap tier; higher
-# means the cascade had to escalate, which is startup cost at scale.
-
 # κ-optimization driver instrumentation: one `[KAPPA-PHASE]` per closure
-# invocation plus a `[KAPPA-PHASE-SUMMARY]` at exit. Two summary
-# variants are emitted (the exact-joint driver prefixes `n_rows=` and
-# adds its failure counts), so the fields are captured by NAME rather
-# than by position — a positional read would silently shift by one
-# against the longer variant.
+# invocation plus a `[KAPPA-PHASE-SUMMARY]` at exit.
 _KAPPA_PHASE_PATTERN = re.compile(
-    r"\[KAPPA-PHASE\]\s+phase=(\w+)\s+call=(\d+)(?:\s+order=\S+)?"
-    r"(?:\s+design_revision=\S+)?"
+    r"\[KAPPA-PHASE\]\s+phase=(\w+)\s+call=(\d+)\s+order=\S+\s+design_revision=\S+"
     r"\s+theta_norm=\S+\s+log_kappa_norm=\S+\s+elapsed_s=([\d.]+)"
 )
 _KAPPA_PHASE_SUMMARY_PATTERN = re.compile(
-    r"\[KAPPA-PHASE-SUMMARY\]\s+(?:n_rows=(?P<n_rows>\d+)\s+)?"
+    r"\[KAPPA-PHASE-SUMMARY\]\s+n_rows=(?P<n_rows>\d+)\s+"
     r"log_kappa_dim=(?P<log_kappa_dim>\d+)\s+"
     r"n_cost=(?P<n_cost>\d+)\s+cost_total_s=(?P<cost_total_s>[\d.]+)\s+"
     r"n_eval=(?P<n_eval>\d+)\s+eval_total_s=(?P<eval_total_s>[\d.]+)\s+"
     r"n_efs=(?P<n_efs>\d+)\s+efs_total_s=(?P<efs_total_s>[\d.]+)"
     r".*?optim_total_s=(?P<optim_total_s>[\d.]+)"
-)
-
-# Warm-start predictor quality probes, emitted after a non-screening
-# PIRLS solve that consumed a predicted β. `quality` is
-# ‖β_converged − β_predicted‖ / (1 + ‖β_converged‖) — near 0 when the
-# linearization was faithful, order 1 when the prediction was no better
-# than flat. `iters` is the inner-Newton count the solve then needed.
-#
-# The two markers are separate because they measure DIFFERENT
-# predictors: `[IFT-QUALITY]` is the implicit-function-theorem
-# predictor (and carries the adaptive |Δρ| cap it feeds), while
-# `[TANGENT-QUALITY]` is the tangent-line fallback that only fires when
-# IFT declines. Folding them into one distribution would attribute the
-# fallback's faithfulness to the primary path.
-_IFT_QUALITY_PATTERN = re.compile(
-    r"\[IFT-QUALITY\]\s+quality=([\deE.+\-nNaA]+)\s+ift=([\deE.+\-nNaA]+)\s+"
-    r"pred_residual=([\deE.+\-nNaA]+)\s+cap_predicted=([\deE.+\-nNaA]+)\s+iters=(\d+)"
-)
-_TANGENT_QUALITY_PATTERN = re.compile(
-    r"\[TANGENT-QUALITY\]\s+quality=([\deE.+\-nNaA]+)\s+"
-    r"pred_residual=([\deE.+\-nNaA]+)\s+iters=(\d+)"
-)
-
-# Predictor rejection and no-op counters. A reject is a fall-through
-# (cap exceeded, factorization failed, non-finite output, dim
-# mismatch); a no-op is an effectively-zero ρ-step where the predictor
-# returned the cached β unchanged. Keeping them apart is what makes the
-# accept rate readable: no-ops measure outer-optimizer behaviour, not
-# predictor quality.
-_IFT_REJECTED_PATTERN = re.compile(r"\[IFT-REJECTED\]\s+reason=(\w+)")
-_IFT_NOOP_PATTERN = re.compile(r"\[IFT-NOOP\]\s+reason=(\w+)")
-_TANGENT_PREDICT_PATTERN = re.compile(
-    r"\[TANGENT-PREDICT\]\s+alpha=([\deE.+\-]+)\s+cap=([\deE.+\-]+)\s+"
-    r"drho_step_norm_sq=([\deE.+\-]+)\s+drho_prev_norm_sq=([\deE.+\-]+)"
-)
-_TANGENT_REJECTED_PATTERN = re.compile(r"\[TANGENT-REJECTED\]\s+reason=(\w+)")
-_TANGENT_NOOP_PATTERN = re.compile(r"\[TANGENT-NOOP\]\s+reason=(\w+)")
-
-# IFT factor-cache hit/miss. The penalized-Hessian Cholesky is O(p³)/3
-# — seconds at large p — so the hit rate sizes what the cache saves and
-# the miss elapsed sizes what it still pays.
-_IFT_CACHE_HIT_PATTERN = re.compile(
-    r"\[IFT-CACHE\]\s+outcome=hit\s+drho_dim=(\d+)(?:\s+p=(\d+))?"
-)
-_IFT_CACHE_MISS_PATTERN = re.compile(
-    r"\[IFT-CACHE\]\s+outcome=miss\s+drho_dim=(\d+)(?:\s+p=(\d+))?\s+elapsed=([\d.]+)s"
 )
 
 # NaN / Inf in an intermediate of the outer-Hessian, leverage, or
@@ -1599,14 +1535,6 @@ _INSTRUMENTATION_MARKERS: tuple[str, ...] = (
     "[PIRLS lm-trajectory]",
     "[PIRLS solve-end]",
     "[KAPPA-PHASE",
-    "[IFT-QUALITY]",
-    "[IFT-REJECTED]",
-    "[IFT-NOOP]",
-    "[IFT-CACHE]",
-    "[TANGENT-PREDICT]",
-    "[TANGENT-REJECTED]",
-    "[TANGENT-QUALITY]",
-    "[TANGENT-NOOP]",
 )
 
 # The marker buffer keeps per-iter lines, so a multi-hour fit can emit
@@ -1656,53 +1584,6 @@ def _finite(values: Iterable[str]) -> list[float]:
     return out
 
 
-def _combine_fit_verdicts(
-    warm_start: str | None,
-    pirls: str | None,
-) -> str:
-    """Combine the per-axis health verdicts into one fit verdict on the
-    worst-wins total ordering DEGRADED > MARGINAL > HEALTHY > NO-DATA.
-
-    A `None` axis (its markers never fired) ranks as NO-DATA. Worst-wins
-    rather than averaging: a fit that is HEALTHY on one axis and
-    DEGRADED on the other is DEGRADED, and the per-axis fields on the
-    `[FIT health]` line say which one tripped it.
-    """
-    rank = {"DEGRADED": 3, "MARGINAL": 2, "HEALTHY": 1, "NO-DATA": 0}
-    inv_rank = {value: key for key, value in rank.items()}
-    worst = max(
-        rank.get(warm_start or "NO-DATA", 0),
-        rank.get(pirls or "NO-DATA", 0),
-    )
-    return inv_rank[worst]
-
-
-def _dominant_axis_for_verdict(
-    combined: str,
-    *,
-    warm_start: str | None,
-    pirls: str | None,
-) -> str:
-    """Name the axis that drove `combined`, so a CI scraper can alert on
-    the failing axis without re-deriving worst-of-two.
-
-    Ties are broken toward `pirls` first (the central inner-Newton
-    diagnostic), then `warm_start`. An all-missing combination reports
-    `none`.
-    """
-    if combined == "NO-DATA":
-        return "none"
-    rank = {"DEGRADED": 3, "MARGINAL": 2, "HEALTHY": 1, "NO-DATA": 0}
-    target = rank[combined]
-    for name, verdict in (
-        ("pirls", pirls),
-        ("warm_start", warm_start),
-    ):
-        if rank.get(verdict or "NO-DATA", 0) == target:
-            return name
-    return "none"
-
-
 def _pirls_health_verdict(*, rates: list[float]) -> tuple[str, str]:
     """Classify the inner Newton's per-solve geometric convergence rates.
     Returns (verdict, detail).
@@ -1727,70 +1608,6 @@ def _pirls_health_verdict(*, rates: list[float]) -> tuple[str, str]:
     return ("DEGRADED", detail)
 
 
-def _warm_start_health_verdict(
-    *,
-    n_accepts: int,
-    n_rejects: int,
-    n_noops: int,
-    residuals: list[float],
-    n_outer_nonfinite: int = 0,
-    n_tangent_accepts: int = 0,
-    tangent_p50: float | None = None,
-) -> tuple[str, str]:
-    """Classify the warm-start machinery on two axes. Returns
-    (verdict, detail).
-
-      coverage  = accepts / (accepts + rejects + noops)
-      residual  = the accepted calls' prediction quality
-
-    HEALTHY   coverage >= 0.70, p50 < 0.05, p95 < 0.20, no
-              outer-non-finite. The p95 clause is a saturation guard:
-              a clean median over a tail of poor predictions still
-              means ~5% of solves started from a bad warm start.
-    MARGINAL  coverage >= 0.30 or p50 < 0.30, no outer-non-finite.
-    DEGRADED  any outer-non-finite (broken geometry invalidates the
-              faithfulness measurement outright); or the predictor was
-              tried and never delivered a prediction; or the residuals
-              meet neither tier.
-    NO-DATA   the predictor was never tried at all.
-
-    Tangent-line statistics ride along in the detail string so both
-    predictors are visible at a glance, but the tier stays IFT-driven:
-    tangent-line is the fallback, not the primary path.
-    """
-    denom = max(n_accepts + n_rejects + n_noops, 1)
-    coverage = n_accepts / denom
-    if residuals:
-        p50_resid, p95_resid, _ = _percentiles(residuals)
-    else:
-        p50_resid = float("nan")
-        p95_resid = float("nan")
-    detail = (
-        f"coverage={coverage:.2f} p50_resid={p50_resid:.2e} "
-        f"p95_resid={p95_resid:.2e} "
-        f"n_accepts={n_accepts} n_rejects={n_rejects} n_noops={n_noops} "
-        f"n_outer_nonfinite={n_outer_nonfinite}"
-    )
-    if n_tangent_accepts > 0:
-        if tangent_p50 is not None and tangent_p50 == tangent_p50:
-            detail += (
-                f" n_tangent_accepts={n_tangent_accepts} tangent_p50={tangent_p50:.2e}"
-            )
-        else:
-            detail += f" n_tangent_accepts={n_tangent_accepts}"
-    if n_outer_nonfinite > 0:
-        return ("DEGRADED", detail)
-    if not residuals:
-        if n_accepts + n_rejects + n_noops == 0:
-            return ("NO-DATA", detail)
-        return ("DEGRADED", detail)
-    if coverage >= 0.70 and p50_resid < 0.05 and p95_resid < 0.20:
-        return ("HEALTHY", detail)
-    if coverage >= 0.30 or p50_resid < 0.30:
-        return ("MARGINAL", detail)
-    return ("DEGRADED", detail)
-
-
 def _emit_phase_summary(
     captured_stderr: str,
     cmd_preview: str,
@@ -1800,8 +1617,7 @@ def _emit_phase_summary(
     dropped_marker_lines: int = 0,
 ) -> None:
     """Aggregate the run's instrumentation markers into the closing CI
-    lines: one `[PHASE summary]`, then the per-axis health verdicts and
-    the combined `[FIT health]`.
+    lines: one `[PHASE summary]`, then one `[FIT health]` verdict.
 
     Each aggregator is guarded on its own markers being present, so a
     fit that never exercises a code path contributes no field for it
@@ -1836,11 +1652,8 @@ def _emit_phase_summary(
     outer_h_elapsed = _OUTER_HESSIAN_ELAPSED_PATTERN.findall(captured_stderr)
     if outer_h_elapsed:
         choice_counts: dict[str, int] = {}
-        reason_secs: dict[str, float] = {}
-        for choice, reason, _n, _p, _k, secs in outer_h_elapsed:
+        for choice, _secs in outer_h_elapsed:
             choice_counts[choice] = choice_counts.get(choice, 0) + 1
-            reason_secs[reason] = reason_secs.get(reason, 0.0) + float(secs)
-        dominant = max(reason_secs, key=lambda key: reason_secs[key])
         choice_pieces = " ".join(
             f"outer_h_{choice}={count}" for choice, count in sorted(choice_counts.items())
         )
@@ -1849,20 +1662,12 @@ def _emit_phase_summary(
         # noise, so it gets its own field instead of being smoothed over.
         parts.append(
             f"outer_h_calls={len(outer_h_elapsed)} "
-            f"outer_h_total={sum(reason_secs.values()):.1f}s "
+            f"outer_h_total={sum(float(secs) for _choice, secs in outer_h_elapsed):.1f}s "
             f"{choice_pieces} "
-            f"outer_h_dom_reason={dominant}@{reason_secs[dominant]:.1f}s "
             f"outer_h_route_no_elapsed={max(0, len(outer_h_route) - len(outer_h_elapsed))}"
         )
     elif outer_h_route:
-        reason_counts: dict[str, int] = {}
-        for _choice, reason, *_rest in outer_h_route:
-            reason_counts[reason] = reason_counts.get(reason, 0) + 1
-        dominant = max(reason_counts, key=lambda key: reason_counts[key])
-        parts.append(
-            f"outer_h_INCOMPLETE outer_h_routes={len(outer_h_route)} "
-            f"outer_h_dom_reason={dominant}"
-        )
+        parts.append(f"outer_h_INCOMPLETE outer_h_routes={len(outer_h_route)}")
 
     outer_eval_ends = _OUTER_EVAL_END_PATTERN.findall(captured_stderr)
     if outer_eval_ends:
@@ -2026,68 +1831,6 @@ def _emit_phase_summary(
             )
         parts.append(f"kappa_optim_INCOMPLETE {' '.join(phase_pieces)}")
 
-    # --- warm-start predictors ------------------------------------------
-    ift_quality = _IFT_QUALITY_PATTERN.findall(captured_stderr)
-    ift_rejected = _IFT_REJECTED_PATTERN.findall(captured_stderr)
-    ift_noops = _IFT_NOOP_PATTERN.findall(captured_stderr)
-    tangent_quality = _TANGENT_QUALITY_PATTERN.findall(captured_stderr)
-    tangent_predicts = _TANGENT_PREDICT_PATTERN.findall(captured_stderr)
-    tangent_rejected = _TANGENT_REJECTED_PATTERN.findall(captured_stderr)
-    tangent_noops = _TANGENT_NOOP_PATTERN.findall(captured_stderr)
-    # A no-op suppresses the quality marker, so every quality line is a
-    # real predict call and the accept count needs no subtraction.
-    n_accepts = len(ift_quality)
-    n_rejects = len(ift_rejected)
-    n_noops = len(ift_noops)
-
-    cache_hits = _IFT_CACHE_HIT_PATTERN.findall(captured_stderr)
-    cache_misses = _IFT_CACHE_MISS_PATTERN.findall(captured_stderr)
-    if cache_hits or cache_misses:
-        n_cache = len(cache_hits) + len(cache_misses)
-        miss_secs = [float(row[2]) for row in cache_misses]
-        miss_p50 = _percentiles(miss_secs)[0] if miss_secs else 0.0
-        miss_max = max(miss_secs) if miss_secs else 0.0
-        miss_ps = [int(row[1]) for row in cache_misses if row[1]]
-        size_piece = f" ift_cache_miss_max_p={max(miss_ps)}" if miss_ps else ""
-        parts.append(
-            f"ift_cache_n={n_cache} "
-            f"ift_cache_hit_rate={len(cache_hits) / n_cache:.2f} "
-            f"ift_cache_miss_secs={sum(miss_secs):.2f} "
-            f"ift_cache_miss_p50={miss_p50:.2f}s "
-            f"ift_cache_miss_max={miss_max:.2f}s "
-            f"ift_cache_paid_rejects={max(0, n_cache - n_accepts)}{size_piece}"
-        )
-
-    tangent_residuals = _finite(row[0] for row in tangent_quality)
-    if tangent_residuals:
-        t_p50, t_p95, t_max = _percentiles(tangent_residuals)
-        parts.append(
-            f"tangent_quality_predicts={len(tangent_residuals)} "
-            f"tangent_p50={t_p50:.2e} tangent_p95={t_p95:.2e} tangent_max={t_max:.2e}"
-        )
-    tangent_iters = [float(row[2]) for row in tangent_quality if row[2]]
-    if tangent_iters:
-        i_p50, i_p95, i_max = _percentiles(tangent_iters)
-        parts.append(
-            f"tangent_iters_p50={int(i_p50)} tangent_iters_p95={int(i_p95)} "
-            f"tangent_iters_max={int(i_max)}"
-        )
-
-    ift_residuals = _finite(row[0] for row in ift_quality)
-    if ift_residuals:
-        i_p50, i_p95, i_max = _percentiles(ift_residuals)
-        parts.append(
-            f"ift_predicts={len(ift_residuals)} ift_p50={i_p50:.2e} "
-            f"ift_p95={i_p95:.2e} ift_max={i_max:.2e}"
-        )
-    ift_iters = [float(row[4]) for row in ift_quality if row[4]]
-    if ift_iters:
-        i_p50, i_p95, i_max = _percentiles(ift_iters)
-        parts.append(
-            f"ift_iters_p50={int(i_p50)} ift_iters_p95={int(i_p95)} "
-            f"ift_iters_max={int(i_max)}"
-        )
-
     outer_nonfinite = _OUTER_NONFINITE_PATTERN.findall(captured_stderr)
     if outer_nonfinite:
         intermediate_counts: dict[str, int] = {}
@@ -2096,68 +1839,6 @@ def _emit_phase_summary(
         parts.append(
             f"outer_nonfinite={len(outer_nonfinite)} outer_nonfinite_at=["
             + ",".join(f"{name}={count}" for name, count in sorted(intermediate_counts.items()))
-            + "]"
-        )
-
-    if tangent_predicts or tangent_rejected or tangent_noops:
-        alphas = _finite(row[0] for row in tangent_predicts)
-        alpha_piece = ""
-        if alphas:
-            a_p50, _, a_max = _percentiles(alphas)
-            alpha_piece = f" tangent_alpha_p50={a_p50:.2f} tangent_alpha_max={a_max:.2f}"
-        if tangent_rejected:
-            t_reason_counts: dict[str, int] = {}
-            for reason in tangent_rejected:
-                t_reason_counts[reason] = t_reason_counts.get(reason, 0) + 1
-            parts.append(
-                f"tangent_predicts={len(tangent_predicts)} "
-                f"tangent_rejects={len(tangent_rejected)} "
-                "tangent_reasons=["
-                + ",".join(
-                    f"{reason}={count}" for reason, count in sorted(t_reason_counts.items())
-                )
-                + f"]{alpha_piece}"
-            )
-        else:
-            parts.append(f"tangent_predicts={len(tangent_predicts)}{alpha_piece}")
-        if tangent_noops:
-            parts.append(f"tangent_noops={len(tangent_noops)}")
-        denom_total = max(len(tangent_predicts) + len(tangent_rejected) + len(tangent_noops), 1)
-        denom_active = max(len(tangent_predicts) + len(tangent_rejected), 1)
-        parts.append(
-            f"tangent_accept_rate={len(tangent_predicts) / denom_total:.2f} "
-            f"tangent_accept_rate_active={len(tangent_predicts) / denom_active:.2f}"
-        )
-
-    # Every accepted tangent-line prediction should produce exactly one
-    # downstream quality marker. Divergence beyond one (the run can be
-    # cut off between the two) means instrumentation is dropping
-    # markers, which is the failure this whole layer exists to catch.
-    if tangent_predicts and abs(len(tangent_predicts) - len(tangent_quality)) > 1:
-        parts.append(
-            f"tangent_marker_drift=predict={len(tangent_predicts)}"
-            f"_vs_quality={len(tangent_quality)}"
-        )
-
-    if n_rejects > 0 or n_noops > 0:
-        ift_reason_counts: dict[str, int] = {}
-        for reason in ift_rejected:
-            ift_reason_counts[reason] = ift_reason_counts.get(reason, 0) + 1
-        # Two denominators, because they answer different questions.
-        # `ift_accept_rate` includes no-ops and so mixes predictor
-        # quality with how often the outer takes zero-length steps;
-        # `ift_accept_rate_active` excludes them and is the
-        # predictor-only signal.
-        denom_total = max(n_accepts + n_rejects + n_noops, 1)
-        denom_active = max(n_accepts + n_rejects, 1)
-        parts.append(
-            f"ift_rejects={n_rejects} ift_noops={n_noops} "
-            f"ift_accept_rate={n_accepts / denom_total:.2f} "
-            f"ift_accept_rate_active={n_accepts / denom_active:.2f} "
-            "ift_reasons=["
-            + ",".join(
-                f"{reason}={count}" for reason, count in sorted(ift_reason_counts.items())
-            )
             + "]"
         )
 
@@ -2176,47 +1857,15 @@ def _emit_phase_summary(
             flush=True,
         )
 
-    # --- health verdicts -------------------------------------------------
-    warm_start_verdict: str | None = None
-    if ift_quality or outer_nonfinite or tangent_quality:
-        tangent_p50 = _percentiles(tangent_residuals)[0] if tangent_residuals else None
-        warm_start_verdict, detail = _warm_start_health_verdict(
-            n_accepts=n_accepts,
-            n_rejects=n_rejects,
-            n_noops=n_noops,
-            residuals=ift_residuals,
-            n_outer_nonfinite=len(outer_nonfinite),
-            n_tangent_accepts=len(tangent_residuals),
-            tangent_p50=tangent_p50,
-        )
+    # A non-finite entry of the outer Hessian is a bug whatever the inner
+    # solves did.
+    if pirls_rates or outer_nonfinite:
+        verdict, detail = _pirls_health_verdict(rates=pirls_rates)
+        if outer_nonfinite:
+            verdict = "DEGRADED"
         print(
-            f"[WARM-START health] cmd='{cmd_preview}' "
-            f"verdict={warm_start_verdict} {detail}",
-            file=sys.stderr,
-            flush=True,
-        )
-
-    pirls_verdict: str | None = None
-    if pirls_rates:
-        pirls_verdict, detail = _pirls_health_verdict(rates=pirls_rates)
-        print(
-            f"[PIRLS health] cmd='{cmd_preview}' verdict={pirls_verdict} {detail}",
-            file=sys.stderr,
-            flush=True,
-        )
-
-    if warm_start_verdict is not None or pirls_verdict is not None:
-        combined = _combine_fit_verdicts(warm_start_verdict, pirls_verdict)
-        dominant_axis = _dominant_axis_for_verdict(
-            combined,
-            warm_start=warm_start_verdict,
-            pirls=pirls_verdict,
-        )
-        print(
-            f"[FIT health] cmd='{cmd_preview}' verdict={combined} "
-            f"dominant_axis={dominant_axis} "
-            f"warm_start={warm_start_verdict or 'ABSENT'} "
-            f"pirls={pirls_verdict or 'ABSENT'}",
+            f"[FIT health] cmd='{cmd_preview}' verdict={verdict} "
+            f"outer_nonfinite={len(outer_nonfinite)} {detail}",
             file=sys.stderr,
             flush=True,
         )
@@ -2618,13 +2267,13 @@ def rust_formula_classification(spec: MethodSpec) -> tuple[str, str]:
     mean_terms = [
         "pgs_std",
         "sex",
-        "smooth(age_entry_std)",
+        "s(age_entry_std)",
         spatial,
     ]
     if spec.include_sigma:
         mean_terms.append("link(type=probit)")
     sigma_terms = [
-        "smooth(age_entry_std)",
+        "s(age_entry_std)",
         spatial,
     ]
     return "phenotype ~ " + " + ".join(mean_terms), " + ".join(sigma_terms)
@@ -2640,11 +2289,11 @@ def rust_marginal_slope_formula_classification(spec: MethodSpec, centers: int) -
     mean_terms = [
         "link(type=probit)",
         "sex",
-        "smooth(age_entry_std)",
+        "s(age_entry_std)",
         spatial,
     ]
     slope_terms = [
-        "smooth(age_entry_std)",
+        "s(age_entry_std)",
         spatial,
     ]
     if spec.mean_linkwiggle_knots is not None:
@@ -2733,12 +2382,12 @@ def run_rust_marginal_slope_classification(
 
 def rust_survival_marginal_slope_formula_parts(spec: MethodSpec, centers: int) -> tuple[str, str]:
     spatial = _large_scale_pc_smooth_term(spec.spatial_basis, int(spec.pc_count), centers)
-    mean_terms = ["sex", "smooth(age_entry_std)", spatial]
+    mean_terms = ["sex", "s(age_entry_std)", spatial]
     if spec.timewiggle_knots is not None:
         mean_terms.append(f"timewiggle(internal_knots={int(spec.timewiggle_knots)})")
     if spec.mean_linkwiggle_knots is not None:
         mean_terms.append(f"linkwiggle(internal_knots={int(spec.mean_linkwiggle_knots)})")
-    slope_terms = ["smooth(age_entry_std)", spatial]
+    slope_terms = ["s(age_entry_std)", spatial]
     if spec.slope_linkwiggle_knots is not None:
         slope_terms.append(
             f"linkwiggle(internal_knots={int(spec.slope_linkwiggle_knots)})"
@@ -2756,28 +2405,20 @@ def rust_survival_formula_rhs(spec: MethodSpec) -> str:
             int(spec.centers or 24),
         )[0].split(" ~ ", 1)[1]
 
-    distribution = spec.survival_distribution
-    if distribution is None:
-        raise RuntimeError(
-            f"survival method '{spec.name}' is missing survival_distribution"
-        )
     pc_count = int(spec.pc_count)
     centers = int(spec.centers or 60)
     pc_term = _large_scale_pc_smooth_term(spec.spatial_basis, pc_count, centers)
     terms = [
         "pgs_std",
         "sex",
-        "smooth(age_entry_std)",
+        "s(age_entry_std)",
         pc_term,
-        f"survmodel(spec=net, distribution={distribution})",
     ]
+    if spec.survival_distribution is not None:
+        terms.append(f"survmodel(spec=net, distribution={spec.survival_distribution})")
     if spec.mean_linkwiggle_knots is not None:
         terms.append(
             f"linkwiggle(internal_knots={int(spec.mean_linkwiggle_knots)})"
-        )
-    if spec.timewiggle_knots is not None:
-        terms.append(
-            f"timewiggle(internal_knots={int(spec.timewiggle_knots)})"
         )
     return " + ".join(terms)
 
@@ -2937,7 +2578,6 @@ def run_rust_survival(spec: MethodSpec, train_csv: Path, test_csv: Path, out_dir
             fit_cmd.extend(["--z-column", spec.z_column or PGS_CTN_Z_COLUMN])
             if spec.scale_dimensions:
                 fit_cmd.append("--scale-dimensions")
-        if spec.timewiggle_knots is not None or likelihood_mode == "marginal-slope":
             fit_cmd.extend(["--baseline-target", "gompertz-makeham"])
         fit_cmd.extend([str(train_fit_path), fit_formula])
         t0 = time.perf_counter()

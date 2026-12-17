@@ -1,6 +1,7 @@
 use super::*;
 
 pub struct PreparedSurvivalTimeStack {
+    pub entry_at_origin: Array1<bool>,
     pub eta_offset_entry: Array1<f64>,
     pub eta_offset_exit: Array1<f64>,
     pub derivative_offset_exit: Array1<f64>,
@@ -19,6 +20,30 @@ pub struct PreparedSurvivalTimeStack {
     /// wiggle the warp's Jacobian at the baseline predictor) to the penalty's mean
     /// diagonal. `None` when the time basis carries no penalty.
     pub time_initial_log_lambdas: Option<Array1<f64>>,
+}
+
+impl PreparedSurvivalTimeStack {
+    /// The fit's time block on this stack, started from `initial_beta`.
+    pub(crate) fn time_block(&self, initial_beta: Option<Array1<f64>>) -> TimeBlockInput {
+        TimeBlockInput {
+            design_entry: self.time_design_entry.clone(),
+            design_exit: self.time_design_exit.clone(),
+            design_derivative_exit: self.time_design_derivative_exit.clone(),
+            offset_entry: self.eta_offset_entry.clone(),
+            offset_exit: self.eta_offset_exit.clone(),
+            derivative_offset_exit: self.derivative_offset_exit.clone(),
+            penalties: self.time_penalties.clone(),
+            nullspace_dims: self.time_nullspace_dims.clone(),
+            initial_log_lambdas: self.time_initial_log_lambdas.clone(),
+            initial_beta,
+        }
+    }
+
+    /// The log loaded mass behind a latent row at its entry, given its time index `q_entry`
+    /// there: `−∞` for a row that enters at the origin.
+    pub fn latent_entry_log_mass(&self, row: usize, q_entry: f64) -> f64 {
+        if self.entry_at_origin[row] { f64::NEG_INFINITY } else { q_entry }
+    }
 }
 
 pub fn prepare_survival_time_stack(
@@ -154,6 +179,8 @@ pub fn prepare_survival_time_stack(
         ))
     };
     Ok(PreparedSurvivalTimeStack {
+        entry_at_origin: age_entry
+            .mapv(|age| age <= crate::survival::base::ENTRY_AT_ORIGIN_THRESHOLD),
         eta_offset_entry,
         eta_offset_exit,
         derivative_offset_exit,

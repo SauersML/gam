@@ -10,9 +10,9 @@ classes (`gamfit.__all__`):
 
 `fit`, `load`, `loads`, `validate_formula`,
 `compare_models`, `build_info`, `competing_risks_cif`, `fit_event_history`,
-`fit_joint_event_model`, `load_joint_event_model`, `Model`,
+`Model`,
 `MultinomialModel`, `ResponseGeometryModel`, `EventHistoryModel`,
-`JointEventModel`, `CtnStage1`, `__version__`.
+`EventHistoryPredictor`, `CtnStage1`, `__version__`.
 
 Everything else lives in a public submodule, imported on first access
 (`gamfit.errors.GamfitError`, or `from gamfit.errors import GamfitError`):
@@ -21,10 +21,9 @@ Everything else lives in a public submodule, imported on first access
 | --- | --- |
 | `gamfit.errors` | exception hierarchy rooted at `GamfitError`, plus `GamInferenceWarning` |
 | `gamfit.results` | prediction, summary, diagnostics, and posterior-sample result types |
-| `gamfit.smooth` | smooth terms and their bases (`BSpline`, `Duchon`, ...), and `LatentCoord` |
-| `gamfit.penalties` | analytic latent-coordinate penalties |
+| `gamfit.smooth` | smooth terms and their bases (`BSpline`, `Duchon`, ...) |
 | `gamfit.reml` | array-level Gaussian / GLM REML and ridge primitives |
-| `gamfit.topology` | topology selection and stacking |
+| `gamfit.topology` | choice between topologies |
 | `gamfit.manifolds` | Riemannian manifolds: exponential and logarithm maps, metrics, distances |
 | `gamfit.inference` | one precision shared by several fits |
 | `gamfit.response_geometry` | log-ratios, means and the curvature of responses on a manifold |
@@ -56,11 +55,6 @@ Everything else lives in a public submodule, imported on first access
 ## Fitted model
 
 ::: gamfit.Model
-    options:
-      filters:
-        - "!^_"
-        - "^__init__$"
-        - "^__repr__$"
 
 ::: gamfit.results.SurvivalPrediction
 
@@ -118,8 +112,6 @@ Everything else lives in a public submodule, imported on first access
 
 ::: gamfit.reml.gaussian_reml_fit_constrained
 
-::: gamfit.reml.gaussian_reml_optimize_latent
-
 ## Smooth term builders
 
 ::: gamfit.smooth.Smooth
@@ -138,15 +130,7 @@ Everything else lives in a public submodule, imported on first access
 
 ::: gamfit.smooth.Pca
 
-::: gamfit.smooth.LatentCoord
-
 ::: gamfit.results.TermBlock
-
-## Penalties and latent-coordinate tools
-
-::: gamfit.penalties
-    options:
-      show_root_heading: false
 
 ## Manifolds
 
@@ -192,11 +176,7 @@ See [Exceptions](exceptions.md) for the hierarchy and when each is raised.
 
 ::: gamfit.topology.TopologySelectionError
 
-::: gamfit.topology.TopologyStack
-
 ::: gamfit.topology.select_topology
-
-::: gamfit.topology.stack_topologies
 
 ## Staged coordinates
 

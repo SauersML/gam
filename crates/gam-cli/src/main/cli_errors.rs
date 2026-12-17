@@ -121,6 +121,18 @@ impl From<WorkflowError> for CliError {
     }
 }
 
+impl From<gam_predict::response_geometry::ResponseGeometryError> for CliError {
+    fn from(err: gam_predict::response_geometry::ResponseGeometryError) -> Self {
+        use gam_predict::response_geometry::ResponseGeometryError;
+        match err {
+            ResponseGeometryError::Invalid(message) => Self::from(message),
+            ResponseGeometryError::Fit(error) => Self::from(error),
+            ResponseGeometryError::Engine(error) => Self::from(error),
+            ResponseGeometryError::Saved(error) => Self::from(error),
+        }
+    }
+}
+
 impl From<gam::inference::model::FittedModelError> for CliError {
     fn from(err: gam::inference::model::FittedModelError) -> Self {
         // `FittedModelError` declares no advice, so, as on the Python side, the

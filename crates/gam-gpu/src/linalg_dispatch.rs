@@ -7,7 +7,7 @@
 //!
 //!   1. Lossless runtime resolution returning an available device.
 //!   2. The kernel being large enough to amortize launch/PCIe overhead, per
-//!      the thresholds in `policy::GpuDispatchPolicy`.
+//!      [`DispatchOp::is_worth_a_device`].
 //!   3. cudarc successfully dynamically loading `libcuda` at process startup
 //!      via its `fallback-dynamic-loading` feature. When the loader fails
 //!      (no driver, no toolkit installed), Auto receives typed absence and
@@ -22,7 +22,6 @@
 use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
 
 use super::device_runtime::GpuRuntime;
-use super::policy::GpuDispatchPolicy;
 use super::GpuPolicy;
 
 pub struct CudaGemmDispatch;
@@ -77,24 +76,13 @@ impl gam_linalg::gpu_hook::GpuGemmDispatch for CudaGemmDispatch {
     }
 }
 
-/// Mathematical verdict of an admitted GPU Cholesky factorization.
-///
-/// POTRF reporting a non-positive leading minor (`info > 0`) is a property of
-/// the input matrix, not an execution fault: callers use this to decide
-/// definiteness exactly as they would with a CPU factorization. Execution
-/// faults (driver errors, illegal arguments `info < 0`) remain post-admission
-/// panics through `complete_gpu_attempt`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CholeskyVerdict {
-    /// Every matrix was factored; inputs now hold their lower Cholesky factors.
-    Factored,
-    /// At least one matrix is not positive definite. A single-matrix input is
-    /// left unchanged; batched contents are unspecified and must be discarded.
-    NotPositiveDefinite,
-}
+/// Work from which `auto` sends a dense operation to the device, in
+/// floating-point operations. Nothing measured speaks for another value. It
+/// decides where an operation runs, so a wrong value costs time and the last
+/// digits, never correctness.
+const DEVICE_MIN_FLOPS: u128 = 100_000_000;
 
-/// Discriminator used by [`route_through_gpu`] to apply the right
-/// size threshold from [`super::policy::GpuDispatchPolicy`].
+/// A dense operation and its shape, as [`route_through_gpu`] weighs it.
 #[derive(Clone, Copy, Debug)]
 pub enum DispatchOp {
     /// Generic matrix-matrix product with the given output dims and reduction depth.
@@ -106,13 +94,6 @@ pub enum DispatchOp {
         n: usize,
         k: usize,
     },
-    /// Dense Cholesky factorization.
-    Potrf { p: usize, batch: usize },
-    /// Batched small-dense Cholesky factorization where each block has the
-    /// same small width `p` (≲ 32) but the batch is large. Routed through
-    /// `cusolverDnDpotrfBatched` and kept device-resident for downstream
-    /// triangular solves (Arrow-Schur, Stage-3 PIRLS).
-    SmallDenseBatchedPotrf { p: usize, batch: usize },
     /// Triangular matrix solve.
     Trsm { m: usize, n: usize },
     /// `Xᵀ · diag(w) · X` reduction with n rows and p columns.
@@ -208,7 +189,7 @@ fn complete_gpu_attempt<T>(operation: &'static str, result: Option<T>) -> T {
 }
 
 impl DispatchOp {
-    /// Conservative flop estimate used for the generic `gemm_min_flops` gate.
+    /// Floating-point operations of the dense algorithm.
     #[inline]
     pub(crate) const fn flops(self) -> u128 {
         match self {
@@ -216,8 +197,6 @@ impl DispatchOp {
             Self::BatchedGemm { batch, m, n, k } => {
                 2u128 * (batch as u128) * (m as u128) * (n as u128) * (k as u128)
             }
-            Self::Potrf { p, batch } => (batch as u128) * (p as u128).pow(3) / 3,
-            Self::SmallDenseBatchedPotrf { p, batch } => (batch as u128) * (p as u128).pow(3) / 3,
             Self::Trsm { m, n } => (m as u128) * (m as u128) * (n as u128),
             Self::XtDiagX { n, p } => 2u128 * (n as u128) * (p as u128) * (p as u128),
             Self::XtDiagY { n, px, q } => 2u128 * (n as u128) * (px as u128) * (q as u128),
@@ -241,9 +220,6 @@ impl DispatchOp {
                 let (m, n, k) = (m as u128, n as u128, k as u128);
                 (batch as u128) * ((m + n) * k + m * n)
             }
-            Self::Potrf { p, batch } | Self::SmallDenseBatchedPotrf { p, batch } => {
-                (batch as u128) * (p as u128) * (p as u128)
-            }
             Self::Trsm { m, n } => (m as u128) * (m as u128 + n as u128),
             Self::XtDiagX { n, p } => {
                 let (n, p) = (n as u128, p as u128);
@@ -261,60 +237,18 @@ impl DispatchOp {
         doubles * size_of::<f64>() as u128
     }
 
-    /// True when SOME reachable Auto dispatch policy could admit this op.
-    ///
-    /// Pre-probe Auto size gate (the CUDA startup-tax ordering fix): evaluated with
-    /// the MOST PERMISSIVE values any production policy can carry — the
-    /// calibration crossover floors ([`GpuDispatchPolicy::MIN_CALIBRATABLE_GEMM_FLOPS`],
-    /// `GpuDispatchPolicy::MIN_CALIBRATABLE_POTRF_P`) for the calibrated
-    /// fields, and the [`GpuDispatchPolicy::default`] values for the
-    /// small-dense-batched-POTRF fields, which `calibration::policy_from_timings`
-    /// never adjusts. A `false` here means EVERY reachable policy's
-    /// [`route_through_gpu`] admission would also refuse, so the caller may
-    /// return to the CPU path WITHOUT resolving GPU availability — i.e.
-    /// without triggering the device probe and its per-GPU
-    /// `cuDevicePrimaryCtxRetain` context creation. A `true` decides nothing:
-    /// the probed runtime's real policy still gates the op exactly as before.
+    /// Whether `auto` sends this operation to a device it has. Asked before the
+    /// probe, which creates a CUDA context on every GPU, so a CPU-sized problem
+    /// never pays for one. A batch of one is left to the single-matrix entries.
     #[must_use]
-    pub fn admissible_under_any_policy(self) -> bool {
-        let seed = GpuDispatchPolicy::default();
-        let min_gemm = GpuDispatchPolicy::MIN_CALIBRATABLE_GEMM_FLOPS;
-        match self {
-            Self::Gemm { m, n, k } => self.flops() >= min_gemm && m.min(n).min(k) > 0,
-            Self::BatchedGemm { batch, m, n, k } => {
-                self.flops() >= min_gemm && batch > 1 && m.min(n).min(k) > 0
-            }
-            Self::Potrf { p, batch } => {
-                p > 0
-                    && batch > 0
-                    && (p >= GpuDispatchPolicy::MIN_CALIBRATABLE_POTRF_P
-                        || (batch > 1 && self.flops() >= min_gemm))
-            }
-            // These two policy fields are never calibrated, so the default seed
-            // values ARE the runtime values and this arm is exact, not a bound.
-            Self::SmallDenseBatchedPotrf { p, batch } => {
-                p > 0
-                    && p <= seed.small_dense_batched_potrf_max_p
-                    && batch >= seed.small_dense_batched_potrf_min_batch
-            }
-            Self::Trsm { m, n } => self.flops() >= min_gemm && m > 0 && n > 0,
-            // XtDiagX/XtDiagY admit on `dense_reduction_flops_min` =
-            // min(xtwx_flops_min, gemm_min_flops); the smallest reachable value
-            // of that min is MIN_CALIBRATABLE_GEMM_FLOPS (the xtwx crossover
-            // cannot calibrate below its smallest measurement, which exceeds it).
-            Self::XtDiagX { n, p } => n > 0 && p > 0 && self.flops() >= min_gemm,
-            Self::XtDiagY { n, px, q } => n > 0 && px > 0 && q > 0 && self.flops() >= min_gemm,
-            Self::JointHessian2x2 { n, pa, pb } => {
-                n > 0 && (pa > 0 || pb > 0) && self.flops() >= min_gemm
-            }
-        }
+    pub const fn is_worth_a_device(self) -> bool {
+        !matches!(self, Self::BatchedGemm { batch: 0 | 1, .. }) && self.flops() >= DEVICE_MIN_FLOPS
     }
 }
 
 /// Returns `Some(runtime)` when a device is available and policy admits the
-/// operation. Auto applies calibrated profitability thresholds; Required
-/// deliberately bypasses those thresholds because a CPU continuation would
-/// violate the requested execution policy.
+/// operation. Auto asks [`DispatchOp::is_worth_a_device`]; Required bypasses it,
+/// because a CPU continuation would violate the requested execution policy.
 #[inline]
 #[must_use]
 pub fn route_through_gpu(op: DispatchOp) -> Option<&'static GpuRuntime> {
@@ -330,48 +264,10 @@ pub fn route_through_gpu_with_policy(
     op: DispatchOp,
     selected_policy: GpuPolicy,
 ) -> Option<&'static GpuRuntime> {
-    // Size gate BEFORE the device probe (startup-tax ordering fix): an op no
-    // reachable Auto policy could admit must not resolve availability — the first
-    // call creates a CUDA primary context on every GPU. Ops that
-    // clear this most-permissive bound fall through to the probed runtime's
-    // real policy admission below, bit-for-bit as before. Required bypasses
-    // this profitability-only gate and resolves the mandatory runtime.
-    if selected_policy != GpuPolicy::Required && !op.admissible_under_any_policy() {
+    if selected_policy != GpuPolicy::Required && !op.is_worth_a_device() {
         return None;
     }
-    let runtime = runtime_for_dispatch(selected_policy)?;
-    if selected_policy == GpuPolicy::Required {
-        return Some(runtime);
-    }
-    let policy = &runtime.policy;
-    let admit = match op {
-        DispatchOp::Gemm { m, n, k } => {
-            op.flops() >= (policy.gemm_min_flops as u128) && m.min(n).min(k) > 0
-        }
-        DispatchOp::BatchedGemm { batch, m, n, k } => {
-            op.flops() >= (policy.gemm_min_flops as u128) && batch > 1 && m.min(n).min(k) > 0
-        }
-        DispatchOp::Potrf { p, batch } => {
-            p > 0
-                && batch > 0
-                && (p >= policy.potrf_min_p
-                    || (batch > 1 && op.flops() >= policy.gemm_min_flops as u128))
-        }
-        DispatchOp::SmallDenseBatchedPotrf { p, batch } => {
-            p > 0
-                && p <= policy.small_dense_batched_potrf_max_p
-                && batch >= policy.small_dense_batched_potrf_min_batch
-        }
-        DispatchOp::Trsm { m, n } => {
-            op.flops() >= (policy.gemm_min_flops as u128) && m > 0 && n > 0
-        }
-        DispatchOp::XtDiagX { n, p } => policy.xtwx_target_is_gpu(n, p, true),
-        DispatchOp::XtDiagY { n, px, q } => policy.xtwy_target_is_gpu(n, px, q, true),
-        DispatchOp::JointHessian2x2 { n, pa, pb } => {
-            n > 0 && (pa > 0 || pb > 0) && op.flops() >= policy.gemm_min_flops as u128
-        }
-    };
-    if admit { Some(runtime) } else { None }
+    runtime_for_dispatch(selected_policy)
 }
 
 /// [`route_through_gpu_with_policy`] for an operation one device holds whole.
@@ -401,7 +297,7 @@ fn route_whole_to_device(
 /// second device costs more than the GEMM time it saves, so a small batch stays
 /// on the single primary device. This is a fixed, conservatively-large constant
 /// (magic-by-default; no flag) — multi-GPU only kicks in for genuinely large
-/// batches such as large-scale Arrow-Schur / Stage-3 blocks.
+/// batches such as large-scale Stage-3 blocks.
 #[cfg(target_os = "linux")]
 const MULTI_GPU_BATCH_FLOOR: usize = 64;
 
@@ -696,72 +592,6 @@ pub(crate) fn try_fast_atb(a: ArrayView2<'_, f64>, b: ArrayView2<'_, f64>) -> Op
     }
 }
 
-/// `Aᵀ·B` on a specific device ordinal, for pool-tiled callers that already own
-/// the ordinal (the worker thread has bound that ordinal's context). Semantics
-/// are identical to `try_fast_atb` — `a` is `m×k`, `b` is `m×n`, output is the
-/// `k×n` product `aᵀ·b` — but the kernel is pinned to `ordinal` instead of the
-/// probe-selected primary device. Auto returns `None` only when CUDA is absent
-/// or the shape is below policy threshold, so the caller can run its CPU path.
-/// A post-admission backend failure is fatal under every policy; Required also
-/// makes pre-admission absence fatal. f64 only.
-#[inline]
-#[must_use]
-pub fn try_fast_atb_on_ordinal(
-    ordinal: usize,
-    a: ArrayView2<'_, f64>,
-    b: ArrayView2<'_, f64>,
-) -> Option<Array2<f64>> {
-    let (n_a, p) = a.dim();
-    let (n_b, q) = b.dim();
-    if n_a != n_b {
-        invalid_gpu_request("ordinal-pinned Aᵀ·B", "the row dimensions differ");
-    }
-    if n_a == 0 || p == 0 || q == 0 {
-        return decline_gpu(
-            "ordinal-pinned Aᵀ·B",
-            "the workload has an empty dimension",
-        );
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // No CUDA off Linux, so the per-ordinal fast path is unavailable. Read
-        // `ordinal` once (the cross-platform signature must carry it for the
-        // Linux branch below) and decline so the caller runs its CPU AtB. Unlike
-        // `a`/`b` — already consumed by `.dim()` above — `ordinal` is otherwise
-        // untouched on this target, and `warnings = "deny"` rejects a dead bind.
-        log::trace!(
-            "try_fast_atb_on_ordinal: CUDA unavailable off Linux; declining ordinal {ordinal}"
-        );
-        return decline_gpu(
-            "ordinal-pinned Aᵀ·B",
-            "the CUDA backend is not compiled on this platform",
-        );
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // The size/policy gate is identical to `try_fast_atb`; only the target
-        // device differs.
-        //
-        // Arrow-Schur's `tile_schur_partial` reaches this gate after stacking
-        // its per-row factors into one transpose tile GEMM:
-        // `(total_d x k)^T * (total_d x k)`.
-        // At the SAE shape n=2000, p=2048, M=12, K=8, that is
-        // 2*(n*M)*p^2 = 201_326_592_000 flops for one stacked tile, or
-        // 1_610_612_736_000 flops across K=8 batches, so admission must be
-        // keyed on work rather than the observation row count.
-        route_whole_to_device(
-            "ordinal-pinned Aᵀ·B",
-            DispatchOp::Gemm { m: p, n: q, k: n_a },
-            Some(ordinal),
-            super::global_policy(),
-        )?;
-        Some(complete_gpu_attempt(
-            "ordinal-pinned Aᵀ·B",
-            cuda_backend::gemm_on_ordinal(ordinal, a, b, true, false),
-        ))
-    }
-}
-
 #[inline]
 #[must_use]
 pub fn try_fast_xt_diag_x(x: ArrayView2<'_, f64>, w: ArrayView1<'_, f64>) -> Option<Array2<f64>> {
@@ -794,62 +624,6 @@ pub fn try_fast_xt_diag_x(x: ArrayView2<'_, f64>, w: ArrayView1<'_, f64>) -> Opt
     }
 }
 
-/// Ordinal-pinned, per-request-policy counterpart of [`try_fast_xt_diag_x`] for
-/// multi-GPU scatters (`pool::scatter_batched`), whose tiles each run on their
-/// own device. Admission uses the caller's `gpu_policy` on the same
-/// work-keyed [`DispatchOp::XtDiagX`] gate, so a caller that screens its
-/// workload with `route_through_gpu_with_policy(DispatchOp::XtDiagX { .. },
-/// gpu_policy)` gets the identical verdict here; once admitted, an execution
-/// failure is fatal under every policy.
-#[inline]
-#[must_use]
-pub fn try_fast_xt_diag_x_on_ordinal_with_policy(
-    ordinal: usize,
-    x: ArrayView2<'_, f64>,
-    w: ArrayView1<'_, f64>,
-    gpu_policy: GpuPolicy,
-) -> Option<Array2<f64>> {
-    let (n, p) = x.dim();
-    if n != w.len() {
-        invalid_gpu_request(
-            "ordinal-pinned Xᵀ·diag(w)·X",
-            "the row and weight counts differ",
-        );
-    }
-    if n == 0 || p == 0 {
-        return decline_gpu(
-            "ordinal-pinned Xᵀ·diag(w)·X",
-            "the workload has an empty dimension",
-        );
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // `ordinal` is only consumed by the Linux branch; read it once so
-        // `warnings = "deny"` does not reject the cross-platform signature.
-        log::trace!(
-            "try_fast_xt_diag_x_on_ordinal_with_policy: CUDA unavailable off Linux; declining ordinal {ordinal}"
-        );
-        return decline_gpu_with_policy(
-            "ordinal-pinned Xᵀ·diag(w)·X",
-            "the CUDA backend is not compiled on this platform",
-            gpu_policy,
-        );
-    }
-    #[cfg(target_os = "linux")]
-    {
-        route_whole_to_device(
-            "ordinal-pinned Xᵀ·diag(w)·X",
-            DispatchOp::XtDiagX { n, p },
-            Some(ordinal),
-            gpu_policy,
-        )?;
-        Some(complete_gpu_attempt(
-            "ordinal-pinned Xᵀ·diag(w)·X",
-            cuda_backend::xt_diag_x_on_ordinal(ordinal, x, w),
-        ))
-    }
-}
-
 /// Number of row-chunks to carve per device for the spectral leverage stream
 /// so [`super::pool::balanced_partition`] can keep every GPU busy. With fewer
 /// chunks than devices the pool would idle the surplus devices; oversubscribing
@@ -866,8 +640,7 @@ const LEVERAGE_CHUNKS_PER_DEVICE: usize = 4;
 /// #922), and historically ran only on the CPU while the device pool idled.
 ///
 /// The row dimension is split into byte-balanced chunks scattered across the
-/// whole device pool via [`super::pool::scatter_batched`] — the same
-/// whole-solve row-block granularity as Arrow-Schur — and each tile runs one
+/// whole device pool via [`super::pool::scatter_batched`], and each tile runs one
 /// cuBLAS GEMM `X_chunk · G` on its bound ordinal before reducing row-wise
 /// sum-of-squares. The arithmetic is identical f64 to the CPU faer path (modulo
 /// IEEE-754 reduction order). On no device or a below-threshold shape, Auto
@@ -1038,109 +811,6 @@ pub fn try_fast_joint_hessian_2x2(
 
 #[inline]
 #[must_use]
-pub fn try_cholesky_lower_inplace(a: &mut Array2<f64>) -> Option<CholeskyVerdict> {
-    let p = a.nrows();
-    if p != a.ncols() {
-        invalid_gpu_request("Cholesky factorization", "the input matrix is non-square");
-    }
-    if p == 0 {
-        return decline_gpu("Cholesky factorization", "the workload has an empty dimension");
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        return decline_gpu(
-            "Cholesky factorization",
-            "the CUDA backend is not compiled on this platform",
-        );
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let runtime = route_through_gpu(DispatchOp::Potrf { p, batch: 1 })?;
-        Some(complete_gpu_attempt(
-            "Cholesky factorization",
-            cuda_backend::cholesky_lower(runtime, a),
-        ))
-    }
-}
-
-#[inline]
-#[must_use]
-pub fn try_cholesky_batched_lower_inplace(matrices: &mut [Array2<f64>]) -> Option<CholeskyVerdict> {
-    try_cholesky_batched_lower_inplace_with_policy(matrices, super::global_policy())
-}
-
-#[inline]
-#[must_use]
-pub fn try_cholesky_batched_lower_inplace_with_policy(
-    matrices: &mut [Array2<f64>],
-    gpu_policy: GpuPolicy,
-) -> Option<CholeskyVerdict> {
-    let first = match matrices.first() {
-        Some(first) => first,
-        None => return decline_gpu("batched Cholesky factorization", "the batch is empty"),
-    };
-    let p = first.nrows();
-    if first.ncols() != p || matrices.iter().any(|matrix| matrix.dim() != (p, p)) {
-        invalid_gpu_request(
-            "batched Cholesky factorization",
-            "an input matrix is non-square or has a different shape",
-        );
-    }
-    if p == 0 {
-        return decline_gpu(
-            "batched Cholesky factorization",
-            "the workload has an empty dimension",
-        );
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        return decline_gpu_with_policy(
-            "batched Cholesky factorization",
-            "the CUDA backend is not compiled on this platform",
-            gpu_policy,
-        );
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let batch = matrices.len();
-        let runtime = route_through_gpu_with_policy(
-            DispatchOp::SmallDenseBatchedPotrf { p, batch },
-            gpu_policy,
-        )
-        .or_else(|| route_through_gpu_with_policy(DispatchOp::Potrf { p, batch }, gpu_policy))?;
-        if should_split_batch(batch) {
-            // `matrices` is already the per-item slice, so the batch dimension
-            // tiles directly onto `scatter_batched`: each device factors its own
-            // contiguous block of matrices in place. A tile that meets a
-            // non-positive-definite matrix records that verdict and still
-            // succeeds; any other tile failure is a post-admission execution
-            // fault. There is no single-device re-run: successful tiles have
-            // already overwritten their inputs with factors.
-            let not_positive_definite = std::sync::atomic::AtomicBool::new(false);
-            let scattered = super::pool::scatter_batched(runtime, matrices, |ordinal, tile| {
-                if cuda_backend::cholesky_batched_lower(ordinal, tile)?
-                    == CholeskyVerdict::NotPositiveDefinite
-                {
-                    not_positive_definite.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                Some(())
-            });
-            complete_gpu_attempt("batched Cholesky factorization scatter", scattered);
-            return Some(if not_positive_definite.into_inner() {
-                CholeskyVerdict::NotPositiveDefinite
-            } else {
-                CholeskyVerdict::Factored
-            });
-        }
-        Some(complete_gpu_attempt(
-            "batched Cholesky factorization",
-            cuda_backend::cholesky_batched_lower(runtime.device.ordinal, matrices),
-        ))
-    }
-}
-
-#[inline]
-#[must_use]
 pub fn try_solve_lower_triangular_matrix(
     lower: ArrayView2<'_, f64>,
     rhs: ArrayView2<'_, f64>,
@@ -1212,119 +882,32 @@ pub fn try_solve_upper_triangular_matrix(
 }
 
 #[cfg(test)]
-mod pre_probe_gate_tests {
-    //! Pins the CUDA startup-tax ordering fix at the dispatch chokepoint: an op
-    //! no reachable policy could admit must be refused by `route_through_gpu`
-    //! WITHOUT resolving GPU availability — i.e. without triggering the
-    //! device probe and its per-GPU `cuDevicePrimaryCtxRetain` context
-    //! creation. The process-wide probe counter that observed this ordering on
-    //! any host was deleted in 5d498d0e9; the tests below check that the
-    //! pre-probe bound never tightens the real admission, and the dispatch
-    //! outcomes with and without a CUDA runtime.
-    use super::{DispatchOp, GpuDispatchPolicy};
+mod device_threshold_tests {
+    use super::DispatchOp;
 
     #[cfg(target_os = "linux")]
     #[test]
     fn a_weighted_gram_counts_the_design_and_its_scaled_copy() {
         // Profitable by its flops, and too large for a card of 16 GB.
         let gram = DispatchOp::XtDiagX { n: 3_000_000, p: 500 };
-        assert!(gram.admissible_under_any_policy());
+        assert!(gram.is_worth_a_device());
         assert_eq!(gram.device_bytes(), 8 * (3_000_000 * (2 * 500 + 1) + 500 * 500));
     }
 
     #[test]
-    fn admissibility_bound_never_tightens_the_real_admission() {
-        // For every op the pre-probe bound admits AT LEAST what the seed policy
-        // and the most permissive calibrated policy admit: check against both
-        // the default seed and a synthetic policy floored at the calibration
-        // minima. (If the real admission passed, the pre-gate must have too —
-        // otherwise the ordering fix would change GPU-sized behaviour.)
-        let floor_policy = GpuDispatchPolicy {
-            gemm_min_flops: usize::try_from(GpuDispatchPolicy::MIN_CALIBRATABLE_GEMM_FLOPS)
-                .expect("fits usize"),
-            potrf_min_p: GpuDispatchPolicy::MIN_CALIBRATABLE_POTRF_P,
-            xtwx_flops_min: 4_194_304, // smallest xtwx calibration measurement
-            ..GpuDispatchPolicy::default()
-        };
-        let policies = [GpuDispatchPolicy::default(), floor_policy];
-        let ops = [
-            DispatchOp::Gemm {
-                m: 64,
-                n: 64,
-                k: 64,
-            },
-            DispatchOp::Gemm {
-                m: 63,
-                n: 64,
-                k: 64,
-            },
-            DispatchOp::BatchedGemm {
-                batch: 8,
-                m: 64,
-                n: 64,
-                k: 8,
-            },
-            DispatchOp::Potrf { p: 64, batch: 1 },
-            DispatchOp::Potrf { p: 63, batch: 1 },
-            DispatchOp::Potrf { p: 24, batch: 512 },
-            DispatchOp::SmallDenseBatchedPotrf { p: 24, batch: 8 },
-            DispatchOp::SmallDenseBatchedPotrf { p: 24, batch: 7 },
-            DispatchOp::Trsm { m: 128, n: 64 },
-            DispatchOp::XtDiagX { n: 50_000, p: 96 },
-            DispatchOp::XtDiagX { n: 700, p: 24 },
-            DispatchOp::XtDiagY {
-                n: 50_000,
-                px: 96,
-                q: 8,
-            },
-            DispatchOp::JointHessian2x2 {
-                n: 50_000,
-                pa: 64,
-                pb: 64,
-            },
-        ];
-        for policy in &policies {
-            for op in ops {
-                let admitted = match op {
-                    DispatchOp::Gemm { m, n, k } => {
-                        op.flops() >= policy.gemm_min_flops as u128 && m.min(n).min(k) > 0
-                    }
-                    DispatchOp::BatchedGemm { batch, m, n, k } => {
-                        op.flops() >= policy.gemm_min_flops as u128
-                            && batch > 1
-                            && m.min(n).min(k) > 0
-                    }
-                    DispatchOp::Potrf { p, batch } => {
-                        p > 0
-                            && batch > 0
-                            && (p >= policy.potrf_min_p
-                                || (batch > 1 && op.flops() >= policy.gemm_min_flops as u128))
-                    }
-                    DispatchOp::SmallDenseBatchedPotrf { p, batch } => {
-                        p > 0
-                            && p <= policy.small_dense_batched_potrf_max_p
-                            && batch >= policy.small_dense_batched_potrf_min_batch
-                    }
-                    DispatchOp::Trsm { m, n } => {
-                        op.flops() >= policy.gemm_min_flops as u128 && m > 0 && n > 0
-                    }
-                    DispatchOp::XtDiagX { n, p } => policy.xtwx_target_is_gpu(n, p, true),
-                    DispatchOp::XtDiagY { n, px, q } => policy.xtwy_target_is_gpu(n, px, q, true),
-                    DispatchOp::JointHessian2x2 { n, pa, pb } => {
-                        n > 0
-                            && (pa > 0 || pb > 0)
-                            && op.flops() >= policy.gemm_min_flops as u128
-                    }
-                };
-                if admitted {
-                    assert!(
-                        op.admissible_under_any_policy(),
-                        "pre-probe bound must not refuse an op the real admission accepts: \
-                         {op:?} under {policy:?}"
-                    );
-                }
-            }
-        }
+    fn auto_wants_a_device_from_a_hundred_million_operations_on() {
+        // 2·368³ = 99_672_064 and 2·369³ = 100_486_818.
+        let square = |side| DispatchOp::Gemm { m: side, n: side, k: side };
+        assert!(!square(368).is_worth_a_device());
+        assert!(square(369).is_worth_a_device());
+        // The row count alone does not decide.
+        assert!(!DispatchOp::XtDiagX { n: 700_000, p: 8 }.is_worth_a_device());
+        assert!(DispatchOp::XtDiagX { n: 2_000, p: 2_048 }.is_worth_a_device());
+        // An empty operation and a batch of one never qualify.
+        assert!(!DispatchOp::Trsm { m: 0, n: 1 << 40 }.is_worth_a_device());
+        let batch = |batch| DispatchOp::BatchedGemm { batch, m: 512, n: 512, k: 512 };
+        assert!(!batch(1).is_worth_a_device());
+        assert!(batch(2).is_worth_a_device());
     }
 }
 
@@ -1361,38 +944,23 @@ mod tests {
                 k: n * m,
             },
         ];
-        let batched_potrf = DispatchOp::SmallDenseBatchedPotrf { p: m, batch: n };
-        let Some(runtime) = available_runtime("sae dispatch gate") else {
-            for op in dense_reduction_ops
-                .iter()
-                .copied()
-                .chain(std::iter::once(batched_potrf))
-            {
+        if available_runtime("sae dispatch gate").is_none() {
+            for op in dense_reduction_ops {
                 assert!(
                     route_through_gpu(op).is_none(),
                     "no CUDA runtime is available, yet the SAE dispatch gate admitted {op:?}"
                 );
             }
             return;
-        };
+        }
 
         for op in dense_reduction_ops {
-            assert!(
-                op.flops() >= runtime.policy.gemm_min_flops as u128,
-                "SAE dispatch fixture must clear the runtime GEMM work floor: op={op:?}, flops={}, floor={}",
-                op.flops(),
-                runtime.policy.gemm_min_flops
-            );
+            assert!(op.is_worth_a_device(), "the fixture is too small for a device: {op:?}");
             assert!(
                 route_through_gpu(op).is_some(),
                 "SAE dispatch fixture should route to GPU when CUDA is present: {op:?}"
             );
         }
-
-        assert!(
-            route_through_gpu(batched_potrf).is_some(),
-            "uniform SAE row blocks should reach the small-dense batched POTRF gate"
-        );
     }
 
     /// Resolving an available runtime must install the dense-GEMM dispatch
@@ -1553,116 +1121,6 @@ mod tests {
         }
     }
 
-    /// An admitted GPU Cholesky must report an indefinite input as the
-    /// `NotPositiveDefinite` verdict, not as a post-admission execution fault
-    /// (which panics), and must factor SPD input to the CPU factor. The batch
-    /// clears `MULTI_GPU_BATCH_FLOOR`, so a multi-device pool exercises the
-    /// split path with the indefinite block in the last tile. Without CUDA both
-    /// entry points decline before admission and leave their inputs untouched.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn gpu_cholesky_reports_indefinite_input_as_verdict_not_fault() {
-        use super::{
-            CholeskyVerdict, MULTI_GPU_BATCH_FLOOR, try_cholesky_batched_lower_inplace_with_policy,
-            try_cholesky_lower_inplace,
-        };
-        use ndarray::Array2;
-
-        // `4·I + (J − I)` has eigenvalues 3 (×(d−1)) and d + 3, so it is SPD
-        // with ‖A‖₂ = d + 3; flipping A[0,0] to −1 makes the order-1 leading
-        // minor negative (POTRF info = 1).
-        let d = 4usize;
-        let batch = MULTI_GPU_BATCH_FLOOR;
-        let spd = Array2::<f64>::from_shape_fn((d, d), |(i, j)| if i == j { 4.0 } else { 1.0 });
-        let mut indefinite = spd.clone();
-        indefinite[[0, 0]] = -1.0;
-
-        // CPU oracle: plain Cholesky–Banachiewicz, independent of faer/cuSOLVER.
-        let mut cpu = Array2::<f64>::zeros((d, d));
-        for i in 0..d {
-            for j in 0..=i {
-                let mut acc = spd[[i, j]];
-                for k in 0..j {
-                    acc -= cpu[[i, k]] * cpu[[j, k]];
-                }
-                cpu[[i, j]] = if i == j {
-                    acc.sqrt()
-                } else {
-                    acc / cpu[[j, j]]
-                };
-            }
-        }
-        // Each implementation has backward error |ΔA| ≤ γ_{d+1}|L||Lᵀ|, so
-        // ‖ΔA‖₂ ≤ d(d+1)u‖A‖₂, and the Cholesky perturbation bound turns that
-        // into ‖ΔL‖ ≲ κ₂(A)·d(d+1)u·‖L‖₂ with κ₂ = (d+3)/3 and ‖L‖₂ = √(d+3).
-        // The two implementations' errors add.
-        let dim = d as f64;
-        let tolerance =
-            2.0 * ((dim + 3.0) / 3.0) * dim * (dim + 1.0) * f64::EPSILON * (dim + 3.0).sqrt();
-
-        let Some(runtime) = available_runtime("GPU Cholesky verdict") else {
-            let mut blocks = vec![spd.clone(); batch];
-            assert_eq!(
-                try_cholesky_batched_lower_inplace_with_policy(&mut blocks, GpuPolicy::Auto),
-                None,
-                "no CUDA runtime is available, yet the batched POTRF was admitted"
-            );
-            assert!(
-                blocks.iter().all(|block| *block == spd),
-                "a declined batch was modified"
-            );
-            return;
-        };
-        assert!(
-            route_through_gpu(DispatchOp::SmallDenseBatchedPotrf { p: d, batch }).is_some(),
-            "a uniform {d}×{d} batch of {batch} must reach the small-dense batched POTRF gate"
-        );
-
-        let mut blocks = vec![spd.clone(); batch];
-        assert_eq!(
-            try_cholesky_batched_lower_inplace_with_policy(&mut blocks, GpuPolicy::Auto),
-            Some(CholeskyVerdict::Factored)
-        );
-        for (idx, factor) in blocks.iter().enumerate() {
-            let max_abs = factor
-                .iter()
-                .zip(cpu.iter())
-                .map(|(g, c)| (g - c).abs())
-                .fold(0.0f64, f64::max);
-            assert!(
-                max_abs <= tolerance,
-                "block {idx}: device factor disagrees with the CPU oracle: \
-                 max|Δ| = {max_abs:e} > {tolerance:e}"
-            );
-        }
-
-        let mut blocks = vec![spd.clone(); batch];
-        blocks[batch - 1] = indefinite.clone();
-        assert_eq!(
-            try_cholesky_batched_lower_inplace_with_policy(&mut blocks, GpuPolicy::Auto),
-            Some(CholeskyVerdict::NotPositiveDefinite),
-            "an indefinite block must be a definiteness verdict, not an execution fault"
-        );
-
-        // Single-matrix POTRF at the runtime's admission floor.
-        let p = runtime.policy.potrf_min_p;
-        let mut single = Array2::<f64>::eye(p);
-        single[[0, 0]] = -1.0;
-        let original = single.clone();
-        assert!(
-            route_through_gpu(DispatchOp::Potrf { p, batch: 1 }).is_some(),
-            "a {p}×{p} POTRF at the policy floor must route to the device"
-        );
-        assert_eq!(
-            try_cholesky_lower_inplace(&mut single),
-            Some(CholeskyVerdict::NotPositiveDefinite),
-            "an indefinite matrix must be a definiteness verdict, not an execution fault"
-        );
-        assert_eq!(
-            single, original,
-            "a NotPositiveDefinite verdict must leave the input unchanged"
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1685,10 +1143,6 @@ mod cuda_backend {
     use ndarray::{Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
 
     use super::super::device_runtime::GpuRuntime;
-    use super::CholeskyVerdict;
-    use crate::driver::{from_col_major, to_col_major, to_i32};
-    use cudarc::cusolver::{DnHandle, sys as cusolver_sys};
-    use cudarc::driver::{DevicePtrMut, sys as driver_sys};
 
     #[inline]
     pub(super) fn gemm(
@@ -1740,15 +1194,6 @@ mod cuda_backend {
     }
 
     #[inline]
-    pub(super) fn xt_diag_x_on_ordinal(
-        ordinal: usize,
-        x: ArrayView2<'_, f64>,
-        w: ArrayView1<'_, f64>,
-    ) -> Option<Array2<f64>> {
-        super::super::blas::xt_diag_x_on_ordinal_cuda(ordinal, x, w)
-    }
-
-    #[inline]
     pub(super) fn xt_diag_y(
         runtime: &GpuRuntime,
         x: ArrayView2<'_, f64>,
@@ -1778,153 +1223,5 @@ mod cuda_backend {
         upper: bool,
     ) -> Option<Array2<f64>> {
         super::super::blas::trsm_cuda(runtime, triangular, rhs, upper)
-    }
-
-    /// Lower Cholesky of `a` on the runtime's device. On
-    /// [`CholeskyVerdict::Factored`] `a` holds its lower factor (upper triangle
-    /// zeroed); on [`CholeskyVerdict::NotPositiveDefinite`] it is unchanged.
-    /// `None` is an execution fault.
-    #[inline]
-    pub(super) fn cholesky_lower(
-        runtime: &GpuRuntime,
-        a: &mut Array2<f64>,
-    ) -> Option<CholeskyVerdict> {
-        let (p, p2) = a.dim();
-        if p == 0 || p != p2 {
-            return None;
-        }
-        let stream = super::super::device_runtime::cuda_context_for(runtime.device.ordinal)?
-            .new_stream()
-            .ok()?;
-        let solver = DnHandle::new(stream.clone()).ok()?;
-        let mut a_dev = stream.clone_htod(&*to_col_major(&*a)).ok()?;
-        if potrf_lower_in_place(&solver, &stream, p, &mut a_dev)?
-            == CholeskyVerdict::NotPositiveDefinite
-        {
-            return Some(CholeskyVerdict::NotPositiveDefinite);
-        }
-        let factor_col = stream.clone_dtoh(&a_dev).ok()?;
-        let mut lower = from_col_major(&factor_col, p, p)?;
-        for row in 0..p {
-            for col in (row + 1)..p {
-                lower[[row, col]] = 0.0;
-            }
-        }
-        *a = lower;
-        Some(CholeskyVerdict::Factored)
-    }
-
-    /// Batched lower-Cholesky on a specific device ordinal. The ordinal's
-    /// context is expected to be bound on the calling thread (multi-GPU
-    /// `scatter_batched` worker or the single-device dispatcher). Factors are
-    /// written back only on [`CholeskyVerdict::Factored`]; a positive POTRF
-    /// `info` is the [`CholeskyVerdict::NotPositiveDefinite`] verdict, and a
-    /// negative one (a rejected argument) is an execution fault (`None`).
-    #[inline]
-    pub(super) fn cholesky_batched_lower(
-        ordinal: usize,
-        matrices: &mut [Array2<f64>],
-    ) -> Option<CholeskyVerdict> {
-        let first = matrices.first()?;
-        let p = first.nrows();
-        if p == 0 || first.ncols() != p || matrices.iter().any(|matrix| matrix.dim() != (p, p)) {
-            return None;
-        }
-
-        let stream = super::super::device_runtime::cuda_context_for(ordinal)?
-            .new_stream()
-            .ok()?;
-        let solver = DnHandle::new(stream.clone()).ok()?;
-        let matrix_len = p.checked_mul(p)?;
-        let mut batch_col = Vec::with_capacity(matrices.len().checked_mul(matrix_len)?);
-        for matrix in matrices.iter() {
-            batch_col.extend(to_col_major(&matrix.view()).iter().copied());
-        }
-        let mut matrices_dev = stream.clone_htod(&batch_col).ok()?;
-        let matrix_ptrs = {
-            let (base_ptr, _matrix_record) = matrices_dev.device_ptr_mut(&stream);
-            let bytes_per_matrix = driver_sys::CUdeviceptr::try_from(
-                matrix_len.checked_mul(std::mem::size_of::<f64>())?,
-            )
-            .ok()?;
-            let mut matrix_ptrs = Vec::with_capacity(matrices.len());
-            for idx in 0..matrices.len() {
-                let offset = driver_sys::CUdeviceptr::try_from(idx).ok()? * bytes_per_matrix;
-                matrix_ptrs.push(base_ptr + offset);
-            }
-            matrix_ptrs
-        };
-        let mut matrix_ptrs_dev = stream.clone_htod(&matrix_ptrs).ok()?;
-        let mut info_dev = stream.alloc_zeros::<i32>(matrices.len()).ok()?;
-        let p_i = to_i32(p)?;
-        let batch_i = to_i32(matrices.len())?;
-        {
-            let (ptrs_ptr, _ptrs_record) = matrix_ptrs_dev.device_ptr_mut(&stream);
-            let (info_ptr, _info_record) = info_dev.device_ptr_mut(&stream);
-            // SAFETY: `ptrs_ptr` points to a device array of batch pointers,
-            // each pointer targets a live p×p column-major matrix in
-            // `matrices_dev`, and `info_dev` has one entry per batch item.
-            let status = unsafe {
-                cusolver_sys::cusolverDnDpotrfBatched(
-                    solver.cu(),
-                    cusolver_sys::cublasFillMode_t::CUBLAS_FILL_MODE_LOWER,
-                    p_i,
-                    ptrs_ptr as *mut *mut f64,
-                    p_i,
-                    info_ptr as *mut i32,
-                    batch_i,
-                )
-            };
-            check_cusolver(status)?;
-        }
-        let info_host = stream.clone_dtoh(&info_dev).ok()?;
-        if info_host.iter().any(|info| *info < 0) {
-            return None;
-        }
-        if info_host.iter().any(|info| *info > 0) {
-            return Some(CholeskyVerdict::NotPositiveDefinite);
-        }
-        let factored_col = stream.clone_dtoh(&matrices_dev).ok()?;
-        for (idx, matrix) in matrices.iter_mut().enumerate() {
-            let start = idx.checked_mul(matrix_len)?;
-            let end = start.checked_add(matrix_len)?;
-            let mut lower = from_col_major(&factored_col[start..end], p, p)?;
-            for row in 0..p {
-                for col in (row + 1)..p {
-                    lower[[row, col]] = 0.0;
-                }
-            }
-            *matrix = lower;
-        }
-        Some(CholeskyVerdict::Factored)
-    }
-
-    /// Single-matrix lower Cholesky POTRF. Thin adapter over the shared
-    /// precision-generic core in `solver.rs`
-    /// ([`crate::solver::potrf_info_in_place_generic`]) so the cuSOLVER
-    /// bufferSize/POTRF/info scaffold lives in exactly one place: `info == 0`
-    /// is [`CholeskyVerdict::Factored`], `info > 0` is
-    /// [`CholeskyVerdict::NotPositiveDefinite`], and an execution fault is
-    /// `None`. The batched variant (`cusolverDnDpotrfBatched`) above is kept
-    /// separate by design.
-    fn potrf_lower_in_place(
-        solver: &DnHandle,
-        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
-        p: usize,
-        a: &mut cudarc::driver::CudaSlice<f64>,
-    ) -> Option<CholeskyVerdict> {
-        match crate::solver::potrf_info_in_place_generic::<f64>(solver, stream, p, a).ok()? {
-            0 => Some(CholeskyVerdict::Factored),
-            _ => Some(CholeskyVerdict::NotPositiveDefinite),
-        }
-    }
-
-    #[inline]
-    fn check_cusolver(status: cusolver_sys::cusolverStatus_t) -> Option<()> {
-        if status == cusolver_sys::cusolverStatus_t::CUSOLVER_STATUS_SUCCESS {
-            Some(())
-        } else {
-            None
-        }
     }
 }

@@ -33,7 +33,7 @@
 //! block all flow through [`MultinomialLogitLikelihood`], which is the canonical
 //! softmax-with-implicit-reference implementation. Because the logit is the
 //! canonical link of the multinomial family, observed = expected information
-//! row-wise, so the same `hess_block` payload that drives the inner Newton
+//! row-wise, so the same Fisher blocks that drive the inner Newton
 //! step also serves the outer Laplace / REML curvature.
 //!
 //! Stacked-coefficient ordering uses output-major layout
@@ -41,11 +41,11 @@
 //! The joint Hessian is then exactly
 //!
 //! ```text
-//!     H(β) = block( dense_block_xtwx(X, hess_block(η, y)) )
+//!     H(β) = block( dense_block_xtwx(X, fisher_blocks(η)) )
 //!          + diag_a( λ_a · S )
 //! ```
 //!
-//! and its β-dependence is genuine: row weights inside `hess_block` are
+//! and its β-dependence is genuine: row weights inside the blocks are
 //! `w_n · (δ_ab p_a − p_a p_b)`, so `D_β H` along a direction `d_β`
 //! contracts the softmax derivative `∂p_a/∂η_c = p_a (δ_ac − p_c)` against
 //! the row of `X d_β`. The directional-derivative kernels below implement
@@ -64,11 +64,11 @@ use crate::block_layout::block_count::validate_block_count;
 use crate::custom_family::{
     AdditiveBlockJacobian, BlockEffectiveJacobian, BlockWorkingSet, CustomFamily,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
-    FamilyLinearizationState, GradientAccumulation, JointHessianSourcePreference,
-    ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
+    FamilyLinearizationState, GradientAccumulation, ParameterBlockSpec, ParameterBlockState,
+    PenaltyMatrix,
 };
 use crate::vector_response::{
-    MultinomialLogitLikelihood, VectorLikelihood, validate_multinomial_simplex,
+    MultinomialLogitLikelihood, validate_multinomial_simplex,
 };
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
@@ -260,18 +260,6 @@ impl<'row> MultinomialLogitRowProgram<'row> {
             gradient[axis] = self.weight * (probabilities[axis] - self.response[axis]);
         }
         self.negative_log_likelihood_from_normalization(shift, log_centered_denominator)
-    }
-
-    /// Diagonal-only structure-compiled Hessian lowering. This preserves the
-    /// O(M) preconditioner path without reintroducing a second softmax formula.
-    pub(crate) fn hessian_diagonal_into(&self, probabilities: &mut [f64], diagonal: &mut [f64]) {
-        let active_classes = self.eta.len();
-        assert_eq!(diagonal.len(), active_classes);
-        self.probabilities_into(probabilities);
-        for axis in 0..active_classes {
-            let probability = probabilities[axis];
-            diagonal[axis] = self.weight * probability * (1.0 - probability);
-        }
     }
 
     /// Structure-compiled value/gradient/Hessian lowering of the semantic row.
@@ -1266,8 +1254,7 @@ impl MultinomialFamily {
                     initial_beta: None,
                     gauge_priority: priority,
                     jacobian_callback: None,
-                    stacked_design: None,
-                    stacked_offset: None,
+                    ..ParameterBlockSpec::defaults()
                 };
                 spec.jacobian_callback = Some(Arc::new(MultinomialClassChannelJacobian::new(
                     AdditiveBlockJacobian {
@@ -1850,7 +1837,7 @@ impl MultinomialFamily {
     /// `(K-1)P × (K-1)P` dense Hessian.
     ///
     /// Mathematically identical to
-    /// `assemble_joint_hessian(hess_block(η)).dot(v)`; the result agrees with
+    /// `assemble_joint_hessian(fisher_blocks(η)).dot(v)`; the result agrees with
     /// the dense path up to floating-point reassociation of the row sums. The
     /// contraction exploits the rank structure of the per-row Fisher block
     /// `W_{n,a,b} = w_n (δ_ab p_{n,a} − p_{n,a} p_{n,b})` so the off-diagonal
@@ -1940,19 +1927,7 @@ impl MultinomialFamily {
     /// Matrix-free diagonal of the joint softmax Hessian. The only non-zero
     /// contribution to entry `(a·P+i, a·P+i)` is the block-diagonal Fisher
     /// term `Σ_n w_n p_{n,a}(1 − p_{n,a}) X_{n,i}²`; the off-diagonal
-    /// `−p_a p_b` blocks never reach the diagonal. This is bit-identical to
-    /// `assemble_joint_hessian(...).diag()` because (a) the per-row
-    /// contribution `w · pa·(1−pa) · xi²` is built from the exact same
-    /// scalar product chain `((w·pa·(1−pa)) · xi) · xi` that
-    /// [`dense_block_xtwx`] flows through `scaled = wab · xi; acc += scaled · xj`
-    /// at `i==j`, (b) the row sums are reduced through the same rayon
-    /// `into_par_iter().fold(...).reduce(...)` partition tree, so the
-    /// floating-point associativity of the parallel chunking matches the
-    /// dense path bit-for-bit on identical input, and (c) the symmetrisation
-    /// pass only averages strictly off-diagonal entries. Departing from
-    /// (b) — e.g. a plain `for row in 0..n` serial loop here — would change
-    /// the reduction order and break the bit-identical contract whenever
-    /// rayon splits the dense path's row range into more than one chunk.
+    /// `−p_a p_b` blocks never reach the diagonal.
     fn hessian_diagonal_with_probs(&self, probs_full: ArrayView2<'_, f64>) -> Array1<f64> {
         let p = self.design.ncols();
         let m = self.active_classes();
@@ -3512,29 +3487,8 @@ impl MultinomialHessianWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for MultinomialHessianWorkspace {
-    fn warm_up_outer_caches_for_mode(
-        &self,
-        eval_mode: gam_problem::EvalMode,
-    ) -> Result<(), String> {
-        match eval_mode {
-            gam_problem::EvalMode::ValueOnly
-            | gam_problem::EvalMode::ValueAndGradient
-            | gam_problem::EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         self.family.exact_newton_joint_hessian(&self.block_states)
-    }
-
-    fn hessian_source_preference(&self) -> JointHessianSourcePreference {
-        // The dense joint Hessian is `(K−1)P × (K−1)P` and the per-row Fisher
-        // block is rank-M with a closed-form `H·v` contraction, so the
-        // operator/PCG source is strictly cheaper than assembling and
-        // factorizing the dense matrix every inner cycle. Prefer it so the
-        // workspace-routed inner Newton never materializes the dense Hessian
-        // (#714 / #722 inner cost).
-        JointHessianSourcePreference::Operator
     }
 
     fn joint_log_likelihood_evaluation(&self) -> Result<Option<f64>, String> {
@@ -3704,8 +3658,7 @@ impl MultinomialClassProjection {
 /// (an `O(N·M²·P²)` assembly) and then runs the generic dense projection
 /// `Fᵀ B_d F` (an `O((M·P)²·rank)` GEMM pair). This operator instead stores only
 /// the cheap per-row `M×M` Fisher jet `Ĵ` (`O(N·M²)`) and contracts against the
-/// design on the fly — the multinomial analogue of the primary-GLM matrix-free
-/// `ImplicitHyperOperator::trace_projected_factor_all_axes_with_xf`: precompute
+/// design on the fly: precompute
 /// `X·F` once per projection, contract per row over the `M×M` jet, and never
 /// build the `(M·P)²` matrix or pay the dense projection. The projected matrix is
 ///
@@ -6692,14 +6645,10 @@ mod tests {
     }
 
     #[test]
-    fn workspace_gradient_and_loglik_match_family_evaluation_and_prefer_operator() {
+    fn workspace_gradient_and_loglik_match_family_evaluation() {
         // The frozen-β workspace must serve the joint log-likelihood and the
         // stacked −logL gradient from its cached probabilities, bit-consistent
-        // with the family's `exact_newton_joint_gradient_evaluation`, and it
-        // must declare the Operator source preference so the inner joint-Newton
-        // routes through the matrix-free H·v contraction instead of assembling
-        // and factorizing the dense (K−1)P×(K−1)P Hessian every cycle
-        // (#714 / #722 inner cost).
+        // with the family's `exact_newton_joint_gradient_evaluation`.
         let n = 11;
         let p = 4;
         let k = 3;
@@ -6717,12 +6666,6 @@ mod tests {
             .exact_newton_joint_hessian_workspace(&states, &specs)
             .expect("workspace build")
             .expect("workspace present");
-
-        assert_eq!(
-            ws.hessian_source_preference(),
-            JointHessianSourcePreference::Operator,
-            "multinomial workspace must prefer the operator (matrix-free) source"
-        );
 
         let ws_loglik = ws
             .joint_log_likelihood_evaluation()
@@ -7479,7 +7422,7 @@ mod tests {
     /// every choice of reference class — while the legacy reference-anchored
     /// (block-diagonal `Σ_a β_aᵀ S β_a`) penalty genuinely disagrees. This is the
     /// pure-algebra core of the fix; the end-to-end fit invariance is verified by
-    /// `tests/glm/families/multinomial_reference_class_invariant_1587`.
+    /// `tests/glm/families/multinomial.rs`.
     #[test]
     fn centered_penalty_is_reference_class_invariant_1587() {
         let p = 5usize;

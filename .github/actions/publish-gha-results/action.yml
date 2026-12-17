@@ -67,11 +67,6 @@ runs:
             echo "  skip (too large, ${size}B): $src"
             return 0
           fi
-          # build.rs refuses to build a tree that tracks a file of over 10,000 lines.
-          if [ "$(wc -l < "$src")" -gt 10000 ]; then
-            echo "::warning::not published, over 10,000 lines: $src"
-            return 0
-          fi
           mkdir -p "$STAGE/$(dirname "$rel")"
           cp -f "$src" "$STAGE/$rel" && echo "  staged (${size}B): $rel"
         }

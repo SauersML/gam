@@ -42,54 +42,13 @@
 //! interpolation between order statistics would void the finite-sample coverage
 //! proof.
 //!
-//! # Where the calibration lives, and how it is wired
+//! # Response scale
 //!
-//! Conformal calibration is a *post-fit* operation: a single scalar `q̂` is
-//! derived once and then applied per prediction, from a held-out fold:
-//!
-//! * **Held-out fold (the predict-path default).** When the calibration data
-//!   were NOT used to fit the model — a genuinely held-out, labeled fold — the
-//!   fitted predictor is already independent of every calibration point, so no
-//!   leave-one-out correction is needed. The score is the plain held-out
-//!   residual `r_i = y_cal_i − μ̂(x_cal_i)` normalized by the effective scale
-//!   derived from the model's predict-time response-scale SE `s(x_cal_i)`.
-//!   This is
-//!   `ConformalCalibrator::from_held_out_fold`, driven by
-//!   `gam_predict::predict_full_uncertainty_conformal` over a
-//!   `gam_predict::ConformalCalibrationFold`. The fold carries
-//!   its own design and may be of ANY size, fully decoupled from the training
-//!   rows.
-//!
-//! The predict path consumes `q̂` through the opt-in
-//! `conformal_level` field on
-//! `gam_predict::PredictUncertaintyOptions`, which calls
-//! `ConformalCalibrator::calibrated_interval` to replace the model-based
-//! response-scale bounds with the conformal ones.
-//!
-//! # Response scale vs. link scale
-//!
-//! The interval the caller consumes is on the *response* scale
-//! (`μ̂ ± q̂·s_eff`), and the held-out split-conformal coverage guarantee is a
-//! statement about `Y` on the response scale. We therefore build the
-//! calibration scores on the response scale:
-//!
-//!   r_i = y_i − g⁻¹(η̃_i)
-//!
-//! where `η̃_i` is the leave-one-out linear predictor and `g⁻¹` the family
-//! inverse link, and the per-point scale is the response-scale SE
-//! `s_i = |dμ/dη|·se_bayes_i`. At predict time the matching raw scale `s(x)` is
-//! the response-scale standard error the predict engine already produces
-//! (`mean_standard_error`), passed through the same effective-scale map.
-//! Calibration and prediction thus draw their scale from the *same* source and
-//! transform it identically, which is exactly what conformalized scale
-//! regression requires. For Gaussian-identity the response scale is exact; for
-//! the monotone links gam fits (logit/probit/cloglog/log) the response map is
-//! monotone so the symmetric `±q̂·s_eff(x)` interval is well defined, and it is
-//! finally clamped to the family support — keeping the held-out split guarantee
-//! about `Y` directly rather than relying on a delta-method linearization that
-//! the coverage proof does not need.
+//! The guarantee is about `Y`, so the scores are residuals `y_i − μ̂(x_i)` on the response scale of
+//! rows the fit never saw, divided by the standard deviation of a fresh response there
+//! (`crate::conformal_routes::split_conformal_prediction`). Calibration and prediction read both from
+//! the same prediction function. The fold carries its own design and may be of any size.
 
-use crate::interval_policy::ResponseBounds;
 use gam_math::quantile::order_statistic;
 use gam_models::inference::full_conformal::conformal_rank_threshold;
 use gam_problem::EstimationError;
@@ -110,7 +69,8 @@ fn effective_scale(scale: f64, idx: usize, role: &str) -> Result<f64, Estimation
 /// Validates that the two slices have equal length, that every raw scale is
 /// finite and nonnegative, and that every residual is finite. Zero raw scales
 /// are mapped to `f64::MIN_POSITIVE` by the same effective-scale transform used
-/// at prediction time. Returns an `EstimationError::InvalidInput` otherwise —
+/// at prediction time, so a residual of 4 or more there overflows to an infinite
+/// score: the row conforms worse than every finite one and ranks last. Returns an `EstimationError::InvalidInput` otherwise —
 /// never a silently degenerate score vector.
 pub(crate) fn nonconformity_scores(
     residuals: ArrayView1<'_, f64>,
@@ -146,8 +106,8 @@ pub(crate) fn nonconformity_scores(
 ///
 /// `q̂` is the `⌈(n+1)(1−α)⌉`-th smallest score (1-based rank). When that rank
 /// exceeds `n` the calibration set is too small to certify `1 − α` coverage,
-/// and the only honest multiplier is `+∞` (the unbounded interval). Uses the
-/// exact order statistic — no interpolation — so the finite-sample coverage
+/// and the only honest multiplier is `+∞` (the unbounded interval), as it is when
+/// the score at that rank is itself infinite. Uses the exact order statistic — no interpolation — so the finite-sample coverage
 /// guarantee is preserved.
 pub(crate) fn conformal_multiplier(
     scores: ArrayView1<'_, f64>,
@@ -165,9 +125,9 @@ pub(crate) fn conformal_multiplier(
         ));
     }
     for (idx, &e) in scores.iter().enumerate() {
-        if !e.is_finite() {
+        if e.is_nan() {
             return Err(EstimationError::InvalidInput(format!(
-                "conformal score[{idx}] must be finite, got {e}"
+                "conformal score[{idx}] is not a number"
             )));
         }
     }
@@ -194,9 +154,7 @@ pub struct ConformalCalibrator {
 }
 
 impl ConformalCalibrator {
-    /// Build a calibrator directly from held-out residuals and per-point
-    /// raw scales. This is the pure core both
-    /// `ConformalCalibrator::from_held_out_fold` and the e2e tests route through.
+    /// The calibrator of held-out residuals and their raw scales.
     pub(crate) fn from_residuals_and_scales(
         residuals: ArrayView1<'_, f64>,
         scales: ArrayView1<'_, f64>,
@@ -207,32 +165,10 @@ impl ConformalCalibrator {
         Ok(Self { q_hat })
     }
 
-    /// Build a calibrator from a genuinely held-out calibration fold.
-    ///
-    /// This is the correct split-conformal path when the calibration data were
-    /// NOT used to fit the model: a held-out fold needs no leave-one-out
-    /// correction, because the fitted predictor is already independent of every
-    /// calibration point. The honest nonconformity score is the *plain*
-    /// held-out residual on the response scale,
-    ///
-    ///   r_i = y_cal_i − μ̂(x_cal_i),
-    ///
-    /// normalized (for conformalized scale regression) by the effective scale
-    /// derived from the model's own predict-time response-scale standard error
-    /// `s_i = s(x_cal_i)` — the SAME scale source and transform applied at test
-    /// time by
-    /// `Self::calibrated_interval`. With those scores the exact
-    /// order-statistic multiplier `q̂` gives finite-sample marginal coverage
-    /// `P(Y ∈ μ̂(x) ± q̂·s_eff(x)) ≥ 1 − α` (Vovk et al.; Romano, Patterson &
-    /// Candès 2019), provided the calibration and test points are exchangeable
-    /// — which they are for an i.i.d. held-out fold.
-    ///
-    /// `mu_cal` and `scale_cal` are the model's predict-time response mean and
-    /// response-scale SE at the calibration design points (produced by exactly
-    /// the same predict engine used for the test points), and `y_cal` is the
-    /// held-out response. No fit geometry, no ALO, and no binding of the fold
-    /// to the training rows is involved — so a calibration fold of any size is
-    /// accepted.
+    /// The calibrator of a held-out labeled fold: its responses, and the model's mean and raw scale at
+    /// its rows. The fitted predictor is independent of the fold, so the plain residuals need no
+    /// leave-one-out correction and the exact order statistic gives finite-sample marginal coverage
+    /// for exchangeable calibration and test points (Vovk et al.; Romano, Patterson & Candès 2019).
     pub(crate) fn from_held_out_fold(
         y_cal: ArrayView1<'_, f64>,
         mu_cal: ArrayView1<'_, f64>,
@@ -259,7 +195,7 @@ impl ConformalCalibrator {
     }
 
     /// Calibrated response-scale interval `μ̂(x) ± q̂·s_eff(x)`, clamped to the
-    /// family support `bounds`.
+    /// response's `support` where it is bounded.
     ///
     /// `mean` is the point prediction `μ̂(x)` and `scale` the raw response-scale
     /// SE `s(x)` at each test point. Each raw scale must be finite and
@@ -271,7 +207,7 @@ impl ConformalCalibrator {
         &self,
         mean: &Array1<f64>,
         scale: &Array1<f64>,
-        bounds: ResponseBounds,
+        support: Option<(f64, f64)>,
     ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
         if mean.len() != scale.len() {
             return Err(EstimationError::InvalidInput(format!(
@@ -284,12 +220,16 @@ impl ConformalCalibrator {
         let mut lower = Array1::<f64>::zeros(mean.len());
         let mut upper = Array1::<f64>::zeros(mean.len());
         for i in 0..mean.len() {
+            // A row without a posterior mean has no band about it.
+            if mean[i].is_nan() {
+                (lower[i], upper[i]) = (f64::NAN, f64::NAN);
+                continue;
+            }
             let s_eff = effective_scale(scale[i], i, "conformal prediction scale")?;
             let half = self.q_hat * s_eff;
-            // q̂·s_eff with q̂ = +∞ yields ±∞; bounds.clamp_value then maps that
-            // onto the support (or leaves it unbounded).
-            lower[i] = bounds.clamp_value(mean[i] - half);
-            upper[i] = bounds.clamp_value(mean[i] + half);
+            let inside = |value: f64| support.map_or(value, |(low, high)| value.clamp(low, high));
+            lower[i] = inside(mean[i] - half);
+            upper[i] = inside(mean[i] + half);
         }
         Ok((lower, upper))
     }
@@ -320,6 +260,33 @@ mod tests {
         assert!(nonconformity_scores(r.view(), negative.view()).is_err());
         let nonfinite = array![1.0, f64::NAN];
         assert!(nonconformity_scores(r.view(), nonfinite.view()).is_err());
+    }
+
+    #[test]
+    fn a_zero_scale_calibration_row_ranks_last_instead_of_refusing_the_fold() {
+        // Nine unit-scale rows and one with no scale and residual 5, whose score
+        // overflows. The rank at level 0.8 is 9 of 10: the largest finite score.
+        // At level 0.9 it is 10, the infinite score, so nothing is certified.
+        let mut residuals: Vec<f64> = (1..=9).map(f64::from).collect();
+        residuals.push(5.0);
+        let mut scales = vec![1.0; 9];
+        scales.push(0.0);
+        let (residuals, scales) = (Array1::from(residuals), Array1::from(scales));
+        let scores = nonconformity_scores(residuals.view(), scales.view()).expect("scores");
+        assert_eq!(scores[9], f64::INFINITY);
+        let interval = |level: f64| {
+            ConformalCalibrator::from_residuals_and_scales(
+                residuals.view(),
+                scales.view(),
+                1.0 - level,
+            )
+            .expect("the fold calibrates")
+            .calibrated_interval(&array![2.0], &array![1.0], None)
+            .expect("interval")
+        };
+        assert_eq!(interval(0.8), (array![-7.0], array![11.0]));
+        assert_eq!(interval(0.9), (array![f64::NEG_INFINITY], array![f64::INFINITY]));
+        assert!(conformal_multiplier(array![1.0, f64::NAN].view(), 0.5).is_err());
     }
 
     #[test]
@@ -398,7 +365,7 @@ mod tests {
         let scale = array![-0.1];
         assert!(
             calib
-                .calibrated_interval(&mean, &scale, ResponseBounds::UNBOUNDED)
+                .calibrated_interval(&mean, &scale, None)
                 .is_err()
         );
     }
@@ -419,7 +386,7 @@ mod tests {
         let mean = array![0.0, 5.0];
         let scale = array![1.0, 2.0];
         let (lower, upper) = calib
-            .calibrated_interval(&mean, &scale, ResponseBounds::UNBOUNDED)
+            .calibrated_interval(&mean, &scale, None)
             .expect("interval");
         assert!(lower.iter().all(|&v| v == f64::NEG_INFINITY));
         assert!(upper.iter().all(|&v| v == f64::INFINITY));

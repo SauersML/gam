@@ -361,7 +361,7 @@ impl PooledPilotFixture {
 }
 
 /// gam#4250: the pilot slope becomes part of the model (the slope block's
-/// offset, the frailty gate, the absorber columns and the saved baseline), so
+/// offset, the frailty gate and the saved baseline), so
 /// it must be a certified root of the pooled score, not the lowest probe of a
 /// capped search. At the returned slope the pooled score is zero to the
 /// rounding of its own sum, or it changes sign across the adjacent floats, so
@@ -473,13 +473,12 @@ fn make_closed_form_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
         slope_layout: (DesignMatrix::from(Array2::zeros((n, 0)))).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -950,14 +949,8 @@ fn dummy_blockspec(cols: usize) -> ParameterBlockSpec {
         name: format!("dummy_{idx}"),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::zeros((1, cols)))),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(Array1::zeros(cols)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -1023,9 +1016,6 @@ fn assert_blockwise_matches_joint_principal_blocks(
     if let Some(range) = slices.link_dev.clone() {
         block_ranges.push(range);
     }
-    if let Some(range) = slices.influence.clone() {
-        block_ranges.push(range);
-    }
 
     assert!((eval.log_likelihood - joint_ll).abs() <= 1e-10);
     assert_eq!(eval.blockworking_sets.len(), block_ranges.len());
@@ -1074,19 +1064,18 @@ fn test_family(
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 3)))).into(),
         score_warp,
         link_dev,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
 /// A two-row spec over `score_dim` latent scores, optionally carrying a
 /// score-warp flex block, with every other anchored-frame boundary absent: a
-/// static slope, no time wiggle, no CTN influence absorber and no declared law.
+/// static slope, no time wiggle and no declared law.
 /// So `anchored_kernel_unavailable_reason` answers only about the score count
 /// and the flex block.
 fn flex_gate_spec(score_dim: usize, score_warp: bool) -> SurvivalMarginalSlopeTermSpec {
@@ -1140,10 +1129,51 @@ fn flex_gate_spec(score_dim: usize, score_warp: bool) -> SurvivalMarginalSlopeTe
             monotonicity_eps: 1e-4,
         }),
         link_dev: None,
-        score_influence_jacobian: None,
         latent_z_policy: LatentZPolicy::default(),
         declared_latent_law: None,
     }
+}
+
+/// On a score with two values a warp only moves the distance between them, which the
+/// slope does already, so the fit drops the warp and names it. A third value is
+/// something the slope cannot follow. Judged on raw basis values, where the slope
+/// block is a column of ones, the first warp counted as new.
+#[test]
+fn a_score_warp_on_a_two_valued_score_is_the_slope_and_is_named() {
+    let dropped = |nodes: &[f64]| {
+        let n = 12 * nodes.len();
+        let spec = SurvivalMarginalSlopeTermSpec {
+            event_target: Array1::from_shape_fn(n, |row| (row % 5 % 2) as f64),
+            weights: Array1::ones(n),
+            z: Array2::from_shape_fn((n, 1), |(row, _)| nodes[row % nodes.len()]),
+            ..flex_gate_spec(1, true)
+        };
+        let grid = crate::bms::EmpiricalZGrid::new(
+            nodes.to_vec(),
+            vec![1.0 / nodes.len() as f64; nodes.len()],
+            "the score's own law",
+        )
+        .expect("grid");
+        let measure = crate::bms::LatentMeasureKind::GlobalEmpirical { grid };
+        let z = spec.z.column(0).to_owned();
+        let time = Array2::from_shape_fn((n, 2), |(row, col)| {
+            if col == 0 { 1.0 } else { row as f64 / n as f64 - 0.5 }
+        });
+        let rigid = NonRigidPilot {
+            marginal_index: time.column(1).mapv(|time| 1.3 * time - 0.2),
+            slope: Array1::from_elem(n, 0.8),
+            location_beta: Array1::zeros(2),
+            slope_beta: Array1::zeros(1),
+        };
+        let designs = [&DesignMatrix::from(time), &DesignMatrix::from(Array2::ones((n, 1)))];
+        let pilot = fit_problem::FlexPilot::new(&spec, &measure, &z, &rigid, designs, 1.0)
+            .expect("the calibrated pilot");
+        let extra = fit_problem::ExtraBlocks::prepare(&spec, pilot).expect("the score warp");
+        assert!(extra.score_warp.is_some());
+        extra.dropped.iter().map(|block| block.candidate_label).collect::<Vec<_>>()
+    };
+    assert_eq!(dropped(&[-1.0, 1.0]), ["score_warp"]);
+    assert!(dropped(&[-1.0, 0.25, 1.0]).is_empty());
 }
 
 /// gam#2948: the anchored-frame gate admits a score-warp flex block on ONE
@@ -1219,7 +1249,6 @@ fn validate_spec_rejects_coordinate_cone_without_guard_offset() {
         slope_offset: Array1::zeros(2),
         score_warp: None,
         link_dev: None,
-        score_influence_jacobian: None,
         latent_z_policy: LatentZPolicy::default(),
         declared_latent_law: None,
     };
@@ -1285,7 +1314,6 @@ fn validate_spec_accepts_learned_gaussian_shift_sigma() {
         slope_offset: Array1::zeros(2),
         score_warp: None,
         link_dev: None,
-        score_influence_jacobian: None,
         latent_z_policy: LatentZPolicy::default(),
         declared_latent_law: None,
     };
@@ -1373,13 +1401,12 @@ fn exact_flex_row_matches_rigid_closed_form_without_deviations() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -1645,8 +1672,7 @@ impl gam_math::jet_tower::RowProgram<4> for SurvivalMarginalSlopeRigidNllProgram
         let qd1 = p[2];
         let g = p[3];
 
-        // c(g) = sqrt(1 + (s_f g)^2)  — K=1 covariance_ones = 1, exactly the
-        // shared MultiDirJet `one_plus_b2 -> sqrt` composition.
+        // c(g) = sqrt(1 + (s_f g)^2), for one score with unit variance.
         let observed_g = g.scale(s_f);
         let one_plus_b2 = observed_g.mul(&observed_g).add(&S::constant(1.0));
         let c = one_plus_b2.compose_unary(unary_derivatives_sqrt(one_plus_b2.value()));
@@ -1728,13 +1754,12 @@ fn oracle_rigid_family(
         slope_layout: (DesignMatrix::from(Array2::zeros((n, 0)))).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -1859,13 +1884,12 @@ fn exact_flex_row_value_matches_rigid_with_zero_score_and_link_coefficients() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -2009,13 +2033,12 @@ fn flex_contracted_tower_matches_independent_rigid_tower_and_catches_sign_flip()
             slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
             score_warp: Some(score_runtime.clone()),
             link_dev: Some(link_runtime.clone()),
-            influence_absorber: None,
             time_linear_constraints: None,
             time_wiggle_knots: None,
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: None,
-            flex_jet_arenas: new_flex_jet_arena_pool(),
+            taylor_layout: SharedTaylorLayout::default(),
         };
         // ZERO deviation coefficients: the flex calculus runs in full, but the
         // primary NLL reduces to the rigid closed form so the rigid Tower4 is the
@@ -2209,13 +2232,12 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let primary = flex_primary_slices(&family);
     let p = primary.total;
@@ -2569,10 +2591,8 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
     // gam#1454 regression: the BASE intercept Hessian must match an independent
     // gradient-FD witness at [g, w0] BEFORE the directional third is even asked
     // — the owner's decisive localizer (a base mismatch means the directional
-    // third merely inherits it). The base f_aa/f_au moving-boundary a-axis flux
-    // (first_full.rs `moving_density_boundary_flux_a`) closes this; if it
-    // regresses, this fires pointing at the base Hessian rather than the
-    // directional chain.
+    // third merely inherits it). If the moving edges' share of it regresses, this
+    // fires pointing at the base Hessian rather than the directional chain.
     {
         let want = witness_h_gw;
         let got = prod_hess[[gi, wi0]];
@@ -2654,13 +2674,12 @@ fn link_flex_family_supports_second_order_exact_outer_path() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let specs = vec![
         dummy_blockspec(1),
@@ -2711,13 +2730,12 @@ fn the_survival_likelihood_reads_a_frailty_only_through_the_observed_slope_2938(
         slope_layout: (DesignMatrix::from(Array2::ones((n, 1)))).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = |slope: &Array1<f64>| {
         vec![
@@ -2795,13 +2813,12 @@ fn censored_rows_still_reject_invalid_time_derivative() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -2869,13 +2886,12 @@ fn exact_newton_evaluation_propagates_invalid_rows() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -2945,12 +2961,11 @@ fn time_constraints_use_exact_derivative_guard_rows() {
         .expect("time derivative guard constraints"),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -2959,14 +2974,7 @@ fn time_constraints_use_exact_derivative_guard_rows() {
             [0.0, 0.0]
         ])),
         offset: Array1::zeros(2),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     // `block_linear_constraints` expresses its rows in the coefficient basis of
     // block `block_idx`, so it needs that block's state to check the width.
@@ -3033,13 +3041,12 @@ fn time_block_constraints_synthesize_qd1_rows_when_stored_constraints_missing() 
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -3047,14 +3054,7 @@ fn time_block_constraints_synthesize_qd1_rows_when_stored_constraints_missing() 
             0.0, 0.0
         ]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
 
     // Same parallel-array precondition as above: block 0 must carry state.
@@ -3109,13 +3109,12 @@ fn time_block_max_feasible_step_uses_synthesized_qd1_rows() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![ParameterBlockState {
         beta: array![0.4, 7.0],
@@ -3177,12 +3176,11 @@ fn coupled_qd1_guard_limits_time_step_before_post_update_projection() {
         time_linear_constraints: Some(constraints),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![ParameterBlockState {
         beta: array![0.6, 0.6],
@@ -3257,12 +3255,11 @@ fn timewiggle_tail_step_is_clipped_before_it_can_flip_derivative() {
         time_linear_constraints: Some(constraints),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 1,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![ParameterBlockState {
         beta: array![0.0, 0.5],
@@ -3326,12 +3323,11 @@ fn time_block_post_update_rejects_infeasible_beta_instead_of_projecting() {
         .expect("combined time constraints"),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 1,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -3339,14 +3335,7 @@ fn time_block_post_update_rejects_infeasible_beta_instead_of_projecting() {
             1.0, 0.0
         ]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let err = family
         .post_update_block_beta(
@@ -3407,13 +3396,12 @@ fn time_block_post_update_rejects_qd1_when_no_linear_constraints() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -3421,14 +3409,7 @@ fn time_block_post_update_rejects_qd1_when_no_linear_constraints() {
             0.0, 0.0
         ]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let current = array![0.4, 7.0];
     // qd1 at current = 1.0·0.4 + 0.0·7.0 + 1e-6 ≈ 0.4 (feasible)
@@ -3493,26 +3474,18 @@ fn time_block_post_update_errors_when_current_violates_qd1() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[0.0]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     // current qd1 = -1.0 + 1e-6 < guard → infeasible.
     let err = family
@@ -3567,7 +3540,6 @@ fn time_block_feasible_step_stays_inside_derivative_guard() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: time_derivative_guard_constraints(
             &DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[
                 1.0, 0.0
@@ -3580,7 +3552,7 @@ fn time_block_feasible_step_stays_inside_derivative_guard() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![
         ParameterBlockState {
@@ -3658,13 +3630,12 @@ fn mixed_blockwise_exact_newton_preserves_sparse_block_hessians() {
         slope_layout: (DesignMatrix::Dense(DenseDesignMatrix::from(array![[1.0], [0.5]]))).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -3778,13 +3749,12 @@ fn make_block_psi_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
         slope_layout: (DesignMatrix::from(slope_design)).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -3994,13 +3964,12 @@ fn make_flex_no_wiggle_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
         slope_layout: (DesignMatrix::from(slope_design)).into(),
         score_warp: Some(score_runtime),
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -4267,12 +4236,10 @@ fn survival_flex_fifth_contraction_matches_differenced_fourth_2893() {
             .row_composition(&states)
             .and_then(|composition| Ok(composition.row(row, 1)?.primary_jacobian().dot(&direction)))
             .expect("primary image of the direction");
-        let base = family
-            .build_row_flex_fifth_base_with_states(row, &states, &primary)
-            .expect("fifth-order row base");
         let axes = family
-            .row_flex_fifth_contract_all_primary_axes_from_base(&base, &u, &v)
-            .expect("fifth contraction");
+            .flex_row_at_states::<5>(row, &states)
+            .expect("fifth-order row")
+            .fifth_axes(&u, &v);
         let mut analytic = Array2::<f64>::zeros((primary.total, primary.total));
         for (axis, &weight) in w.iter().enumerate() {
             analytic.scaled_add(weight, &axes[axis]);
@@ -4505,13 +4472,12 @@ fn flex_contraction_fixture_family(
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let h_dim = score_runtime.basis_dim();
     let w_dim = link_runtime.basis_dim();
@@ -4601,8 +4567,7 @@ fn perturb_flex_ghw_block_states(
 }
 
 /// #932-2 / #1454: the production fourth contraction
-/// `D_u D_v H = flex_row_fourth` is the single-source
-/// jet path (`flex_jet` `flex_timepoint_inputs_generic` at `Jet4`). It is checked
+/// `D_u D_v H = flex_row_fourth` reads the row's expansion of order four. It is checked
 /// here against an INDEPENDENT scalar finite difference of the production THIRD
 /// contraction `D_u H = flex_row_third` along the second
 /// direction `v` (g/h/w axes), re-solving the moving-boundary intercept exactly at
@@ -4731,13 +4696,12 @@ fn make_time_guard_family(deriv_coeff: f64, deriv_offset: f64) -> SurvivalMargin
         slope_layout: (DesignMatrix::from(array![[1.0]])).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -4825,13 +4789,12 @@ fn zz_diag_failure1_flex_vs_rigid_vs_fdhess() {
             slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
             score_warp: Some(score_runtime.clone()),
             link_dev: Some(link_runtime.clone()),
-            influence_absorber: None,
             time_linear_constraints: None,
             time_wiggle_knots: None,
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: None,
-            flex_jet_arenas: new_flex_jet_arena_pool(),
+            taylor_layout: SharedTaylorLayout::default(),
         };
         let sd = score_runtime.basis_dim();
         let ld = link_runtime.basis_dim();
@@ -6003,8 +5966,10 @@ fn survival_jeffreys_contracted_trace_hessian_matches_fd_of_trace() {
 /// completion it replaces, at the issue's repro scale (`matern(...,
 /// centers≈20)` ⇒ `p_marginal = p_slope = 20`, total `p = 41`).
 ///
-/// This is the mechanism behind the #979 rescope. Without the hook the exact
-/// Firth/Jeffreys second-order completion takes the generic pairwise fallback, which costs
+/// This is the mechanism behind the #979 rescope: before the hook the exact
+/// Firth/Jeffreys second-order completion never ran at this size (the inner
+/// Newton under-modelled curvature near a Firth-active mode ⇒ the near-separation
+/// crawl / 2400 s large_scale timeouts), because the generic pairwise fallback costs
 /// `p(p+1)/2` full-data row-streamed second-directional Hessian passes
 /// (`O(n·p⁴)`) — "hundreds of passes" at production p, far too slow to run every
 /// endgame cycle. The hook produces the identical completion in ONE `O(n·p²)`
@@ -6485,13 +6450,12 @@ fn make_timewiggle_test_family(
         slope_layout,
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: Some(timewiggle_test_knots()),
         time_wiggle_degree: Some(TIMEWIGGLE_TEST_DEGREE),
         time_wiggle_ncols: TIMEWIGGLE_TEST_NCOLS,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -7136,13 +7100,12 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
             slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
             score_warp: Some(score_runtime.clone()),
             link_dev: Some(link_runtime.clone()),
-            influence_absorber: None,
             time_linear_constraints: None,
             time_wiggle_knots: None,
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: cache,
-            flex_jet_arenas: new_flex_jet_arena_pool(),
+            taylor_layout: SharedTaylorLayout::default(),
         }
     };
     let beta_h = Array1::from_iter((0..h_dim).map(|k| 0.04 * (k as f64 + 1.3).sin()));
@@ -7413,48 +7376,6 @@ fn flex_survival_anchoring_residual_matches_its_calibration_and_the_rigid_form_2
     }
 }
 
-/// gam#2926: the closed-form certificate scores each anchor's defining equation,
-/// which is offset-free. With a CTN Stage-1 influence absorber installed and a
-/// nonzero offset `o_infl` on every row, the certificate's anchors are exactly the
-/// ones the same rows have with no absorber.
-#[test]
-fn closed_form_certificate_anchors_exclude_the_influence_offset_2926() {
-    let n = 8;
-    let family = make_flex_no_wiggle_test_family(n);
-    let block_states = flex_no_wiggle_test_block_states(&family);
-    let law = normal_quantile_law(401);
-
-    let mut absorbed = make_flex_no_wiggle_test_family(n);
-    absorbed.influence_absorber = Some(Array2::from_shape_fn((n, 1), |(row, _)| {
-        0.3 + 0.1 * row as f64
-    }));
-    // The absorber is the trailing block, after the score-warp block.
-    let mut absorbed_states = block_states.clone();
-    let mut influence = block_states[3].clone();
-    influence.beta = array![0.7];
-    absorbed_states.push(influence);
-
-    for row in 0..n {
-        let offset = absorbed
-            .influence_index_offset(row, &absorbed_states)
-            .expect("absorber offset");
-        assert!(
-            offset.abs() > 0.1,
-            "fixture invariant: row {row} must carry a nonzero absorber offset, got {offset}"
-        );
-        let plain = family
-            .closed_form_certificate_anchors(row, &block_states, &law)
-            .expect("certificate anchors without an absorber");
-        let with_absorber = absorbed
-            .closed_form_certificate_anchors(row, &absorbed_states, &law)
-            .expect("certificate anchors with an absorber");
-        assert_eq!(
-            plain, with_absorber,
-            "row {row}: the certificate must score the offset-free anchor, whatever o_infl = {offset}"
-        );
-    }
-}
-
 /// gam#2971: a survival event row's likelihood keeps its value and its slope as
 /// the row's link-deviation argument `u = a₁ + g·z` crosses the support's right
 /// end. The event density carries `ln χ₁`, `χ₁ = 1 + w′(u)`, and outside the
@@ -7513,13 +7434,12 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let beta_h = Array1::from_iter((0..h_dim).map(|k| 0.04 * (k as f64 + 1.3).sin()));
     let beta_w = Array1::from_iter((0..w_dim).map(|k| 0.035 * (k as f64 + 0.7).cos()));
@@ -7535,16 +7455,7 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
     };
     let neglog = |q1: f64| -> f64 {
         family
-            .row_neglog_flex_value_from_parts(
-                0,
-                q0v,
-                q1,
-                qd1v,
-                gv,
-                Some(&beta_h),
-                Some(&beta_w),
-                0.0,
-            )
+            .row_neglog_flex_value_from_parts(0, q0v, q1, qd1v, gv, Some(&beta_h), Some(&beta_w))
             .expect("row neglog")
     };
 
@@ -7626,104 +7537,4 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
          bound={:.3e}",
         left_slope_est + right_slope_est
     );
-}
-
-/// #3697: a persistent warm-start key hit returns the cached mode,
-/// log-likelihood, penalty and log-determinants without re-evaluating them, so
-/// every field that changes the likelihood must move the family fingerprint.
-/// Each variant below differs from the base family in exactly one field that
-/// the fingerprint used to skip; all of them used to share the base key.
-#[test]
-fn warm_start_fingerprint_moves_with_every_likelihood_field_3697() {
-    let n = 12;
-    let base = make_closed_form_test_family(n);
-    let specs = [ParameterBlockSpec {
-        name: "time".to_string(),
-        design: DesignMatrix::from(Array2::zeros((n, 1))),
-        offset: Array1::zeros(n),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: Some(Array1::zeros(1)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    }];
-    let options = BlockwiseFitOptions::default();
-    let key = |family: &SurvivalMarginalSlopeFamily| {
-        family
-            .persistent_warm_start_fingerprint(&specs, &options)
-            .expect("a family whose designs hash has a warm-start key")
-    };
-    let column = |value: f64| DesignMatrix::from(Array2::from_elem((n, 1), value));
-    let law = {
-        let grid = crate::test_support::skewed_grid();
-        let grid = crate::bms::EmpiricalZGrid::new(
-            grid.nodes.clone(),
-            grid.weights.clone(),
-            "gam#3697 warm-start key law",
-        )
-        .expect("a valid law");
-        Arc::new(
-            SurvivalLatentLaw::from_kind(
-                &crate::bms::LatentMeasureKind::GlobalEmpirical { grid },
-                n,
-            )
-            .expect("materialise the law")
-            .expect("an empirical law is a law"),
-        )
-    };
-
-    let base_key = key(&base);
-    assert_eq!(key(&base.clone()), base_key, "the key is a pure function of the family");
-
-    let mut variants: Vec<(&str, SurvivalMarginalSlopeFamily)> = Vec::new();
-    let mut vary = |label, edit: &dyn Fn(&mut SurvivalMarginalSlopeFamily)| {
-        let mut family = base.clone();
-        edit(&mut family);
-        variants.push((label, family));
-    };
-    vary("entry_at_origin", &|f| {
-        let mut at_origin = Array1::from_elem(n, false);
-        at_origin[0] = true;
-        f.entry_at_origin = Arc::new(at_origin);
-    });
-    vary("score_covariance", &|f| {
-        f.score_covariance = ScoreCovarianceField::pooled(
-            MarginalSlopeCovariance::diagonal(array![2.0]).unwrap(),
-        );
-    });
-    vary("design_entry", &|f| f.design_entry = column(1.0));
-    vary("design_exit", &|f| f.design_exit = column(1.0));
-    vary("design_derivative_exit", &|f| f.design_derivative_exit = column(1.0));
-    vary("marginal_design ones", &|f| f.marginal_design = column(1.0));
-    vary("marginal_design twos", &|f| f.marginal_design = column(2.0));
-    vary("slope_layout", &|f| f.slope_layout = column(1.0).into());
-    vary("influence_absorber", &|f| {
-        f.influence_absorber = Some(Array2::from_elem((n, 1), 0.5));
-    });
-    vary("time_linear_constraints", &|f| {
-        f.time_linear_constraints = Some(LinearInequalityConstraints {
-            a: array![[1.0]],
-            b: array![0.0],
-        });
-    });
-    vary("time_wiggle_knots", &|f| f.time_wiggle_knots = Some(array![0.0, 1.0]));
-    vary("time_wiggle_degree", &|f| f.time_wiggle_degree = Some(3));
-    vary("time_wiggle_ncols", &|f| f.time_wiggle_ncols = 2);
-    vary("jeffreys_armed", &|f| f.jeffreys_armed = !f.jeffreys_armed);
-    vary("latent_law", &|f| f.latent_law = Some(Arc::clone(&law)));
-
-    let mut seen = vec![("base", base_key)];
-    for (label, family) in &variants {
-        let variant_key = key(family);
-        for (other, other_key) in &seen {
-            assert_ne!(
-                &variant_key, other_key,
-                "changing {label} left the warm-start key equal to that of {other}"
-            );
-        }
-        seen.push((*label, variant_key));
-    }
 }

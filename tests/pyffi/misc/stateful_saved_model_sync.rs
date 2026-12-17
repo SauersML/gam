@@ -22,87 +22,19 @@ use std::path::Path;
 use tempfile::tempdir;
 
 const EXPECTED_SAVED_MODEL_ROOT_FIELD_COUNT: usize = 3;
-// Any payload-field or skip-rule change requires a fresh enumeration and a
-// stateful-sync audit before the key-count pin below changes: the count is
-// what detects a payload field the stateful sync has not been audited for.
-// Keep it a literal. A count derived from the struct would pass whenever a field
-// is added, and this failure is what forces the audit, so the literal is the
-// control.
+// The count of payload keys detects a field that the stateful sync has not been audited for.
+// Keep it a literal: a count derived from the struct would pass whenever a field is added, and
+// this failure is what forces the audit. Before changing it, list the fields again and check that
+// no new one is a fitted link state without a slot in
+// `FittedModel::synchronize_stateful_link_metadata`.
 //
-// The schema version is not pinned. The assert reads `MODEL_PAYLOAD_VERSION`,
-// so a saved model must record the version this binary writes. A literal copy
-// of the constant stayed at 16 through the bumps to 17, 18 and 19 while no
-// gate ran this binary. A bump that adds no payload key changes what a field
-// means, and `inference/model.rs` documents that beside the constant.
+// `FittedModelPayload` declares 71 fields and writes all of them, `None` as `null`. None is a
+// fitted link state: the state of a link is mirrored into `family_state`, and its covariance stays
+// in `fit_result.fitted_link`.
 //
-// Enumerated at schema version 22 (i2939's enumeration at 19, re-counted by
-// i2955 at 20 and by gam#2926 at 22): `FittedModelPayload` declares 104 `pub`
-// fields and has no `#[serde(skip)]` and no `#[serde(flatten)]`. Four carry
-// `skip_serializing_if`, and these fixtures leave all four at their skipped value:
-// `declared_latent_law=None`, `declared_latent_law_compression=None`,
-// `group_metadata=None` and `deployment_extensions=[]`. So the JSON payload
-// carries 104 - 4 = 100 keys. The version 12 fitted-estimator tag is one of them:
-// it keeps an expectile target from decoding as a Gaussian observation law.
-//
-// Stateful-sync audit for the fields added since the last correct pin (96 keys,
-// schema 15): `basis_adequacy`, `declared_latent_law`,
-// `declared_latent_law_compression`, `residual_repair`, `score_crossfit_folds`,
-// `score_transform`, `slope_time_basis`,
-// `survival_marginal_slope_joint_latent_law` and `unidentified_scalar_terms`,
-// plus the `logslope` -> `slope` renames (`baseline_slope(s)`,
-// `slope_formula(s)`, `resolved_slopespec(s)`). Four fields were removed:
-// `adaptive_regularization_diagnostics`, `gaussian_jackknife_plus`,
-// `survival_time_smooth_lambda` and `survivalridge_lambda`. None is a fitted
-// link state. `score_transform` nests a CTN stage's transformation-normal
-// payload (`inference/ctn.rs` `fit_chain`), a family shape with no
-// stateful-link slot. `residual_repair` carries the Bernoulli marginal-slope
-// residual block's geometry (gam#2924, `#[serde(default)]` only, so it always
-// serializes). `FittedModel::synchronize_stateful_link_metadata` mirrors every
-// `FittedLinkState` variant through an exhaustive match, so a new stateful link
-// cannot be persisted without a sync arm. Schema 17 re-reads a beta-logistic
-// `sas_state` as the standardized link, and it syncs through the `BetaLogistic`
-// arm into the same `sas_state` slot this file pins for SAS. Schema 18 adds
-// `rho_posterior` inside the fit artifacts, not a payload key, and schema 42 drops
-// it. Schema 19 deletes
-// `FitInference`'s four covariance/SE copies inside the fit result (#2955).
-// Schema 20 adds `FitInference::edf_rank_bound` there (#2901). Neither is a
-// payload key or a stateful-link slot.
-// Schema 22 records the #2954 certificate's Newton polish and each railed coordinate's
-// face kind inside the fit artifacts: neither is a payload key or a stateful-link slot.
-// Schema 23 adds `latent_law_consumed`, which records the latent law a marginal-slope
-// fit consumed and its certificate (gam#2926, `#[serde(default)]` only, so it always
-// serializes); it is a fit record, not a fitted link state, so no stateful-link slot
-// changes.
-// Two keys landed after that count without re-counting it:
-// `gaussian_sigma_floor` (the Gaussian location-scale sigma floor, a scalar) and
-// `informational_notes` (the fit's record of engine-chosen defaults). Neither is
-// a fitted link state. gam#4466 then removes six write-only keys:
-// `sas_param_covariance` and `mixture_link_param_covariance` (second copies of
-// the covariance that `fit_result.fitted_link` already serializes, which
-// prediction reads), `beta_noise` (a copy of the fit's `Scale` block, which
-// prediction reads), `slope_formulas` and `baseline_slopes` (singleton mirrors
-// of `slope_formula` and `baseline_slope` that nothing read) and the
-// never-written `latent_score_contract`, leaving 96 payload keys. Schema 37
-// (gam#3350) then stores the fit once and moves the version out of the payload:
-// the `unified` copy of `fit_result` is gone and the version lives in the
-// saved-model envelope `{kind, version, model}`, so the payload carried
-// 96 - 2 = 94 keys and the root 3. gam#4507 then removes four more flat
-// coefficient copies: `beta_link_wiggle` and the location-scale survival trio
-// `survival_beta_time`, `survival_beta_threshold` and `survival_beta_log_sigma`;
-// the fit's `LinkWiggle`, `Time`, `Threshold` and `Scale` blocks are the only
-// coefficient store, so the payload carries 94 - 4 = 90 keys. The four are plain
-// `Option` fields with no `skip_serializing_if`, so each one always wrote a key
-// (as `null` when absent) and each removal drops exactly one. This number is THIS
-// model's JSON key count, not the struct's declared field count: `FittedModelPayload`
-// declares 93 `pub` fields here, four of which carry `skip_serializing_if`, and all
-// four are empty in this model: `group_metadata` comes only from a JSON config's
-// groups, `deployment_extensions` only from an attached extension, and
-// `declared_latent_law{,_compression}` only from a BMS fit. The count read 90 on the
-// premise that one of them was populated here; measured on this model, the payload
-// writes every other declared field and none of those four, so 93 - 4 = 89. The
-// stateful sync keeps mirroring each link's point state; the link covariance stays
-// on the fit.
-const EXPECTED_MODEL_PAYLOAD_FIELD_COUNT: usize = 89;
+// The schema version is not pinned here. The assert reads `MODEL_PAYLOAD_VERSION`, so a saved model
+// must record the version this binary writes.
+const EXPECTED_MODEL_PAYLOAD_FIELD_COUNT: usize = 71;
 const EXPECTED_STANDARD_FAMILY_FIELD_COUNT: usize = 6;
 
 fn read_saved_model_json(path: &Path) -> Value {
@@ -220,7 +152,6 @@ fn minimal_fit_result(fitted_link: FittedLinkState) -> UnifiedFitResult {
         reml_score: Some(0.0),
         stable_penalty_term: 0.0,
         penalized_objective: Some(0.0),
-        used_device: false,
         outer_iterations: 1,
         outer_converged: true,
         outer_gradient_norm: None,
@@ -276,7 +207,6 @@ fn minimal_survival_fit_result() -> UnifiedFitResult {
         reml_score: Some(0.0),
         stable_penalty_term: 0.0,
         penalized_objective: Some(0.0),
-        used_device: false,
         outer_iterations: 1,
         outer_converged: true,
         outer_gradient_norm: None,

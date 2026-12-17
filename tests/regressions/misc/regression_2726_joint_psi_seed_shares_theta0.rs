@@ -40,8 +40,8 @@
 use gam::{
     FitRequest, FitResult, StandardFitRequest,
     basis::{
-        CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec,
-        OneDimensionalBoundary, SpatialIdentifiability,
+        CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec,
+        OperatorPenaltySpec, OneDimensionalBoundary, SpatialIdentifiability,
     },
     estimate::FitOptions,
     smooth::{
@@ -86,7 +86,7 @@ fn simulate_1d_gaussian(n: usize) -> (Array2<f64>, Array1<f64>) {
     (x, y)
 }
 
-fn spec_1d(length_scale: f64) -> TermCollectionSpec {
+pub(crate) fn spec_1d(length_scale: f64) -> TermCollectionSpec {
     TermCollectionSpec {
         linear_terms: vec![],
         random_effect_terms: vec![],
@@ -123,7 +123,6 @@ fn spec_1d(length_scale: f64) -> TermCollectionSpec {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }
@@ -151,7 +150,7 @@ fn run_fit(max_outer_iter: usize) -> Result<(), String> {
     let weights = Array1::ones(N_ROWS);
     let offset = Array1::zeros(N_ROWS);
     let outcome = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(x),
+        data: x.view(),
         y: std::sync::Arc::new(y),
         weights: std::sync::Arc::new(weights),
         offset: std::sync::Arc::new(offset),
@@ -163,16 +162,11 @@ fn run_fit(max_outer_iter: usize) -> Result<(), String> {
         options: fit_options(),
         kappa_options: kappa_options(max_outer_iter),
         wiggle: None,
-        coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }));
     match outcome {
         Ok(FitResult::Standard(_)) => Ok(()),
-        // `FitResult` does not implement `Debug`, so name the variant rather than
-        // formatting it -- `{other:?}` did not compile and turned every target in
-        // the workspace red (the root `build.rs` aborts, so no crate-scoped build
-        // could see it).
+        // `FitResult` does not implement `Debug`, so name the variant.
         Ok(_) => Err("unexpected fit result variant (expected FitResult::Standard)".to_string()),
         Err(e) => Err(format!("{e}")),
     }
@@ -214,10 +208,9 @@ fn regression_2726_joint_and_scalar_rho_routes_share_theta0() {
 ///
 /// It is also the arm the #2760 repairs are about: at `n = 600` the scalar-ρ
 /// incumbent already puts 4 of 5 coordinates below `−JOINT_RHO_BOUND`, so the
-/// pre-#2760 box pasted its lower wall onto them and the certified n-free
-/// ψ-Gram surrogate was still the measure at certification time. Both budgets
-/// are exercised for the same reason the sibling gate exercises both: the
-/// original refusal was budget-independent.
+/// pre-#2760 box pasted its lower wall onto them. Both budgets are exercised
+/// for the same reason the sibling gate exercises both: the original refusal
+/// was budget-independent.
 #[test]
 fn regression_2726_out_of_window_fixture_still_fits() {
     gam_solve::progress_log::init_logging_at(log::LevelFilter::Debug);

@@ -211,7 +211,7 @@ fn validate_binomial_log_sigma_identifiable(
     let refusal = if !log_sigmaspec.random_effect_terms.is_empty()
         || !log_sigmaspec.smooth_terms.is_empty()
     {
-        "Bernoulli binomial location-scale data identify only the composite q = -threshold / sigma; log_sigma must be a parametric-linear scale, not a random-effect or smooth formula"
+        "a binomial noise formula cannot have smooth, group or factor terms, because outcomes of 0 and 1 identify only the composite q = -threshold / sigma; use linear terms"
     } else if log_sigmaspec.linear_terms.is_empty()
         && log_sigma_offset.iter().all(|&offset| offset == log_sigma_offset[0])
     {

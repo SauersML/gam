@@ -140,6 +140,7 @@ fn moved_point(point: LatentSurvivalPrimaryPoint, direction: &Array1<f64>, t: f6
 #[test]
 fn latent_survival_row_fifth_is_the_directional_derivative_of_the_fourth_2677() {
     let quadctx = QuadratureContext::new();
+    let kernels = RowKernels::once(&quadctx);
     let rows = [
         ("right", LatentSurvivalRow::right_censored(0.3, 0.67, 0.01, 0.02)),
         ("exact", LatentSurvivalRow::exact_event(0.3, 0.67, 0.01, 0.02, 0.73, 0.08)),
@@ -156,7 +157,7 @@ fn latent_survival_row_fifth_is_the_directional_derivative_of_the_fourth_2677() 
             let direction_w = array![0.05, 0.10, -0.07, 0.08, 0.11, 0.06 * scale];
             let point = row_point();
             let exact = latent_survival_row_primary_fifth_contracted(
-                &quadctx,
+                kernels,
                 row,
                 point,
                 &direction_u,
@@ -168,7 +169,7 @@ fn latent_survival_row_fifth_is_the_directional_derivative_of_the_fourth_2677() 
             let difference = five_point_difference(
                 |t| {
                     latent_survival_row_primary_fourth_contracted(
-                        &quadctx,
+                        kernels,
                         row,
                         moved_point(point, &direction_w, t),
                         &direction_u,
@@ -185,7 +186,7 @@ fn latent_survival_row_fifth_is_the_directional_derivative_of_the_fourth_2677() 
                 &difference,
             );
             let along_v = latent_survival_row_primary_fifth_contracted(
-                &quadctx,
+                kernels,
                 row,
                 point,
                 &direction_u,
@@ -209,6 +210,7 @@ fn latent_survival_row_fifth_is_the_directional_derivative_of_the_fourth_2677() 
 #[test]
 fn latent_binary_row_fifth_is_the_directional_derivative_of_the_fourth_2677() {
     let quadctx = QuadratureContext::new();
+    let kernels = RowKernels::once(&quadctx);
     let row = LatentSurvivalRow::right_censored(0.3, 0.67, 0.01, 0.02);
     // The binary deployment reads only the entry, exit and mean primaries.
     let direction_u = array![0.17, -0.11, 0.0, 0.0, -0.07, 0.0];
@@ -224,7 +226,7 @@ fn latent_binary_row_fifth_is_the_directional_derivative_of_the_fourth_2677() {
     };
     for event in [0u8, 1u8] {
         let exact = latent_binary_row_contracted_fifth(
-            &quadctx,
+            kernels,
             &row,
             point,
             event,
@@ -237,7 +239,7 @@ fn latent_binary_row_fifth_is_the_directional_derivative_of_the_fourth_2677() {
             |t| {
                 let moved = moved_point(point, &direction_w, t);
                 latent_binary_row_contracted_fourth(
-                    &quadctx,
+                    kernels,
                     &row,
                     LatentSurvivalPrimaryPoint {
                         q_right: moved.q_exit,
@@ -264,6 +266,7 @@ fn latent_binary_row_fifth_is_the_directional_derivative_of_the_fourth_2677() {
 /// mean columns.
 fn stress_survival_family(n: usize) -> LatentSurvivalFamily {
     LatentSurvivalFamily {
+        entry_at_origin: Array1::from_elem(n, false),
         event_target: Array1::from_iter((0..n).map(|i| if i % 3 == 0 { 1u8 } else { 0u8 })),
         weights: Array1::from_iter((0..n).map(|i| 0.55 + 0.03 * ((i % 7) as f64))),
         latent_sd_fixed: None,
@@ -294,8 +297,8 @@ fn stress_survival_family(n: usize) -> LatentSurvivalFamily {
         x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::from_shape_fn((n, 3), |(i, j)| {
             0.1 + 0.04 * ((3 * i + j) % 7) as f64 - if j == 0 { 0.18 } else { 0.0 }
         }))),
-        time_linear_constraints: None,
-        quadctx: Arc::new(QuadratureContext::new()),
+        time_derivative_guard_rows: None,
+        kernels: Arc::new(KernelStore::new(64)),
         baseline_theta_rows: None,
         jeffreys_armed: true,
     }
@@ -376,6 +379,7 @@ fn latent_survival_third_information_derivative_matches_difference_of_second_267
 
 fn binary_family() -> LatentBinaryFamily {
     LatentBinaryFamily {
+        entry_at_origin: Array1::from_elem(3, false),
         event_target: array![1u8, 0u8, 1u8],
         weights: array![1.0, 0.7, 0.9],
         latent_sd: 0.35,
@@ -385,8 +389,8 @@ fn binary_family() -> LatentBinaryFamily {
         x_time_entry: array![[1.0, -0.2], [0.4, 0.7], [0.6, 0.3]],
         x_time_exit: array![[1.3, 0.1], [0.9, 1.0], [1.1, 0.5]],
         x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![[1.0, -0.3], [0.2, 0.9], [0.5, 0.4]])),
-        time_linear_constraints: None,
-        quadctx: Arc::new(QuadratureContext::new()),
+        time_derivative_guard_rows: None,
+        kernels: Arc::new(KernelStore::new(64)),
         baseline_theta_rows: None,
         jeffreys_armed: true,
     }

@@ -77,6 +77,17 @@ fn stopped_run_checkpoint(
     }
 }
 
+/// Let a trust-region run's result carry the refusals after its last accepted step.
+fn with_refused_trials(
+    outcome: Result<OuterResult, EstimationError>,
+    ledger: &AcceptedStepLedger,
+) -> Result<OuterResult, EstimationError> {
+    outcome.map(|mut result| {
+        result.refused_trials = ledger.refused_since_accepted();
+        result
+    })
+}
+
 /// The domain-wall evidence the cost-stall guard published with its incumbent
 /// (#3400) when that incumbent is the point `at` a run stopped on, else zero: the
 /// evidence says the domain ends within an unresolvable step of the incumbent, and
@@ -348,10 +359,7 @@ pub(crate) fn reactive_arrival_postcondition(
 
 /// A transferred dense outer Hessian is eligible as a BFGS seed only when the
 /// current objective itself declares analytic second-order geometry. Shape and
-/// finiteness are necessary but cannot establish provenance: without this gate,
-/// a persistent checkpoint can inject curvature produced by an older objective
-/// implementation (including the deleted SAE finite-difference path) into a
-/// current Hessian-unavailable solve (#2253).
+/// finiteness are necessary but cannot establish provenance (#2253).
 pub(crate) fn eligible_transferred_outer_hessian<'a>(
     hessian: Option<&'a Array2<f64>>,
     declared: DeclaredHessianForm,
@@ -520,15 +528,7 @@ pub(crate) fn run_outer_with_plan(
     the_plan: &OuterPlan,
     allow_certify_reseed: bool,
 ) -> Result<PlanRunOutcome, EstimationError> {
-    // Derivative/IFT masking belongs to the model domain, never to a temporary
-    // active-set search face. In particular, freezing a model-lower-rail
-    // coordinate creates a singleton search interval whose "upper" endpoint
-    // is still the MODEL LOWER bound; recording it as an active model upper
-    // bound silently erases the feasible inward derivative (#2514).
     let model_domain_bounds = outer_model_domain_bounds_template(config, cap.n_params);
-    crate::estimate::reml::outer_eval::record_current_outer_rho_model_upper_bounds_for_ift(
-        &model_domain_bounds.1,
-    );
     let bounds_template = outer_search_bounds_template(config, cap.n_params);
     let seed_as_generated = project_to_bounds(
         &outer_start_point(config, cap.n_params, &model_domain_bounds)?,
@@ -589,15 +589,18 @@ pub(crate) fn run_outer_with_plan(
             // simply have been searched. Arming the instrument changed the
             // outcome it was measuring. So a refusal is warned about, the
             // objective is reset to its pristine baseline, and the real path
-            // below (including any curvature homotopy) is bit-identical to a
-            // run with no observer, on the refusal path as well as the success
-            // path.
+            // below is bit-identical to a run with no observer, on the refusal
+            // path as well as the success path.
             let mut runner_probe = RunnerSeedProbe {
                 obj: &mut *obj,
                 config,
                 context,
                 layout: crate::estimate::outer_eval_capture::OuterSeedLayout {
                     seed: seed.clone(),
+                    native_seed: match &config.native_coordinate_order {
+                        Some(order) => permute_to_native(seed, order),
+                        None => seed.clone(),
+                    },
                     lower: bounds_template.0.clone(),
                     upper: bounds_template.1.clone(),
                     rho_dim: cap.theta_layout().rho_dim(),
@@ -612,48 +615,6 @@ pub(crate) fn run_outer_with_plan(
                      search proceeds unchanged"
                 );
             }
-            obj.reset();
-        }
-        // Certified curvature-homotopy entry leg (#1007). When the objective
-        // has a certified anchor (the SAE-manifold `η = 0` Eckart-Young
-        // relaxation), run the predictor-corrector `η`-walk from it: a single
-        // walk along the unique optimal branch reaches the real (`η = 1`)
-        // objective, leaving the inner state warm there. The min-pivot
-        // invariant + step-halving make the walk certified; a degenerate
-        // anchor or a detected bifurcation returns `false` (the term is left at
-        // the full basis) and the direct search below takes over — the outcome
-        // is recorded on the fit payload either way, never a silent fallback.
-        // The walk runs right after `reset`, so state hygiene is unchanged
-        // (#1003): `reset` restores the pristine `η = 1` baseline first.
-        let curvature_entry_refused = match obj.curvature_homotopy_entry(seed) {
-            Some(Ok(arrived)) => {
-                log::debug!("[OUTER] {context}: curvature-homotopy entry arrived={arrived}");
-                !arrived
-            }
-            Some(Err(err)) => {
-                // A hard anchor-construction failure is not a feasibility gate:
-                // fall through to the direct search.
-                log::debug!(
-                    "[OUTER] {context}: curvature-homotopy entry errored ({err}); searching \
-                     directly from the start"
-                );
-                obj.reset();
-                false
-            }
-            None => false,
-        };
-        if curvature_entry_refused {
-            // A refused walk is NEVER a feasibility gate. By contract the walk
-            // leaves the term at the full `η = 1` basis (a degenerate anchor or
-            // a detected branch bifurcation), so the direct search below —
-            // `accept_seed_without_outer_iterations` and the solve at `seed` —
-            // takes over from the pristine cold state (#1095: a periodic K=1
-            // circle whose walk refuses on a small-N pivot bifurcation and which
-            // does not advertise reactive domain entry).
-            log::debug!(
-                "[OUTER] {context}: curvature-homotopy entry refused; searching directly from \
-                 the pristine baseline"
-            );
             obj.reset();
         }
         install_matching_initial_inner_seed(obj, config, seed, context)?;
@@ -673,18 +634,14 @@ pub(crate) fn run_outer_with_plan(
         // runs the ordinary search from the same start, so an over-eager
         // claim costs nothing; and it fires only for a rho a previous outer
         // run already certified as terminal.
-        let zero_iteration_cost = match obj.accept_seed_without_outer_iterations(seed)? {
-            Some(cost) => Some(cost),
-            None => claim_prior_terminal_certificate(
-                obj,
-                config,
-                seed,
-                &bounds_template,
-                seed_idx,
-                context,
-            ),
-        };
-        if let Some(seed_cost) = zero_iteration_cost {
+        if let Some(seed_cost) = claim_prior_terminal_certificate(
+            obj,
+            config,
+            seed,
+            &bounds_template,
+            seed_idx,
+            context,
+        ) {
             let mut candidate = OuterResult::new(seed.clone(), seed_cost, 0, true, *the_plan);
             candidate.origin = OuterResultOrigin::SeedAcceptedWithoutIteration;
             match CertifiedOuterCandidate::from_solver_claim(obj, config, context, candidate) {
@@ -1162,7 +1119,7 @@ pub(crate) fn run_outer_with_plan(
                     // resumes from the geometry the previous attempt
                     // already learned instead of redoing the trust-radius
                     // adaptation from the configured initial radius.
-                    match report.status {
+                    let outcome = match report.status {
                         OptimizationStatus::Converged
                         | OptimizationStatus::NumericallyConverged => {
                             let mut result =
@@ -1272,7 +1229,8 @@ pub(crate) fn run_outer_with_plan(
                                 "matrix-free TR solver failed with status={:?}", report.status
                             )))
                         }
-                    }
+                    };
+                    with_refused_trials(outcome, &accepted_steps)
                 } else {
                     let hessian_source = the_plan.hessian_source;
                     let (lo, hi) = &bounds_template;
@@ -1430,7 +1388,7 @@ pub(crate) fn run_outer_with_plan(
                     if matches!(hessian_source, HessianSource::Analytic) {
                         optimizer = optimizer.with_fallback_policy(OptFallbackPolicy::Never);
                     }
-                    match optimizer.run() {
+                    let outcome = match optimizer.run() {
                         Ok(sol) => {
                             // #3279 — opt's ARC ends on a trial whose projected gradient
                             // clears its tolerance before that trial meets the ratio test,
@@ -1637,7 +1595,8 @@ pub(crate) fn run_outer_with_plan(
                         Err(e) => Err(EstimationError::RemlOptimizationFailed(format!(
                             "Arc solver failed: {e:?}"
                         ))),
-                    }
+                    };
+                    with_refused_trials(outcome, &accepted_steps)
                 }
             }
             Solver::Bfgs => {
@@ -1864,22 +1823,15 @@ pub(crate) fn run_outer_with_plan(
                         .is_some_and(|initial| outer_theta_bitwise_eq(initial, &stratum_start));
                     let mut installed_initial_metric = false;
                     if is_warm_seed {
-                        // Prefer the converged outer curvature transferred from
-                        // the prior structurally-matching fit (`H(θ̂)_parent`):
-                        // its inverse is the ideal BFGS iter-0 metric, making the
-                        // first outer direction a quasi-Newton step `d = -H⁻¹g₀`
-                        // rather than the unscaled `-g₀`. Across LOSO folds the
-                        // curvature differs by one held-out row, so the parent's
-                        // anisotropic Hessian is a far better local model than the
-                        // single-magnitude scalar — it eliminates most of the
-                        // StrongWolfe bracketing whose every probe is a full inner
-                        // joint-Newton re-solve. Only an exact certified SPD
-                        // transferred Hessian can seed this metric; an indefinite
-                        // or singular parent curvature is rejected without
-                        // perturbing it and the scalar metric is selected. Either
-                        // way the converged
-                        // optimum is unchanged: BFGS reaches ∇V=0 under any SPD
-                        // initial metric, and the gradient/KKT tests are identical.
+                        // Prefer the outer curvature transferred from the
+                        // sampled pilot: its inverse makes the first outer
+                        // direction the quasi-Newton step `d = -H⁻¹g₀` rather
+                        // than the unscaled `-g₀`. Only an exact SPD Hessian
+                        // can seed the metric; an indefinite or singular one is
+                        // rejected without perturbing it and the scalar metric
+                        // is selected. Either way the converged optimum is
+                        // unchanged: BFGS reaches ∇V=0 under any SPD initial
+                        // metric, and the gradient/KKT tests are identical.
                         let dense_metric = eligible_transferred_outer_hessian(
                             config.warm_start_outer_hessian.as_ref(),
                             cap.hessian,
@@ -2730,14 +2682,6 @@ mod zz_ray_restoration_reasons_2695_tests;
 #[cfg(test)]
 #[path = "run_plan_tests.rs"]
 mod run_plan_tests;
-
-// The #2568 caller-requirement tests live in their own file: `run_plan_tests.rs`
-// reached 10,063 lines and tripped the 10,000-line ban gate (#780), which aborts
-// the ROOT crate's build and with it every root-crate target. Same `#[path]`
-// form as its sibling, so `use super::*` resolves to this module either way.
-#[cfg(test)]
-#[path = "run_plan_caller_requirement_tests_2568.rs"]
-mod run_plan_caller_requirement_2568_tests;
 
 #[cfg(test)]
 #[path = "run_fixed_point_continuation_tests.rs"]

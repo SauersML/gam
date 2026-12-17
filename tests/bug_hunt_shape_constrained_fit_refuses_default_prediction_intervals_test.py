@@ -2,7 +2,7 @@
 ``observation_interval``, the split-conformal band and ``diagnose(data)`` at their
 DEFAULTS -- and ``diagnose`` has no switch to ask for anything else.
 
-    m = gamfit.fit(d, "y ~ s(x, shape='monotone-increasing')")
+    m = gamfit.fit(d, "y ~ s(x, shape='monotone_increasing')")
     m.summary().covariance_kind          # 'smoothing-corrected'
     m.predict(grid, interval=0.95)
     # GamfitError: prediction failed: Invalid input: inequality-truncated credible
@@ -55,7 +55,7 @@ the result IS a truncated law:
     // of the untruncated one. So the truncation belongs on `Vp`, applied last ...
     // the published matrix is a genuine truncated-Gaussian covariance
 
-``Model.diagnose(data, *, y=None, interval=0.95)`` exposes no ``covariance_mode``
+``Model.diagnose(data, *, interval=0.95)`` exposes no ``covariance_mode``
 at all, so its only escape is ``interval=None`` -- giving up the intervals.
 The split-conformal band's guarantee is distribution-free by construction
 (``docs/predictions.md:117-125``), so losing it to a Bayesian-covariance gate is
@@ -79,7 +79,7 @@ pytest.importorskip("gamfit._rust")
 import gamfit
 
 _GRID = {"x": np.linspace(0.05, 0.95, 7)}
-_SHAPES = ["monotone-increasing", "monotone-decreasing"]
+_SHAPES = ["monotone_increasing", "monotone_decreasing"]
 
 
 def _data() -> dict[str, Any]:

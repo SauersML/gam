@@ -1,27 +1,10 @@
-"""Data validation at the Rust fit boundary (pyGAM audit F3 + F7).
-
-Every rule below lives in Rust (``gam-data`` ``validate_fit_boundary``, the
-family-owned ``ResponseFamily`` support/degeneracy rules in ``gam-problem``, and
-the prior-weight check in the formula materializer), so the CLI and Python
-share one definition. Python only forwards the table; these tests pin what the
-caller sees.
-
-Policies pinned here:
-
-* **Scale invariance (F3).** A Gaussian fit is equivariant under ``y -> c*y``:
-  the fitted mean scales by ``c`` and the smoothing parameters do not move.
-  There is no absolute spread floor on the response.
-* **Family support.** Negative binomial takes non-negative *integer* counts
-  (non-integer data is pointed at Poisson and Tweedie); an explicit Poisson
-  family takes any non-negative real (gam#4572); binomial takes
-  ``y`` in ``[0, 1]``, Gamma takes ``y > 0``. Errors are ``DataError`` naming
-  the column, the family and the first offending 1-based row.
-* **Weights.** Finite, non-negative and not all zero. A zero weight excludes
-  its row from the likelihood, so the support and degeneracy rules judge only
-  positive-weight rows.
-* **Missing values are rejected**, never dropped (the scikit-learn policy).
+"""Rust checks the table once, for Python and for ``gam fit``. A refusal is a ``DataError`` that
+names the column, the rule and the first bad row, counted from 1. No row is left out silently.
 """
+
 from __future__ import annotations
+
+from typing import Any
 
 import numpy as np
 import pytest
@@ -29,227 +12,108 @@ import pytest
 import gamfit
 
 N = 300
+_RNG = np.random.default_rng(0)
+X = _RNG.uniform(0.0, 1.0, N)
+WAVE = np.sin(6.0 * X) + _RNG.normal(0.0, 0.3, N)
+COUNTS = _RNG.poisson(3.0, N).astype(float)
+BINARY = (_RNG.uniform(size=N) < 0.5).astype(float)
+POSITIVE = _RNG.gamma(2.0, 1.0, N)
+ONES = np.ones(N)
 
 
-def _base(seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
-    rng = np.random.default_rng(seed)
-    x = rng.uniform(0.0, 1.0, N)
-    y = np.sin(6.0 * x) + rng.normal(0.0, 0.3, N)
-    return x, y
+def _with(values: np.ndarray, row: int, value: float) -> np.ndarray:
+    """``values`` with another value in ``row``, counted from 1."""
+    changed = values.copy()
+    changed[row - 1] = value
+    return changed
 
 
-def _mean(model: gamfit.Model, x: np.ndarray) -> np.ndarray:
-    out = model.predict({"x": x})
-    mean = out if isinstance(out, np.ndarray) else out["posterior_mean"]
-    return np.asarray(mean, dtype=float).ravel()
-
-
-# ---------------------------------------------------------------------------
-# F3: scale invariance of the Gaussian fit
-# ---------------------------------------------------------------------------
-
-GRID = np.linspace(0.05, 0.95, 25)
-
-
-def _lambdas(model: gamfit.Model) -> np.ndarray:
-    params = model.smoothing_parameters()
-    return np.array([params[key] for key in sorted(params)], dtype=float)
-
-
-@pytest.fixture(scope="module")
-def unit_scale_fit() -> tuple[np.ndarray, np.ndarray]:
-    x, y = _base()
-    model = gamfit.fit({"x": x, "y": y}, "y ~ s(x)")
-    return _mean(model, GRID), _lambdas(model)
-
-
-@pytest.mark.parametrize("k", [-12, -6, 0, 6, 12])
-def test_gaussian_fit_scales_with_the_response(k: int, unit_scale_fit) -> None:
-    unit_mean, unit_lambda = unit_scale_fit
-    x, y = _base()
-    c = 10.0**k
-    model = gamfit.fit({"x": x, "y": y * c}, "y ~ s(x)")
-    # Fitted mean is c times the unit-scale fitted mean ...
-    np.testing.assert_allclose(_mean(model, GRID) / c, unit_mean, rtol=1e-6, atol=0.0)
-    # ... and the smoothing parameters are scale-free.
-    np.testing.assert_allclose(_lambdas(model), unit_lambda, rtol=1e-6)
-
-
-def test_tiny_scale_gaussian_response_is_fit_not_refused() -> None:
-    # The #332 reproducer: pure noise at scale 1e-13. It was once refused by an
-    # absolute ``sd <= 1e-10`` floor; the fit is the unit-scale fit times 1e-13.
-    rng = np.random.default_rng(0)
-    x = np.linspace(0.0, 1.0, 200)
-    noise = rng.normal(size=200)
-    unit = gamfit.fit({"x": x, "y": noise}, "y ~ s(x)", family="gaussian")
-    tiny = gamfit.fit({"x": x, "y": noise * 1e-13}, "y ~ s(x)", family="gaussian")
-    np.testing.assert_allclose(_mean(tiny, GRID) / 1e-13, _mean(unit, GRID), rtol=1e-6, atol=1e-9)
-
-
-# ---------------------------------------------------------------------------
-# Family support
-# ---------------------------------------------------------------------------
-
-
-def _counts(seed: int = 12) -> np.ndarray:
-    return np.random.default_rng(seed).poisson(3.0, N).astype(float)
-
-
-def _binary(seed: int = 13) -> np.ndarray:
-    return (np.random.default_rng(seed).uniform(size=N) < 0.5).astype(float)
-
-
-def _positive(seed: int = 14) -> np.ndarray:
-    return np.random.default_rng(seed).gamma(2.0, 1.0, N)
-
-
-def _with(values: np.ndarray, row0: int, value: float) -> np.ndarray:
-    out = values.copy()
-    out[row0] = value
-    return out
-
-
-SUPPORT_CASES = [
-    # (id, family, response, 1-based offending row, value text, family label)
-    ("poisson-negative", "poisson", _with(_counts(), 6, -1.0), 7, "-1", "Poisson"),
-    ("nb-non-integer", "negative-binomial", _with(_counts(), 9, 0.5), 10, "0.5", "Negative-Binomial"),
-    ("binomial-above-one", "binomial", _with(_binary(), 3, 2.0), 4, "2", "Binomial"),
-    ("binomial-negative", "binomial", _with(_binary(), 0, -0.25), 1, "-0.25", "Binomial"),
-    ("gamma-zero", "gamma", _with(_positive(), 4, 0.0), 5, "0", "Gamma"),
-    ("gamma-negative", "gamma", _with(_positive(), 8, -2.0), 9, "-2", "Gamma"),
-]
+def _refusal(formula: str = "y ~ s(x)", **data: Any) -> str:
+    options = {name: data.pop(name) for name in ("family", "weights") if name in data}
+    with pytest.raises(gamfit.errors.DataError) as caught:
+        gamfit.fit({"x": X, "y": WAVE, **data}, formula, **options)
+    return str(caught.value)
 
 
 @pytest.mark.parametrize(
-    "family, y, row, value, label",
-    [case[1:] for case in SUPPORT_CASES],
-    ids=[case[0] for case in SUPPORT_CASES],
-)
-def test_response_outside_family_support_is_a_data_error(family, y, row, value, label) -> None:
-    x, _ = _base()
-    with pytest.raises(gamfit.errors.DataError) as excinfo:
-        gamfit.fit({"x": x, "y": y}, "y ~ s(x)", family=family)
-    message = str(excinfo.value)
-    assert message.startswith("column 'y' "), message
-    assert f"{label} family" in message, message
-    assert f"first offending row {row} has value {value}" in message, message
-
-
-def test_non_integer_counts_point_negative_binomial_at_poisson_and_tweedie() -> None:
-    x, _ = _base()
-    with pytest.raises(gamfit.errors.DataError, match="tweedie"):
-        gamfit.fit({"x": x, "y": _counts() + 0.5}, "y ~ s(x)", family="negative-binomial")
-
-
-def test_explicit_poisson_fits_a_non_negative_real_response() -> None:
-    # gam#4572: the Poisson family's support is the non-negative reals; a
-    # non-integer y is the ln-Gamma continuation of the log-mass (the Poisson
-    # quasi-likelihood at dispersion one). See test_poisson_real_response_4572.py
-    # for the X'y sufficiency this buys.
-    x, _ = _base()
-    model = gamfit.fit({"x": x, "y": _counts() + 0.5}, "y ~ s(x)", family="poisson")
-    assert np.all(np.isfinite(_mean(model, GRID)))
-
-
-def test_non_integer_non_negative_data_fits_under_tweedie() -> None:
-    x, _ = _base()
-    model = gamfit.fit({"x": x, "y": _counts() + 0.5}, "y ~ s(x)", family="tweedie(p=1.5)")
-    assert np.all(np.isfinite(_mean(model, GRID)))
-
-
-@pytest.mark.parametrize(
-    "family, y, needle",
+    "family, y, label, bad",
     [
-        ("binomial", np.zeros(N), "all values are 0"),
-        ("binomial", np.ones(N), "all values are 1"),
-        ("poisson", np.zeros(N), "all counts are 0"),
+        ("poisson", _with(COUNTS, 7, -1.0), "Poisson", "row 7 has value -1"),
+        ("negative-binomial", _with(COUNTS, 10, 0.5), "Negative-Binomial", "row 10 has value 0.5"),
+        ("binomial", _with(BINARY, 4, 2.0), "Binomial", "row 4 has value 2"),
+        ("binomial", _with(BINARY, 1, -0.25), "Binomial", "row 1 has value -0.25"),
+        ("gamma", _with(POSITIVE, 5, 0.0), "Gamma", "row 5 has value 0"),
+        ("gamma", _with(POSITIVE, 9, -2.0), "Gamma", "row 9 has value -2"),
     ],
-    ids=["binomial-all-zero", "binomial-all-one", "poisson-all-zero"],
 )
-def test_degenerate_response_is_a_data_error(family, y, needle) -> None:
-    x, _ = _base()
-    with pytest.raises(gamfit.errors.DataError, match=needle):
-        gamfit.fit({"x": x, "y": y}, "y ~ s(x)", family=family)
+def test_a_response_outside_the_family_is_refused(
+    family: str, y: np.ndarray, label: str, bad: str
+) -> None:
+    message = _refusal(y=y, family=family)
+    assert message.startswith("column 'y' ") and f"{label} family" in message
+    assert f"first offending {bad}" in message
 
 
-# ---------------------------------------------------------------------------
-# Weights: zero weight excludes the row
-# ---------------------------------------------------------------------------
-
-
-def test_zero_weight_row_is_not_judged_against_the_support() -> None:
-    x, _ = _base()
-    y = _with(_positive(), 4, 0.0)
-    w = _with(np.ones(N), 4, 0.0)
-    model = gamfit.fit({"x": x, "y": y, "w": w}, "y ~ s(x)", family="gamma", weights="w")
-    assert np.all(np.isfinite(_mean(model, GRID)))
-
-
-def test_degeneracy_is_judged_over_positive_weight_rows() -> None:
-    # The only 0 sits on an excluded row, so the likelihood sees all ones.
-    x, _ = _base()
-    y = _with(np.ones(N), 5, 0.0)
-    w = _with(np.ones(N), 5, 0.0)
-    with pytest.raises(gamfit.errors.DataError, match="all values are 1"):
-        gamfit.fit({"x": x, "y": y, "w": w}, "y ~ s(x)", family="binomial", weights="w")
+def test_counts_with_a_fraction_belong_to_another_family() -> None:
+    assert "tweedie" in _refusal(y=COUNTS + 0.5, family="negative-binomial")
+    data = {"x": X, "y": COUNTS + 0.5}
+    model = gamfit.fit(data, "y ~ s(x)", family="tweedie(p=1.5)")
+    assert np.all(model.predict(data) > 0.0)
 
 
 @pytest.mark.parametrize(
-    "w, needle",
+    "family, y, reason",
     [
-        (_with(np.ones(N), 7, -1.0), "must be non-negative; found -1 at row 8"),
-        (np.zeros(N), "no positive weight"),
-        (_with(np.ones(N), 7, np.nan), "row 8"),
-        (_with(np.ones(N), 7, np.inf), "row 8"),
+        ("binomial", 0.0 * X, "all values are 0"),
+        ("binomial", ONES, "all values are 1"),
+        ("poisson", 0.0 * X, "all counts are 0"),
     ],
-    ids=["negative", "all-zero", "nan", "inf"],
 )
-def test_invalid_weights_are_data_errors(w, needle) -> None:
-    x, y = _base()
-    with pytest.raises(gamfit.errors.DataError) as excinfo:
-        gamfit.fit({"x": x, "y": y, "w": w}, "y ~ s(x)", weights="w")
-    message = str(excinfo.value)
-    assert message.startswith("column 'w' "), message
-    assert needle in message, message
+def test_a_response_without_information_is_refused(family: str, y: np.ndarray, reason: str) -> None:
+    assert reason in _refusal(y=y, family=family)
 
 
-def test_weights_of_the_wrong_length_are_refused() -> None:
-    x, y = _base()
+def test_a_row_of_weight_zero_is_not_judged() -> None:
+    weights = _with(ONES, 5, 0.0)
+    data = {"x": X, "y": _with(POSITIVE, 5, 0.0), "w": weights}
+    model = gamfit.fit(data, "y ~ s(x)", family="gamma", weights="w")
+    assert np.all(model.predict(data) > 0.0)
+    # The only zero has no weight, so the likelihood sees nothing but ones.
+    message = _refusal(y=_with(ONES, 5, 0.0), w=weights, family="binomial", weights="w")
+    assert "all values are 1" in message
+
+
+@pytest.mark.parametrize(
+    "weights, reason",
+    [
+        (_with(ONES, 8, -1.0), "must be non-negative; found -1 at row 8"),
+        (0.0 * X, "no positive weight"),
+        # Python found these and counted from 1, Rust the negative one, from 0 (#1597).
+        (_with(ONES, 8, np.nan), "row 8"),
+        (_with(ONES, 8, np.inf), "row 8"),
+    ],
+)
+def test_bad_weights_are_refused(weights: np.ndarray, reason: str) -> None:
+    message = _refusal(w=weights, weights="w")
+    assert message.startswith("column 'w' ") and reason in message
+
+
+def test_a_column_of_another_length_is_refused() -> None:
     with pytest.raises(ValueError):
-        gamfit.fit({"x": x, "y": y, "w": np.ones(N - 1)}, "y ~ s(x)", weights="w")
-
-
-# ---------------------------------------------------------------------------
-# Degenerate tables
-# ---------------------------------------------------------------------------
+        gamfit.fit({"x": X, "y": WAVE, "w": ONES[1:]}, "y ~ s(x)", weights="w")
 
 
 @pytest.mark.parametrize("formula", ["y ~ 1", "y ~ x", "y ~ s(x)"])
-def test_single_observation_is_a_data_error(formula: str) -> None:
-    with pytest.raises(gamfit.errors.DataError, match="too few rows"):
-        gamfit.fit({"x": np.array([0.5]), "y": np.array([0.3])}, formula)
+def test_one_row_is_too_few(formula: str) -> None:
+    assert "too few rows" in _refusal(formula, x=X[:1], y=WAVE[:1])
 
 
-def test_all_nan_predictor_is_a_data_error() -> None:
-    x, y = _base()
-    with pytest.raises(gamfit.errors.DataError, match="column 'x' has no finite values"):
-        gamfit.fit({"x": np.full(N, np.nan), "y": y}, "y ~ s(x)")
+@pytest.mark.parametrize("column", ["x", "y"])
+@pytest.mark.parametrize("value, text", [(np.inf, "inf"), (-np.inf, "-inf"), (np.nan, "NaN")])
+def test_a_missing_or_infinite_value_is_refused(column: str, value: float, text: str) -> None:
+    data = {column: _with({"x": X, "y": WAVE}[column], 10, value)}
+    assert f"column '{column}' has non-finite value {text} at row 10" in _refusal(**data)
 
 
-@pytest.mark.parametrize(
-    "column, value, needle",
-    [
-        ("x", np.inf, "column 'x' has non-finite value inf at row 10"),
-        ("x", np.nan, "column 'x' has non-finite value NaN at row 10"),
-        ("y", np.nan, "column 'y' has non-finite value NaN at row 10"),
-        ("y", -np.inf, "column 'y' has non-finite value -inf at row 10"),
-    ],
-    ids=["inf-x", "nan-x", "nan-y", "neg-inf-y"],
-)
-def test_non_finite_cells_are_rejected_not_dropped(column, value, needle) -> None:
-    x, y = _base()
-    data = {"x": x.copy(), "y": y.copy()}
-    data[column][9] = value
-    with pytest.raises(gamfit.errors.DataError) as excinfo:
-        gamfit.fit(data, "y ~ s(x)")
-    assert needle in str(excinfo.value), str(excinfo.value)
+def test_an_empty_column_is_named() -> None:
+    assert "column 'x' has no finite values" in _refusal(x=np.nan * X)

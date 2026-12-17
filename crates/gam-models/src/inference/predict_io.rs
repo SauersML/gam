@@ -14,9 +14,8 @@ use crate::marginal_slope_shared::{
     ObservedDenestedCellPartials, eval_coeff4_at,
     probit_frailty_scale as marginal_slope_probit_frailty_scale, scale_coeff4,
 };
-use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
+use crate::survival::lognormal_kernel::FrailtySpec;
 use gam_linalg::matrix::DesignMatrix;
-use gam_math::probability::{normal_cdf, normal_pdf};
 use gam_problem::types::{InverseLink, LikelihoodSpec};
 use gam_runtime::resource::prediction_chunk_rows;
 use gam_solve::estimate::{EstimationError, UnifiedFitResult};
@@ -284,9 +283,7 @@ impl AnchoredRowKernel {
     /// same primaries, the anchor re-solved there: `∂η/∂q = c(b)` and
     /// `∂η/∂b = s²·b·q/c(b) + s·z` under the standard-normal law, and the
     /// implicit-function derivatives `a_q = μ′(q)/F_a`, `a_b = −F_b/F_a` of the
-    /// calibrated intercept (plus `s·z` on `b`) under an empirical law. These
-    /// are the partials `BernoulliMarginalSlopePredictor::predict_eta_and_time_tangent`
-    /// chains a time tangent through.
+    /// calibrated intercept (plus `s·z` on `b`) under an empirical law.
     pub fn eta_and_partials(&self, q: f64, b: f64) -> Result<(f64, f64, f64), EstimationError> {
         let scale = self.probit_scale;
         let sb = scale * b;
@@ -345,7 +342,6 @@ pub struct BernoulliMarginalSlopePredictor {
     pub latent_measure: LatentMeasureKind,
     pub baseline_marginal: f64,
     pub baseline_slope: f64,
-    pub covariance: Option<Array2<f64>>,
     pub score_warp_runtime: Option<SavedCompiledFlexBlock>,
     pub link_deviation_runtime: Option<SavedCompiledFlexBlock>,
     pub gaussian_frailty_sd: Option<f64>,
@@ -419,6 +415,16 @@ impl BmsAnchorCorrections {
     fn link_dev_anchor_rows_view(&self) -> Option<ndarray::ArrayView2<'_, f64>> {
         self.link_dev_anchor_rows.as_ref().map(|m| m.view())
     }
+}
+
+/// What a flexible index reads of its rows, whatever the primaries and the blocks' coefficients
+/// ([`BernoulliMarginalSlopePredictor::flexible_rows`]).
+pub(crate) struct FlexibleRows {
+    score: Array1<f64>,
+    corrections: BmsAnchorCorrections,
+    /// The score warp's basis at the scores.
+    score_basis: Option<Array2<f64>>,
+    grids: Vec<Option<EmpiricalZGrid>>,
 }
 
 impl BernoulliMarginalSlopePredictor {
@@ -627,17 +633,6 @@ impl BernoulliMarginalSlopePredictor {
         LikelihoodSpec::binomial_probit()
     }
 
-    pub fn mean_from_eta(&self, eta: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        Ok(eta.mapv(normal_cdf))
-    }
-
-    pub fn mean_derivative_from_eta(
-        &self,
-        eta: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        Ok(eta.mapv(normal_pdf))
-    }
-
     pub(crate) fn probit_frailty_scale(&self) -> f64 {
         marginal_slope_probit_frailty_scale(self.gaussian_frailty_sd)
     }
@@ -824,30 +819,6 @@ impl BernoulliMarginalSlopePredictor {
         empirical_intercept_and_partials(marginal.q, marginal.q1, slope, scale, nodes, weights)
     }
 
-    fn local_empirical_mixture_for_point(
-        point: &[f64],
-        centers: &[Vec<f64>],
-        top_k: usize,
-        bandwidth: f64,
-        mixture: crate::bms::LocalLawMixture,
-    ) -> Result<Vec<(usize, f64)>, EstimationError> {
-        // The fit computes every training row's mixture with the same function
-        // (gam#2926), so a row's fitted law and its predicted law are one object.
-        crate::bms::estimated_latent_law::local_empirical_mixture_for_point(
-            point, centers, top_k, bandwidth, mixture,
-        )
-        .map_err(EstimationError::InvalidInput)
-    }
-
-    fn combine_empirical_grids(
-        grids: &[EmpiricalZGrid],
-        mixture: &[(usize, f64)],
-    ) -> Result<EmpiricalZGrid, EstimationError> {
-        // The fit combines every training row's grids with the same function
-        // (gam#2926): sorted once, equal nodes coalesced, validated.
-        crate::bms::combine_empirical_grids(grids, mixture).map_err(EstimationError::InvalidInput)
-    }
-
     fn empirical_grid_for_prediction_row(
         &self,
         input: &PredictInput,
@@ -861,7 +832,7 @@ impl BernoulliMarginalSlopePredictor {
                 grids,
                 top_k,
                 bandwidth,
-                mixture,
+                floor,
                 ..
             } => {
                 let conditioning = self.local_conditioning_view(input).ok_or_else(|| {
@@ -884,11 +855,22 @@ impl BernoulliMarginalSlopePredictor {
                     )));
                 }
                 let point = conditioning.row(row).to_vec();
-                let mixture =
-                    Self::local_empirical_mixture_for_point(
-                        &point, centers, *top_k, *bandwidth, *mixture,
-                    )?;
-                Self::combine_empirical_grids(grids, &mixture).map(Some)
+                // The fit mixes and combines every training row's grids with the
+                // same two functions (gam#2926), so a row's fitted law and its
+                // predicted law are one object.
+                let mixture = crate::bms::estimated_latent_law::local_empirical_mixture_for_point(
+                    &point,
+                    centers,
+                    *top_k,
+                    crate::bms::estimated_latent_law::LocalLawResolution {
+                        bandwidth: *bandwidth,
+                        floor: *floor,
+                    },
+                )
+                .map_err(EstimationError::InvalidInput)?;
+                crate::bms::combine_empirical_grids(grids, &mixture)
+                    .map(Some)
+                    .map_err(EstimationError::InvalidInput)
             }
         }
     }
@@ -1504,26 +1486,7 @@ impl BernoulliMarginalSlopePredictor {
         latent_conditioning_span: LatentConditioningSpan,
         residual_repair: Option<crate::bms::ResidualRepairGeometry>,
     ) -> Result<Self, String> {
-        let gaussian_frailty_sd = match frailty {
-            FrailtySpec::None => None,
-            FrailtySpec::GaussianShift {
-                scale: FrailtyScale::Fixed { sigma },
-            } => Some(sigma),
-            FrailtySpec::GaussianShift {
-                scale: FrailtyScale::Learned { .. },
-            } => {
-                return Err(
-                    "bernoulli marginal-slope predictor requires a fixed GaussianShift sigma"
-                        .to_string(),
-                );
-            }
-            FrailtySpec::HazardMultiplier { .. } => {
-                return Err(
-                    "bernoulli marginal-slope predictor does not support HazardMultiplier frailty"
-                        .to_string(),
-                );
-            }
-        };
+        let gaussian_frailty_sd = frailty.fixed_gaussian_shift_sd()?;
         if !matches!(
             base_link,
             InverseLink::Standard(gam_problem::types::StandardLink::Probit)
@@ -1625,7 +1588,6 @@ impl BernoulliMarginalSlopePredictor {
             latent_measure,
             baseline_marginal,
             baseline_slope,
-            covariance: unified.beta_covariance().cloned(),
             score_warp_runtime,
             link_deviation_runtime,
             gaussian_frailty_sd,
@@ -1964,9 +1926,9 @@ impl BernoulliMarginalSlopePredictor {
 
         // ── Flexible path: per-row intercept solve, chunked Jacobians ──
         // A row's solve is far dearer than its Jacobian, so the chunks are also small
-        // enough to keep every worker busy. No row reads another, so the chunk size
+        // enough to give every worker several. No row reads another, so the chunk size
         // changes no value.
-        let chunk_size = chunk_size.min(crate::bms::bms_row_chunk_size(n));
+        let chunk_size = chunk_size.min(n.div_ceil(4 * rayon::current_num_threads()).max(1));
         let num_chunks = n.div_ceil(chunk_size);
         let score_warp_obs_design = self
             .score_warp_runtime
@@ -2605,290 +2567,154 @@ impl BernoulliMarginalSlopePredictor {
             .collect()
     }
 
-    /// Per-row `(eta, eta_t)` under the exact saved-model IFT pull-back.
-    ///
-    /// Returns the same `eta` as `predict_plugin_response`/`predict_linear_predictor`
-    /// plus the complete tangent of the internal probit index with respect to
-    /// follow-up time. Both moving primary coordinates are explicit inputs:
-    /// `eta_t = eta_q q_t + eta_b b_t`. Keeping value and tangent in one replay
-    /// prevents survival prediction from evaluating `b(t)` while silently
-    /// differentiating the time-constant-slope model.
-    ///
-    /// Rigid, empirical, and flexible latent laws each supply both exact
-    /// partials. In the flexible path `a_q = mu_q/F_a` and `a_b = -F_b/F_a`
-    /// are the two implicit derivatives of the calibrated intercept.
-    pub(crate) fn predict_eta_and_time_tangent(
-        &self,
-        input: &PredictInput,
-        q_t: &Array1<f64>,
-        b_t: &Array1<f64>,
-    ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
-        let z = self.prediction_latent_z(input)?;
-        let design_slope = input.design_noise.as_ref().ok_or_else(|| {
+    /// What a score warp or a link deviation reads of the rows of `input`. Its offsets are not read.
+    pub(crate) fn flexible_rows(&self, input: &PredictInput) -> Result<FlexibleRows, EstimationError> {
+        let score = self.prediction_latent_z(input)?;
+        let slope = input.design_noise.as_ref().ok_or_else(|| {
             EstimationError::InvalidInput(
-                "bernoulli marginal-slope prediction requires slope design".to_string(),
+                "a flexible marginal-slope index is anchored on the slope design".to_string(),
             )
         })?;
-        let n = z.len();
-        if q_t.len() != n || b_t.len() != n {
-            return Err(EstimationError::InvalidInput(format!(
-                "bernoulli marginal-slope tangent length mismatch: rows={n}, q_t={}, b_t={}",
-                q_t.len(),
-                b_t.len(),
-            )));
-        }
-        if input.offset.len() != n {
-            return Err(EstimationError::InvalidInput(format!(
-                "bernoulli marginal-slope prediction primary offset length mismatch: rows={n}, offset={}",
-                input.offset.len()
-            )));
-        }
-        let slope_offset = input
-            .offset_noise
+        let corrections = self.build_anchor_correction_matrices(input, slope, &score)?;
+        let score_basis = self
+            .score_warp_runtime
             .as_ref()
-            .map_or_else(|| Array1::zeros(n), Clone::clone);
-        if slope_offset.len() != n {
-            return Err(EstimationError::InvalidInput(format!(
-                "bernoulli marginal-slope prediction slope offset length mismatch: rows={n}, offset_noise={}",
-                slope_offset.len()
-            )));
-        }
-        let marginal_eta = input
-            .design
-            .dot(&self.beta_marginal)
-            .mapv(|v| v + self.baseline_marginal)
-            + &input.offset;
-        let slope_eta = design_slope
-            .dot(&self.beta_slope)
-            .mapv(|v| v + self.baseline_slope)
-            + &slope_offset;
-        let scale = self.probit_frailty_scale();
-        let flex_active =
-            self.score_warp_runtime.is_some() || self.link_deviation_runtime.is_some();
-
-        // Rigid path mirrors `final_eta_and_gradient_from_theta`:
-        //   eta = c·q + s·b·z,
-        //   eta_q = c,
-        //   eta_b = s²·b·q/c + s·z.
-        if !flex_active {
-            match &self.latent_measure {
-                LatentMeasureKind::StandardNormal => {
-                    let sb = slope_eta.mapv(|x| scale * x);
-                    let eta_q = sb.mapv(|s| (1.0 + s * s).sqrt());
-                    let eta = &eta_q * &marginal_eta + &sb * &z;
-                    let eta_b = Array1::from_iter((0..n).map(|row| {
-                        scale * scale * slope_eta[row] * marginal_eta[row] / eta_q[row]
-                            + scale * z[row]
-                    }));
-                    let eta_t = &eta_q * q_t + &eta_b * b_t;
-                    return Ok((eta, eta_t));
+            .map(|runtime| match corrections.score_warp_anchor_rows_view() {
+                Some(anchors) if runtime.anchor_correction.is_some() => {
+                    runtime.design_with_anchor_rows(&score, anchors)
                 }
-                _ => {
-                    // Rows are independent, as in `final_eta_and_gradient_from_theta`:
-                    // each takes its own law and solves its own anchor.
-                    let rows = (0..n)
-                        .into_par_iter()
-                        .map(|i| {
-                            let grid = self
-                                .empirical_grid_for_prediction_row(input, i)?
-                                .ok_or_else(|| {
-                                    EstimationError::InvalidInput(
-                                        "empirical latent prediction did not produce a row grid"
-                                            .to_string(),
-                                    )
-                                })?;
-                            self.empirical_rigid_intercept_and_gradient(
-                                marginal_eta[i],
-                                slope_eta[i],
-                                &grid.nodes,
-                                &grid.weights,
-                            )
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let eta = Array1::from_iter(
-                        rows.iter()
-                            .enumerate()
-                            .map(|(i, &(intercept, _, _))| intercept + scale * slope_eta[i] * z[i]),
-                    );
-                    let eta_t = Array1::from_iter(rows.iter().enumerate().map(
-                        |(i, &(_, eta_q, a_slope))| {
-                            let eta_b = a_slope + scale * z[i];
-                            eta_q * q_t[i] + eta_b * b_t[i]
-                        },
-                    ));
-                    return Ok((eta, eta_t));
-                }
-            }
-        }
-
-        // Flex path: solve the per-row intercept, then evaluate
-        //   eta = scale · (a + b·z + b·Δ_h(z) + Δ_w(a + b·z))
-        //   ∂eta/∂q = scale · (1 + Δ_w'(a + b·z)) · ∂a/∂q,
-        //   ∂a/∂q   = φ(q) / |F_a|         (IFT, marginal_link is probit so mu1 = φ(q))
-        // Mirrors `final_eta_and_gradient_from_theta` lines 1385-1621.
-        let marginal_map = marginal_eta
-            .iter()
-            .map(|&eta_marg| {
-                bernoulli_marginal_link_map(&self.base_link, eta_marg)
-                    .map_err(EstimationError::InvalidInput)
+                _ => runtime.design(&score),
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        // Cross-block anchor corrections (see final_eta_and_gradient_from_theta
-        // for the design); precompute once before the per-row loop.
-        let anchor_corrections =
-            self.build_anchor_correction_matrices(input, design_slope, &z)?;
-        // Per-row: solve intercept scalar, evaluate denested calibration,
-        // record (intercept, a_q, a_b).
-        use rayon::iter::{IntoParallelIterator, ParallelIterator};
-        let chains: Result<Vec<(f64, f64, f64)>, EstimationError> = (0..n)
+            .transpose()
+            .map_err(EstimationError::from)?;
+        let grids = (0..score.len())
+            .map(|row| self.empirical_grid_for_prediction_row(input, row))
+            .collect::<Result<_, _>>()?;
+        Ok(FlexibleRows { score, corrections, score_basis, grids })
+    }
+
+    /// `(η, η')` of every row under a score warp or a link deviation, at the primaries `[q, b]`,
+    /// their time derivatives and the blocks' coefficients, the score warp's first:
+    ///
+    /// ```text
+    /// η  = s·(a + b·z + b·Δ_h(z) + Δ_w(a + b·z)),
+    /// η' = η_q·q' + η_b·b'   with   a_q = μ'(q)/F_a,   a_b = −F_b/F_a,
+    /// ```
+    ///
+    /// the intercept `a(q, b)` solved from the row's calibration `F(a, b) = μ(q)`.
+    pub(crate) fn flexible_index_and_rate(
+        &self,
+        rows: &FlexibleRows,
+        [q, b]: [&Array1<f64>; 2],
+        [q_rate, b_rate]: [&Array1<f64>; 2],
+        [score_warp, link_deviation]: [Option<&Array1<f64>>; 2],
+    ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
+        let scale = self.probit_frailty_scale();
+        let z = &rows.score;
+        let anchors = (0..z.len())
             .into_par_iter()
-            .map(|i| {
-                let q = marginal_eta[i];
-                let slope = slope_eta[i];
-                let empirical_grid = self.empirical_grid_for_prediction_row(input, i)?;
-                let score_corr_row = anchor_corrections.score_warp_row(i);
-                let link_corr_row = anchor_corrections.link_dev_row(i);
+            .map(|row| {
+                let (q, b, grid) = (q[row], b[row], rows.grids[row].as_ref());
+                let score_correction = rows.corrections.score_warp_row(row);
+                let link_correction = rows.corrections.link_dev_row(row);
                 let intercept = self.solve_intercept_scalar(
                     q,
-                    slope,
-                    self.beta_link_dev.as_ref(),
-                    self.beta_score_warp.as_ref(),
-                    empirical_grid.as_ref(),
-                    score_corr_row,
-                    link_corr_row,
+                    b,
+                    link_deviation,
+                    score_warp,
+                    grid,
+                    score_correction,
+                    link_correction,
                 )?;
-                let (unit, m_a, m_q) = self.prediction_intercept_slopes(
-                    i,
+                let marginal = bernoulli_marginal_link_map(&self.base_link, q)
+                    .map_err(EstimationError::InvalidInput)?;
+                let (unit, by_intercept, by_q) = self.prediction_intercept_slopes(
+                    row,
                     q,
-                    marginal_map[i].mu1,
+                    marginal.mu1,
                     intercept,
-                    slope,
-                    self.beta_score_warp.as_ref(),
-                    self.beta_link_dev.as_ref(),
-                    empirical_grid.as_ref(),
-                    score_corr_row,
-                    link_corr_row,
+                    b,
+                    score_warp,
+                    link_deviation,
+                    grid,
+                    score_correction,
+                    link_correction,
                 )?;
-                let mut f_b = 0.0;
-                if let (Some(grid), Some(unit)) = (empirical_grid.as_ref(), unit) {
+                let mut by_b = 0.0;
+                if let (Some(grid), Some(unit)) = (grid, unit) {
                     for (node, weight) in grid.pairs() {
-                        let obs = self.observed_denested_cell_partials_at_z(
+                        let cell = self.observed_denested_cell_partials_at_z(
                             node,
                             intercept,
-                            slope,
-                            self.beta_score_warp.as_ref(),
-                            self.beta_link_dev.as_ref(),
-                            score_corr_row,
-                            link_corr_row,
+                            b,
+                            score_warp,
+                            link_deviation,
+                            score_correction,
+                            link_correction,
                         )?;
-                        let eta = eval_coeff4_at(&obs.coeff, node);
-                        let pdf = unit.density(eta);
-                        f_b += weight * pdf * eval_coeff4_at(&obs.dc_db, node);
+                        by_b += weight
+                            * unit.density(eval_coeff4_at(&cell.coeff, node))
+                            * eval_coeff4_at(&cell.dc_db, node);
                     }
                 } else {
-                    for partition_cell in self.denested_partition_cells(
+                    for part in self.denested_partition_cells(
                         intercept,
-                        slope,
-                        self.beta_score_warp.as_ref(),
-                        self.beta_link_dev.as_ref(),
-                        score_corr_row,
-                        link_corr_row,
+                        b,
+                        score_warp,
+                        link_deviation,
+                        score_correction,
+                        link_correction,
                     )? {
-                        let cell = partition_cell.cell;
-                        let state = crate::cubic_cell_kernel::evaluate_cell_moments(cell, 9)
-                            .map_err(EstimationError::InvalidInput)?;
-                        let (_, dc_db_raw) =
+                        let moments =
+                            crate::cubic_cell_kernel::evaluate_cell_moments(part.cell, 9)
+                                .map_err(EstimationError::InvalidInput)?
+                                .moments;
+                        let (_, slope_partial) =
                             crate::cubic_cell_kernel::denested_cell_coefficient_partials(
-                                partition_cell.score_span,
-                                partition_cell.link_span,
+                                part.score_span,
+                                part.link_span,
                                 intercept,
-                                slope,
+                                b,
                             );
-                        let dc_db = scale_coeff4(dc_db_raw, scale);
-                        f_b += crate::cubic_cell_kernel::cell_first_derivative_from_moments(
-                            &dc_db,
-                            &state.moments,
+                        by_b += crate::cubic_cell_kernel::cell_first_derivative_from_moments(
+                            &scale_coeff4(slope_partial, scale),
+                            &moments,
                         )
                         .map_err(EstimationError::InvalidInput)?;
                     }
                 }
-                Ok((intercept, m_q / m_a, -f_b / m_a))
+                Ok([intercept, by_q / by_intercept, -by_b / by_intercept])
             })
-            .collect();
-        let chains = chains?;
-        let mut intercepts = Array1::<f64>::zeros(n);
-        let mut a_q = Array1::<f64>::zeros(n);
-        let mut a_b = Array1::<f64>::zeros(n);
-        for (i, (intercept, q_chain, b_chain)) in chains.into_iter().enumerate() {
-            intercepts[i] = intercept;
-            a_q[i] = q_chain;
-            a_b[i] = b_chain;
-        }
+            .collect::<Result<Vec<_>, EstimationError>>()?;
 
-        let score_dev_obs = if let (Some(runtime), Some(beta)) = (
-            self.score_warp_runtime.as_ref(),
-            self.beta_score_warp.as_ref(),
-        ) {
-            let design = if runtime.anchor_correction.is_some() {
-                let anchor_rows = anchor_corrections
-                    .score_warp_anchor_rows_view()
-                    .ok_or_else(|| {
-                        EstimationError::InvalidInput(
-                            "bernoulli marginal-slope score-warp anchor residual present but \
-                             anchor_corrections bundle is missing the parametric anchor rows"
-                                .to_string(),
-                        )
-                    })?;
-                runtime
-                    .design_with_anchor_rows(&z, anchor_rows)
-                    .map_err(EstimationError::from)?
-            } else {
-                runtime.design(&z).map_err(EstimationError::from)?
-            };
-            design.dot(beta)
-        } else {
-            Array1::zeros(n)
+        let warp = match (&rows.score_basis, score_warp) {
+            (Some(basis), Some(coefficients)) => basis.dot(coefficients),
+            _ => Array1::zeros(z.len()),
         };
-        let eta_base = &intercepts + &(&slope_eta * &z);
-        let (link_dev_obs, link_c_obs) = if let (Some(runtime), Some(beta)) = (
-            self.link_deviation_runtime.as_ref(),
-            self.beta_link_dev.as_ref(),
-        ) {
-            let basis = if runtime.anchor_correction.is_some() {
-                let anchor_rows =
-                    anchor_corrections
-                        .link_dev_anchor_rows_view()
-                        .ok_or_else(|| {
-                            EstimationError::InvalidInput(
-                            "bernoulli marginal-slope link-deviation anchor residual present but \
-                             anchor_corrections bundle is missing the parametric anchor rows"
-                                .to_string(),
-                        )
-                        })?;
-                runtime
-                    .design_with_anchor_rows(&eta_base, anchor_rows)
-                    .map_err(EstimationError::from)?
-            } else {
-                runtime.design(&eta_base).map_err(EstimationError::from)?
-            };
-            let dev = basis.dot(beta);
-            let d1 = runtime
-                .first_derivative_design(&eta_base)
+        let base = Array1::from_shape_fn(z.len(), |row| anchors[row][0] + b[row] * z[row]);
+        let (deviation, stretch) = match (&self.link_deviation_runtime, link_deviation) {
+            (Some(runtime), Some(coefficients)) => {
+                let basis = match rows.corrections.link_dev_anchor_rows_view() {
+                    Some(anchors) if runtime.anchor_correction.is_some() => {
+                        runtime.design_with_anchor_rows(&base, anchors)
+                    }
+                    _ => runtime.design(&base),
+                }
                 .map_err(EstimationError::from)?;
-            let mut c_obs = d1.dot(beta);
-            c_obs.mapv_inplace(|v| v + 1.0);
-            (dev, c_obs)
-        } else {
-            (Array1::zeros(n), Array1::ones(n))
+                let slope = runtime.first_derivative_design(&base).map_err(EstimationError::from)?;
+                (basis.dot(coefficients), slope.dot(coefficients) + 1.0)
+            }
+            _ => (Array1::zeros(z.len()), Array1::ones(z.len())),
         };
-        let final_eta_internal =
-            (&eta_base + &(&slope_eta * &score_dev_obs) + &link_dev_obs).mapv(|v| scale * v);
-        let eta_q = (&link_c_obs * &a_q).mapv(|value| scale * value);
-        let eta_b = Array1::from_iter((0..n).map(|row| {
+        let index = Array1::from_shape_fn(z.len(), |row| {
+            scale * (base[row] + b[row] * warp[row] + deviation[row])
+        });
+        let rate = Array1::from_shape_fn(z.len(), |row| {
+            let [_, by_q, by_b] = anchors[row];
             scale
-                * (link_c_obs[row] * (a_b[row] + z[row]) + score_dev_obs[row])
-        }));
-        let eta_t = &eta_q * q_t + &eta_b * b_t;
-        Ok((final_eta_internal, eta_t))
+                * (stretch[row] * (by_q * q_rate[row] + (by_b + z[row]) * b_rate[row])
+                    + warp[row] * b_rate[row])
+        });
+        Ok((index, rate))
     }
 }

@@ -27,31 +27,31 @@ fn inner_assembly<'dp>(
 
     // The solve's objective, the criterion's ρ-gradient and its `log|S|₊` all read one set of
     // structural roots, so they describe one function (#2954).
-    let mut penalty_coords = Vec::new();
-    let mut penalties = vec![Vec::<Array2<f64>>::new(); ranges.len()];
-    for term in inner.penalties.terms() {
-        let root = term.root.as_ref().clone();
-        let Some(block) = term.block else {
-            penalty_coords.push(PenaltyCoordinate::from_dense_root(root));
-            continue;
-        };
-        let (start, end) = ranges[block];
-        penalties[block].push(term.embedded_penalty(end - start));
-        penalty_coords.push(PenaltyCoordinate::from_block_root(
-            root,
-            start + term.columns.start,
-            start + term.columns.end,
-            beta.len(),
-        ));
+    let penalty_coords = inner
+        .penalties
+        .terms()
+        .iter()
+        .map(|term| {
+            let root = term.root.as_ref().clone();
+            match term.block {
+                None => PenaltyCoordinate::from_dense_root(root),
+                Some(block) => {
+                    let start = ranges[block].0;
+                    PenaltyCoordinate::from_block_root(
+                        root,
+                        start + term.columns.start,
+                        start + term.columns.end,
+                        beta.len(),
+                    )
+                }
+            }
+        })
+        .collect();
+    let penalty_logdet = inner.penalties.log_strength_derivatives()?;
+    let mut log_lambdas: Vec<f64> = per_block.iter().flatten().copied().collect();
+    if let Some(bundle) = options.joint_penalties.as_deref() {
+        log_lambdas.extend(bundle.log_lambdas().iter().copied());
     }
-    let mut log_lambdas = per_block.to_vec();
-    let joint_penalties = options.joint_penalties.as_deref();
-    if let Some(bundle) = joint_penalties.filter(|bundle| !bundle.specs().is_empty()) {
-        penalties.push(bundle.specs().iter().map(|spec| spec.matrix.clone()).collect());
-        log_lambdas.push(Array1::from(bundle.log_lambdas().to_vec()));
-    }
-    let penalties: Vec<&[Array2<f64>]> = penalties.iter().map(Vec::as_slice).collect();
-    let penalty_logdet = compute_block_penalty_logdet_derivs(&log_lambdas, &penalties, 0.0)?;
 
     // `gam-solve` states the pair callbacks over rendered errors (gam#2689).
     let rendered = |pair: PsiPairFn| {
@@ -81,7 +81,6 @@ fn inner_assembly<'dp>(
         deriv_provider: Some(deriv_provider),
         firth: None,
         nullspace_dim: None,
-        barrier_config: None,
         ext_coords: psi.coords,
         ext_coord_pair_fn: psi.ext_ext_fn.map(rendered),
         rho_ext_pair_fn: psi.rho_ext_fn.map(rendered),
@@ -91,7 +90,7 @@ fn inner_assembly<'dp>(
         active_constraints: inner.active_constraints.clone(),
         cone_normalizer: inner.cone_normalizer.clone(),
     };
-    Ok((assembly, log_lambdas.iter().flatten().copied().collect()))
+    Ok((assembly, log_lambdas))
 }
 
 /// `c·S_λ` over the blocks and the joint penalties, and `c·(H + S_λ)`, both symmetric, in the
@@ -192,19 +191,6 @@ pub(crate) fn unresolved_direction(
     })
 }
 
-/// The factorization of an assembled, symmetrized joint matrix.
-fn joint_operator(
-    matrix: &Array2<f64>,
-    mode: PseudoLogdetMode,
-) -> Result<Arc<dyn HessianFactorization>, CustomFamilyError> {
-    match BlockCoupledOperator::from_joint_hessian_with_mode(matrix, mode) {
-        Ok(operator) => Ok(Arc::new(operator)),
-        Err(error) => Err(CustomFamilyError::trial_point(format!(
-            "BlockCoupledOperator from joint Hessian: {error}"
-        ))),
-    }
-}
-
 /// Whether the criterion's log-determinant is the projected one, `½ log|Zᵀ M Z|₊` on the inner
 /// mode's active face (`Z = I` when no row is active).
 ///
@@ -242,11 +228,18 @@ pub(crate) fn joint_outer_evaluate(
     ext_bundle: Option<ExtCoordBundle>,
     jeffreys: Option<JeffreysCriterion>,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
+    if drifts.stationarity.is_some() && jeffreys.is_some() {
+        return Err(CustomFamilyError::UnsupportedConfiguration {
+            reason: "a criterion with a curvature of its own takes no Jeffreys term, which sets \
+                     the mode response's operator too"
+                .to_string(),
+        });
+    }
     let total = beta_flat.len();
     let scale = likelihood.rho_curvature_scale;
     let ranges = block_param_ranges(specs);
     let (penalty, precision) = penalized_curvature(inner, &likelihood, &ranges, total, options);
-    let with_jeffreys = |curvature: Option<&Array2<f64>>| {
+    let with = |curvature: Option<&Array2<f64>>| {
         let mut matrix = precision.clone();
         if let Some(curvature) = curvature {
             // The factorization reads one triangle, and near separation the two of `H_Φ`
@@ -256,13 +249,18 @@ pub(crate) fn joint_outer_evaluate(
         }
         matrix
     };
+    let factor = |matrix: Array2<f64>| {
+        factor_joint_hessian(&matrix, pseudo_logdet_mode).map_err(CustomFamilyError::trial_point)
+    };
     let curvature = jeffreys.as_ref().map(|jeffreys| &jeffreys.curvature);
-    let hessian_op = joint_operator(&with_jeffreys(curvature), pseudo_logdet_mode)?;
+    let hessian_op = factor(with(curvature))?;
+    // A criterion with a curvature of its own leaves the same gap to the inner solve's.
+    let remainder = drifts.stationarity.as_ref().map(|remainder| &remainder.curvature);
     let mode_response_op = jeffreys
         .as_ref()
-        .map(|jeffreys| {
-            joint_operator(&with_jeffreys(Some(&jeffreys.complete)), pseudo_logdet_mode)
-        })
+        .map(|jeffreys| &jeffreys.complete)
+        .or(remainder)
+        .map(|beyond| factor(with(Some(beyond))))
         .transpose()?;
 
     let projected = criterion_is_projected(inner, pseudo_logdet_mode);
@@ -271,7 +269,7 @@ pub(crate) fn joint_outer_evaluate(
             Some(jeffreys) if jeffreys.completion_priced => Some(&jeffreys.complete),
             _ => curvature,
         };
-        projected_kernel(inner, with_jeffreys(priced), &penalty, hessian_op.as_ref())?
+        projected_kernel(inner, with(priced), &penalty, hessian_op.as_ref())?
     } else {
         None
     };
@@ -415,7 +413,8 @@ pub(crate) fn joint_outer_evaluate_efs(
     let scale = likelihood.rho_curvature_scale;
     let (penalty, precision) =
         penalized_curvature(inner, &likelihood, ranges, beta_flat.len(), options);
-    let hessian_op = joint_operator(&precision, pseudo_logdet_mode)?;
+    let hessian_op = factor_joint_hessian(&precision, pseudo_logdet_mode)
+        .map_err(CustomFamilyError::trial_point)?;
     let kernel = if criterion_is_projected(inner, pseudo_logdet_mode) {
         projected_kernel(inner, precision, &penalty, hessian_op.as_ref())?
     } else {
@@ -773,7 +772,6 @@ pub(crate) fn custom_family_cone_normalizer_input<F: CustomFamily + Clone + Send
             rows,
             bounds,
             gradient: inner.gradient.clone(),
-            gradient_motion: gam_solve::estimate::reml::reml_outer_engine::ConeGradientMotion::Stationary,
             constraint_motion: Some(Arc::new(CustomFamilyConeRowMotion {
                 family: family.clone(),
                 specs: specs.to_vec(),

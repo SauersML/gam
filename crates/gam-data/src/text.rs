@@ -1,9 +1,10 @@
 //! Cells that arrive as text: delimited files and string records.
 
 use crate::blocks::{BLOCK_ROWS, ColumnScan, Reads, RowBlock, TableBuilder};
-use crate::error::DataError;
+use crate::error::{DataError, not_binary};
 use crate::table::{
-    ColumnKindTag, DataSchema, EncodedDataset, UnseenCategoryPolicy, is_binary_value,
+    ColumnKindTag, DataSchema, EncodedDataset, UnseenCategoryPolicy, check_names,
+    is_binary_value,
 };
 use csv::StringRecord;
 use rayon::prelude::*;
@@ -69,26 +70,22 @@ fn read_cell(
             codes,
             unseen,
         } => {
-            let kind = match column.kind {
-                ColumnKindTag::Categorical => {
-                    return codes.get(cell).copied().or(*unseen).ok_or_else(|| {
-                        DataError::unseen_level_cell(name, row, cell, &column.levels)
-                    });
-                }
-                ColumnKindTag::Continuous => "continuous",
-                ColumnKindTag::Binary => "binary",
-            };
+            if column.kind == ColumnKindTag::Categorical {
+                return codes.get(cell).copied().or(*unseen).ok_or_else(|| {
+                    DataError::unseen_level_cell(name, row, cell, &column.levels)
+                });
+            }
             let value = match cell.parse::<f64>() {
                 Ok(value) => value,
                 Err(_) if cell.is_empty() => return Err(DataError::empty_cell(name, row)),
                 // The model cannot read a missing value, so it is refused here,
                 // where the row and the column are known.
                 Err(_) if is_missing_marker(cell) => f64::NAN,
-                Err(error) => {
+                Err(_) => {
                     return Err(DataError::SchemaMismatch {
                         reason: format!(
-                            "column '{name}' is {kind} in schema but row {row} has non-numeric \
-                             value '{cell}': {error}"
+                            "column '{name}' holds numbers in the training data, but row {row} \
+                             has '{cell}'"
                         ),
                     });
                 }
@@ -97,12 +94,7 @@ fn read_cell(
                 return Err(DataError::non_finite_cell(name, row));
             }
             if column.kind == ColumnKindTag::Binary && !is_binary_value(value) {
-                return Err(DataError::SchemaMismatch {
-                    reason: format!(
-                        "column '{name}' is binary in schema but row {row} has value {value}; \
-                         expected 0 or 1"
-                    ),
-                });
+                return Err(not_binary(row, name, value));
             }
             Ok(value)
         }
@@ -223,12 +215,8 @@ fn encode_records(
             reason: "table data cannot be empty".to_string(),
         });
     }
+    check_names(&headers)?;
     let width = headers.len();
-    if width == 0 {
-        return Err(DataError::EmptyInput {
-            reason: "table data must have at least one header column".to_string(),
-        });
-    }
     if let Some((i, record)) = records.iter().enumerate().find(|(_, r)| r.len() != width) {
         return Err(DataError::SchemaMismatch {
             reason: format!(

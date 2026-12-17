@@ -2,10 +2,8 @@
 //! a `linkwiggle(...)` block: `q(q0) = q0 + B(q0)·β`, with `B` the monotone
 //! wiggle basis on the family's knots.
 //!
-//! A family declares only where its knots and degree live; the basis value
-//! and the first- to fourth-derivative contractions with the wiggle
-//! coefficients are provided here once. Three families used to carry private
-//! copies of these seven methods (#2470).
+//! A family declares only where its knots and degree live; the basis and the
+//! derivatives of `q` are provided here once.
 
 use super::*;
 
@@ -44,12 +42,11 @@ pub(crate) trait MonotoneWiggleFamily {
         let mut basis = vec![self.wiggle_design(q0)?];
         let mut warp = vec![[1.0, 0.0, 0.0, 0.0]; q0.len()];
         for order in 1..=channels {
-            let derivative = monotone_wiggle_basis_with_derivative_order(
-                q0,
-                self.wiggle_knots(),
-                self.wiggle_degree(),
-                order,
-            )?;
+            let options = BasisOptions {
+                derivative_order: order,
+                ..BasisOptions::value()
+            };
+            let derivative = self.wiggle_basiswith_options(q0, options)?;
             wiggle_contraction_columns_match("basis", derivative.ncols(), beta_link_wiggle.len())?;
             for (warp, along) in warp.iter_mut().zip(derivative.dot(&beta_link_wiggle)) {
                 warp[order - 1] += along;
@@ -70,57 +67,6 @@ pub(crate) trait MonotoneWiggleFamily {
         let d1 = self.wiggle_basiswith_options(q0, BasisOptions::first_derivative())?;
         wiggle_contraction_columns_match("derivative", d1.ncols(), beta_link_wiggle.len())?;
         Ok(d1.dot(&beta_link_wiggle) + 1.0)
-    }
-
-    /// `d²q/dq0² = B''(q0)·β`.
-    fn wiggle_d2q_dq02(
-        &self,
-        q0: ArrayView1<'_, f64>,
-        beta_link_wiggle: ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, String> {
-        let d2 = self.wiggle_basiswith_options(q0, BasisOptions::second_derivative())?;
-        wiggle_contraction_columns_match("second-derivative", d2.ncols(), beta_link_wiggle.len())?;
-        Ok(d2.dot(&beta_link_wiggle))
-    }
-
-    /// The third-derivative basis `B⁽³⁾(q0)`.
-    fn wiggle_d3basis_constrained(
-        &self,
-        q0: ArrayView1<'_, f64>,
-    ) -> Result<Array2<f64>, String> {
-        monotone_wiggle_basis_with_derivative_order(
-            q0,
-            self.wiggle_knots(),
-            self.wiggle_degree(),
-            3,
-        )
-    }
-
-    /// `d³q/dq0³ = B⁽³⁾(q0)·β`.
-    fn wiggle_d3q_dq03(
-        &self,
-        q0: ArrayView1<'_, f64>,
-        beta_link_wiggle: ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, String> {
-        let d3 = self.wiggle_d3basis_constrained(q0)?;
-        wiggle_contraction_columns_match("third-derivative", d3.ncols(), beta_link_wiggle.len())?;
-        Ok(d3.dot(&beta_link_wiggle))
-    }
-
-    /// `d⁴q/dq0⁴ = B⁽⁴⁾(q0)·β`.
-    fn wiggle_d4q_dq04(
-        &self,
-        q0: ArrayView1<'_, f64>,
-        beta_link_wiggle: ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, String> {
-        let d4 = monotone_wiggle_basis_with_derivative_order(
-            q0,
-            self.wiggle_knots(),
-            self.wiggle_degree(),
-            4,
-        )?;
-        wiggle_contraction_columns_match("fourth-derivative", d4.ncols(), beta_link_wiggle.len())?;
-        Ok(d4.dot(&beta_link_wiggle))
     }
 }
 

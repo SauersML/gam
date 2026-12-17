@@ -1,240 +1,101 @@
-//! Exact-equivalence regression for the Gaussian-Identity XᵀWX cache.
-//!
-//! The cache populates `XᵀWX` and `XᵀW(y − offset)` once before the REML
-//! outer loop and reuses them inside every inner PIRLS solve, on the basis
-//! that for Gaussian + Identity + constant prior weights both quantities
-//! are λ-independent.  The penalty `λ·S` is still added per-λ, so the
-//! linear system is identical bit-for-bit to the non-cached path up to
-//! floating-point reordering of the GEMM contractions.
-//!
-//! This test calls `fit_model_for_fixed_rho` directly at a single ρ, once
-//! with `gaussian_fixed_cache: None` (the baseline streaming GEMM path)
-//! and once with a precomputed `GaussianFixedCache` (the new fast path),
-//! and asserts the two coefficient vectors agree to better than 1e-10 in
-//! relative norm — orders of magnitude tighter than PIRLS convergence so
-//! any drift is caught immediately.
+//! With the identity link, `X'WX` and `X'W(y - offset)` of a Gaussian fit do not change with the
+//! smoothing parameter, so a search forms them once. A fit from these products and a fit that forms
+//! them from the rows must both solve the penalized normal equations.
 
-use gam::construction::CanonicalPenalty;
+use faer::Side;
+use gam::construction::canonicalize_penalty_spec;
 use gam::estimate::PenaltySpec;
 use gam::pirls::{
-    GaussianFixedCache, PenaltyConfig, PirlsConfig, PirlsProblem, fit_model_for_fixed_rho,
+    GaussianFixedCache, GaussianReferenceFit, PenaltyConfig, PirlsConfig, PirlsCoordinateFrame,
+    PirlsProblem, fit_model_for_fixed_rho,
 };
 use gam::types::{
-    GlmLikelihoodSpec, InverseLink, LikelihoodSpec, LogSmoothingParamsView, ResponseFamily,
-    StandardLink,
+    GlmLikelihoodSpec, InverseLink, LikelihoodSpec, LogSmoothingParamsView, StandardLink,
 };
-use ndarray::{Array1, Array2, array};
+use gam_linalg::faer_ndarray::FaerCholesky;
+use ndarray::{Array1, Array2, Axis, array};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
-const N: usize = 10_000;
-const P: usize = 32;
-const SEED: u64 = 0xCACE_1DEE_BEEF_F00D;
+const ROWS: usize = 10_000;
+const COLUMNS: usize = 32;
 
-fn make_problem() -> (Array2<f64>, Array1<f64>, Array1<f64>, Vec<CanonicalPenalty>) {
-    // Deterministic design: intercept + (P-1) covariates uniform in [-1, 1].
-    let mut rng = StdRng::seed_from_u64(SEED);
-    let mut x = Array2::<f64>::zeros((N, P));
-    for i in 0..N {
-        x[[i, 0]] = 1.0;
-        for j in 1..P {
-            x[[i, j]] = rng.random_range(-1.0..1.0);
-        }
-    }
-    let beta_true = Array1::from_shape_fn(P, |j| if j == 0 { 0.7 } else { 0.5 / (j as f64) });
-    let eta = x.dot(&beta_true);
-    // Light Gaussian noise so the fit is well-posed but not trivially zero
-    // residual.  Identity link → y = eta + ε.
-    let y = eta.mapv(|e| e + 0.1 * rng.random_range(-1.0..1.0));
-    let w = Array1::<f64>::ones(N);
-
-    // Ridge-style penalty on non-intercept coefficients, single block.
-    let mut s = Array2::<f64>::zeros((P, P));
-    for j in 1..P {
-        s[[j, j]] = 1.0;
-    }
-    let canonical = canonicalize(&[s]);
-    (x, y, w, canonical)
-}
-
-fn canonicalize(s_list: &[Array2<f64>]) -> Vec<CanonicalPenalty> {
-    let p = s_list[0].nrows();
-    s_list
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, s)| {
-            gam::construction::canonicalize_penalty_spec(
-                &PenaltySpec::Dense(s.clone()),
-                p,
-                idx,
-                "gaussian_xtwx_cache_correctness",
-            )
-            .expect("canonicalize penalty spec")
-        })
-        .collect()
-}
-
-fn build_cache(
-    x: &Array2<f64>,
-    y: &Array1<f64>,
-    w: &Array1<f64>,
-    offset: &Array1<f64>,
-) -> GaussianFixedCache {
-    // XᵀWX with full positive priorweights — symmetric by construction
-    // since W is a non-negative diagonal.
-    let mut wx = x.clone();
-    for i in 0..wx.nrows() {
-        let wi = w[i];
-        for j in 0..wx.ncols() {
-            wx[[i, j]] *= wi;
-        }
-    }
-    let xtwx = x.t().dot(&wx);
-    let mut wz = y.clone();
-    wz -= offset;
-    for i in 0..wz.len() {
-        wz[i] *= w[i];
-    }
-    let xtwy = x.t().dot(&wz);
-    let centered_weighted_y_sq = y
-        .iter()
-        .zip(offset.iter())
-        .zip(w.iter())
-        .map(|((&y, &offset), &wi)| {
-            let centered = y - offset;
-            wi * centered * centered
-        })
-        .sum();
-    GaussianFixedCache {
-        xtwx_orig: xtwx,
-        xtwy_orig: xtwy,
-        centered_weighted_y_sq,
-        reference: None,
-        row_prediction_is_stale: false,
-        xtwx_sparse_orig: None,
-        frozen_rows: None,
-    }
-}
-
-fn fit_at_rho(
-    x: &Array2<f64>,
-    y: &Array1<f64>,
-    w: &Array1<f64>,
-    penalties: &[CanonicalPenalty],
-    rho: f64,
-    cache: Option<&GaussianFixedCache>,
-) -> Array1<f64> {
-    let p = x.ncols();
-    let offset = Array1::<f64>::zeros(y.len());
-    let cfg = PirlsConfig {
-        likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-            ResponseFamily::Gaussian,
-            InverseLink::Standard(StandardLink::Identity),
-        )),
+#[test]
+fn stored_products_and_rows_give_the_penalized_solution() {
+    let mut rng = StdRng::seed_from_u64(0xCACE_1DEE_BEEF_F00D);
+    let x = Array2::from_shape_fn((ROWS, COLUMNS), |(_, j)| {
+        if j == 0 { 1.0 } else { rng.random_range(-1.0..1.0) }
+    });
+    let mut draws = |low: f64, high: f64| {
+        Array1::from_shape_fn(ROWS, |_| rng.random_range(low..high))
+    };
+    let (weights, offset, noise) = (draws(0.2, 3.0), draws(-2.0, 2.0), draws(-0.1, 0.1));
+    let centered = x.dot(&Array1::from_shape_fn(COLUMNS, |j| 0.7 / (j + 1) as f64)) + noise;
+    let y = &centered + &offset;
+    let centered = &y - &offset;
+    let weighted = &x * &weights.view().insert_axis(Axis(1));
+    let moment = weighted.t().dot(&centered);
+    let products = GaussianFixedCache::new(
+        x.t().dot(&weighted),
+        moment.clone(),
+        // The fit with every coefficient zero.
+        GaussianReferenceFit {
+            beta: Array1::zeros(COLUMNS),
+            score: moment,
+            weighted_rss: (&weights * &centered).dot(&centered),
+        },
+        None,
+    );
+    // A ridge on every coefficient but the intercept.
+    let mut ridge = Array2::<f64>::eye(COLUMNS);
+    ridge[[0, 0]] = 0.0;
+    let penalty =
+        canonicalize_penalty_spec(&PenaltySpec::Dense(ridge.clone()), COLUMNS, 0, "a ridge")
+            .expect("a penalty")
+            .expect("a penalty that is not zero");
+    let config = PirlsConfig {
+        likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::gaussian_identity()),
         link_kind: InverseLink::Standard(StandardLink::Identity),
         max_iterations: 200,
         convergence_tolerance: 1e-12,
         firth_bias_reduction: false,
         initial_lm_lambda: None,
     };
-    let (result, _working) = fit_model_for_fixed_rho(
-        LogSmoothingParamsView::new(array![rho].view())
-            .expect("test fixture smoothing parameters satisfy the closed domain"),
-        PirlsProblem {
-            x: x.view(),
-            offset: offset.view(),
-            y: y.view(),
-            priorweights: w.view(),
-            gaussian_fixed_cache: cache,
-            glm_first_step_gram: None,
-        },
-        PenaltyConfig {
-            canonical_penalties: penalties,
-            reparam_invariant: None,
-            p,
-            coefficient_lower_bounds: None,
-            linear_constraints_original: None,
-        },
-        &cfg,
-        None,
-    )
-    .expect("fit_model_for_fixed_rho");
-    // Convert back to original coordinates so the two paths can be compared
-    // directly — Qs may differ between calls in principle, even though for
-    // this problem the reparameterization is deterministic.
-    match result.coordinate_frame {
-        gam::pirls::PirlsCoordinateFrame::OriginalSparseNative => {
-            result.beta_transformed.as_ref().clone()
+    for rho in [-3.0_f64, -1.0, 0.0, 0.3, 1.0, 3.0, 6.0] {
+        let system = &products.xtwx_orig + &(&ridge * rho.exp());
+        let factor = system.cholesky(Side::Lower).expect("a positive matrix");
+        let exact = factor.solvevec(&products.xtwy_orig);
+        for (from, cache) in [("rows", None), ("stored products", Some(&products))] {
+            let fit = fit_model_for_fixed_rho(
+                LogSmoothingParamsView::new(array![rho].view()).expect("a finite value"),
+                PirlsProblem {
+                    x: x.view(),
+                    offset: offset.view(),
+                    y: y.view(),
+                    priorweights: weights.view(),
+                    gaussian_fixed_cache: cache,
+                    glm_first_step_gram: None,
+                },
+                PenaltyConfig {
+                    canonical_penalties: std::slice::from_ref(&penalty),
+                    reparam_invariant: None,
+                    p: COLUMNS,
+                    coefficient_lower_bounds: None,
+                    linear_constraints_original: None,
+                },
+                &config,
+                None,
+            );
+            let (fit, _) = fit.expect("a fit");
+            let beta = match fit.coordinate_frame {
+                PirlsCoordinateFrame::OriginalSparseNative => fit.beta_transformed.as_ref().clone(),
+                PirlsCoordinateFrame::TransformedQs => {
+                    fit.reparam_result.qs.dot(fit.beta_transformed.as_ref())
+                }
+            };
+            let gap = &beta - &exact;
+            let gap = (gap.dot(&gap) / exact.dot(&exact)).sqrt();
+            assert!(gap < 1e-10, "from the {from} at rho {rho}: off by {gap:e} of the solution");
         }
-        gam::pirls::PirlsCoordinateFrame::TransformedQs => result
-            .reparam_result
-            .qs
-            .dot(result.beta_transformed.as_ref()),
     }
-}
-
-fn rel_diff(a: &Array1<f64>, b: &Array1<f64>) -> f64 {
-    assert_eq!(
-        a.len(),
-        b.len(),
-        "coefficient vectors must have same length"
-    );
-    let mut num = 0.0_f64;
-    let mut den = 0.0_f64;
-    for (x, y) in a.iter().zip(b.iter()) {
-        let d = x - y;
-        num += d * d;
-        den += y * y;
-    }
-    (num / den.max(1e-30)).sqrt()
-}
-
-#[test]
-fn cached_xtwx_matches_streaming_path_within_1em10() {
-    let (x, y, w, penalties) = make_problem();
-    let offset = Array1::<f64>::zeros(y.len());
-    let cache = build_cache(&x, &y, &w, &offset);
-
-    // Single ρ, ridge-like penalty: ensures the inner solver actually
-    // exercises `XᵀWX + λ·S` rather than collapsing to `λ → ∞`.
-    let rho = 0.3_f64;
-
-    let beta_without = fit_at_rho(&x, &y, &w, &penalties, rho, None);
-    let beta_with = fit_at_rho(&x, &y, &w, &penalties, rho, Some(&cache));
-
-    let rel = rel_diff(&beta_with, &beta_without);
-    eprintln!(
-        "[gaussian-cache] N={N} p={P} rho={rho:.3} ‖Δβ‖/‖β‖ = {rel:.3e} \
-         β_without[0..4]={:?} β_with[0..4]={:?}",
-        &beta_without.as_slice().unwrap()[..4],
-        &beta_with.as_slice().unwrap()[..4]
-    );
-    assert!(
-        rel < 1e-10,
-        "Gaussian XᵀWX cache must agree with streaming path within 1e-10 \
-         relative; got {rel:.3e}"
-    );
-}
-
-#[test]
-fn cached_xtwx_matches_across_rho_grid() {
-    // Sweep ρ to catch any interaction with the penalty addition path —
-    // the cache stores the un-penalized XᵀWX, so a sign / scaling bug in
-    // `penalty.add_to_hessian` would show up only at certain λ scales.
-    let (x, y, w, penalties) = make_problem();
-    let offset = Array1::<f64>::zeros(y.len());
-    let cache = build_cache(&x, &y, &w, &offset);
-
-    let mut worst = 0.0_f64;
-    for &rho in &[-3.0, -1.0, 0.0, 1.0, 3.0, 6.0] {
-        let beta_without = fit_at_rho(&x, &y, &w, &penalties, rho, None);
-        let beta_with = fit_at_rho(&x, &y, &w, &penalties, rho, Some(&cache));
-        let rel = rel_diff(&beta_with, &beta_without);
-        eprintln!("[gaussian-cache] rho={rho:+.1}  rel={rel:.3e}");
-        worst = worst.max(rel);
-    }
-    assert!(
-        worst < 1e-10,
-        "worst ‖Δβ‖/‖β‖ across rho grid = {worst:.3e}, expected < 1e-10"
-    );
 }

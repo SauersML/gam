@@ -1,35 +1,24 @@
-// Term-collection design construction (#1521): the `build_term_collection_design`
-// subgraph relocated DOWN from `gam-models`
-// (`fit_orchestration/drivers/design_construction.rs`) into `gam_terms::smooth`,
-// where all of its callees and output types already live. This breaks the old
-// families -> fit_orchestration::drivers back-edge for design construction.
-//
-// This is a child module of `gam_terms::smooth` (not an `include!`d flat file),
-// so `use super::*` inherits the whole smooth-module import + definition surface
-// (prelude imports, `term_specs.rs` spec/design machinery, the
-// `structure_analysis` re-exports). Bodies are byte-identical to the gam-models
-// original except: (1) `gam_terms::basis::` paths rewritten to `crate::basis::`
-// for the in-crate boundary, and (2) the three entry points that staying
-// gam-models drivers still call are `pub` (re-exported from `smooth.rs`).
+//! The design of a whole term collection, with each smooth identified against the rest.
+
 use super::*;
 
-use super::shape_constraints::{
-    linear_constraints_from_lower_bounds_global, merge_linear_constraints_global,
-};
 use super::structure_analysis::smooth_has_frozen_identifiability;
 use crate::basis::{
-    BSplineBoundaryConditions, ConstantCurvatureIdentifiability, MaternIdentifiability,
-    MeasureJetIdentifiability, OneDimensionalBoundary, SphericalSplineIdentifiability,
-    orthogonality_transform_for_design,
+    BSplineBoundaryConditions, ConstantCurvatureIdentifiability, FixedRowSpaceProjector,
+    MaternIdentifiability, MeasureJetIdentifiability, OneDimensionalBoundary,
+    SphericalSplineIdentifiability, coefficients_orthogonal_to, design_constraint_cross,
+    positive_spectral_frame_from_gram,
 };
-use gam_linalg::matrix::{CoefficientTransformOperator, RandomEffectOperator};
 use ndarray::ArrayView1;
 
 /// Empirical L² mass of a scalar basis function under the uniform measure on
 /// the observed rows. A linear term has one realized basis column `b`; using
 /// `G = n⁻¹ bᵀb` makes its shrinkage energy `β²G = n⁻¹‖bβ‖²`, a property of
 /// the fitted function values rather than of the arbitrary coefficient scale.
-fn linear_function_mass(column: ArrayView1<'_, f64>, term_name: &str) -> Result<f64, BasisError> {
+pub(super) fn linear_function_mass(
+    column: ArrayView1<'_, f64>,
+    term_name: &str,
+) -> Result<f64, BasisError> {
     if column.is_empty() {
         crate::bail_invalid_basis!(
             "linear term '{term_name}' cannot define a function-space penalty on zero rows"
@@ -63,45 +52,19 @@ fn linear_function_mass(column: ArrayView1<'_, f64>, term_name: &str) -> Result<
     Ok(mass)
 }
 
-/// Build a planned term collection while preserving the caller's resource
-/// policy through the actual basis realization. The policy must reach the
-/// [`BasisWorkspace`]: using it only while lowering the formula spec leaves a
-/// later spatial build free to reverse the routing decision under the library
-/// default.
-pub(crate) fn build_term_collection_design_inner_with_policy(
+/// Build a collection whose spatial centers have already been planned.
+pub fn build_planned_term_collection_design(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
     policy: &gam_runtime::resource::ResourcePolicy,
 ) -> Result<TermCollectionDesign, BasisError> {
-    build_term_collection_design_inner_with_policy_and_plan(
-        data,
-        spec,
-        policy,
-        false,
-        SmoothPenaltyDemand::Realize,
-    )
+    build_planned_term_collection(data, spec, policy, SmoothPenaltyDemand::Realize)
 }
 
-/// Build a collection whose sweep-level spatial geometry has already been planned.
-pub fn build_planned_term_collection_design_inner_with_policy(
+fn build_planned_term_collection(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
     policy: &gam_runtime::resource::ResourcePolicy,
-) -> Result<TermCollectionDesign, BasisError> {
-    build_term_collection_design_inner_with_policy_and_plan(
-        data,
-        spec,
-        policy,
-        true,
-        SmoothPenaltyDemand::Realize,
-    )
-}
-
-fn build_term_collection_design_inner_with_policy_and_plan(
-    data: ArrayView2<'_, f64>,
-    spec: &TermCollectionSpec,
-    policy: &gam_runtime::resource::ResourcePolicy,
-    spatial_plan_is_resolved: bool,
     demand: SmoothPenaltyDemand,
 ) -> Result<TermCollectionDesign, BasisError> {
     use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
@@ -110,18 +73,15 @@ fn build_term_collection_design_inner_with_policy_and_plan(
     let p_intercept = usize::from(term_collection_has_global_intercept(spec));
     let p_lin = spec.linear_terms.len();
 
-    // Smooth construction, random-effect construction, and linear-column
-    // extraction are independent at this stage. Run them concurrently, but keep
-    // each result in spec order so the final global layout remains stable:
-    // [intercept | linear | random_effects | smooth].
-    let (smooth_raw_result, (random_blocks_result, linear_block_result)) = rayon::join(
+    let (locals, (random_blocks_result, linear_block_result)) = rayon::join(
         || {
-            let mut ws = crate::basis::BasisWorkspace::with_policy(policy.clone());
-            if spatial_plan_is_resolved {
-                build_smooth_design_from_planned_terms(data, &spec.smooth_terms, &mut ws, demand)
-            } else {
-                build_smooth_design_withworkspace_unvalidated(data, &spec.smooth_terms, &mut ws)
-            }
+            spec.smooth_terms
+                .par_iter()
+                .map(|term| -> Result<_, BasisError> {
+                    let mut workspace = crate::basis::BasisWorkspace::with_policy(policy.clone());
+                    build_single_local_smooth_term_for(data, term, &mut workspace, demand)
+                })
+                .collect::<Result<Vec<_>, _>>()
         },
         || {
             rayon::join(
@@ -136,25 +96,9 @@ fn build_term_collection_design_inner_with_policy_and_plan(
                         return Ok(None);
                     }
 
-                    // Fill the final block one column at a time. Collecting all
-                    // realised columns first retained a second O(n * p_lin)
-                    // dense payload while `out` was allocated.
                     let mut out = Array2::<f64>::zeros((n, p_lin));
                     for (j, linear) in spec.linear_terms.iter().enumerate() {
-                            // `:` interactions carry multiple feature columns; the
-                            // materialized column is their elementwise product
-                            // (a plain main effect has a single column), gated by
-                            // any categorical-level indicators for a factor-aware
-                            // `factor:x` expansion. `realized_design_column`
-                            // validates bounds and is the single authority every
-                            // design path (this one, the incremental realizer in
-                            // `build_term_collection_fixed_blocks`, and the
-                            // marginal-slope rank check) shares so they agree on
-                            // every interaction.
-                            let column = linear
-                                .realized_design_column(data)
-                                .map_err(BasisError::InvalidInput)?;
-                        out.column_mut(j).assign(&column);
+                        out.column_mut(j).assign(&linear.realized_design_column(data)?);
                     }
                     Ok(Some(out))
                 },
@@ -162,19 +106,11 @@ fn build_term_collection_design_inner_with_policy_and_plan(
         },
     );
 
-    let smooth_raw = smooth_raw_result?;
+    let locals = locals?;
     let random_blocks = random_blocks_result?;
     let linear_block = linear_block_result?;
-    // Reuse the TRAINING-time mass when this spec has already been through
-    // `freeze_term_collection_from_design` (predict/rebuild calls always pass
-    // the frozen `resolvedspec`). Recomputing from `block.column(j)` here would
-    // use whatever rows THIS call happens to be building over — a held-out
-    // grid, a handful of group/class anchors, a single test row — where a
-    // covariate that varies fine across the training set can easily look
-    // constant by chance. Only the very first, fit-time build (before the
-    // spec is frozen, so `frozen_function_mass` is still `None`) computes the
-    // mass fresh from `data`, which is right: at fit time `data` IS the
-    // training rows, so a genuine identifiability failure is real (#1561).
+    // A frozen spec keeps the mass of its training rows: a covariate that varies over those
+    // can be constant on the rows of a prediction (#1561).
     let linear_function_masses = match linear_block.as_ref() {
         Some(block) => spec
             .linear_terms
@@ -193,43 +129,32 @@ fn build_term_collection_design_inner_with_policy_and_plan(
         None => Vec::new(),
     };
 
-    let (smooth, affine_offset) = apply_global_smooth_identifiability(
-        smooth_raw,
-        data,
-        &spec.linear_terms,
-        &spec.smooth_terms,
-        demand,
-    )?;
+    let (smooth, affine_offset) =
+        place_smooth_terms(data, &spec.linear_terms, &spec.smooth_terms, locals, demand)?;
 
-    let p_rand: usize = random_blocks.iter().map(|b| b.num_groups).sum();
+    let p_rand: usize = random_blocks.iter().map(|block| block.width).sum();
     let p_smooth = smooth.total_smooth_cols();
     let p_total = p_intercept + p_lin + p_rand + p_smooth;
 
-    let mut linear_ranges = Vec::<(String, Range<usize>)>::with_capacity(p_lin);
-    for (j, linear) in spec.linear_terms.iter().enumerate() {
-        let col = p_intercept + j;
-        // Column ranges are in the global (full) coordinate system:
-        // [intercept | linear | random_effects | smooth]
-        linear_ranges.push((linear.name.clone(), col..(col + 1)));
-    }
-
-    // Track random-effect column ranges in the global coordinate system.
-    // Global layout: [intercept(p_intercept) | linear(p_lin) | RE_0(q0) | RE_1(q1) | … | smooth(p_smooth)]
+    // Columns: [intercept | linear | random effects | smooths].
+    let linear_ranges = spec
+        .linear_terms
+        .iter()
+        .enumerate()
+        .map(|(j, linear)| (linear.name.clone(), p_intercept + j..p_intercept + j + 1))
+        .collect::<Vec<_>>();
     let mut random_effect_ranges =
         Vec::<(String, Range<usize>)>::with_capacity(random_blocks.len());
-    let mut random_effect_levels = Vec::<(String, Vec<u64>)>::with_capacity(random_blocks.len());
     let mut exchangeable_ranges = Vec::new();
     let mut col_cursor = p_intercept + p_lin;
     for (block, term) in random_blocks.iter().zip(&spec.random_effect_terms) {
-        let q = block.num_groups;
-        let end = col_cursor + q;
+        let end = col_cursor + block.width;
         // A term that tolerates an unseen level predicts it from the prior: its
         // levels are draws from that prior. A fixed factor's are not.
         if term.lenient_unseen {
             exchangeable_ranges.push(col_cursor..end);
         }
-        random_effect_ranges.push((block.name.clone(), col_cursor..end));
-        random_effect_levels.push((block.name.clone(), block.kept_levels.clone()));
+        random_effect_ranges.push((term.name.clone(), col_cursor..end));
         col_cursor = end;
     }
     for (term, spec) in smooth.terms.iter().zip(&spec.smooth_terms) {
@@ -239,241 +164,85 @@ fn build_term_collection_design_inner_with_policy_and_plan(
         }
     }
 
-    // ── Assemble the full DesignMatrix ────────────────────────────────
-    //
-    // Always use a BlockDesignOperator with per-term blocks.  The full
-    // (n, p_total) dense matrix is NEVER materialized:
-    //
-    //   Block 0:     Intercept — zero storage, implicit all-ones column
-    //   Block 1:     Linear terms — (n, p_lin) extracted from data
-    //   Blocks 2..k: Random-effect operators — O(n) one-hot, no dense storage
-    //   Blocks k+1..: Per-smooth-term dense blocks — each (n, p_term)
-    //
-    // Splitting smooth terms into per-term blocks means cross-block grams
-    // are small O(p_i × p_j) BLAS operations.  Tensor product terms with
-    // Kronecker structure become DesignBlock::Operator, avoiding the full
-    // n × ∏q_j materialization.
-
+    // One block per term: the n×p matrix is never formed, and the cross products between
+    // blocks stay small.
     let mut blocks = Vec::<DesignBlock>::new();
-
-    // Block 0: intercept — zero storage. An anchored B-spline (one *or* two
-    // sided) consumes the absolute level at its pinned endpoint(s), so a free
-    // intercept would float the whole curve off the pin and violate the
-    // structural anchor.
     if p_intercept == 1 {
         blocks.push(DesignBlock::Intercept(n));
     }
-
-    // Block 1: linear terms.
     if let Some(lin_block) = linear_block {
         blocks.push(DesignBlock::Dense(
             gam_linalg::matrix::DenseDesignMatrix::from(lin_block),
         ));
     }
-
-    // Blocks: random-effect operators — O(n) implicit one-hot.
     for block in &random_blocks {
-        let re_op = RandomEffectOperator::new(block.group_ids.clone(), block.num_groups);
-        blocks.push(DesignBlock::RandomEffect(Arc::new(re_op)));
+        blocks.push(block.design()?);
     }
-
-    // Blocks: per-smooth-term.  Each smooth term gets its own block so that
-    // cross-block grams are tiny. Tensor terms can stay operator-backed all
-    // the way from basis construction; dense smooth terms stay dense.
     if p_smooth > 0 {
-        for term_design in &smooth.term_designs {
-            match term_design {
-                DesignMatrix::Dense(dense) => blocks.push(DesignBlock::Dense(dense.clone())),
-                DesignMatrix::Sparse(sparse) => blocks.push(DesignBlock::Sparse(sparse.clone())),
-            }
-        }
+        blocks.extend(smooth.term_designs.iter().map(|design| match design {
+            DesignMatrix::Dense(dense) => DesignBlock::Dense(dense.clone()),
+            DesignMatrix::Sparse(sparse) => DesignBlock::Sparse(sparse.clone()),
+        }));
     }
-
     let design = assemble_term_collection_design_matrix(n, blocks)?;
 
-    let mut penalties = Vec::<BlockwisePenalty>::new();
-    let mut nullspace_dims = Vec::<usize>::new();
-    let mut penaltyinfo = Vec::<PenaltyBlockInfo>::new();
-    let mut dropped_penaltyinfo = Vec::<DroppedPenaltyBlockInfo>::new();
-    let mut coefficient_lower_bounds = Array1::<f64>::from_elem(p_total, f64::NEG_INFINITY);
-    let mut any_bounds = false;
-    let mut linear_constraintrows = Vec::<Array1<f64>>::new();
-    let mut linear_constraint_b = Vec::<f64>::new();
-
-    for (j, linear) in spec.linear_terms.iter().enumerate() {
-        let col = p_intercept + j;
-        if let Some(lb) = linear.coefficient_min {
-            let mut row = Array1::<f64>::zeros(p_total);
-            row[col] = 1.0;
-            linear_constraintrows.push(row);
-            linear_constraint_b.push(lb);
+    let mut penalties = Vec::new();
+    let mut nullspace_dims = Vec::new();
+    let mut penaltyinfo = Vec::new();
+    let mut own = |penalty: BlockwisePenalty, nullity: usize, name: Option<String>, info| {
+        penaltyinfo.push(PenaltyBlockInfo {
+            global_index: penalties.len(),
+            termname: name,
+            penalty: info,
+        });
+        penalties.push(penalty);
+        nullspace_dims.push(nullity);
+    };
+    // A ridge is its own matrix, not an accumulated Gram, so it has no factor to carry.
+    let ridge_info = |source: String, original_index: usize, effective_rank: usize| {
+        ActivePenaltyInfo {
+            source: PenaltySource::Other(source),
+            original_index,
+            effective_rank,
+            normalization_scale: 1.0,
+            structural_null_frame: None,
+            energy_factor: None,
         }
-        if let Some(ub) = linear.coefficient_max {
-            let mut row = Array1::<f64>::zeros(p_total);
-            row[col] = -1.0;
-            linear_constraintrows.push(row);
-            linear_constraint_b.push(-ub);
-        }
-    }
-
-    // Every non-intercept effect owns one independent REML coordinate. For a
-    // scalar linear basis `b_j`, the physical null-recovery penalty is its
-    // empirical function Gram `G_j = n⁻¹b_jᵀb_j`, so `β_j²G_j` is exactly the
-    // mean squared fitted effect. Under a harmless rescaling `b_j -> c b_j`,
-    // `β_j -> β_j/c`, the quadratic functional is unchanged. Keeping each
-    // term in its own one-column block also lets REML remove unsupported
-    // effects independently instead of forcing unrelated slopes to share λ.
+    };
+    // Every linear effect has a smoothing parameter of its own, so REML can remove one
+    // without the others. Its penalty is the mean squared effect `β²·n⁻¹bᵀb`, which does not
+    // depend on the units of `b`. A `bounded()` coefficient instead has a unit ridge on its
+    // logit, which has no units, and the bounded fit applies it there.
     //
-    // A `bounded()` coefficient under the default shrinkage prior instead owns
-    // a unit ridge on its latent logit coordinate, centred at the null. The
-    // latent coordinate is dimensionless, so the unit scale carries no
-    // covariate units; the bounded fit applies this block in latent space.
-    //
-    // `LinearTermSpec::owns_penalty_block` is the one statement of which
-    // terms own a block here; `TermCollectionSpec::random_effect_penalty_index`
-    // reads the same predicate to locate a random-effect ridge in a saved fit.
+    // `TermCollectionSpec::random_effect_penalty_index` finds a random effect's ridge in a
+    // saved fit by counting the terms that `owns_penalty_block` names here.
     for (j, linear) in spec.linear_terms.iter().enumerate() {
         if !linear.owns_penalty_block() {
             continue;
         }
-        // A `double_penalty` term always has its function mass here; the
-        // remaining owners are bounded-shrinkage coefficients.
-        let (mass, source) = match linear_function_masses.get(j).copied().flatten() {
+        let (mass, source) = match linear_function_masses[j] {
             Some(function_mass) => (function_mass, "LinearTermRidge"),
-            None if !linear.double_penalty => (1.0, BOUNDED_SHRINKAGE_PENALTY_SOURCE),
-            None => {
-                return Err(BasisError::InvalidInput(format!(
-                    "linear term '{}' owns a function-mass ridge but its mass was not realized",
-                    linear.name,
-                )));
-            }
+            None => (1.0, BOUNDED_SHRINKAGE_PENALTY_SOURCE),
         };
-        let col = p_intercept + j;
-        let global_index = penalties.len();
-        penalties.push(BlockwisePenalty::new(
-            col..(col + 1),
-            Array2::from_elem((1, 1), mass),
-        ));
-        nullspace_dims.push(0);
-        penaltyinfo.push(PenaltyBlockInfo {
-            global_index,
-            termname: Some(linear.name.clone()),
-            penalty: ActivePenaltyInfo {
-                source: PenaltySource::Other(source.to_string()),
-                original_index: j,
-                effective_rank: 1,
-                normalization_scale: 1.0,
-                kronecker_factors: None,
-                structural_null_frame: None,
-                // A unit ridge is its own authoritative matrix, not an
-                // accumulated Gram, so there is no factor missing here.
-                energy_factor: None,
-            },
-        });
+        let penalty =
+            BlockwisePenalty::new(linear_ranges[j].1.clone(), Array2::from_elem((1, 1), mass));
+        own(penalty, 0, Some(linear.name.clone()), ridge_info(source.to_string(), j, 1));
     }
-
-    for (re_idx, (name, range)) in random_effect_ranges.iter().enumerate() {
-        let block_size = range.len();
-        let global_index = penalties.len();
-        penalties.push(BlockwisePenalty::ridge(range.clone(), 1.0));
-        nullspace_dims.push(0);
-        penaltyinfo.push(PenaltyBlockInfo {
-            global_index,
-            termname: Some(name.clone()),
-            penalty: ActivePenaltyInfo {
-                source: PenaltySource::Other(format!("RandomEffectRidge({name})")),
-                original_index: re_idx,
-                effective_rank: block_size,
-                normalization_scale: 1.0,
-                kronecker_factors: None,
-                structural_null_frame: None,
-                // A unit ridge is its own authoritative matrix, not an
-                // accumulated Gram, so there is no factor missing here.
-                energy_factor: None,
-            },
-        });
-    }
-
-    if smooth.penaltyinfo.len() != smooth.penalties.len() {
-        gam_problem::bail_invalid_basis!(
-            "smooth penalty metadata mismatch: penalties={}, metadata={}",
-            smooth.penalties.len(),
-            smooth.penaltyinfo.len()
-        );
+    for (j, (block, (name, range))) in random_blocks.iter().zip(&random_effect_ranges).enumerate() {
+        let info = ridge_info(format!("RandomEffectRidge({name})"), j, range.len());
+        own(block.penalty(range.clone()), 0, Some(name.clone()), info);
     }
     let smooth_start = p_intercept + p_lin + p_rand;
-    for ((bp_smooth, &ns), localinfo) in smooth
-        .penalties
-        .iter()
-        .zip(smooth.nullspace_dims.iter())
-        .zip(smooth.penaltyinfo.iter())
-    {
-        let global_index = penalties.len();
-        // Offset the per-term block range from smooth-local to model-global.
-        let offset_range =
-            (bp_smooth.col_range.start + smooth_start)..(bp_smooth.col_range.end + smooth_start);
-        penalties.push(BlockwisePenalty { col_range: offset_range, ..bp_smooth.clone() });
-        nullspace_dims.push(ns);
-        penaltyinfo.push(PenaltyBlockInfo {
-            global_index,
-            termname: localinfo.termname.clone(),
-            penalty: localinfo.penalty.clone(),
-        });
-    }
-    dropped_penaltyinfo.extend(smooth.dropped_penaltyinfo.iter().cloned());
-
-    assert_eq!(
-        penalties.len(),
-        nullspace_dims.len(),
-        "term-collection penalty/nullspace bookkeeping diverged"
-    );
-    assert_eq!(
-        penalties.len(),
-        penaltyinfo.len(),
-        "term-collection penalty metadata bookkeeping diverged"
-    );
-
-    if let Some(lb_smooth) = smooth.coefficient_lower_bounds.as_ref() {
-        let start = p_intercept + p_lin + p_rand;
-        coefficient_lower_bounds
-            .slice_mut(s![start..(start + p_smooth)])
-            .assign(lb_smooth);
-        any_bounds = true;
-    }
-    if let Some(lin_smooth) = smooth.linear_constraints.as_ref() {
-        let mut a_global = Array2::<f64>::zeros((lin_smooth.a.nrows(), p_total));
-        let start = p_intercept + p_lin + p_rand;
-        a_global
-            .slice_mut(s![.., start..(start + p_smooth)])
-            .assign(&lin_smooth.a);
-        for r in 0..a_global.nrows() {
-            linear_constraintrows.push(a_global.row(r).to_owned());
-            linear_constraint_b.push(lin_smooth.b[r]);
+    for term in &smooth.terms {
+        let columns = smooth_start + term.coeff_range.start..smooth_start + term.coeff_range.end;
+        for active in &term.active_penalties {
+            let penalty = BlockwisePenalty::from_active(columns.clone(), active);
+            own(penalty, active.nullity, Some(term.name.clone()), active.info.clone());
         }
     }
 
-    // Canonical constraint path: convert any explicit lower bounds into linear
-    // inequalities and merge into the global constraint matrix. This keeps fitting
-    // behavior independent of user-facing lower-bound options.
-    let lower_bound_constraints = if any_bounds {
-        linear_constraints_from_lower_bounds_global(&coefficient_lower_bounds)
-    } else {
-        None
-    };
-    let explicit_linear_constraints = if linear_constraintrows.is_empty() {
-        None
-    } else {
-        let mut a = Array2::<f64>::zeros((linear_constraintrows.len(), p_total));
-        for (i, row) in linear_constraintrows.iter().enumerate() {
-            a.row_mut(i).assign(row);
-        }
-        Some(LinearInequalityConstraints {
-            a,
-            b: Array1::from_vec(linear_constraint_b),
-        })
-    };
     let linear_constraints =
-        merge_linear_constraints_global(explicit_linear_constraints, lower_bound_constraints)?;
+        collection_linear_constraints(&spec.linear_terms, p_intercept, &smooth, p_total);
 
     Ok(TermCollectionDesign {
         design,
@@ -481,37 +250,22 @@ fn build_term_collection_design_inner_with_policy_and_plan(
         penalties,
         nullspace_dims,
         penaltyinfo,
-        dropped_penaltyinfo,
-        coefficient_lower_bounds: if any_bounds {
-            Some(coefficient_lower_bounds)
-        } else {
-            None
-        },
         linear_constraints,
         intercept_range: 0..p_intercept,
         linear_ranges,
         linear_function_masses,
         random_effect_ranges,
         exchangeable_ranges,
-        random_effect_levels,
+        random_effect_cells: random_blocks.into_iter().map(|block| block.frozen).collect(),
         smooth,
     })
 }
 
 /// Whether the design leads with the global all-ones intercept column: the
-/// formula kept its intercept and no anchored B-spline pins the level.
+/// formula kept its intercept and no anchored end of a smooth sets the level.
 pub fn term_collection_has_global_intercept(spec: &TermCollectionSpec) -> bool {
-    matches!(spec.level, ModelLevel::Intercept) && !term_collection_has_anchored_bspline(spec)
-}
-
-/// Whether any smooth term carries an anchored B-spline endpoint (one *or* two
-/// sided). Such a term fixes the function's absolute level through its endpoint
-/// pin, so it becomes the model's level gauge: the global intercept is
-/// suppressed and the term is not additionally sum-to-zero centered.
-pub fn term_collection_has_anchored_bspline(spec: &TermCollectionSpec) -> bool {
-    spec.smooth_terms
-        .iter()
-        .any(|term| smooth_basis_has_anchored_bspline(&term.basis))
+    matches!(spec.level, ModelLevel::Intercept)
+        && !spec.smooth_terms.iter().any(|term| anchored_end_sets_the_level(&term.basis))
 }
 
 /// Whether any smooth term realizes an inhomogeneous endpoint anchor and thus
@@ -519,59 +273,36 @@ pub fn term_collection_has_anchored_bspline(spec: &TermCollectionSpec) -> bool {
 pub fn term_collection_has_nonzero_anchor(spec: &TermCollectionSpec) -> bool {
     spec.smooth_terms
         .iter()
-        .any(|term| smooth_basis_has_nonzero_anchor(&term.basis))
+        .any(|term| any_boundary_conditions(&term.basis, &|ends| ends.has_nonzero_anchor()))
 }
 
-fn smooth_basis_has_nonzero_anchor(basis: &SmoothBasisSpec) -> bool {
+/// Whether the conditions at the ends of some B-spline of `basis` satisfy `holds`.
+fn any_boundary_conditions(
+    basis: &SmoothBasisSpec,
+    holds: &dyn Fn(&crate::basis::BSplineBoundaryConditions) -> bool,
+) -> bool {
     match basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => smooth_basis_has_nonzero_anchor(inner),
-        SmoothBasisSpec::BSpline1D { spec, .. } => spec.boundary_conditions.has_nonzero_anchor(),
-        SmoothBasisSpec::BySmooth { smooth, .. } => smooth_basis_has_nonzero_anchor(smooth),
-        SmoothBasisSpec::TensorBSpline { spec, .. } => spec
-            .marginalspecs
-            .iter()
-            .any(|marginal| marginal.boundary_conditions.has_nonzero_anchor()),
-        SmoothBasisSpec::FactorSmooth { spec } => {
-            spec.marginal.boundary_conditions.has_nonzero_anchor()
+        SmoothBasisSpec::ByVariable { inner, .. } => any_boundary_conditions(inner, holds),
+        SmoothBasisSpec::BSpline1D { spec, .. } => holds(&spec.boundary_conditions),
+        SmoothBasisSpec::TensorBSpline { spec, .. } => {
+            spec.marginalspecs.iter().any(|marginal| holds(&marginal.boundary_conditions))
         }
-        SmoothBasisSpec::ThinPlate { .. }
-        | SmoothBasisSpec::Sphere { .. }
-        | SmoothBasisSpec::ConstantCurvature { .. }
-        | SmoothBasisSpec::Matern { .. }
-        | SmoothBasisSpec::MeasureJet { .. }
-        | SmoothBasisSpec::Duchon { .. }
-        | SmoothBasisSpec::Pca { .. } => false,
+        SmoothBasisSpec::FactorSmooth { spec } => holds(&spec.marginal.boundary_conditions),
+        _ => false,
     }
 }
 
-fn smooth_basis_has_anchored_bspline(basis: &SmoothBasisSpec) -> bool {
+/// Whether an anchored end of this smooth fixes the level of the fitted function. An
+/// intercept beside it would float the curve off its pin.
+///
+/// The curves of a factor `by=` do so for every level. The coefficient of a numeric `by=`
+/// and the deviations of a factor smooth are pinned themselves and leave the level free.
+pub(crate) fn anchored_end_sets_the_level(basis: &SmoothBasisSpec) -> bool {
     match basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
-            smooth_basis_has_anchored_bspline(inner)
-        }
-        SmoothBasisSpec::BSpline1D { spec, .. } => {
-            bspline_conditions_have_anchor(&spec.boundary_conditions)
-        }
-        SmoothBasisSpec::BySmooth { smooth, .. } => smooth_basis_has_anchored_bspline(smooth),
-        SmoothBasisSpec::TensorBSpline { spec, .. } => spec
-            .marginalspecs
-            .iter()
-            .any(|marginal| bspline_conditions_have_anchor(&marginal.boundary_conditions)),
-        SmoothBasisSpec::FactorSmooth { .. }
-        | SmoothBasisSpec::ThinPlate { .. }
-        | SmoothBasisSpec::Sphere { .. }
-        | SmoothBasisSpec::ConstantCurvature { .. }
-        | SmoothBasisSpec::Matern { .. }
-        | SmoothBasisSpec::MeasureJet { .. }
-        | SmoothBasisSpec::Duchon { .. }
-        | SmoothBasisSpec::Pca { .. } => false,
+        SmoothBasisSpec::ByVariable { by: ByVariableSpec::Numeric, .. }
+        | SmoothBasisSpec::FactorSmooth { .. } => false,
+        basis => any_boundary_conditions(basis, &|ends| ends.has_anchor()),
     }
-}
-
-fn bspline_conditions_have_anchor(conditions: &crate::basis::BSplineBoundaryConditions) -> bool {
-    conditions.has_anchor()
 }
 
 pub fn build_term_collection_design(
@@ -590,18 +321,21 @@ pub fn build_term_collection_design_with_policy(
     spec: &TermCollectionSpec,
     policy: &gam_runtime::resource::ResourcePolicy,
 ) -> Result<TermCollectionDesign, BasisError> {
+    build_planned_term_collection_design(data, &with_planned_centers(data, spec)?, policy)
+}
+
+/// `spec`, checked against the rows it is built on, with its spatial centers chosen.
+fn with_planned_centers(
+    data: ArrayView2<'_, f64>,
+    spec: &TermCollectionSpec,
+) -> Result<TermCollectionSpec, BasisError> {
     validate_term_collection_finite_inputs(data, spec)?;
-    let mut planned_specs =
-        plan_joint_spatial_centers_for_term_blocks(data, &[spec.smooth_terms.clone()])?;
-    let planned_smooth_terms = planned_specs.pop().ok_or_else(|| {
-        BasisError::InvalidInput(
-            "joint spatial center planner returned no smooth terms for single-spec build"
-                .to_string(),
-        )
-    })?;
-    let mut planned_spec = spec.clone();
-    planned_spec.smooth_terms = planned_smooth_terms;
-    build_term_collection_design_inner_with_policy(data, &planned_spec, policy)
+    let planned =
+        plan_joint_spatial_centers_for_term_blocks(data, std::slice::from_ref(&spec.smooth_terms))?;
+    Ok(TermCollectionSpec {
+        smooth_terms: planned.into_iter().flatten().collect(),
+        ..spec.clone()
+    })
 }
 
 /// Evaluate a fitted (frozen) spec's design and affine offset on new rows.
@@ -615,23 +349,11 @@ pub fn build_term_collection_prediction_design(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
 ) -> Result<TermCollectionPredictionDesign, BasisError> {
-    validate_term_collection_finite_inputs(data, spec)?;
-    let mut planned_specs =
-        plan_joint_spatial_centers_for_term_blocks(data, &[spec.smooth_terms.clone()])?;
-    let planned_smooth_terms = planned_specs.pop().ok_or_else(|| {
-        BasisError::InvalidInput(
-            "joint spatial center planner returned no smooth terms for single-spec build"
-                .to_string(),
-        )
-    })?;
-    let mut planned_spec = spec.clone();
-    planned_spec.smooth_terms = planned_smooth_terms;
     let policy = gam_runtime::resource::ResourcePolicy::default_library();
-    let full = build_term_collection_design_inner_with_policy_and_plan(
+    let full = build_planned_term_collection(
         data,
-        &planned_spec,
+        &with_planned_centers(data, spec)?,
         &policy,
-        true,
         SmoothPenaltyDemand::DesignOnly,
     )?;
     let layout = full.column_layout();
@@ -659,7 +381,7 @@ pub fn frozen_term_collection_layout(
     if let Some(term) = spec
         .random_effect_terms
         .iter()
-        .find(|term| term.frozen_levels.is_none())
+        .find(|term| term.frozen.is_none())
     {
         crate::bail_invalid_basis!(
             "random-effect term '{}' has no frozen levels, so its coefficient width is not a \
@@ -723,12 +445,9 @@ pub fn build_term_prediction_columns(
                 continue;
             }
             let smooth = &spec.smooth_terms[idx];
-            if let Some(chart) = frozen_parametric_residualization(smooth) {
+            if let Some(chart) = &smooth.frozen_parametric_residualization {
                 pending.extend(chart.owner_terms.iter().copied());
-            }
-            if frozen_global_orthogonality(smooth).is_none()
-                && !smooth_has_frozen_identifiability(smooth)
-            {
+            } else if !smooth_has_frozen_identifiability(smooth) {
                 let SmoothStructureAnalysis { term_owners, .. } =
                     ownership.get_or_insert_with(|| analyze_smooth_ownership(&spec.smooth_terms));
                 pending.extend(term_owners[idx].iter().copied());
@@ -873,14 +592,20 @@ pub fn build_term_collection_derivative_design(
         .sum();
 
     // Intercept column: constant ⇒ derivative 0 (already zero).
-    // Random-effect blocks: piecewise-constant group indicators ⇒ 0 (already zero).
 
     // Linear terms: analytic product rule for the realized design column.
     for (j, linear) in spec.linear_terms.iter().enumerate() {
-        let col = p_intercept + j;
-        let derivative = linear_term_derivative_column(data, linear, deriv_col)?;
+        let derivative = column_product_derivative(data, &linear.feature_cols, deriv_col)?;
         if let Some(column) = derivative {
-            d.column_mut(col).assign(&column);
+            d.column_mut(p_intercept + j).assign(&column);
+        }
+    }
+    // The effects of the levels of a factor are constant in every numeric column, their slopes
+    // are not.
+    for (term, (_, range)) in spec.random_effect_terms.iter().zip(&value.random_effect_ranges) {
+        if let Some(product) = column_product_derivative(data, &term.numeric_cols, deriv_col)? {
+            let block = build_random_effect_block(data, term)?;
+            d.slice_mut(s![.., range.clone()]).assign(&block.columns(product.view()));
         }
     }
 
@@ -939,30 +664,6 @@ pub fn build_term_collection_derivative_design(
     })
 }
 
-/// The columns a linear term multiplies together. A factor only chooses its rows.
-fn numeric_factors(linear: &LinearTermSpec) -> Vec<usize> {
-    if linear.categorical_levels.is_empty() {
-        linear.effective_feature_cols()
-    } else {
-        linear.feature_cols.clone()
-    }
-}
-
-/// The product of the columns `cols`; one where there are none.
-fn column_product(data: ArrayView2<'_, f64>, cols: &[usize]) -> Result<Array1<f64>, BasisError> {
-    let mut product = Array1::<f64>::ones(data.nrows());
-    for &col in cols {
-        if col >= data.ncols() {
-            gam_problem::bail_dim_basis!(
-                "feature column {col} out of bounds for {} columns",
-                data.ncols()
-            );
-        }
-        product *= &data.column(col);
-    }
-    Ok(product)
-}
-
 /// The derivative of [`column_product`] in the column `deriv_col`, by the product rule, or
 /// `None` where that column is not a factor.
 fn column_product_derivative(
@@ -978,36 +679,6 @@ fn column_product_derivative(
         let mut others = cols.to_vec();
         others.remove(position);
         derivative += &column_product(data, &others)?;
-    }
-    Ok(Some(derivative))
-}
-
-/// Analytic `∂/∂x_{deriv_col}` of a linear term's realized design column, or `None` when the
-/// term does not depend on `deriv_col`. The level indicators of a factor are constant in it.
-fn linear_term_derivative_column(
-    data: ArrayView2<'_, f64>,
-    linear: &LinearTermSpec,
-    deriv_col: usize,
-) -> Result<Option<Array1<f64>>, BasisError> {
-    let Some(mut derivative) =
-        column_product_derivative(data, &numeric_factors(linear), deriv_col)?
-    else {
-        return Ok(None);
-    };
-    for &(col, level_bits) in &linear.categorical_levels {
-        if col >= data.ncols() {
-            return Err(BasisError::InvalidInput(format!(
-                "linear term '{}' categorical column {col} out of bounds for {} columns",
-                linear.name,
-                data.ncols()
-            )));
-        }
-        let level_bits = gam_data::canonical_level_bits(f64::from_bits(level_bits));
-        for (out, &value) in derivative.iter_mut().zip(data.column(col)) {
-            if gam_data::canonical_level_bits(value) != level_bits {
-                *out = 0.0;
-            }
-        }
     }
     Ok(Some(derivative))
 }
@@ -1045,7 +716,7 @@ fn smooth_term_first_derivative_block(
                 "analytic average-derivative design only supports non-periodic 1-D B-spline \
                  smooths over the differentiated covariate; term '{}' uses unsupported basis {}",
                 termspec.name,
-                smooth_basis_kind_label(other)
+                other.structural_kind()
             )));
         }
     };
@@ -1142,7 +813,7 @@ fn smooth_term_first_derivative_block(
     // The value block is `X·T − C·R` whenever the collection residualized this
     // term (#2747). `M` above already carries `T`; the correction's derivative
     // `C'·R` is the half `M` cannot absorb.
-    let block = match term_value.parametric_residualization.as_ref() {
+    let block = match term_value.collection_gauge.as_ref().map(|gauge| &gauge.chart) {
         None => block,
         Some(chart) => {
             let constraint_derivative = constraint_block_first_derivative(
@@ -1198,29 +869,12 @@ fn constraint_block_first_derivative(
     let n = data.nrows();
     let mut blocks = Vec::<Array2<f64>>::new();
     if chart.has_parametric_block {
-        if let Some((by_col, value_bits)) = factor_by_level_gate(termspec) {
+        if let Some(indicator) = factor_by_level_indicator(data, termspec)? {
             let slope_axes = factor_by_level_slope_axes(linear_terms, termspec);
             let mut derivative = Array2::<f64>::zeros((n, 1 + slope_axes.len()));
-            if slope_axes.contains(&deriv_col) {
-                let p_data = data.ncols();
-                if by_col >= p_data {
-                    gam_problem::bail_dim_basis!(
-                        "factor-by smooth term '{}' by column {by_col} out of bounds for \
-                         {p_data} columns",
-                        termspec.name
-                    );
-                }
-                let by = data.column(by_col);
-                let value_bits = gam_data::canonical_level_bits(f64::from_bits(value_bits));
-                for (j, &axis) in slope_axes.iter().enumerate() {
-                    if axis != deriv_col {
-                        continue;
-                    }
-                    for (row, &value) in by.iter().enumerate() {
-                        if gam_data::canonical_level_bits(value) == value_bits {
-                            derivative[[row, j + 1]] = 1.0;
-                        }
-                    }
+            for (j, &axis) in slope_axes.iter().enumerate() {
+                if axis == deriv_col {
+                    derivative.column_mut(j + 1).assign(&indicator);
                 }
             }
             blocks.push(derivative);
@@ -1279,84 +933,8 @@ fn constraint_block_first_derivative(
     Ok(out)
 }
 
-/// Short human-readable label for a smooth basis variant, used only in the
-/// unsupported-basis error of the analytic average-derivative design.
-fn smooth_basis_kind_label(basis: &SmoothBasisSpec) -> &'static str {
-    match basis {
-        SmoothBasisSpec::BSpline1D { .. } => "BSpline1D",
-        SmoothBasisSpec::TensorBSpline { .. } => "TensorBSpline",
-        SmoothBasisSpec::ByVariable { .. } => "ByVariable",
-        SmoothBasisSpec::FactorSumToZero { .. } => "FactorSumToZero",
-        SmoothBasisSpec::FactorSmooth { .. } => "FactorSmooth",
-        SmoothBasisSpec::BySmooth { .. } => "BySmooth",
-        SmoothBasisSpec::ThinPlate { .. } => "ThinPlate",
-        SmoothBasisSpec::Duchon { .. } => "Duchon",
-        SmoothBasisSpec::Matern { .. } => "Matern",
-        SmoothBasisSpec::Sphere { .. } => "Sphere",
-        SmoothBasisSpec::ConstantCurvature { .. } => "ConstantCurvature",
-        SmoothBasisSpec::MeasureJet { .. } => "MeasureJet",
-        SmoothBasisSpec::Pca { .. } => "Pca",
-    }
-}
-
-/// How one smooth's realized design is made orthogonal to its constraint block.
-///
-/// The two arms are not a preference. A DELETION costs one coefficient direction
-/// per parametric direction and is free only where that direction is inside the
-/// design's span; RESIDUALIZATION costs none and is available always. See the
-/// fork in [`apply_global_smooth_identifiability`] and the derivation on
-/// `crate::basis::parametric_residualization_for_design`.
-enum GlobalIdentifiabilityPlan {
-    /// No constraint block for this term.
-    Absent,
-    /// Every resolvable constraint direction is contained in the design's span,
-    /// so `X·Z` loses nothing. This arm is the pre-`76a520c45` path bit for bit.
-    Delete { block: Array2<f64> },
-    /// At least one direction is not contained: project in row space instead, so
-    /// the model keeps the function the deletion would have removed.
-    Residualize { block: Array2<f64> },
-}
-
-impl GlobalIdentifiabilityPlan {
-    /// The frozen, ψ-independent half of this plan, for export onto the term.
-    fn as_gauge(
-        &self,
-        owner_terms: &[usize],
-        has_parametric_block: bool,
-        local_identifiability_transform: Option<Array2<f64>>,
-        coefficient_transform: Array2<f64>,
-        local_columns: usize,
-        joint_null_rotation: Option<crate::basis::JointNullRotation>,
-    ) -> Option<SmoothCollectionGauge> {
-        let (arm, block) = match self {
-            Self::Absent => return None,
-            Self::Delete { block } => (SmoothCollectionGaugeArm::Delete, block),
-            Self::Residualize { block } => (SmoothCollectionGaugeArm::Residualize, block),
-        };
-        Some(SmoothCollectionGauge {
-            arm,
-            constraint_block: block.clone(),
-            owner_terms: owner_terms.to_vec(),
-            has_parametric_block,
-            local_identifiability_transform,
-            coefficient_transform,
-            local_columns,
-            joint_null_rotation,
-        })
-    }
-}
-
-/// The identifiability chart a basis's own build applied, read off its metadata.
-///
-/// This is `z_local` — the term-local half. After
-/// `realize_smooth_collection_gauge` runs, the metadata carries the
-/// COMPOSITION `z_local · Q · T`, so this must be read BEFORE the gauge composes,
-/// which is exactly where [`SmoothCollectionGauge::local_identifiability_transform`]
-/// is filled from (gam#2760).
-///
-/// Every variant that can carry a chart is listed; the ones that cannot report
-/// `None` by construction rather than through a wildcard, so a new basis family
-/// has to decide this question rather than inherit an answer.
+/// The chart a basis applied to its own columns, as its metadata has it before the collection
+/// composes `T` onto it. A kind without one is listed, so a new kind has to answer.
 fn basis_local_identifiability_transform(metadata: &BasisMetadata) -> Option<Array2<f64>> {
     match metadata {
         BasisMetadata::BSpline1D {
@@ -1395,97 +973,104 @@ fn basis_local_identifiability_transform(metadata: &BasisMetadata) -> Option<Arr
             constraint_transform,
             ..
         } => constraint_transform.clone(),
-        // A `by=` wrapper keeps its inner basis's chart, in the slot
-        // `with_identifiability_transform` composes into.
-        BasisMetadata::BySmooth { inner, .. } => basis_local_identifiability_transform(inner),
-        BasisMetadata::Pca { .. } | BasisMetadata::FactorSmooth { .. } => None,
+        BasisMetadata::Pca { .. }
+        | BasisMetadata::FactorSmooth { .. } => None,
     }
 }
 
-/// One smooth term's realized block, put into a COLLECTION gauge.
-pub struct RealizedCollectionGauge {
-    /// `P_C X_local T0`, represented lazily as `X_local T0 − C R`.
-    pub design: DesignMatrix,
-    /// The coefficient transform this realization applied, for composition into
-    /// the term's basis metadata by the caller.
-    pub coefficient_transform: Array2<f64>,
-    /// The moving row-space correction in the fixed coefficient chart. Both
-    /// arms carry it: away from the reference psi even a `Delete` chart needs a
-    /// nonzero left projection while keeping its right-hand section fixed.
-    pub residualization: crate::basis::ParametricResidualization,
-}
-
-/// Derive the collection's fixed coefficient chart at its reference
-/// realization.
+/// The columns `C` a new smooth gives up to other terms of the model, and the chart `T` that
+/// keeps its block orthogonal to them. `None` when no other term carries anything of it.
 ///
-/// This is the ONLY operation that may choose RRQR/eigenvectors.  A later
-/// spatial-psi replay uses `realize_smooth_collection_gauge` with the chart
-/// stored on [`SmoothCollectionGauge`]; differentiating or replaying freshly
-/// chosen vectors would differentiate a numerical coordinate convention rather
-/// than the statistical smooth (gam#2760).
-///
-/// The arm fixes the realized SPAN as an orthonormal frame; the coordinates
-/// inside it are then balanced against the term's own penalties by
-/// [`penalty_balanced_collection_chart`], because those coordinates are what
-/// every later penalty-rank decision is measured in.
-fn derive_smooth_collection_coefficient_transform(
-    design_local: &DesignMatrix,
-    arm: SmoothCollectionGaugeArm,
-    block: ArrayView2<'_, f64>,
-    block_is_owned: bool,
-    active_penalties: &[ActivePenalty],
-    termname: &str,
-) -> Result<Array2<f64>, BasisError> {
-    let frame = derive_smooth_collection_span_frame(design_local, arm, block, block_is_owned)?;
-    penalty_balanced_collection_chart(design_local, block, frame, active_penalties, termname)
-}
-
-/// The orthonormal coefficient frame of the span a collection arm keeps.
-fn derive_smooth_collection_span_frame(
-    design_local: &DesignMatrix,
-    arm: SmoothCollectionGaugeArm,
-    block: ArrayView2<'_, f64>,
-    block_is_owned: bool,
-) -> Result<Array2<f64>, BasisError> {
-    let derived = match arm {
-        SmoothCollectionGaugeArm::Delete => {
-            orthogonality_transform_for_design(design_local, block, None)
-        }
-        SmoothCollectionGaugeArm::Residualize => {
-            crate::basis::parametric_residualization_for_design(
-                design_local,
-                block,
-                None, // fixed subspace: never use iteration-varying PIRLS weights
-            )
-            .map(|residualization| residualization.coefficient_transform)
-        }
-        // A replayed gauge already CARRIES the `T0` this function exists to
-        // derive, so reaching here means a caller asked for a frame it was
-        // handed (gam#2959). Deriving one would re-decide, on these rows, a
-        // construction the fit already chose — the exact re-decision the arm is
-        // frozen to prevent.
-        SmoothCollectionGaugeArm::Replayed => {
-            crate::bail_invalid_basis!(
-                "collection gauge arm `Replayed` carries its own fixed coefficient chart; \
-                 deriving a span frame for it would re-decide the construction the fit froze"
-            )
-        }
+/// Columns inside the span of the smooth are given up by deleting those directions of its
+/// coefficients, which costs nothing: the other terms keep the functions. Columns outside it
+/// are projected out of the rows, `X − C(CᵀC)⁻CᵀX`, because a deletion would take functions
+/// that no other term has (#2747). `T` is chosen here, once, on the rows of the fit. Chosen
+/// again at every value of a length scale, its eigenvectors would be part of the criterion
+/// (#2760).
+fn new_collection_frame(
+    data: ArrayView2<'_, f64>,
+    linear_terms: &[LinearTermSpec],
+    termspec: &SmoothTermSpec,
+    owners: Vec<(usize, &DesignMatrix)>,
+    local: &LocalSmoothTermBuild,
+) -> Result<Option<(Array2<f64>, ParametricResidualizationChart)>, BasisError> {
+    use rayon::iter::{IntoParallelIterator, ParallelIterator};
+    // Relative cross product above which two blocks share columns.
+    const OVERLAP_REL_RESIDUAL_TOL: f64 = 1e-10;
+    let basis = &termspec.basis;
+    // `ti()` and `bs="sz"` took the main effects out of their coefficients. Off a grid their
+    // columns keep a small projection on those of `s(x)`, and projecting that out as well
+    // takes part of the interaction (#1470).
+    let owners = if basis.is_marginally_centered_tensor() || basis.is_sum_to_zero_factor_smooth() {
+        Vec::new()
+    } else {
+        owners
     };
-    match derived {
-        Ok(transform) => Ok(transform),
-        // The design lies wholly inside a constraint block that other terms of
-        // the model carry, so it adds no function they do not already fit: every
-        // one of its coefficient directions is unidentified, and the realized
-        // block keeps none of them. This is the spectral frame's drop-the-null-
-        // directions rule at its extreme.
-        Err(BasisError::ConstraintNullspaceCollapsed { .. }) if block_is_owned => {
-            Ok(Array2::zeros((design_local.ncols(), 0)))
-        }
-        Err(error) => Err(error),
+    let (owner_terms, owner_blocks): (Vec<_>, Vec<_>) = owners
+        .into_par_iter()
+        .map(|(idx, block)| {
+            design_cross_relative_residual(&local.design, block).map(|rel| (idx, block, rel))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|(.., rel)| *rel > OVERLAP_REL_RESIDUAL_TOL)
+        .map(|(idx, block, _)| (idx, block))
+        .unzip();
+    let by_level = factor_by_level_gate(termspec).is_some();
+    let has_parametric_block = by_level
+        || smooth_requires_parametric_orthogonality(basis)
+        || !parametric_products(linear_terms, termspec).is_empty();
+    let block =
+        build_constraint_block(data, linear_terms, termspec, has_parametric_block, &owner_blocks)?;
+    if block.ncols() == 0 {
+        return Ok(None);
     }
+    let projector = FixedRowSpaceProjector::from_constraint_block(block.view())?;
+    let delete = projector.is_spanned_by(&local.design)?;
+    // Such a smooth may keep no coefficient at all, because other terms carry the whole block:
+    // the factor and the slopes of its levels do for a `by=` level, other smooths for the
+    // directions deleted in their favour.
+    let block_is_owned = by_level || (delete && !owner_terms.is_empty());
+    let frame = if delete {
+        coefficients_orthogonal_to(&local.design, block.view())
+    } else {
+        Ok(Array2::eye(local.design.ncols()))
+    };
+    let chart = frame.and_then(|frame| {
+        penalty_balanced_collection_chart(
+            &local.design,
+            &projector,
+            block_is_owned,
+            frame,
+            &local.active_penalties,
+            &termspec.name,
+        )
+    });
+    let coefficient_transform = match chart {
+        Err(BasisError::ConstraintNullspaceCollapsed { .. }) if block_is_owned => {
+            Array2::zeros((local.design.ncols(), 0))
+        }
+        chart => chart?,
+    };
+    let correction = Array2::zeros((block.ncols(), coefficient_transform.ncols()));
+    let chart = ParametricResidualizationChart {
+        owner_terms,
+        has_parametric_block,
+        coefficient_transform,
+        correction,
+        correction_is_stale: true,
+    };
+    Ok(Some((block, chart)))
 }
 
-/// Choose the collection chart's coordinates inside the span `frame` keeps.
+/// Choose the collection chart: the directions of the span of `frame` that the rows see or a
+/// penalty charges, and their coordinates.
+///
+/// A direction that neither sees is nothing the fit can tell from zero, and it goes. One that
+/// only a penalty charges stays: a spline whose support lies in a gap of the data, or outside
+/// the range of one level of a factor. The penalty says how the curve runs there. Without that
+/// spline its coefficient is zero, the curve falls towards zero in the gap, and the span has no
+/// straight line any more, so the roughness charges the line the data show.
 ///
 /// The chart is frozen at the reference realization and every later trial of
 /// the term's basis parameters is read in it: the penalties are re-evaluated
@@ -1496,7 +1081,7 @@ fn derive_smooth_collection_span_frame(
 /// absolute coefficient size. With
 ///
 /// `G = (P_C X F)ᵀ(P_C X F)`, `P_k = Fᵀ S_k F`, `M = G + ‖G‖₂ Σ_k P_k/‖P_k‖₂`,
-/// `M = VΛVᵀ`, `T = F V Λ^{-1/2}` (so `TᵀMT = I`):
+/// `M = VΛVᵀ`, `T = F V Λ^{-1/2}` (so `TᵀMT = I`), over the `Λ` above the rounding of `M`:
 ///
 /// * **Design scale.** `TᵀGT ≤ TᵀMT = I`, so no realized column carries more
 ///   than unit energy on the fit rows. A direction the rows barely see but a
@@ -1521,22 +1106,31 @@ fn derive_smooth_collection_span_frame(
 /// `T` is invariant to rescaling the design and to rescaling each penalty
 /// independently, and to the choice of orthonormal basis for the span, so no
 /// constant here is a tuning choice. With no penalty there is nothing to
-/// balance and the frame is kept.
+/// balance, and `T` is an orthonormal frame of what the rows see.
+///
+/// When `G` is the rounding of `P_C X F` alone, terms of the model already fit
+/// everything this one can (the smooth of a factor level with one row), and an
+/// owned block keeps no coefficient.
 fn penalty_balanced_collection_chart(
     design_local: &DesignMatrix,
-    block: ArrayView2<'_, f64>,
+    projector: &FixedRowSpaceProjector,
+    block_is_owned: bool,
     frame: Array2<f64>,
     active_penalties: &[ActivePenalty],
     termname: &str,
 ) -> Result<Array2<f64>, BasisError> {
     use gam_linalg::faer_ndarray::{FaerEigh, fast_ab, fast_atb};
     let p = design_local.ncols();
-    if frame.ncols() == 0 || active_penalties.is_empty() {
+    if frame.ncols() == 0 {
         return Ok(frame);
     }
     let top_eigenvalue = |matrix: &Array2<f64>| -> Result<f64, BasisError> {
-        let (eigenvalues, _) =
-            FaerEigh::eigh(matrix, faer::Side::Lower).map_err(BasisError::LinalgError)?;
+        if matrix.iter().any(|value| !value.is_finite()) {
+            crate::bail_invalid_basis!(
+                "collection chart for term '{termname}': a penalty or the design is not finite on the kept span"
+            );
+        }
+        let (eigenvalues, _) = matrix.eigh(faer::Side::Lower).map_err(BasisError::LinalgError)?;
         Ok(eigenvalues.iter().copied().fold(0.0_f64, f64::max))
     };
     let symmetrized = |matrix: Array2<f64>| (&matrix + &matrix.t()) * 0.5;
@@ -1551,249 +1145,211 @@ fn penalty_balanced_collection_chart(
         }
         let restricted = symmetrized(fast_atb(&frame, &fast_ab(&penalty.matrix, &frame)));
         let norm = top_eigenvalue(&restricted)?;
-        if !norm.is_finite() {
-            crate::bail_invalid_basis!(
-                "collection chart for term '{termname}': a penalty restricted to the kept span is not finite"
-            );
-        }
         // A penalty that vanishes on the kept span restricts to the rounding of the congruence
         // `FᵀSF` alone: with `F` orthonormal each entry is two length-`p` accumulations over
-        // `S`, so its spectrum is resolved only to `γ_{2p}·‖S‖₂`. Its top eigenvalue is then
+        // `S`, so its spectrum is resolved only to `γ_{2p}·‖S‖_F`. Its top eigenvalue is then
         // that rounding, and dividing by it lifts the rounding's negative eigenvalues to O(1),
         // which is how `y ~ s(x) + te(x, z)` built a balanced metric with eigenvalue −3.48. Such a
         // penalty charges nothing on the span and contributes nothing to `M`.
-        let full_norm = top_eigenvalue(&symmetrized(penalty.matrix.clone()))?;
-        let congruence_band =
-            gam_linalg::roundoff::accumulation_growth(2 * p) * full_norm.abs();
+        let full_norm = penalty.matrix.iter().map(|value| value * value).sum::<f64>().sqrt();
+        let congruence_band = gam_linalg::roundoff::accumulation_growth(2 * p) * full_norm;
         if norm > congruence_band {
             penalty_sum.scaled_add(1.0 / norm, &restricted);
         }
     }
     let realized = apply_smooth_transform_to_design(design_local.clone(), &frame, termname)?;
-    let projector = crate::basis::FixedRowSpaceProjector::from_constraint_block(block)?;
-    let row_space_correction = projector.row_space_correction(&realized, termname)?;
-    let realized =
-        subtract_row_space_correction(realized, block, row_space_correction.view(), termname)?;
-    let mut gram = Array2::<f64>::zeros((frame.ncols(), frame.ncols()));
-    for start in (0..realized.nrows()).step_by(crate::basis::DESIGN_CROSS_CHUNK_SIZE) {
-        let end = (start + crate::basis::DESIGN_CROSS_CHUNK_SIZE).min(realized.nrows());
-        let chunk = realized
-            .try_row_chunk(start..end)
-            .map_err(|e| BasisError::InvalidInput(e.to_string()))?;
-        gram += &fast_atb(&chunk, &chunk);
-    }
-    let gram = symmetrized(gram);
+    let gram = projector.complement_gram(&realized)?;
     let design_scale = top_eigenvalue(&gram)?;
-    let metric = &gram + &(penalty_sum * design_scale);
-    let (eigenvalues, eigenvectors) =
-        FaerEigh::eigh(&metric, faer::Side::Lower).map_err(BasisError::LinalgError)?;
-    // `M ⪰ FᵀGF`, which the arm kept strictly above its rank tolerance, so a
-    // non-positive eigenvalue here means the inputs are not what they claim.
-    if let Some(bad) = eigenvalues.iter().find(|value| !(value.is_finite() && **value > 0.0)) {
-        crate::bail_invalid_basis!(
-            "collection chart for term '{termname}': the balanced metric on the kept span has eigenvalue {bad:e}"
-        );
+    // Each entry of `P_C X F` accumulates over `p` columns and `n` rows of `X`.
+    let rounding = gam_linalg::roundoff::accumulation_growth(2 * (p + realized.nrows()));
+    if block_is_owned && design_scale.sqrt() <= rounding * design_frobenius_norm(design_local)? {
+        return Ok(Array2::zeros((p, 0)));
     }
-    let mut balance = eigenvectors;
-    for (mut column, &value) in balance.columns_mut().into_iter().zip(eigenvalues.iter()) {
-        column /= value.sqrt();
+    let metric = &gram + &(penalty_sum * design_scale);
+    let mut balance = positive_spectral_frame_from_gram(&metric)?;
+    if !active_penalties.is_empty() {
+        let image = fast_ab(&metric, &balance);
+        for (mut column, image) in balance.columns_mut().into_iter().zip(image.columns()) {
+            let eigenvalue = column.dot(&image);
+            column /= eigenvalue.sqrt();
+        }
     }
     Ok(fast_ab(&frame, &balance))
 }
 
-/// Put a freshly built TERM-LOCAL design into a collection's FROZEN gauge.
+/// A smooth's own build in the place its collection has for it: the block `X·T − C·R`, and its
+/// metadata, penalties and shape rows in the same coefficients.
 ///
-/// This is the single owner of "make this term's realized block orthogonal to
-/// `C`" after the collection has decided both `C` and its coefficient chart
-/// `T0`. `apply_global_smooth_identifiability` calls it at the reference
-/// realization; the spatial outer search calls it at every moving-psi value.
-///
-/// The statistical design is represented in one fixed coefficient chart:
-///
-/// `X_g(psi) = P_C X_local(psi) T0`, `P_C = I - C(C'C)^- C'`.
-///
-/// Only the row-space correction `R(psi)` moves, because it is the value of the
-/// fixed projection on the moving design.  It is returned for predict-time
-/// replay.  No RRQR/eigenvector is re-derived here.
-///
-/// The orthogonality the whole step is for is asserted here, at the same
-/// relative bar the collection has always used, so neither caller can produce a
-/// block that fails it and report success.
-pub(crate) fn realize_smooth_collection_gauge(
-    design_local: DesignMatrix,
-    gauge: &SmoothCollectionGauge,
-    termname: &str,
-) -> Result<RealizedCollectionGauge, BasisError> {
-    let block = gauge.constraint_block.view();
-    if block.nrows() != design_local.nrows() {
-        gam_problem::bail_dim_basis!(
-            "collection gauge row mismatch for term '{termname}': the design has {} rows and the frozen constraint block has {}",
-            design_local.nrows(),
-            block.nrows()
-        );
-    }
-    if gauge.coefficient_transform.nrows() != gauge.local_columns {
-        gam_problem::bail_dim_basis!(
-            "collection gauge for term '{termname}' declares {} local columns but its fixed coefficient chart has {} rows",
-            gauge.local_columns,
-            gauge.coefficient_transform.nrows()
-        );
-    }
-    if design_local.ncols() != gauge.local_columns {
-        gam_problem::bail_dim_basis!(
-            "collection gauge local width mismatch for term '{termname}': the design has {} columns but the fixed chart was derived on {}",
-            design_local.ncols(),
-            gauge.local_columns
-        );
-    }
-    let coefficient_transform = gauge.coefficient_transform.clone();
-    let design = apply_smooth_transform_to_design(
-        design_local,
-        &coefficient_transform,
-        termname,
-    )?;
-    let projector = crate::basis::FixedRowSpaceProjector::from_constraint_block(block)?;
-    let row_space_correction = projector.row_space_correction(&design, termname)?;
-    // `X_local T0 − C R` through the function the saved model's replay forms it
-    // with, so the fit's design and its rebuild are one computation (#3001).
-    let design =
-        subtract_row_space_correction(design, block, row_space_correction.view(), termname)?;
-    let residualization = crate::basis::ParametricResidualization {
-        coefficient_transform: coefficient_transform.clone(),
-        row_space_correction,
-    };
-    assert_orthogonal_to_constraint_block(&design, block, termname)?;
-    Ok(RealizedCollectionGauge {
-        design,
-        coefficient_transform,
-        residualization,
-    })
-}
-
-/// One smooth term as a TERM-LOCAL build leaves it, on its way into a
-/// collection gauge. Grouped rather than passed loose because these seven are
-/// one object — a realization — and splitting them across a call boundary is
-/// how the design and its chart came apart in the first place (#2747).
-pub struct LocalTermRealization<'a> {
-    /// The rebuilt block, with the basis chart and any joint-null `Q` applied.
-    pub design: DesignMatrix,
-    /// The local build's metadata; the gauge's transform is composed into it.
-    pub metadata: &'a BasisMetadata,
-    pub active_penalties: &'a [ActivePenalty],
-    pub dropped_penalties: Vec<DroppedPenaltyInfo>,
-    pub linear_constraints_local: Option<&'a gam_problem::LinearInequalityConstraints>,
-    /// The rotation the local build applied to `design` and reported
-    /// separately. It is folded into the returned metadata.
-    pub joint_null_rotation: Option<&'a crate::basis::JointNullRotation>,
-    /// A Duchon term's operator-penalty request, which its penalty set is
-    /// re-derived from in the collection chart; `None` for every other kind.
-    pub duchon_operator_penalties: Option<&'a crate::basis::DuchonOperatorPenaltySpec>,
-    /// A B-spline term's spec, whose double-penalty ridge is charged in the
-    /// collection chart as its frozen replay charges it; `None` for every other
-    /// kind.
-    pub bspline_null_ridge: Option<&'a crate::basis::BSplineBasisSpec>,
-    pub termname: &'a str,
-}
-
-/// One smooth term, rebuilt TERM-LOCALLY and put back into a collection gauge.
-pub struct CollectionGaugedTerm {
-    pub design: DesignMatrix,
-    pub metadata: BasisMetadata,
-    pub active_penalties: Vec<ActivePenalty>,
-    pub dropped_penalties: Vec<DroppedPenaltyInfo>,
-    pub linear_constraints_local: Option<gam_problem::LinearInequalityConstraints>,
-    pub parametric_residualization: Option<ParametricResidualizationChart>,
-}
-
-/// Put a TERM-LOCAL rebuild back into the gauge its collection decided (#2747).
-///
-/// This is the whole per-term tail of `apply_global_smooth_identifiability`,
-/// available to a caller that holds ONE term rather than a collection: the
-/// design through `realize_smooth_collection_gauge`, the penalties through
-/// `penalty_candidates_under_collection_gauge`, the local inequality rows
-/// through the same congruence, and the coefficient transform composed into the
-/// basis metadata so a later freeze carries it.
-///
-/// # Why the joint-null rotation is consumed here
-///
-/// A term-local build applies `Q` to its design and reports it separately; a
-/// collection-built term reports `None` and carries `Q · T` inside its metadata,
-/// because a chart split across two fields has an ORDER, and the two fields do
-/// not record it. Coming out of this function a term is in the collection's
-/// convention, which is what makes it substitutable for one.
-///
-/// The caller must therefore clear the term's `joint_null_rotation`; the value
-/// it passes in is folded in here.
-pub fn place_term_in_collection_gauge(
-    gauge: &SmoothCollectionGauge,
-    local: LocalTermRealization<'_>,
-) -> Result<CollectionGaugedTerm, BasisError> {
-    let LocalTermRealization {
-        design,
-        metadata,
-        active_penalties,
-        dropped_penalties,
-        linear_constraints_local,
-        joint_null_rotation,
-        duchon_operator_penalties,
-        bspline_null_ridge,
-        termname,
-    } = local;
-    let realized = realize_smooth_collection_gauge(design, gauge, termname)?;
-    let coefficient_gauge =
-        gam_problem::Gauge::from_block_transforms(&[realized.coefficient_transform.clone()]);
-    let realized_transform = match joint_null_rotation {
-        Some(rotation) => {
-            gam_linalg::faer_ndarray::fast_ab(&rotation.rotation, &realized.coefficient_transform)
-        }
-        None => realized.coefficient_transform.clone(),
-    };
-    let metadata = with_identifiability_transform(metadata, Some(&realized_transform))?;
-    let (active_penalties, dropped_penalties) = penalties_in_collection_chart(
-        active_penalties,
-        dropped_penalties,
-        Some(&coefficient_gauge),
-        &metadata,
-        duchon_operator_penalties,
-        bspline_null_ridge,
-    )?;
-    let linear_constraints_local = linear_constraints_local.map(|lin| {
-        gam_problem::LinearInequalityConstraints {
-            a: lin.a.dot(&coefficient_gauge.block_transform(0)),
-            b: lin.b.clone(),
-        }
-    });
-    let parametric_residualization = Some(ParametricResidualizationChart {
-        owner_terms: gauge.owner_terms.clone(),
-        has_parametric_block: gauge.has_parametric_block,
-        coefficient_transform: realized.coefficient_transform.clone(),
-        correction: realized.residualization.row_space_correction.clone(),
-        correction_is_stale: false,
-    });
-    Ok(CollectionGaugedTerm {
-        design: realized.design,
-        metadata,
-        active_penalties,
-        dropped_penalties,
-        linear_constraints_local,
-        parametric_residualization,
-    })
-}
-
-/// The operator-penalty request of a Duchon term's spec, which
-/// `penalties_in_collection_chart` re-derives its penalty set from.
-pub fn duchon_operator_penalty_request(
+/// The fit, its replay on new rows and every step of a search over the term's own basis
+/// parameters come here, so they build one model.
+fn place_in_collection(
     termspec: &SmoothTermSpec,
-) -> Option<&crate::basis::DuchonOperatorPenaltySpec> {
-    match &termspec.basis {
-        SmoothBasisSpec::Duchon { spec, .. } => Some(&spec.operator_penalties),
-        _ => None,
+    local: LocalSmoothTermBuild,
+    frame: Option<(Array2<f64>, ParametricResidualizationChart)>,
+    demand: SmoothPenaltyDemand,
+) -> Result<(DesignMatrix, SmoothTerm), BasisError> {
+    let name = &termspec.name;
+    let mut design = local.design;
+    let collection_gauge = match frame {
+        None => None,
+        Some((constraint_block, mut chart)) => {
+            let transform = &chart.coefficient_transform;
+            if design.ncols() != transform.nrows() {
+                gam_problem::bail_dim_basis!(
+                    "smooth term '{name}' has {} columns, but its place in the model was made for {}",
+                    design.ncols(),
+                    transform.nrows()
+                );
+            }
+            design = apply_smooth_transform_to_design(design, transform, name)?;
+            let block = constraint_block.view();
+            if chart.correction_is_stale {
+                chart.correction = FixedRowSpaceProjector::from_constraint_block(block)?
+                    .row_space_correction(&design)?;
+            }
+            design = subtract_row_space_correction(design, block, chart.correction.view(), name)?;
+            if chart.correction_is_stale {
+                assert_orthogonal_to_constraint_block(&design, block, name)?;
+                chart.correction_is_stale = false;
+            }
+            Some(SmoothCollectionGauge {
+                constraint_block,
+                chart,
+                local_identifiability_transform: basis_local_identifiability_transform(
+                    &local.metadata,
+                ),
+            })
+        }
+    };
+    let transform = collection_gauge.as_ref().map(|gauge| &gauge.chart.coefficient_transform);
+    let metadata = with_identifiability_transform(&local.metadata, transform)?;
+    let (active_penalties, dropped_penalties) = match demand {
+        SmoothPenaltyDemand::Realize => penalties_in_collection_chart(
+            termspec,
+            local.active_penalties,
+            local.dropped_penalties,
+            transform,
+            &metadata,
+        )?,
+        SmoothPenaltyDemand::DesignOnly => (Vec::new(), Vec::new()),
+    };
+    let linear_constraints_local = local.linear_constraints.map(|mut rows| {
+        if let Some(transform) = transform {
+            rows.a = rows.a.dot(transform);
+        }
+        rows
+    });
+    let term = SmoothTerm {
+        name: name.clone(),
+        coeff_range: 0..design.ncols(),
+        shape: termspec.shape.clone(),
+        active_penalties,
+        dropped_penalties,
+        metadata,
+        linear_constraints_local,
+        collection_gauge,
+    };
+    Ok((design, term))
+}
+
+/// Put a rebuild of one smooth, such as one at a new length scale, back into its collection.
+///
+/// `gauge` is what the collection recorded for the term. `R` follows the new design; `C` and
+/// `T` stay.
+pub fn place_smooth_term(
+    termspec: &SmoothTermSpec,
+    local: LocalSmoothTermBuild,
+    gauge: Option<&SmoothCollectionGauge>,
+) -> Result<(DesignMatrix, SmoothTerm), BasisError> {
+    let frame = gauge.map(|gauge| {
+        let mut chart = gauge.chart.clone();
+        chart.correction_is_stale = true;
+        (gauge.constraint_block.clone(), chart)
+    });
+    place_in_collection(termspec, local, frame, SmoothPenaltyDemand::Realize)
+}
+
+/// Place every smooth, and add up their fixed offsets.
+///
+/// A smooth gives up the intercept and the products of its variables that linear terms carry,
+/// and what it shares with the smooths it contains. Those come first and keep their columns,
+/// so a broader smooth fits only what they leave. A shaped smooth gives up nothing, because its
+/// constraints are written in its own coefficients.
+///
+/// A frozen smooth decides nothing. Its chart names the owners, and only `C` is made on the
+/// new rows: which owners share columns with it was a fact of the training rows (#978).
+fn place_smooth_terms(
+    data: ArrayView2<'_, f64>,
+    linear_terms: &[LinearTermSpec],
+    termspecs: &[SmoothTermSpec],
+    locals: Vec<LocalSmoothTermBuild>,
+    demand: SmoothPenaltyDemand,
+) -> Result<(SmoothDesign, Array1<f64>), BasisError> {
+    let SmoothStructureAnalysis { ownership_order, term_owners, .. } =
+        analyze_smooth_ownership(termspecs);
+    let mut affine_offset = Array1::<f64>::zeros(data.nrows());
+    let mut locals: Vec<_> = locals.into_iter().map(Some).collect();
+    let mut placed: Vec<Option<(DesignMatrix, SmoothTerm)>> = vec![None; termspecs.len()];
+    for idx in ownership_order {
+        let termspec = &termspecs[idx];
+        let local = locals[idx].take().expect("the ownership order has every smooth once");
+        if let Some(offset) = &local.affine_offset {
+            affine_offset += offset;
+        }
+        let owner = |&owner: &usize| match placed.get(owner) {
+            Some(Some((design, _))) => Ok((owner, design)),
+            _ => Err(BasisError::InvalidInput(format!(
+                "smooth term '{}' gives up columns to smooth {owner}, which does not come before it",
+                termspec.name
+            ))),
+        };
+        let frame = match &termspec.frozen_parametric_residualization {
+            Some(chart) => {
+                let owners: Vec<(usize, &DesignMatrix)> =
+                    chart.owner_terms.iter().map(owner).collect::<Result<_, _>>()?;
+                let owners: Vec<_> = owners.into_iter().map(|(_, design)| design).collect();
+                let leads = chart.has_parametric_block;
+                let block = build_constraint_block(data, linear_terms, termspec, leads, &owners)?;
+                Some((block, chart.clone()))
+            }
+            None if smooth_has_frozen_identifiability(termspec)
+                || local.linear_constraints.is_some() =>
+            {
+                None
+            }
+            None => {
+                let owners = term_owners[idx].iter().map(owner).collect::<Result<_, _>>()?;
+                let frame = new_collection_frame(data, linear_terms, termspec, owners, &local)?;
+                if frame.is_some() && demand == SmoothPenaltyDemand::DesignOnly {
+                    crate::bail_invalid_basis!(
+                        "smooth term '{}' shares columns with other terms, and its saved spec does not say how they were divided",
+                        termspec.name
+                    );
+                }
+                frame
+            }
+        };
+        placed[idx] = Some(place_in_collection(termspec, local, frame, demand)?);
     }
+    let mut smooth = SmoothDesign {
+        term_designs: Vec::with_capacity(termspecs.len()),
+        terms: Vec::with_capacity(termspecs.len()),
+    };
+    let mut start = 0;
+    for slot in placed {
+        let (design, mut term) = slot.expect("the ownership order has every smooth once");
+        let end = start + design.ncols();
+        term.coeff_range = start..end;
+        start = end;
+        smooth.term_designs.push(design);
+        smooth.terms.push(term);
+    }
+    Ok((smooth, affine_offset))
 }
 
 /// The B-spline spec of a 1-D B-spline term, bare or under a `by=` wrapper,
 /// which `penalties_in_collection_chart` charges the null ridge from.
-pub fn bspline_null_ridge_request(
+fn bspline_null_ridge_request(
     termspec: &SmoothTermSpec,
 ) -> Option<&crate::basis::BSplineBasisSpec> {
     let basis = match &termspec.basis {
@@ -1815,58 +1371,56 @@ pub fn bspline_null_ridge_request(
 /// eigen-directions below their spectral tolerance, and a collection chart far
 /// from orthogonal amplifies what they dropped. On the gam#2895 fixture a
 /// `Residualize` chart with max|T0| = 5.4e6 and ‖T0ᵀT0 − I‖_F = 8.4e13 turned a
-/// rel 9.0e-10 difference in the tension block into rel 0.56 (MSI job 438255).
+/// rel 9.0e-10 difference in the tension block into rel 0.56.
 /// The triplet applies the chart to the collocation operators before forming
-/// each Gram, and it is the builder the ψ-derivative already reads, so the criterion and its gradient see the same blocks.
+/// each Gram, and it is the builder the ψ-derivative reads, so the criterion and
+/// its gradient see the same blocks.
 ///
 /// A non-periodic, non-spectral Duchon term's penalty set is re-derived the same
-/// way, through the builder its ψ-derivative reads, with `duchon_operator_penalties`
-/// saying which operator orders its build requested. Congruencing its local
+/// way, through the builder its ψ-derivative reads, with the operator orders its spec
+/// requests. Congruencing its local
 /// blocks left the primary penalty's structural null space carrying 4.2e-10
 /// beside a top eigenvalue of 0.86 on gam#2959's single-block cache fixture,
 /// where the same block built in the composed chart has exact nulls (6e-19); the
-/// re-derived set agrees with that build to 4.2e-16 in every block (lane probe
-/// jobs 1245315, 1250166).
+/// re-derived set agrees with that build to 4.2e-16 in every block.
 fn penalties_in_collection_chart(
-    active_penalties: &[ActivePenalty],
+    termspec: &SmoothTermSpec,
+    active_penalties: Vec<ActivePenalty>,
     local_dropped: Vec<DroppedPenaltyInfo>,
-    coefficient_gauge: Option<&gam_problem::Gauge>,
+    transform: Option<&Array2<f64>>,
     placed_metadata: &BasisMetadata,
-    duchon_operator_penalties: Option<&crate::basis::DuchonOperatorPenaltySpec>,
-    bspline_null_ridge: Option<&crate::basis::BSplineBasisSpec>,
 ) -> Result<(Vec<ActivePenalty>, Vec<DroppedPenaltyInfo>), BasisError> {
-    if coefficient_gauge.is_some() && matches!(placed_metadata, BasisMetadata::Matern { .. }) {
-        // The term-local build replaced its penalties with this same triplet
-        // (the Matérn override in the basis dispatch), so the local dropped
-        // blocks are the triplet's own and are not counted twice.
+    let Some(transform) = transform else {
+        return Ok((active_penalties, local_dropped));
+    };
+    // Both sets below are what the term's own build filtered, so its dropped blocks are
+    // theirs and are not counted twice.
+    if matches!(placed_metadata, BasisMetadata::Matern { .. }) {
         let filtered = matern_operator_penalty_triplet_from_metadata(placed_metadata)?;
         return Ok((filtered.active, filtered.dropped));
     }
-    if coefficient_gauge.is_some()
-        && let (
-            BasisMetadata::Duchon {
-                centers,
-                length_scale,
-                periodic: None,
-                power,
-                nullspace_order,
-                identifiability_transform,
-                input_scale,
-                aniso_log_scales,
-                operator_collocation_points,
-                radial_reparam,
-                spectral_basis: None,
-            },
-            Some(operator_penalties),
-        ) = (placed_metadata, duchon_operator_penalties)
+    if let (
+        BasisMetadata::Duchon {
+            centers,
+            length_scale,
+            periodic: None,
+            power,
+            nullspace_order,
+            identifiability_transform,
+            input_scale,
+            aniso_log_scales,
+            operator_collocation_points,
+            radial_reparam,
+            spectral_basis: None,
+        },
+        SmoothBasisSpec::Duchon { spec, .. },
+    ) = (placed_metadata, &termspec.basis)
     {
-        // The local build filtered this same candidate set, so its dropped
-        // blocks are the set's own and are not counted twice.
         let filtered = crate::basis::duchon_penalty_set_at_length_scale(
             centers.view(),
             identifiability_transform.as_ref(),
             operator_collocation_points.as_ref().map(|points| points.view()),
-            operator_penalties,
+            &spec.operator_penalties,
             *power,
             *nullspace_order,
             aniso_log_scales.as_deref(),
@@ -1878,19 +1432,19 @@ fn penalties_in_collection_chart(
         )?;
         return Ok((filtered.active, filtered.dropped));
     }
-    let candidates =
-        penalty_candidates_under_collection_gauge(active_penalties, coefficient_gauge)?;
-    // A gauge rebuilt a B-spline ridge in the collection chart; charge it as the
-    // frozen replay of this chart does, so fit and rebuild agree.
-    let candidates = match bspline_null_ridge {
-        Some(spec) if coefficient_gauge.is_some() => {
-            crate::basis::charge_placed_bspline_null_ridge_along_mean_slope(
+    let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
+    let candidates = penalty_candidates_under_collection_gauge(&active_penalties, &gauge)?;
+    // The ridge of a one-dimensional smooth belongs to the chart it is placed in,
+    // and the frozen replay builds it there; so does the fit.
+    let candidates = match bspline_null_ridge_request(termspec) {
+        Some(spec) => {
+            crate::basis::with_placed_curve_ridge(
                 candidates,
                 spec,
                 placed_metadata,
             )?
         }
-        _ => candidates,
+        None => candidates,
     };
     // `filter_penalty_candidates` numbers its input from zero, but that input is
     // the term-local build's ACTIVE penalties, one candidate each and in order,
@@ -1989,35 +1543,35 @@ fn subtract_row_space_correction(
     ))
 }
 
+/// `C` on the given rows: the parametric block if it leads, then the blocks of the owners.
 fn build_constraint_block(
-    n: usize,
-    parametric_block: Option<&Array2<f64>>,
+    data: ArrayView2<'_, f64>,
+    linear_terms: &[LinearTermSpec],
+    termspec: &SmoothTermSpec,
+    has_parametric_block: bool,
     owner_blocks: &[&DesignMatrix],
 ) -> Result<Array2<f64>, BasisError> {
-    let param_cols = parametric_block.map_or(0, |mat| mat.ncols());
-    let owner_cols: usize = owner_blocks.iter().map(|design| design.ncols()).sum();
-    let mut block = Array2::<f64>::zeros((n, param_cols + owner_cols));
-    let mut col_start = 0usize;
-    if let Some(parametric) = parametric_block {
-        let col_end = col_start + parametric.ncols();
-        block
-            .slice_mut(s![.., col_start..col_end])
-            .assign(parametric);
-        col_start = col_end;
-    }
     const CHUNK: usize = 1024;
+    let n = data.nrows();
+    let parametric = if has_parametric_block {
+        build_parametric_constraint_block_for_term(data, linear_terms, termspec)?
+    } else {
+        Array2::zeros((n, 0))
+    };
+    let mut start = parametric.ncols();
+    let width = start + owner_blocks.iter().map(|owner| owner.ncols()).sum::<usize>();
+    let mut block = Array2::<f64>::zeros((n, width));
+    block.slice_mut(s![.., ..start]).assign(&parametric);
     for owner in owner_blocks {
-        let col_end = col_start + owner.ncols();
-        for row_start in (0..n).step_by(CHUNK) {
-            let row_end = (row_start + CHUNK).min(n);
-            let chunk = (*owner)
-                .try_row_chunk(row_start..row_end)
+        let end = start + owner.ncols();
+        for first in (0..n).step_by(CHUNK) {
+            let rows = first..(first + CHUNK).min(n);
+            let chunk = owner
+                .try_row_chunk(rows.clone())
                 .map_err(|e| BasisError::InvalidInput(e.to_string()))?;
-            block
-                .slice_mut(s![row_start..row_end, col_start..col_end])
-                .assign(&chunk);
+            block.slice_mut(s![rows, start..end]).assign(&chunk);
         }
-        col_start = col_end;
+        start = end;
     }
     Ok(block)
 }
@@ -2072,7 +1626,7 @@ fn design_cross_relative_residual(
 ///
 /// The value design stacks the block and the derivative design differentiates it in this
 /// order, so a row of the correction means the same column in both.
-fn parametric_products(
+pub(super) fn parametric_products(
     linear_terms: &[LinearTermSpec],
     termspec: &SmoothTermSpec,
 ) -> Vec<Vec<usize>> {
@@ -2082,7 +1636,7 @@ fn parametric_products(
     let feature_cols = smooth_term_feature_cols(termspec);
     let mut products = Vec::new();
     for linear in linear_terms {
-        let mut cols = numeric_factors(linear);
+        let mut cols = linear.feature_cols.clone();
         cols.sort_unstable();
         if !cols.is_empty()
             && cols.iter().all(|col| feature_cols.contains(col))
@@ -2092,673 +1646,6 @@ fn parametric_products(
         }
     }
     products
-}
-
-fn apply_global_smooth_identifiability(
-    smooth: RawSmoothDesign,
-    data: ArrayView2<'_, f64>,
-    linear_terms: &[LinearTermSpec],
-    smoothspecs: &[SmoothTermSpec],
-    demand: SmoothPenaltyDemand,
-) -> Result<(SmoothDesign, Array1<f64>), BasisError> {
-    // Global smooth identifiability policy:
-    //
-    // 1. A smooth is residualized against [intercept | products of its variables]
-    //    where linear terms carry such products. Spatial smooths also keep
-    //    their existing parametric orthogonality policy when requested.
-    // 2. Higher-order / duplicate smooths are orthogonalized to the realized
-    //    design columns of lower-order owned smooths over nested feature sets.
-    //
-    // This yields a deterministic hierarchical decomposition: lower-order smooths
-    // own their subspaces, and broader smooths fit only the residual structure.
-    if smoothspecs.len() != smooth.terms.len() {
-        gam_problem::bail_dim_basis!(
-            "smooth spec count ({}) does not match built term count ({})",
-            smoothspecs.len(),
-            smooth.terms.len()
-        );
-    }
-
-    if smooth.terms.is_empty() {
-        let RawSmoothDesign {
-            term_designs,
-            affine_offset,
-            penalties,
-            nullspace_dims,
-            penaltyinfo,
-            dropped_penaltyinfo,
-            terms,
-            coefficient_lower_bounds,
-            linear_constraints,
-        } = smooth;
-        return Ok((
-            SmoothDesign {
-                term_designs,
-                penalties,
-                nullspace_dims,
-                penaltyinfo,
-                dropped_penaltyinfo,
-                terms,
-                coefficient_lower_bounds,
-                linear_constraints,
-            },
-            affine_offset,
-        ));
-    }
-
-    let mut local_designs = vec![None; smooth.terms.len()];
-    let mut local_active_penalties = vec![Vec::<ActivePenalty>::new(); smooth.terms.len()];
-    let mut local_dropped_penalties = vec![Vec::<DroppedPenaltyInfo>::new(); smooth.terms.len()];
-    let mut local_metadata = vec![None; smooth.terms.len()];
-    let mut local_dims = vec![0usize; smooth.terms.len()];
-    let mut local_linear_constraints = vec![None; smooth.terms.len()];
-    let mut local_unabsorbed_z = vec![None::<Array2<f64>>; smooth.terms.len()];
-    let mut local_residualization =
-        vec![None::<ParametricResidualizationChart>; smooth.terms.len()];
-    let mut local_collection_gauge = vec![None::<SmoothCollectionGauge>; smooth.terms.len()];
-
-    let SmoothStructureAnalysis {
-        ownership_order,
-        term_owners,
-        ..
-    } = analyze_smooth_ownership(smoothspecs);
-
-    use rayon::iter::{IntoParallelIterator, ParallelIterator};
-
-    for &idx in &ownership_order {
-        let term = &smooth.terms[idx];
-        let termspec = &smoothspecs[idx];
-        let design_local = smooth.term_designs[idx].clone();
-        // A frozen global-orthogonality chart (#978) is a pure replay: the
-        // fit already decided this term's residualization against its owner
-        // terms, and that decision is training-row data — rederiving it from
-        // new rows would be wrong, and skipping it (the pre-#978 behavior)
-        // emitted an unresidualized design wider than the fitted coefficient
-        // block. So it bypasses both the owner analysis and the frozen-skip
-        // gate below.
-        let replay_z = frozen_global_orthogonality(termspec);
-        // A shape cone (coordinate bounds or exact inequality rows) is written
-        // in the term's own coefficient chart; residualizing that chart against
-        // other blocks would move the constant and linear directions the cone
-        // is anchored on, so shaped terms keep their local chart.
-        let skip_global_transform = replay_z.is_none()
-            && (smooth_has_frozen_identifiability(termspec)
-                || term.lower_bounds_local.is_some()
-                || term.linear_constraints_local.is_some());
-        // A marginally-centered tensor interaction (`ti(...)`, MarginalSumToZero)
-        // has ALREADY removed each axis's main effect analytically, in
-        // coefficient space, via its per-margin sum-to-zero reparameterization
-        // (B_xZ_x)⊗(B_zZ_z) — exactly mgcv's `ti` construction. Residualizing it
-        // a SECOND time against the explicit s(x)/s(z) smooths' realized B-spline
-        // column spans is redundant on an exact tensor grid (a no-op there) and
-        // actively HARMFUL off-grid: the realized interaction columns share a
-        // grid-dependent, jitter-sized projection with the main-effect bases, so
-        // the second projection eats genuine pure-interaction curvature the main
-        // effects cannot represent. REML then rails the s(x)/s(z) smoothing
-        // parameters and the surface under-recovers (~40x, #1470). The analytic
-        // marginal centering is the correct and complete main-effect removal, so
-        // such a term takes NO owner block.
-        let owner_indices = if replay_z.is_some()
-            || skip_global_transform
-            || termspec.basis.is_marginally_centered_tensor()
-            || termspec.basis.is_sum_to_zero_factor_smooth()
-        {
-            Vec::new()
-        } else {
-            // Relative cross-residual above which a dependent smooth's design is
-            // judged to share column space with an owner term and so needs that
-            // owner's block in its identifiability transform.
-            const OVERLAP_REL_RESIDUAL_TOL: f64 = 1e-10;
-            let owner_cross_checks = term_owners[idx]
-                .clone()
-                .into_par_iter()
-                .map(|owner_idx| {
-                    let owner_design = local_designs[owner_idx]
-                        .as_ref()
-                        .expect("owner design must be available before dependent smooth");
-                    design_cross_relative_residual(&design_local, owner_design)
-                        .map(|rel| (owner_idx, rel))
-                })
-                .collect::<Vec<_>>();
-            let mut out = Vec::new();
-            for check in owner_cross_checks {
-                let (owner_idx, rel) = check?;
-                if rel > OVERLAP_REL_RESIDUAL_TOL {
-                    out.push(owner_idx);
-                }
-            }
-            out
-        };
-        let owner_blocks = owner_indices
-            .iter()
-            .map(|owner_idx| {
-                local_designs[*owner_idx]
-                    .as_ref()
-                    .expect("owner design must be available before dependent smooth")
-            })
-            .collect::<Vec<_>>();
-        // A frozen span-preserving residualization (#2747) says this term's
-        // realized block is `X·T − C·R`, so `C` must be rebuilt at these rows
-        // whatever the transform gates say. The chart carries `T` and `R`
-        // both, and the replay applies them in the fit's order (#3001).
-        let replay_correction = frozen_parametric_residualization(termspec);
-        let needs_parametric_block = match replay_correction {
-            Some(chart) => chart.has_parametric_block,
-            None => {
-                replay_z.is_none()
-                    && !skip_global_transform
-                    && (!parametric_products(linear_terms, termspec).is_empty()
-                        || smooth_requires_parametric_orthogonality(termspec)
-                        // A factor-by-level smooth must always be centered against its
-                        // gated level indicator (see `factor_by_level_gate`) so its
-                        // within-level constant cannot collide with the treatment-coded
-                        // factor main effect — even when no continuous linear term
-                        // overlaps it (e.g. `s(x, by=fac)` with no `+ x`).
-                        || factor_by_level_gate(termspec).is_some())
-            }
-        };
-        let parametric_block = if !needs_parametric_block {
-            None
-        } else {
-            Some(build_parametric_constraint_block_for_term(
-                data,
-                linear_terms,
-                termspec,
-            )?)
-        };
-        // The replay's own owner blocks, named by the chart rather than
-        // re-derived: which owners bound is decided by a cross-residual on the
-        // FIT rows, so recomputing it here is the #978 error.
-        let replay_owner_blocks = match replay_correction {
-            Some(chart) => chart
-                .owner_terms
-                .iter()
-                .map(|owner_idx| {
-                    local_designs.get(*owner_idx).and_then(|slot| slot.as_ref()).ok_or_else(|| {
-                        BasisError::InvalidInput(format!(
-                            "term '{}' replays a parametric residualization against owner term {owner_idx}, which is not available at this point of the rebuild",
-                            termspec.name
-                        ))
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            None => Vec::new(),
-        };
-        // How this term's design gets made orthogonal to its constraint block.
-        //
-        // A DELETION — the `X·Z` with `Z` spanning `null((XᵀC)ᵀ)` this step has
-        // always applied — removes one coefficient direction per parametric
-        // direction the cross resolves, and that is free only under
-        // CONTAINMENT: when `C`'s direction is inside `col(X)`, the deleted
-        // function IS the parametric column and the parametric block keeps it.
-        // Otherwise it removes a function nothing else carries (#2747;
-        // `contained_constraint_directions` carries the derivation and the
-        // principal-angle test).
-        //
-        // `76a520c45` withheld the deletion in that case and left NOTHING in
-        // its place, which drops the invariant this whole step exists for.
-        // Measured under #2747: every
-        // Matérn and constant-curvature block then sits at
-        // `‖XᵀC‖/(‖X‖‖C‖) = 3e-1 … 5e-1` against the `1e-8` bar asserted twenty
-        // lines below whenever a transform IS applied, and — because an owner
-        // smooth's realized columns are contained in no other basis's span —
-        // `analyze_smooth_ownership`'s hierarchy became inert for EVERY
-        // dependent smooth, including the contained (thin-plate) class.
-        //
-        // So the fork is not delete-or-nothing. It is delete (free, and
-        // bit-identical to what shipped) where the block is wholly contained,
-        // and RESIDUALIZE — `X̃ = X − C(CᵀC)⁻CᵀX`, span-preserving by
-        // construction — everywhere else.
-        let plan = if replay_correction.is_some() {
-            // A replay decides nothing; the fit already did.
-            GlobalIdentifiabilityPlan::Absent
-        } else if skip_global_transform
-            || (parametric_block.is_none() && owner_blocks.is_empty())
-        {
-            GlobalIdentifiabilityPlan::Absent
-        } else {
-                let raw =
-                    build_constraint_block(data.nrows(), parametric_block.as_ref(), &owner_blocks)?;
-                let contained =
-                    crate::basis::contained_constraint_directions(&design_local, raw.view(), None)?;
-                if raw.ncols() == 0 {
-                    GlobalIdentifiabilityPlan::Absent
-                } else if contained.ncols() == raw.ncols() {
-                    // Every resolvable direction is contained. `contained` is the
-                    // original block verbatim in that case, so this arm is the
-                    // pre-`76a520c45` path bit for bit.
-                    GlobalIdentifiabilityPlan::Delete { block: contained }
-                } else {
-                    GlobalIdentifiabilityPlan::Residualize { block: raw }
-                }
-            };
-        // Freeze the COLLECTION decision and its reference coefficient chart.
-        // `C`, the arm, and `T0` are invariant under a move of THIS term's basis
-        // parameters. Only the value-side row correction `R(psi)` moves, and it
-        // is recomputed by projecting `X_local(psi) T0` through the fixed `C`.
-        // This keeps the objective out of arbitrary moving RRQR/eigenvector
-        // coordinates (#2760).
-        // Whether the whole constraint block is carried by other terms, so a
-        // design lying wholly inside it may be consumed entirely (see
-        // `derive_smooth_collection_coefficient_transform`). A factor-by level's
-        // block is its gated level indicator, one `x·1_g` column per handed-off
-        // slope axis, and any owner smooths. The indicator is that factor's
-        // main-effect column and each slope column is carried by the
-        // `LevelSlopes` contrast block: the term builder always places both
-        // beside the per-level smooths. Otherwise
-        // only a deletion against owner columns may consume the design, the
-        // collection's historical rule.
-        let factor_by_level = factor_by_level_gate(termspec).is_some();
-        let delete_block_is_owned = factor_by_level || !owner_indices.is_empty();
-        // Read the term-local chart BEFORE the gauge composes its own into the
-        // metadata below (gam#2760): after `with_identifiability_transform` the
-        // two are one matrix and cannot be told apart.
-        let collection_coefficient_transform = match &plan {
-            GlobalIdentifiabilityPlan::Absent => None,
-            GlobalIdentifiabilityPlan::Delete { block } => Some(
-                derive_smooth_collection_coefficient_transform(
-                    &design_local,
-                    SmoothCollectionGaugeArm::Delete,
-                    block.view(),
-                    delete_block_is_owned,
-                    &term.active_penalties,
-                    &term.name,
-                )?,
-            ),
-            GlobalIdentifiabilityPlan::Residualize { block } => Some(
-                derive_smooth_collection_coefficient_transform(
-                    &design_local,
-                    SmoothCollectionGaugeArm::Residualize,
-                    block.view(),
-                    factor_by_level,
-                    &term.active_penalties,
-                    &term.name,
-                )?,
-            ),
-        };
-        let collection_gauge = collection_coefficient_transform.map(|transform| {
-            plan.as_gauge(
-                &owner_indices,
-                parametric_block.is_some(),
-                basis_local_identifiability_transform(&term.metadata),
-                transform,
-                design_local.ncols(),
-                // `design_local` is the block AFTER the aggregation loop rotated
-                // it by the term's joint-null `Q`, so `transform` was derived on
-                // the rotated coordinates; a replay must rotate before it
-                // applies `transform` (gam#2760).
-                term.joint_null_rotation.clone(),
-            )
-            .expect("a derived collection coefficient chart implies a present gauge")
-        });
-        let mut residualization: Option<crate::basis::ParametricResidualization> = None;
-        // A REPLAYED term exports a gauge too (gam#2959). `plan` is `Absent`
-        // whenever a frozen chart is in play, so the block above derives none,
-        // and before this a replayed collection design carried no gauge at all.
-        // The incremental ψ/κ realizer rebuilds one term LOCALLY per trial and
-        // can only place that rebuild through a gauge: without one it spliced a
-        // raw term-local design, one chart-width too wide, into a slot sized for
-        // the placed design, and refused every trial — at the seed too, because
-        // the chart is ψ-invariant. Everything a gauge needs is already in hand
-        // here: `C` is rebuilt below for the correction, `T0` and the owner list
-        // are on the chart, and the local chart and `Q` are on the term.
-        let mut replay_gauge: Option<SmoothCollectionGauge> = None;
-        // The correction a stale replay re-derived on these rows, re-exported
-        // on the chart below.
-        let mut rederived_correction: Option<Array2<f64>> = None;
-        let replay_local_columns = design_local.ncols();
-        let (design_constrained, z_opt) = if let Some(gauge) = collection_gauge.as_ref() {
-            // This term takes a gauge, so it is realized through the one entry
-            // point that knows how — the same one the outer search's incremental
-            // realizer uses, so the two cannot drift.
-            //
-            // `replay_z`, `skip_global_transform` and a frozen chart all force
-            // `plan = Absent` upstream, so reaching here means the collection is
-            // DERIVING the gauge on these rows, and nothing frozen is in play.
-            let realized = realize_smooth_collection_gauge(design_local, gauge, &term.name)?;
-            residualization = Some(realized.residualization);
-            (realized.design, Some(realized.coefficient_transform))
-        } else {
-            // No gauge: either there is nothing to be orthogonal to, or this is
-            // a REPLAY, where the fit already decided `T` and `R` and only `C`
-            // is rebuilt at the new rows.
-            let z_opt = if let Some(z) = replay_z {
-                if design_local.ncols() != z.nrows() {
-                    gam_problem::bail_dim_basis!(
-                        "frozen global-orthogonality transform mismatch for term '{}': rebuilt design has {} columns but the persisted fit-time transform has {} rows",
-                        term.name,
-                        design_local.ncols(),
-                        z.nrows()
-                    );
-                }
-                Some(z.clone())
-            } else if let Some(chart) = replay_correction {
-                // The collection chart `T0` the fit applied to `X_local · Q`,
-                // applied here to the same product, so the replay forms
-                // `(X_local · Q) · T0` exactly as the fit did (#3001).
-                if design_local.ncols() != chart.coefficient_transform.nrows() {
-                    gam_problem::bail_dim_basis!(
-                        "frozen collection chart mismatch for term '{}': rebuilt design has {} columns but the persisted fit-time chart has {} rows",
-                        term.name,
-                        design_local.ncols(),
-                        chart.coefficient_transform.nrows()
-                    );
-                }
-                Some(chart.coefficient_transform.clone())
-            } else if skip_global_transform {
-                None
-            } else {
-                // No constraint block by construction (`plan` is `Absent`), so
-                // this can only return the basis's own frozen chart or nothing.
-                maybe_smooth_identifiability_transform(termspec, &design_local, None)?
-            };
-            let design_transformed = match z_opt.as_ref() {
-                Some(z) => apply_smooth_transform_to_design(design_local, z, &term.name)?,
-                None => design_local,
-            };
-            let design_constrained = match replay_correction {
-                Some(chart) => {
-                    // Predict-time replay. `C` is rebuilt at the NEW rows — the
-                    // parametric half from the same spec-deterministic recipe the
-                    // fit used, the owner half from the terms the chart NAMES —
-                    // and only the correction itself is frozen.
-                    let block = build_constraint_block(
-                        data.nrows(),
-                        parametric_block.as_ref(),
-                        &replay_owner_blocks,
-                    )?;
-                    // The gauge for a ψ-search over THIS design. `C` is the
-                    // block just rebuilt, `T0` is the chart's own transform, and
-                    // the arm is `Replayed` because which construction derived
-                    // `T0` is not recorded and is not needed: placement forms
-                    // `X·T0 − C·R` and recomputes `R` either way. NOT the
-                    // chart's frozen `R`, which is training-row data for a
-                    // PREDICTION replay — reusing it across ψ is the
-                    // `X(ψ̂)·Z − C·R(ψ₀)` defect #2747 measured at
-                    // ‖XᵀC‖/(‖X‖‖C‖) = 4.15e-1 against a 1e-8 bar.
-                    replay_gauge = Some(SmoothCollectionGauge {
-                        arm: SmoothCollectionGaugeArm::Replayed,
-                        constraint_block: block.clone(),
-                        owner_terms: chart.owner_terms.clone(),
-                        has_parametric_block: chart.has_parametric_block,
-                        local_identifiability_transform: basis_local_identifiability_transform(
-                            &term.metadata,
-                        ),
-                        joint_null_rotation: term.joint_null_rotation.clone(),
-                        coefficient_transform: chart.coefficient_transform.clone(),
-                        local_columns: replay_local_columns,
-                    });
-                    // A chart whose term an outer search moved carries an `R`
-                    // of the design it no longer has; the correction is the
-                    // value of the fixed projection on THIS design, re-derived
-                    // on these rows exactly as the gauge placement forms it
-                    // (`realize_smooth_collection_gauge`). Otherwise it is the
-                    // fit's, replayed bit for bit (#3001).
-                    let correction = if chart.correction_is_stale {
-                        let projector =
-                            crate::basis::FixedRowSpaceProjector::from_constraint_block(
-                                block.view(),
-                            )?;
-                        let fresh = projector.row_space_correction(&design_transformed, &term.name)?;
-                        rederived_correction = Some(fresh.clone());
-                        fresh
-                    } else {
-                        chart.correction.clone()
-                    };
-                    if block.ncols() != correction.nrows() {
-                        gam_problem::bail_dim_basis!(
-                            "frozen parametric residualization mismatch for term '{}': rebuilt constraint block has {} columns but the persisted fit-time correction has {} rows",
-                            term.name,
-                            block.ncols(),
-                            correction.nrows()
-                        );
-                    }
-                    subtract_row_space_correction(
-                        design_transformed,
-                        block.view(),
-                        correction.view(),
-                        &term.name,
-                    )?
-                }
-                None => design_transformed,
-            };
-            (design_constrained, z_opt)
-        };
-        let coefficient_gauge = z_opt
-            .as_ref()
-            .map(|z| gam_problem::Gauge::from_block_transforms(&[z.clone()]));
-
-        let realized_transform = match (term.joint_null_rotation.as_ref(), z_opt.as_ref()) {
-            (Some(rotation), Some(z)) => {
-                Some(gam_linalg::faer_ndarray::fast_ab(&rotation.rotation, z))
-            }
-            (Some(rotation), None) => Some(rotation.rotation.clone()),
-            (None, Some(z)) => Some(z.clone()),
-            (None, None) => None,
-        };
-        // Factor-smooth kinds cannot absorb the realized transform into their
-        // metadata (see the export below). Every other kind's placed metadata is
-        // the chart its penalties live in.
-        let absorbs_realized_transform = !matches!(
-            &termspec.basis,
-            SmoothBasisSpec::FactorSumToZero { .. } | SmoothBasisSpec::FactorSmooth { .. }
-        );
-        let placed_metadata = if absorbs_realized_transform {
-            with_identifiability_transform(&term.metadata, realized_transform.as_ref())?
-        } else {
-            term.metadata.clone()
-        };
-        let (active_penalties, dropped_penalties) = match demand {
-            SmoothPenaltyDemand::Realize => penalties_in_collection_chart(
-                &term.active_penalties,
-                term.dropped_penalties.clone(),
-                coefficient_gauge.as_ref(),
-                &placed_metadata,
-                duchon_operator_penalty_request(termspec),
-                bspline_null_ridge_request(termspec),
-            )?,
-            // The collection chart only relabels penalties; the design above
-            // is already placed.
-            SmoothPenaltyDemand::DesignOnly => (Vec::new(), Vec::new()),
-        };
-        let linear_constraints_constrained =
-            if let Some(lin_local) = term.linear_constraints_local.as_ref() {
-                if let Some(gauge) = coefficient_gauge.as_ref() {
-                    Some(LinearInequalityConstraints {
-                        a: lin_local.a.dot(&gauge.block_transform(0)),
-                        b: lin_local.b.clone(),
-                    })
-                } else {
-                    Some(lin_local.clone())
-                }
-            } else {
-                None
-            };
-
-        // A rebuild that REPLAYED a frozen chart must re-export it, or the next
-        // freeze would drop it and the model would stop being predictable.
-        local_residualization[idx] = residualization
-            .as_ref()
-            .map(|plan| ParametricResidualizationChart {
-                owner_terms: owner_indices.clone(),
-                has_parametric_block: parametric_block.is_some(),
-                coefficient_transform: plan.coefficient_transform.clone(),
-                correction: plan.row_space_correction.clone(),
-                correction_is_stale: false,
-            })
-            .or_else(|| {
-                // A replay re-exports its chart, with the correction it
-                // actually applied: the frozen one, or the one re-derived from
-                // these rows when a search had moved the term (#3171).
-                replay_correction.map(|chart| ParametricResidualizationChart {
-                    correction: rederived_correction
-                        .clone()
-                        .unwrap_or_else(|| chart.correction.clone()),
-                    correction_is_stale: false,
-                    ..chart.clone()
-                })
-            });
-        // A derived gauge when the collection decided one, the replayed gauge
-        // when it replayed a chart; never both, because `plan` is `Absent`
-        // exactly when a chart is in play.
-        local_collection_gauge[idx] = collection_gauge.or(replay_gauge);
-        local_dims[idx] = design_constrained.ncols();
-        local_designs[idx] = Some(design_constrained);
-        local_active_penalties[idx] = active_penalties;
-        local_dropped_penalties[idx] = dropped_penalties;
-        local_linear_constraints[idx] = linear_constraints_constrained;
-        // Factor-smooth kinds cannot absorb the realized transform into their
-        // metadata, so it is exported on the term instead and persisted onto
-        // the spec by `freeze_term_collection_from_design` (#978):
-        //
-        // - Block-replicated factor smooths (`bs="sz"` → `FactorSumToZero`)
-        //   carry PER-MARGINAL metadata (predict rebuilds the single inner
-        //   marginal then re-stacks the `L-1` sum-to-zero deviation blocks).
-        //   The realized transform lives in the FULL `p·(L-1)`-column design
-        //   space, so it cannot be folded into the per-marginal metadata (the
-        //   dimensions don't compose; folding it in both crashed basis
-        //   generation and would double-count `Q` on rebuild, #700). The raw
-        //   design builder reapplies `Q` deterministically at predict time, so
-        //   only the global-orthogonality `Z` (post-`Q` chart) is exported.
-        //
-        // - `FactorSmooth` (`fs`/`re`) metadata has no transform slot at all
-        //   (its `with_identifiability_transform` arm rejects one). Like `sz`,
-        //   any stage-2 joint-null `Q` is recomputed by the raw builder on
-        //   rebuild (and is typically absent: `fs` penalties are full-rank),
-        //   so the exported chart is likewise the post-`Q` `Z` alone.
-        //
-        // Without this export the overlap residualization of
-        // `s(x) + s(g, x, bs=sz)` / `s(x) + fs(x, g)` was silently dropped:
-        // the fit used the narrowed `X·Z` design while every predict rebuilt
-        // the full-width design, making the model unpredictable (#978).
-        if !absorbs_realized_transform {
-            local_unabsorbed_z[idx] = z_opt.clone();
-        }
-        local_metadata[idx] = Some(placed_metadata);
-    }
-
-    let total_p: usize = local_dims.iter().sum();
-    let mut terms_out = Vec::<SmoothTerm>::with_capacity(smooth.terms.len());
-    let mut penalties_global = Vec::<BlockwisePenalty>::new();
-    let mut nullspace_dims_global = Vec::<usize>::new();
-    let mut penaltyinfo_global = Vec::<PenaltyBlockInfo>::new();
-    let mut dropped_penaltyinfo_global = Vec::<DroppedPenaltyBlockInfo>::new();
-    let mut coefficient_lower_bounds = Array1::<f64>::from_elem(total_p, f64::NEG_INFINITY);
-    let mut any_bounds = false;
-    let mut linear_constraintsrows: Vec<Array1<f64>> = Vec::new();
-    let mut linear_constraints_b: Vec<f64> = Vec::new();
-
-    let mut col_start = 0usize;
-    for idx in 0..smooth.terms.len() {
-        let p_local = local_dims[idx];
-        let col_end = col_start + p_local;
-
-        for active_penalty in &local_active_penalties[idx] {
-            let global_index = penalties_global.len();
-            penalties_global
-                .push(BlockwisePenalty::from_active(col_start..col_end, active_penalty));
-            nullspace_dims_global.push(active_penalty.nullity);
-            penaltyinfo_global.push(PenaltyBlockInfo {
-                global_index,
-                termname: Some(smooth.terms[idx].name.clone()),
-                penalty: active_penalty.info.clone(),
-            });
-        }
-        for info in &local_dropped_penalties[idx] {
-            dropped_penaltyinfo_global.push(DroppedPenaltyBlockInfo {
-                termname: Some(smooth.terms[idx].name.clone()),
-                penalty: info.clone(),
-            });
-        }
-
-        terms_out.push(SmoothTerm {
-            name: smooth.terms[idx].name.clone(),
-            coeff_range: col_start..col_end,
-            shape: smooth.terms[idx].shape.clone(),
-            active_penalties: local_active_penalties[idx].clone(),
-            dropped_penalties: local_dropped_penalties[idx].clone(),
-            metadata: local_metadata[idx]
-                .clone()
-                .expect("local metadata must exist for every smooth term"),
-            lower_bounds_local: smooth.terms[idx].lower_bounds_local.clone(),
-            linear_constraints_local: local_linear_constraints[idx].clone(),
-            // The final raw-basis → coefficient chart, including any
-            // stage-2 joint-null Q and global orthogonality Z, is embedded in
-            // `metadata` above. Keeping Q separately here would apply it twice
-            // on frozen rebuilds and would put derivative operators in a
-            // different chart from the value path.
-            joint_null_rotation: None,
-            // Factor-smooth kinds export the chart their metadata could not
-            // absorb; the freeze persists it onto the spec for replay (#978).
-            unabsorbed_global_orthogonality: local_unabsorbed_z[idx].clone(),
-            parametric_residualization: local_residualization[idx].clone(),
-            // The gauge this collection decided, so a term-local rebuild at a
-            // new basis parameter can put its result back into it (#2747).
-            collection_gauge: local_collection_gauge[idx].clone(),
-        });
-        if let Some(lin_local) = &local_linear_constraints[idx] {
-            for r in 0..lin_local.a.nrows() {
-                let mut row = Array1::<f64>::zeros(total_p);
-                row.slice_mut(s![col_start..col_end])
-                    .assign(&lin_local.a.row(r));
-                linear_constraintsrows.push(row);
-                linear_constraints_b.push(lin_local.b[r]);
-            }
-        }
-        if let Some(lb_local) = smooth.terms[idx].lower_bounds_local.as_ref()
-            && lb_local.len() == p_local
-        {
-            coefficient_lower_bounds
-                .slice_mut(s![col_start..col_end])
-                .assign(lb_local);
-            any_bounds = true;
-        }
-
-        col_start = col_end;
-    }
-
-    assert_eq!(
-        penalties_global.len(),
-        nullspace_dims_global.len(),
-        "globally reparameterized smooth penalty/nullspace bookkeeping diverged"
-    );
-    assert_eq!(
-        penalties_global.len(),
-        penaltyinfo_global.len(),
-        "globally reparameterized smooth penalty metadata bookkeeping diverged"
-    );
-
-    Ok((
-        SmoothDesign {
-            term_designs: local_designs
-                .into_iter()
-                .map(|design| design.expect("local design must exist for every smooth term"))
-                .collect(),
-            penalties: penalties_global,
-            nullspace_dims: nullspace_dims_global,
-            penaltyinfo: penaltyinfo_global,
-            dropped_penaltyinfo: dropped_penaltyinfo_global,
-            terms: terms_out,
-            coefficient_lower_bounds: if any_bounds {
-                Some(coefficient_lower_bounds)
-            } else {
-                None
-            },
-            linear_constraints: if linear_constraintsrows.is_empty() {
-                None
-            } else {
-                let mut a = Array2::<f64>::zeros((linear_constraintsrows.len(), total_p));
-                for (i, row) in linear_constraintsrows.iter().enumerate() {
-                    a.row_mut(i).assign(row);
-                }
-                Some(LinearInequalityConstraints {
-                    a,
-                    b: Array1::from_vec(linear_constraints_b),
-                })
-            },
-        },
-        smooth.affine_offset,
-    ))
 }
 
 /// If `termspec` is a single-level factor-by smooth (`s(x, by=fac)` expanded
@@ -2781,19 +1668,13 @@ fn apply_global_smooth_identifiability(
 /// gated level indicator instead removes the within-level constant cleanly,
 /// leaving the per-group level entirely to the factor main effect.
 ///
-/// The per-level LINEAR direction `x·1_g` is the same story one degree up, for
-/// every slope axis [`factor_by_level_slope_axes`] reports. Left in the level
-/// smooth it sits in that smooth's penalty null space, where only the level's
-/// own null-space ridge prices it — so `G` level smooths carry `G` independent
-/// slope strengths, while the likelihood sees only the one combination the
-/// shared `+ x` term does not already fix, and the outer Hessian is singular
-/// in the rest. The slope deviations are therefore projected out of each level
-/// smooth too, and carried once, by the `LevelSlopes` term `build_termspec`
-/// adds: `G − 1` contrast columns `(x − c)·Q[g, ·]` under ONE strength.
+/// The same holds for the per-level line `x·1_g` on every axis that
+/// [`factor_by_level_slope_axes`] reports: the slopes belong to `x` and to the
+/// interaction `x:g`, which the term builder adds.
 ///
 /// `None` for random curves within the level too: the average of the curves is part of the draw
 /// ([`SmoothBasisSpec::is_random_curve`]), and the level's effect must not take it over.
-fn factor_by_level_gate(termspec: &SmoothTermSpec) -> Option<(usize, u64)> {
+pub(super) fn factor_by_level_gate(termspec: &SmoothTermSpec) -> Option<(usize, u64)> {
     match &termspec.basis {
         SmoothBasisSpec::ByVariable {
             by_col,
@@ -2804,8 +1685,23 @@ fn factor_by_level_gate(termspec: &SmoothTermSpec) -> Option<(usize, u64)> {
     }
 }
 
+/// One on the rows of the level a [`factor_by_level_gate`] term is for and zero on the others.
+fn factor_by_level_indicator(
+    data: ArrayView2<'_, f64>,
+    termspec: &SmoothTermSpec,
+) -> Result<Option<Array1<f64>>, BasisError> {
+    match &termspec.basis {
+        SmoothBasisSpec::ByVariable {
+            by_col,
+            by: by @ ByVariableSpec::Level { .. },
+            ..
+        } => Ok(Some(column_product(data, &[*by_col])?.mapv_into(|value| by.factor(value)))),
+        _ => Ok(None),
+    }
+}
+
 /// The continuous axes whose per-level linear direction `x·1_g` a factor-by
-/// level smooth hands to the collection's `LevelSlopes` term.
+/// level smooth hands to the interaction `x:g`.
 ///
 /// An axis qualifies only when BOTH halves of the hand-off hold:
 /// * the level smooth's inner basis carries `x` in its penalty null space — an
@@ -2816,8 +1712,8 @@ fn factor_by_level_gate(termspec: &SmoothTermSpec) -> Option<(usize, u64)> {
 ///   the deviations are measured from is in the model.
 ///
 /// A shape-constrained smooth keeps its own geometry and hands off nothing.
-/// `build_termspec` (which adds the `LevelSlopes` term) and the constraint
-/// block below read this one predicate, so the two can never disagree.
+/// The term builder (which adds `x:g`) and the constraint block below read this
+/// one predicate, so the two can never disagree.
 pub(crate) fn factor_by_level_slope_axes(
     linear_terms: &[LinearTermSpec],
     termspec: &SmoothTermSpec,
@@ -2859,12 +1755,7 @@ pub(crate) fn factor_by_level_slope_axes(
     null_axes
         .into_iter()
         .filter(|&axis| {
-            linear_terms.iter().any(|linear| {
-                linear.categorical_levels.is_empty()
-                    && linear.feature_col == axis
-                    && linear.feature_cols.len() <= 1
-                    && linear.feature_cols.iter().all(|&col| col == axis)
-            })
+            linear_terms.iter().any(|linear| linear.feature_cols == [axis])
         })
         .collect()
 }
@@ -2875,38 +1766,19 @@ fn build_parametric_constraint_block_for_term(
     termspec: &SmoothTermSpec,
 ) -> Result<Array2<f64>, BasisError> {
     let n = data.nrows();
-    let p_data = data.ncols();
 
     // Factor-by-level smooth: center against the gated level indicator `1_g`
     // so the within-level constant is removed (it belongs to the
     // treatment-coded factor main effect), and against `x·1_g` for every
-    // handed-off slope axis (it belongs to the `LevelSlopes` term) — not
+    // handed-off slope axis (it belongs to the interaction `x:g`) — not
     // against the global `[1 | overlapping axes]`.
-    if let Some((by_col, value_bits)) = factor_by_level_gate(termspec) {
-        if by_col >= p_data {
-            gam_problem::bail_dim_basis!(
-                "factor-by smooth term '{}' by column {by_col} out of bounds for {p_data} columns",
-                termspec.name
-            );
-        }
+    if let Some(indicator) = factor_by_level_indicator(data, termspec)? {
         let slope_axes = factor_by_level_slope_axes(linear_terms, termspec);
-        if let Some(&axis) = slope_axes.iter().find(|&&axis| axis >= p_data) {
-            gam_problem::bail_dim_basis!(
-                "factor-by smooth term '{}' slope axis {axis} out of bounds for {p_data} columns",
-                termspec.name
-            );
-        }
         let mut c = Array2::<f64>::zeros((n, 1 + slope_axes.len()));
-        let by = data.column(by_col);
-        let value_bits = gam_data::canonical_level_bits(f64::from_bits(value_bits));
-        for (row, &value) in by.iter().enumerate() {
-            if gam_data::canonical_level_bits(value) == value_bits {
-                c[[row, 0]] = 1.0;
-                for (j, &axis) in slope_axes.iter().enumerate() {
-                    c[[row, j + 1]] = data[[row, axis]];
-                }
-            }
+        for (j, &axis) in slope_axes.iter().enumerate() {
+            c.column_mut(j + 1).assign(&(column_product(data, &[axis])? * &indicator));
         }
+        c.column_mut(0).assign(&indicator);
         return Ok(c);
     }
 
@@ -2918,64 +1790,62 @@ fn build_parametric_constraint_block_for_term(
     Ok(c)
 }
 
+/// `X·T` stored sparse, when so many rows of `X` are empty that the product
+/// stays below the density of a sparse term collection: a smooth gated to one
+/// level of a factor.
+fn row_sparse_product(
+    x: &SparseColMat<usize, f64>,
+    transform: &Array2<f64>,
+) -> Option<DesignMatrix> {
+    let (symbolic, entries) = x.parts();
+    let mut place = vec![usize::MAX; x.nrows()];
+    for &row in symbolic.row_idx() {
+        place[row] = 0;
+    }
+    let mut rows = Vec::new();
+    for (row, place) in place.iter_mut().enumerate() {
+        if *place == 0 {
+            *place = rows.len();
+            rows.push(row);
+        }
+    }
+    if rows.len() as f64 > BLOCK_SPARSE_MAX_DENSITY * x.nrows() as f64 {
+        return None;
+    }
+    let mut occupied = Array2::<f64>::zeros((rows.len(), x.ncols()));
+    for (column, mut values) in occupied.columns_mut().into_iter().enumerate() {
+        for entry in symbolic.col_ptr()[column]..symbolic.col_ptr()[column + 1] {
+            values[place[symbolic.row_idx()[entry]]] = entries[entry];
+        }
+    }
+    let product = fast_ab(&occupied, transform);
+    Some(sparse_columns(
+        x.nrows(),
+        product.ncols(),
+        (0..=product.ncols()).map(|column| column * rows.len()).collect(),
+        rows.repeat(product.ncols()),
+        product.t().iter().copied().collect(),
+    ))
+}
+
+/// `X·T` for a term's design. It stays an operator over `X`, whose cross-product
+/// is `Tᵀ(XᵀWX)T`: no dense copy of a sparse `X` or of `X·T` is made.
 pub fn apply_smooth_transform_to_design(
     design_local: DesignMatrix,
     transform: &Array2<f64>,
     termname: &str,
 ) -> Result<DesignMatrix, BasisError> {
-    match design_local {
-        DesignMatrix::Dense(inner) => {
-            let op = CoefficientTransformOperator::new(inner, transform.clone()).map_err(|e| {
-                BasisError::InvalidInput(format!(
-                    "smooth identifiability transform failed for term '{termname}': {e}"
-                ))
-            })?;
-            Ok(DesignMatrix::Dense(
-                gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)),
-            ))
-        }
-        DesignMatrix::Sparse(inner) => {
-            // The same lazy `X · T` as the dense arm, over the sparse inner: `apply` is
-            // `X (T v)` through the sparse matvec and `diag_xtw_x` is `Tᵀ (XᵀWX) T` from
-            // the sparse cross-product, so no n×p dense copy exists. An operator-backed
-            // inner never populates the operator's `X · T` cache.
-            let inner = gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(DesignMatrix::Sparse(
-                inner,
-            )));
-            let op = CoefficientTransformOperator::new(inner, transform.clone()).map_err(|e| {
-                BasisError::InvalidInput(format!(
-                    "smooth identifiability transform failed for term '{termname}': {e}"
-                ))
-            })?;
-            Ok(DesignMatrix::Dense(
-                gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)),
-            ))
-        }
+    if let Some(product) = design_local
+        .as_sparse()
+        .and_then(|sparse| row_sparse_product(sparse, transform))
+    {
+        return Ok(product);
     }
-}
-
-fn design_constraint_cross(
-    design: &DesignMatrix,
-    constraint_matrix: ArrayView2<'_, f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let n = design.nrows();
-    if constraint_matrix.nrows() != n {
-        return Err(BasisError::ConstraintMatrixRowMismatch {
-            basisrows: n,
-            constraintrows: constraint_matrix.nrows(),
-        });
-    }
-    let mut cross = Array2::<f64>::zeros((design.ncols(), constraint_matrix.ncols()));
-    const CHUNK: usize = 1024;
-    for start in (0..n).step_by(CHUNK) {
-        let end = (start + CHUNK).min(n);
-        let design_chunk = design
-            .try_row_chunk(start..end)
-            .map_err(|e| BasisError::InvalidInput(e.to_string()))?;
-        let constraint_chunk = constraint_matrix.slice(s![start..end, ..]).to_owned();
-        cross += &gam_linalg::faer_ndarray::fast_atb(&design_chunk, &constraint_chunk);
-    }
-    Ok(cross)
+    crate::basis::lazy_charted_design(design_local, transform).map_err(|e| {
+        BasisError::InvalidInput(format!(
+            "smooth identifiability transform failed for term '{termname}': {e}"
+        ))
+    })
 }
 
 fn design_frobenius_norm(design: &DesignMatrix) -> Result<f64, BasisError> {
@@ -2992,278 +1862,70 @@ fn design_frobenius_norm(design: &DesignMatrix) -> Result<f64, BasisError> {
     Ok(sumsq.sqrt())
 }
 
-/// The frozen row-space correction `R` for the span-preserving parametric
-/// orthogonalization (#2747), when this term carries one.
-///
-/// Unlike [`frozen_global_orthogonality`] this lives on the TERM spec rather
-/// than inside a basis kind, because every basis can take the residualizing arm
-/// — the predicate is the geometry of the realized design against its constraint
-/// block, not the basis family.
-fn frozen_parametric_residualization(
-    termspec: &SmoothTermSpec,
-) -> Option<&ParametricResidualizationChart> {
-    termspec.frozen_parametric_residualization.as_ref()
-}
-
-/// The persisted fit-time global-orthogonality chart for a factor-smooth
-/// term, if one was frozen onto its spec (#978). `Some` means this term was
-/// residualized against owner terms at fit time and prediction/refit rebuilds
-/// must replay exactly that column map instead of rederiving anything from
-/// the (new) rows.
-fn frozen_global_orthogonality(termspec: &SmoothTermSpec) -> Option<&Array2<f64>> {
-    match &termspec.basis {
-        SmoothBasisSpec::FactorSumToZero {
-            frozen_global_orthogonality,
-            ..
-        } => frozen_global_orthogonality.as_ref(),
-        SmoothBasisSpec::FactorSmooth { spec } => spec.frozen_global_orthogonality.as_ref(),
-        _ => None,
-    }
-}
-
-/// A term's penalties restricted through its collection's gauge, or as they are without one.
+/// A term's penalties restricted through its collection's gauge.
 ///
 /// The collection build and the outer search's rebuild of a single term both come here, so a
 /// rebuilt term is in its collection's gauge.
 ///
-/// The restriction of a null-space ridge is not the ridge of the restricted null space: the
-/// gauge `Z` drops directions and does not preserve norms, so `Zᵀ R Z` would also charge
-/// directions the curvature penalties charge (#1266, #1476). Each ridge is therefore rebuilt
-/// on the null space of the restricted curvature, which is the sum over the term's `Primary`
-/// penalties: `bs="sz"` has one for every level. A term with none, such as a Wahba sphere on
-/// two centers, is null everywhere, and its restricted ridge is right as it stands.
+/// Each null-space ridge is rebuilt on the null space of the restricted curvature
+/// ([`crate::basis::rebuild_null_ridges`]).
 fn penalty_candidates_under_collection_gauge(
     active_penalties: &[ActivePenalty],
-    coefficient_gauge: Option<&gam_problem::Gauge>,
+    gauge: &gam_problem::Gauge,
 ) -> Result<Vec<PenaltyCandidate>, BasisError> {
     use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
     let mut candidates = active_penalties
         .par_iter()
         .map(|penalty| -> Result<PenaltyCandidate, BasisError> {
-            let mut quadratic =
-                ConstructiveQuadratic::try_from_dense_psd(penalty.matrix.clone(), "smooth penalty")?;
-            // The dense matrix does not say which null directions are structural and which
-            // are the conditioning of a Duchon penalty (#2445).
-            if let Some(frame) = &penalty.info.structural_null_frame {
-                quadratic = quadratic.with_structural_null_frame(frame.clone(), "smooth penalty")?;
-            }
-            if let Some(gauge) = coefficient_gauge {
-                quadratic = quadratic.restricted(gauge, "restricted smooth penalty")?;
-            }
-            let (_, scale) = normalize_penalty_in_constrained_space(quadratic.dense())?;
+            let (matrix, scale) = penalty
+                .quadratic("smooth penalty")?
+                .restricted(gauge, "restricted smooth penalty")?
+                .normalized();
             Ok(PenaltyCandidate {
-                matrix: quadratic.scaled(1.0 / scale, "normalized smooth penalty")?,
+                matrix,
                 source: penalty.info.source.clone(),
                 normalization_scale: penalty.info.normalization_scale * scale,
-                kronecker_factors: None,
-                op: None,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let is_ridge = |candidate: &PenaltyCandidate| {
-        matches!(candidate.source, PenaltySource::DoublePenaltyNullspace)
-    };
-    if coefficient_gauge.is_none() || !candidates.iter().any(is_ridge) {
-        return Ok(candidates);
-    }
-    let physical = |candidate: &PenaltyCandidate| {
-        candidate.matrix.scaled(candidate.normalization_scale, "smooth penalty in its own units")
-    };
-    let curvature = candidates
-        .iter()
-        .filter(|candidate| matches!(candidate.source, PenaltySource::Primary))
-        .map(physical)
-        .collect::<Result<Vec<_>, _>>()?;
-    if curvature.is_empty() {
-        return Ok(candidates);
-    }
-    let curvature = ConstructiveQuadratic::sum(&curvature, "curvature of a smooth")?;
-    for candidate in candidates.iter_mut().filter(|candidate| is_ridge(candidate)) {
-        let ridge =
-            crate::basis::rebuild_metric_consistent_ridge(&curvature, &physical(candidate)?)?;
-        // Curvature of full rank leaves nothing to shrink, and the filter drops a zero.
-        (candidate.matrix, candidate.normalization_scale) = match ridge {
-            Some(ridge) => {
-                let (_, scale) = normalize_penalty_in_constrained_space(ridge.dense())?;
-                (ridge.scaled(1.0 / scale, "normalized null-space ridge")?, scale)
-            }
-            None => (ConstructiveQuadratic::zero(curvature.nrows()), 1.0),
-        };
-    }
+    crate::basis::rebuild_null_ridges(&mut candidates)?;
     Ok(candidates)
 }
 
-fn maybe_smooth_identifiability_transform(
-    termspec: &SmoothTermSpec,
-    design_local: &DesignMatrix,
-    constraint_block: Option<ArrayView2<'_, f64>>,
-) -> Result<Option<Array2<f64>>, BasisError> {
-    if let Some(SpatialIdentifiability::FrozenTransform { transform }) =
-        spatial_identifiability_policy(termspec)
-    {
-        if design_local.ncols() != transform.nrows() {
-            gam_problem::bail_dim_basis!(
-                "frozen spatial identifiability transform mismatch: design has {} columns but transform has {} rows",
-                design_local.ncols(),
-                transform.nrows()
-            );
-        }
-        return Ok(Some(transform.clone()));
-    }
-
-    if let Some(c) = constraint_block {
-        if c.ncols() == 0 {
-            Ok(None)
-        } else {
-            Ok(Some(orthogonality_transform_for_design(
-                design_local,
-                c,
-                None, // fixed subspace: do not use iteration-varying PIRLS weights
-            )?))
-        }
-    } else {
-        Ok(None)
-    }
-}
-
-/// Whether this smooth's *realized* design (the basis evaluated at the n data
-/// rows) must be residualized against the model's parametric block (intercept +
-/// any overlapping linear columns) by `apply_global_smooth_identifiability`.
+/// Whether a smooth's design on the data rows must be made orthogonal to the intercept and
+/// the products other terms carry.
 ///
-/// This is the universal identifiability invariant for **kernel / radial**
-/// spatial smooths (#531): without this step the smooth and the parametric
-/// intercept fight over the same direction. The collision is invisible to the
-/// kernels' *own* identifiability constraints because those act in **coefficient
-/// space at the K centers**, not on the realized design rows:
-///   - Matérn `CenterSumToZero` enforces `1ᵀα = 0` over the centers, so
-///     `Kα` evaluated at the data rows still carries a near-constant direction.
-///   - Duchon / TPS `OrthogonalToParametric` *defers* its centering to this very
-///     step, which is why it is listed here too.
-///
-/// # This list says which smooths must be ORTHOGONALIZED, not which ones may be
-/// # constrained for free
-///
-/// The text here used to justify the whole class with *"their realized column
-/// span contains the constant … a structural rank-1 collision"*, and that
-/// sentence is measured false for half of it
-/// (the #2747 containment probe: `‖1 − P_X 1‖/‖1‖` on the
-/// realized design against the `√ε` bar the deletion is licensed at):
-///
-/// ```text
-///     thinplate                                      9.90e-15   contained
-///     duchon                                         1.33e-14   contained
-///     matern (both policies, ν = 3/2 and 5/2)   7.8e-4 .. 8.4e-1   NOT
-///     curv (κ ∈ {−1,0,+1}, ℓ = 0.2 … 100)       5.1e-2 .. 9.5e-1   NOT
-/// ```
-///
-/// The polynomial-nullspace bases really do contain the constant; the kernel
-/// half does not, and for Matérn the residual falls monotonically toward the bar
-/// as the range grows (`8.4e-1 → 7.8e-4` over `ℓ = 0.2 → 10`) — with the range an
-/// ESTIMATED coordinate, so containment is a function of a fitted parameter and
-/// not a property of the family.
-///
-/// That does not shorten this list. Returning `true` here asks for the smooth to
-/// be made ORTHOGONAL to the parametric block, which is licensed for every
-/// member; whether that is done by deleting a coefficient direction (free only
-/// under containment) or by projecting in row space (always) is decided per
-/// build by `apply_global_smooth_identifiability`, on the measured geometry
-/// rather than on a claim about the family (#2747).
-///
-/// Tensor-product and B-spline bases instead apply a realized-design sum-to-zero
-/// at basis-build time (`apply_sum_to_zero_constraint`), so they already satisfy
-/// the invariant and must NOT be double-constrained — they return `false`.
-///
-/// The remaining bases are excluded, each for a concrete reason:
-///   - **Sphere, Harmonic method**: the real-spherical-harmonic basis starts at
-///     degree `l = 1` (`build_spherical_harmonic_basis`), so it never spans the
-///     degree-0 constant — no centering is needed.
-///   - **Sphere, Wahba method**: INCLUDED (#532). Its raw finite-center kernel
-///     chart can span a near-constant realized direction even though the
-///     continuous kernel omits the l=0 mode — same collision class as Matérn
-///     `CenterSumToZero`. The composed parametric transform is frozen
-///     onto `SphericalSplineBasisSpec::identifiability`
-///     (`SphericalSplineIdentifiability::FrozenTransform`) and replayed by
-///     `build_spherical_spline_basis` at predict time, so the orthogonalization
-///     survives save → reload exactly as it does for Matérn.
-///   - **PCA**: its `with_identifiability_transform` arm rejects a post-hoc
-///     transform (the constraint lives inside the orthonormal loadings), and its
-///     constant content is governed by the `centered` flag, not a residualizable
-///     design.
-///
-/// `FrozenTransform` bases are excluded: a transform frozen by *this* pipeline
-/// already has the parametric orthogonalization composed in (see
-/// `with_identifiability_transform`), and they are gated out upstream by
-/// `skip_global_transform` regardless.
-fn smooth_requires_parametric_orthogonality(termspec: &SmoothTermSpec) -> bool {
-    match &termspec.basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
-            smooth_requires_parametric_orthogonality(&SmoothTermSpec {
-                frozen_parametric_residualization: None,
-                name: termspec.name.clone(),
-                basis: (**inner).clone(),
-                shape: termspec.shape.clone(),
-                joint_null_rotation: None,
-            })
-        }
-        SmoothBasisSpec::BySmooth { smooth, .. } => {
-            smooth_requires_parametric_orthogonality(&SmoothTermSpec {
-                frozen_parametric_residualization: None,
-                name: termspec.name.clone(),
-                basis: (**smooth).clone(),
-                shape: termspec.shape.clone(),
-                joint_null_rotation: None,
-            })
+/// A kernel smooth is constrained in its coefficients at the centers, which leaves a nearly
+/// constant part on the rows for the intercept to fight over (#531, #532). B-spline and
+/// tensor bases are centered on the rows when they are built, harmonics start at degree one,
+/// and PCA scores are centred on the rows unless asked not to be. Only the polynomial null spaces
+/// contain the constant exactly, so whether the direction is deleted or projected out is
+/// decided from the design (#2747).
+fn smooth_requires_parametric_orthogonality(basis: &SmoothBasisSpec) -> bool {
+    match basis {
+        SmoothBasisSpec::ByVariable { inner, .. } => {
+            smooth_requires_parametric_orthogonality(inner)
         }
         SmoothBasisSpec::ThinPlate { spec, .. } => {
-            matches!(
-                spec.identifiability,
-                SpatialIdentifiability::OrthogonalToParametric
-            )
+            matches!(spec.identifiability, SpatialIdentifiability::OrthogonalToParametric)
         }
         SmoothBasisSpec::Duchon { spec, .. } => {
-            matches!(
-                spec.identifiability,
-                SpatialIdentifiability::OrthogonalToParametric
-            )
+            matches!(spec.identifiability, SpatialIdentifiability::OrthogonalToParametric)
         }
         SmoothBasisSpec::Matern { spec, .. } => matches!(
             spec.identifiability,
             MaternIdentifiability::CenterSumToZero | MaternIdentifiability::CenterLinearOrthogonal
         ),
-        // Wahba sphere (method=Wahba): the finite-center Sobolev kernel chart
-        // can still span a near-constant realized direction on the data rows,
-        // so it requires global parametric orthogonalization (#532). The
-        // harmonic engine's degree l=1 start never spans the constant, and
-        // forcing it through this post-build transform would renormalize away
-        // its physical spectral penalty scale.
         SmoothBasisSpec::Sphere { spec, .. } => {
             matches!(spec.method, crate::basis::SphereMethod::Wahba)
-                && matches!(
-                    spec.identifiability,
-                    SphericalSplineIdentifiability::CenterSumToZero
-                )
+                && matches!(spec.identifiability, SphericalSplineIdentifiability::CenterSumToZero)
         }
-        // Constant-curvature geodesic kernel: same #531 collision class as the
-        // raw finite-center Wahba sphere. Its coefficient-space sum-to-zero `z`
-        // leaves the realized `K·z` design carrying a near-constant direction on
-        // the data rows, so the global parametric orthogonalization must compose
-        // onto `z` (#532). It does NOT span the constant — measured at
-        // `5.1e-2 … 9.5e-1` across κ and the range — which is why that
-        // orthogonalization is a projection here and not a deletion (#2747).
-        SmoothBasisSpec::ConstantCurvature { spec, .. } => matches!(
-            spec.identifiability,
-            ConstantCurvatureIdentifiability::CenterSumToZero
-        ),
-        // Measure-jet representer: identical #531 collision class to the raw
-        // finite-center Wahba sphere. Gaussian RBF columns times the
-        // center-space sum-to-zero `z` still carry a near-constant direction on
-        // the data rows, so `z` must absorb the parametric orthogonalization
-        // (#532).
-        SmoothBasisSpec::MeasureJet { spec, .. } => matches!(
-            spec.identifiability,
-            MeasureJetIdentifiability::CenterSumToZero
-        ),
+        SmoothBasisSpec::ConstantCurvature { spec, .. } => {
+            matches!(spec.identifiability, ConstantCurvatureIdentifiability::CenterSumToZero)
+        }
+        SmoothBasisSpec::MeasureJet { spec, .. } => {
+            matches!(spec.identifiability, MeasureJetIdentifiability::CenterSumToZero)
+        }
         SmoothBasisSpec::BSpline1D { .. }
         | SmoothBasisSpec::TensorBSpline { .. }
         | SmoothBasisSpec::Pca { .. }
@@ -3271,322 +1933,89 @@ fn smooth_requires_parametric_orthogonality(termspec: &SmoothTermSpec) -> bool {
     }
 }
 
-fn compose_identifiability_transforms(
-    existing: Option<&Array2<f64>>,
-    extra: Option<&Array2<f64>>,
-) -> Result<Option<Array2<f64>>, BasisError> {
-    match (existing, extra) {
-        (Some(lhs), Some(rhs)) => {
-            if lhs.ncols() == rhs.nrows() {
-                Ok(Some(lhs.dot(rhs)))
-            } else if lhs.nrows() == rhs.nrows() && lhs.ncols() == rhs.ncols() {
-                // Rebuilding from an already-frozen spec can surface the same
-                // raw->frozen transform twice. Treat that as idempotent
-                // metadata, not a sequential Z_left * Z_right composition.
-                Ok(Some(rhs.clone()))
-            } else {
-                Err(BasisError::DimensionMismatch(format!(
-                    "identifiability transform mismatch: existing is {}x{}, extra is {}x{}",
-                    lhs.nrows(),
-                    lhs.ncols(),
-                    rhs.nrows(),
-                    rhs.ncols(),
-                )))
-            }
-        }
-        (Some(lhs), None) => Ok(Some(lhs.clone())),
-        (None, Some(rhs)) => Ok(Some(rhs.clone())),
-        (None, None) => Ok(None),
-    }
-}
-
-/// `metadata` with `transform` composed onto the identifiability chart it
-/// already carries.
+/// `metadata` with `transform` composed onto the chart it already has. A kind without a slot
+/// stays as it is: the metadata of a factor smooth describes the curve of one level, for
+/// example. The gauge of the placed term keeps `T` for every kind, and a replay reads it there.
 fn with_identifiability_transform(
     metadata: &BasisMetadata,
     transform: Option<&Array2<f64>>,
 ) -> Result<BasisMetadata, BasisError> {
-    map_identifiability_transform(metadata, &|existing| {
-        compose_identifiability_transforms(existing, transform)
-    })
+    let mut metadata = metadata.clone();
+    let Some(transform) = transform else {
+        return Ok(metadata);
+    };
+    refuse_chart_without_place(&metadata)?;
+    if let Some(slot) = chart_slot(&mut metadata) {
+        let composed = match slot.as_ref() {
+            Some(chart) if chart.ncols() != transform.nrows() => {
+                gam_problem::bail_dim_basis!(
+                    "identifiability transform mismatch: the chart is {}x{}, the transform {}x{}",
+                    chart.nrows(),
+                    chart.ncols(),
+                    transform.nrows(),
+                    transform.ncols(),
+                )
+            }
+            Some(chart) => chart.dot(transform),
+            None => transform.clone(),
+        };
+        *slot = Some(composed);
+    }
+    Ok(metadata)
 }
 
-/// `metadata` with its identifiability chart REPLACED by `transform`.
+/// `metadata` with `transform` in place of its chart.
 ///
-/// The freeze of a collection-gauged term writes the TERM-LOCAL chart the
-/// gauge was derived on, not the composition its metadata records, because a
-/// replay applies the local chart, the joint-null rotation and the collection
-/// chart as three products, as the fit does (#3001).
+/// The freeze of a placed term saves the term's own chart and not the composition in the
+/// metadata, because a replay applies the two one after another, as the fit does (#3001).
 pub(crate) fn with_replaced_identifiability_transform(
     metadata: &BasisMetadata,
     transform: Option<&Array2<f64>>,
 ) -> Result<BasisMetadata, BasisError> {
-    map_identifiability_transform(metadata, &|_| Ok(transform.cloned()))
+    if transform.is_some() {
+        refuse_chart_without_place(metadata)?;
+    }
+    let mut metadata = metadata.clone();
+    if let Some(slot) = chart_slot(&mut metadata) {
+        *slot = transform.cloned();
+    }
+    Ok(metadata)
 }
 
-/// `metadata` with `chart` applied to its identifiability-transform slot: the
-/// one place that knows which slot each basis kind keeps its chart in.
-fn map_identifiability_transform(
-    metadata: &BasisMetadata,
-    chart: &dyn Fn(Option<&Array2<f64>>) -> Result<Option<Array2<f64>>, BasisError>,
-) -> Result<BasisMetadata, BasisError> {
+/// Where a basis keeps its chart, for the kinds that have one.
+pub(super) fn chart_slot(metadata: &mut BasisMetadata) -> Option<&mut Option<Array2<f64>>> {
     match metadata {
-        BasisMetadata::BSpline1D {
-            knots,
-            identifiability_transform,
-            periodic,
-            degree,
-            auto_shrink_note,
-            anchor_offset_coeffs,
-        } => Ok(BasisMetadata::BSpline1D {
-            knots: knots.clone(),
-            periodic: *periodic,
-            identifiability_transform: chart(identifiability_transform.as_ref())?,
-            degree: *degree,
-            auto_shrink_note: auto_shrink_note.clone(),
-            // The offset coefficients live in the raw-basis chart and are
-            // unaffected by an added constrained-chart identifiability
-            // transform; carry them through unchanged (#2297).
-            anchor_offset_coeffs: anchor_offset_coeffs.clone(),
-        }),
-        BasisMetadata::CubicRegression1D {
-            knots,
-            identifiability_transform,
-        } => Ok(BasisMetadata::CubicRegression1D {
-            knots: knots.clone(),
-            identifiability_transform: chart(identifiability_transform.as_ref())?,
-        }),
-        BasisMetadata::ThinPlate {
-            centers,
-            length_scale,
-            periodic,
-            identifiability_transform,
-            input_scale,
-            radial_reparam,
-        } => Ok(BasisMetadata::ThinPlate {
-            centers: centers.clone(),
-            length_scale: *length_scale,
-            periodic: periodic.clone(),
-            identifiability_transform: chart(identifiability_transform.as_ref())?,
-            input_scale: *input_scale,
-            radial_reparam: radial_reparam.clone(),
-        }),
-        BasisMetadata::Sphere {
-            centers,
-            penalty_order,
-            method,
-            max_degree,
-            wahba_kernel,
-            constraint_transform,
-        } => Ok(BasisMetadata::Sphere {
-            centers: centers.clone(),
-            penalty_order: *penalty_order,
-            method: *method,
-            max_degree: *max_degree,
-            wahba_kernel: *wahba_kernel,
-            constraint_transform: chart(constraint_transform.as_ref())?,
-        }),
-        BasisMetadata::ConstantCurvature {
-            centers,
-            kappa,
-            length_scale,
-            constraint_transform,
-        } => Ok(BasisMetadata::ConstantCurvature {
-            centers: centers.clone(),
-            kappa: *kappa,
-            length_scale: *length_scale,
-            constraint_transform: chart(constraint_transform.as_ref())?,
-        }),
-        BasisMetadata::MeasureJet {
-            centers,
-            input_scale,
-            length_scale,
-            eps_band,
-            order_s,
-            alpha,
-            masses,
-            support_means,
-            penalty_normalization_scales,
-            raw_penalty_normalization_scales,
-            fused_penalty_normalization_scale,
-            constraint_transform,
-            sigma_coord,
-        } => Ok(BasisMetadata::MeasureJet {
-            centers: centers.clone(),
-            input_scale: *input_scale,
-            length_scale: *length_scale,
-            eps_band: eps_band.clone(),
-            order_s: *order_s,
-            alpha: *alpha,
-            masses: masses.clone(),
-            support_means: support_means.clone(),
-            penalty_normalization_scales: penalty_normalization_scales.clone(),
-            raw_penalty_normalization_scales: raw_penalty_normalization_scales.clone(),
-            fused_penalty_normalization_scale: *fused_penalty_normalization_scale,
-            constraint_transform: chart(constraint_transform.as_ref())?,
-            sigma_coord: *sigma_coord,
-        }),
-        BasisMetadata::Matern {
-            centers,
-            length_scale,
-            periodic,
-            nu,
-            include_intercept,
-            identifiability_transform,
-            input_scale,
-            aniso_log_scales,
-        } => {
-            // Every consumer of the Matérn chart applies it to the KERNEL
-            // columns only: the design rebuild, the operator-penalty triplet
-            // and predict each form `K·Z` and append the `include_intercept`
-            // constant after it, as `[K·Z | 1]`. A collection transform is
-            // expressed on the realized `[K·Z | 1]` columns, so it composes
-            // with `Z` only when no column is appended. With one appended, no
-            // kernel-only chart reproduces it. The composition then either
-            // fails on shape, or it matches `Z`'s shape when the transform
-            // removes exactly one column, and is silently taken for `Z`. The
-            // penalty is then built one column wider than the design (#3632).
-            //
-            // A centered term always gets such a transform: it centers the
-            // appended constant away against the model's constant. An
-            // uncentered one (`identifiability=none`) gets one only when its
-            // joint penalty has a null space, and the joint-null rotation then
-            // acts on all realized columns. When the penalties jointly have
-            // full rank (the double penalty shrinks the constant), no
-            // transform arrives and `[K·Z | 1]` is realized as is.
-            if *include_intercept && chart(None)?.is_some() {
-                crate::bail_invalid_basis!(
-                    "matern include_intercept=true appends a constant column after the kernel \
-                     chart, but this term collection transforms the term's realized columns: it \
-                     centers the term against the model's constant, or it rotates the term's \
-                     joint penalty null space into the parametric block. The Matérn chart acts \
-                     on the kernel columns alone, so it cannot carry that transform. The \
-                     model's intercept already spans the constant; drop include_intercept=true"
-                );
-            }
-            Ok(BasisMetadata::Matern {
-                centers: centers.clone(),
-                length_scale: *length_scale,
-                periodic: periodic.clone(),
-                nu: *nu,
-                include_intercept: *include_intercept,
-                identifiability_transform: chart(identifiability_transform.as_ref())?,
-                input_scale: *input_scale,
-                aniso_log_scales: aniso_log_scales.clone(),
-            })
-        }
-        BasisMetadata::Duchon {
-            centers,
-            length_scale,
-            periodic,
-            power,
-            nullspace_order,
-            identifiability_transform,
-            input_scale,
-            aniso_log_scales,
-            operator_collocation_points,
-            radial_reparam,
-            spectral_basis,
-        } => Ok(BasisMetadata::Duchon {
-            centers: centers.clone(),
-            length_scale: *length_scale,
-            periodic: periodic.clone(),
-            power: *power,
-            nullspace_order: *nullspace_order,
-            input_scale: *input_scale,
-            aniso_log_scales: aniso_log_scales.clone(),
-            operator_collocation_points: operator_collocation_points.clone(),
-            radial_reparam: radial_reparam.clone(),
-            spectral_basis: spectral_basis.clone(),
-            identifiability_transform: chart(identifiability_transform.as_ref())?,
-        }),
-        BasisMetadata::TensorBSpline {
-            feature_cols,
-            knots,
-            degrees,
-            periods,
-            is_cr,
-            identifiability_transform,
-        } => Ok(BasisMetadata::TensorBSpline {
-            feature_cols: feature_cols.clone(),
-            knots: knots.clone(),
-            degrees: degrees.clone(),
-            periods: periods.clone(),
-            is_cr: is_cr.clone(),
-            identifiability_transform: chart(identifiability_transform.as_ref())?,
-        }),
-        BasisMetadata::BySmooth {
-            inner,
-            by_col,
-            levels,
-            ordered,
-        } => Ok(BasisMetadata::BySmooth {
-            inner: Box::new(map_identifiability_transform(inner, chart)?),
-            by_col: *by_col,
-            levels: levels.clone(),
-            ordered: *ordered,
-        }),
-        BasisMetadata::FactorSmooth {
-            continuous_cols,
-            group_col,
-            knots,
-            degree,
-            periodic,
-            group_levels,
-            flavour,
-            marginal_is_cr,
-        } => {
-            // Factor-smooth metadata has no transform slot; the global pass
-            // exports its transform via `SmoothTerm::unabsorbed_global_orthogonality`
-            // instead (#978). Silently dropping a transform here is what made
-            // `s(x) + fs(x, g)` unpredictable — reject loudly so any future
-            // caller that reaches this arm with a transform fails at fit time
-            // rather than corrupting the saved coefficient chart.
-            if chart(None)?.is_some() {
-                gam_problem::bail_invalid_basis!(
-                    "FactorSmooth metadata cannot absorb an identifiability transform; \
-                     route it through the term-level frozen_global_orthogonality carrier"
-                );
-            }
-            Ok(BasisMetadata::FactorSmooth {
-                continuous_cols: continuous_cols.clone(),
-                group_col: *group_col,
-                knots: knots.clone(),
-                degree: *degree,
-                periodic: *periodic,
-                group_levels: group_levels.clone(),
-                flavour: flavour.clone(),
-                marginal_is_cr: *marginal_is_cr,
-            })
-        }
-        BasisMetadata::Pca {
-            feature_cols,
-            basis_matrix,
-            centered,
-            center_mean,
-            pca_basis_path,
-            chunk_size,
-        } => {
-            // PCA bases carry an orthonormal projection matrix and do not
-            // expose an identifiability transform that can be re-composed
-            // (the constraint, if any, lives inside the PCA loadings
-            // themselves), so the caller cannot meaningfully attach a
-            // post-hoc Z transform here.
-            if chart(None)?.is_some() {
-                gam_problem::bail_invalid_basis!(
-                    "PCA bases do not expose a composable identifiability transform"
-                );
-            }
-            Ok(BasisMetadata::Pca {
-                feature_cols: feature_cols.clone(),
-                basis_matrix: basis_matrix.clone(),
-                centered: *centered,
-                center_mean: center_mean.clone(),
-                pca_basis_path: pca_basis_path.clone(),
-                chunk_size: *chunk_size,
-            })
-        }
+        BasisMetadata::BSpline1D { identifiability_transform: chart, .. }
+        | BasisMetadata::CubicRegression1D { identifiability_transform: chart, .. }
+        | BasisMetadata::ThinPlate { identifiability_transform: chart, .. }
+        | BasisMetadata::Matern { identifiability_transform: chart, .. }
+        | BasisMetadata::Duchon { identifiability_transform: chart, .. }
+        | BasisMetadata::TensorBSpline { identifiability_transform: chart, .. }
+        | BasisMetadata::Sphere { constraint_transform: chart, .. }
+        | BasisMetadata::ConstantCurvature { constraint_transform: chart, .. }
+        | BasisMetadata::MeasureJet { constraint_transform: chart, .. } => Some(chart),
+        BasisMetadata::FactorSmooth { .. } | BasisMetadata::Pca { .. } => None,
     }
+}
+
+/// Refuses a chart on the columns of a Matérn smooth with a constant of its own.
+///
+/// Its chart `Z` acts on the kernel columns `K` alone, and the constant follows it: `[K·Z | 1]`.
+/// A chart on those columns composes with `Z` only when no constant is appended. Otherwise the
+/// composition fails on its shape, or fits the shape of `Z` by accident and is taken for it,
+/// with a penalty one column wider than the design (#3632). A term with `identifiability=none`
+/// shares nothing with other terms and gets no chart.
+fn refuse_chart_without_place(metadata: &BasisMetadata) -> Result<(), BasisError> {
+    if let BasisMetadata::Matern { include_intercept: true, .. } = metadata {
+        crate::bail_invalid_basis!(
+            "matern include_intercept=true appends a constant column after the kernel \
+             chart, but this term collection transforms the term's realized columns to \
+             center the term against the model's constant. The Matérn chart acts on the \
+             kernel columns alone, so it cannot carry that transform. The model's \
+             intercept already spans the constant; drop include_intercept=true"
+        );
+    }
+    Ok(())
 }
 
 // `pub` so the #1601-orphaned design-assembly constraint regression guards
@@ -3613,16 +2042,16 @@ mod gauged_ridge_tests {
     use super::*;
     use ndarray::array;
 
-    /// Two levels, each with a curvature penalty on its first coefficient, and a ridge on
-    /// the second ones, as `bs="sz"` has. In the gauge only `e₂` is free of both curvatures,
+    /// Two curvature penalties and a ridge beside them, as `bs="sz"` has for its levels and a
+    /// measure-jet smooth for its scales. In the gauge only `e₂` is free of both curvatures,
     /// and there the ridge charges what it did: `‖R^½ Z e₂‖² = 2`. A rebuild on the null
-    /// space of one level's curvature alone also charges the other level's.
-    #[test]
-    fn a_gauged_ridge_charges_no_level_s_curvature() {
+    /// space of one of the curvatures alone also charges the other's directions.
+    fn assert_gauged_ridge_charges_no_curvature(curvatures: [PenaltySource; 2]) {
+        let [first, second] = curvatures;
         let z = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
         let candidates = [
-            (array![1.0, 0.0, 0.0, 0.0], PenaltySource::Primary),
-            (array![0.0, 0.0, 1.0, 0.0], PenaltySource::Primary),
+            (array![1.0, 0.0, 0.0, 0.0], first),
+            (array![0.0, 0.0, 1.0, 0.0], second),
             (array![0.0, 1.0, 0.0, 1.0], PenaltySource::DoublePenaltyNullspace),
         ]
         .into_iter()
@@ -3631,19 +2060,28 @@ mod gauged_ridge_tests {
                 .expect("a diagonal penalty"),
             source,
             normalization_scale: 1.0,
-            kronecker_factors: None,
-            op: None,
         })
         .collect();
         let active = filter_penalty_candidates(candidates).expect("three penalties").active;
         let gauge = gam_problem::Gauge::from_block_transforms(&[z]);
-        let gauged = penalty_candidates_under_collection_gauge(&active, Some(&gauge))
+        let gauged = penalty_candidates_under_collection_gauge(&active, &gauge)
             .expect("the gauge restricts them");
         let ridge = gauged[2].matrix.dense() * gauged[2].normalization_scale;
         let expected = Array2::from_diag(&array![0.0, 2.0, 0.0]);
         for (got, want) in ridge.iter().zip(&expected) {
             assert!((got - want).abs() < 1e-12, "{ridge:?}");
         }
+    }
+
+    #[test]
+    fn a_gauged_ridge_charges_no_level_s_curvature() {
+        assert_gauged_ridge_charges_no_curvature([PenaltySource::Primary, PenaltySource::Primary]);
+    }
+
+    #[test]
+    fn a_gauged_ridge_charges_no_measure_jet_scale() {
+        let scale = |level| PenaltySource::MeasureJetScale { level };
+        assert_gauged_ridge_charges_no_curvature([scale(0), scale(1)]);
     }
 }
 
@@ -3671,10 +2109,10 @@ mod sparse_transform_tests {
         (sparse, dense)
     }
 
-    /// The joint-null rotation reaches a sparse tensor design through this arm. It
-    /// must stay an operator over the sparse inner: no materialized `X` and no
-    /// cached `X · T`, before or after the matvec and cross-product a solver calls,
-    /// while agreeing with the dense `X · T` to rounding.
+    /// The collection's chart on a sparse design must stay an operator over the
+    /// sparse inner: no materialized `X` and no cached `X · T`, before or after
+    /// the matvec and cross-product a solver calls, while agreeing with the dense
+    /// `X · T` to rounding.
     #[test]
     fn a_sparse_design_takes_its_coefficient_transform_by_operator_without_a_dense_copy() {
         let (sparse, dense) = two_per_row_sparse();
@@ -3726,8 +2164,7 @@ mod sparse_transform_tests {
     }
 
     /// The inner the operator wraps is the Khatri-Rao tensor design itself: a cubic ⊗
-    /// cubic `te(x, h)` with no identifiability chart and no double penalty (the case
-    /// whose joint penalty null space yields a rotation) stores at most
+    /// cubic `te(x, h)` with no identifiability chart stores at most
     /// ∏(degree + 1) = 16 nonzeros per row.
     #[test]
     fn a_cubic_te_design_stores_at_most_sixteen_nonzeros_per_row() {
@@ -3805,8 +2242,8 @@ mod frozen_linear_term_mass_rebuild_tests {
             let data = Array2::from_shape_fn((n, p), |(i, j)| ((i + j) % 19) as f64);
             let spec = TermCollectionSpec {
                 linear_terms: (0..p).map(|j| LinearTermSpec {
-                    name: format!("x{j}"), feature_col: j, feature_cols: vec![j],
-                    categorical_levels: vec![], double_penalty: false,
+                    name: format!("x{j}"), feature_cols: vec![j],
+                    double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None, coefficient_max: None, frozen_function_mass: None,
                 }).collect(),
@@ -3848,9 +2285,7 @@ mod frozen_linear_term_mass_rebuild_tests {
         TermCollectionSpec {
             linear_terms: vec![LinearTermSpec {
                 name: "x".to_string(),
-                feature_col: 0,
                 feature_cols: vec![0],
-                categorical_levels: vec![],
                 double_penalty: true,
                 coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                 coefficient_min: None,
@@ -3964,9 +2399,7 @@ mod random_effect_penalty_index_tests {
     ) -> LinearTermSpec {
         LinearTermSpec {
             name: name.to_string(),
-            feature_col: col,
             feature_cols: vec![col],
-            categorical_levels: Vec::new(),
             double_penalty,
             coefficient_geometry: geometry,
             coefficient_min: None,
@@ -3976,12 +2409,7 @@ mod random_effect_penalty_index_tests {
     }
 
     fn group(name: &str, col: usize) -> RandomEffectTermSpec {
-        RandomEffectTermSpec {
-            name: name.to_string(),
-            feature_col: col,
-            frozen_levels: None,
-            lenient_unseen: true,
-        }
+        RandomEffectTermSpec::of_factor(name, col, true)
     }
 
     /// `random_effect_penalty_index` must name the block the design builder

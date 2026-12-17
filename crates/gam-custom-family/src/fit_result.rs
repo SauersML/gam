@@ -57,7 +57,12 @@ fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
 /// A certified outer optimum with the meaning of its coordinates.
 pub(crate) struct CertifiedOuter<'a> {
     pub(crate) result: &'a gam_solve::rho_optimizer::CertifiedOuterResult,
-    pub(crate) coordinates: OuterCoordinates<'a>,
+    pub(crate) rho: &'a Array1<f64>,
+    /// See [`OuterOptimum::strength_of`].
+    pub(crate) strength_of: &'a [Option<usize>],
+    pub(crate) psi_dimension: usize,
+    /// See [`OuterOptimum::psi_scores`]. `None` where the evaluation recorded none.
+    pub(crate) psi_scores: Option<&'a Array2<f64>>,
     /// Why the search declared no analytic Hessian, where it declared none.
     pub(crate) hessian_absence: Option<gam_solve::model_types::OuterHessianAbsence>,
 }
@@ -84,16 +89,27 @@ fn certified_smoothing_correction(
     specs: &[ParameterBlockSpec],
     inner: &BlockwiseInnerResult,
     v_cond: &Array2<f64>,
+    likelihood: LikelihoodQuadratic,
     geometry: &FitGeometry,
 ) -> Result<
-    Result<SmoothingCorrection, gam_solve::model_types::SmoothingCorrectionAbsence>,
+    Result<SmoothingCorrected, gam_solve::model_types::SmoothingCorrectionAbsence>,
     CustomFamilyError,
 > {
     let CertifiedOuter {
         result,
-        coordinates,
+        rho,
+        strength_of,
+        psi_dimension,
+        psi_scores,
         hessian_absence,
     } = outer;
+    if psi_dimension > 0 && psi_scores.is_none() {
+        return Ok(Err(
+            gam_solve::model_types::SmoothingCorrectionAbsence::FamilyHyperScoresUnrecorded {
+                psi_dimension,
+            },
+        ));
+    }
     let Some(outer_hessian) = result.final_hessian() else {
         // The search refuses a declared analytic Hessian that publishes none, so the reason
         // it declared none is the absence's.
@@ -120,15 +136,20 @@ fn certified_smoothing_correction(
     let mut excluded = certificate.lambdas_railed.clone();
     excluded.extend(certificate.stationarity.rails().iter().map(|rail| rail.index));
     let no_gradient = Array1::<f64>::zeros(0);
-    smoothing_correction_at_mode(
-        v_cond,
-        specs,
-        &inner.block_states,
-        &coordinates,
-        outer_hessian,
-        result.final_gradient().unwrap_or(&no_gradient),
-        &excluded,
+    smoothing_corrected(
         geometry,
+        v_cond,
+        likelihood,
+        &OuterOptimum {
+            specs,
+            penalties: &inner.penalties,
+            strength_of,
+            rho,
+            psi_scores: psi_scores.filter(|_| psi_dimension > 0),
+            hessian: outer_hessian,
+            gradient: result.final_gradient().unwrap_or(&no_gradient),
+            excluded: &excluded,
+        },
     )
 }
 
@@ -163,7 +184,7 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         specs,
         &inner.block_states,
         inner.log_likelihood,
-        inner.penalty_value,
+        inner.penalties.block_values(&inner.block_states).as_deref(),
         inner.penalties.s_lambdas(),
     )?;
     if let Some(CoefficientModeRefusal::NotIdentified { reason }) = not_identified {
@@ -178,6 +199,7 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         mut geometry,
         reported_beta,
         improper_penalty_null_posterior,
+        likelihood,
     } = compute_joint_posterior(family, specs, &inner, options)
     .map_err(|error| refused("terminal posterior", error.to_string()))?;
     // The trace is invariant under the gauge, so it is taken in the reduced frame, where
@@ -200,14 +222,18 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
     let (smoothing_corrected, smoothing_correction_absence) =
         match (covariance_conditional.as_ref(), outer) {
             (Some(v_cond), Some(outer))
-                if outer.coordinates.rho.len() + outer.coordinates.psi_dimension > 0 =>
+                if outer.rho.len() + outer.psi_dimension > 0 =>
             {
-                match certified_smoothing_correction(outer, specs, &inner, v_cond, &geometry)? {
-                    Ok(correction) => (
-                        Some(SmoothingCorrection {
-                            first_order: canonical.gauge.lift_covariance(&correction.first_order),
-                            covariance: canonical.gauge.lift_covariance(&correction.covariance),
-                            ..correction
+                let lift = |form: &Array2<f64>| canonical.gauge.lift_covariance(form);
+                match certified_smoothing_correction(
+                    outer, specs, &inner, v_cond, likelihood, &geometry,
+                )? {
+                    Ok(corrected) => (
+                        Some(SmoothingCorrected {
+                            correction: lift(&corrected.correction),
+                            first_order: corrected.first_order.as_ref().map(lift),
+                            covariance: lift(&corrected.covariance),
+                            ..corrected
                         }),
                         None,
                     ),
@@ -316,7 +342,7 @@ pub struct BlockwiseFitResultParts {
     /// for every per-block-only family.
     pub joint_log_lambdas: Option<Array1<f64>>,
     /// In the raw coefficient frame. `None` leaves its reason in `smoothing_correction_absence`.
-    pub smoothing_corrected: Option<SmoothingCorrection>,
+    pub smoothing_corrected: Option<SmoothingCorrected>,
     /// Why no correction was minted on a fit that selected ρ (#2677).
     pub smoothing_correction_absence: Option<gam_solve::model_types::SmoothingCorrectionAbsence>,
 }
@@ -680,15 +706,18 @@ pub fn blockwise_fit_from_parts(
             lambdas: lambdas.slice(s![own]).to_owned(),
         });
     }
-    let (first_order, smoothing_correction_method, covariance_corrected) = match smoothing_corrected
-    {
-        Some(correction) => (
-            Some(correction.first_order),
-            Some(correction.method),
-            Some(correction.covariance),
-        ),
-        None => (None, None, None),
-    };
+    let criterion_correction_trace =
+        smoothing_corrected.as_ref().and_then(|corrected| corrected.criterion_trace);
+    let (correction, smoothing_correction_first_order, covariance_corrected) =
+        match smoothing_corrected {
+            Some(corrected) => (
+                Some((corrected.correction, corrected.method)),
+                corrected.first_order,
+                Some(corrected.covariance),
+            ),
+            None => (None, None, None),
+        };
+    let (smoothing_correction, smoothing_correction_method) = correction.unzip();
     UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
         blocks,
         training_sample_size,
@@ -703,7 +732,6 @@ pub fn blockwise_fit_from_parts(
         reml_score: Some(penalized_objective),
         stable_penalty_term,
         penalized_objective: Some(penalized_objective),
-        used_device: false,
         outer_iterations,
         outer_converged: true,
         outer_gradient_norm,
@@ -715,13 +743,11 @@ pub fn blockwise_fit_from_parts(
             penalty_block_trace: edf.penalty_trace,
             edf_rank_bound: edf.rank_bound,
             edf_total: edf.total,
-            smoothing_correction_first_order: first_order.clone(),
-            smoothing_correction_method_first_order: smoothing_correction_method,
-            smoothing_correction: first_order,
+            smoothing_correction,
             smoothing_correction_method,
+            smoothing_correction_first_order,
             smoothing_correction_absence,
             penalized_hessian: geometry.penalized_hessian.clone(),
-            reparam_qs: None,
             // A custom family estimates its scale within its own likelihood.
             dispersion: Dispersion::UNIT,
             factorized_standard_errors: None,
@@ -730,7 +756,6 @@ pub fn blockwise_fit_from_parts(
             coefficient_influence: None,
             weighted_gram: Some(likelihood_curvature),
             identified_subspace: None,
-            working_residual: None,
         }),
         fitted_link: FittedLinkState::Standard(None),
         geometry: Some(geometry),
@@ -742,6 +767,7 @@ pub fn blockwise_fit_from_parts(
             pirls: None,
             criterion_certificate,
             joint_log_lambdas,
+            criterion_correction_trace,
             ..Default::default()
         },
         inner_cycles,

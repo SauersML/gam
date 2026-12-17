@@ -1,6 +1,6 @@
-//! What the joint Newton solve and the outer derivatives share: the joint Hessian's source and its
-//! dense form, the curvature drifts, the trust-region steps and radius, the rounding bands of the
-//! objective, the conjugate-gradient forcing, and the coupled line-search and gradient loads.
+//! What the joint Newton solve and the outer derivatives share: the joint Hessian, the curvature
+//! drifts, the trust radius, the rounding bands of the objective, and the coupled line-search and
+//! gradient loads.
 //!
 //! The block-diagonal trait-default assemblers (`exact_newton_joint_hessian_*`
 //! from exact blocks / working sets and the cross-block coupling probe) are
@@ -39,66 +39,8 @@ pub(crate) fn exact_newton_joint_hessian_symmetrized<
     Ok(h)
 }
 
-/// A likelihood's joint Hessian: a matrix, or the products of its workspace.
-pub enum JointHessianSource {
-    Dense(Array2<f64>),
-    Operator(JointHessianOperator),
-}
-
-/// The matrix-free joint Hessian of a workspace.
-pub struct JointHessianOperator {
-    workspace: Arc<dyn ExactNewtonJointHessianWorkspace>,
-    pub diagonal: Array1<f64>,
-    context: String,
-}
-
-impl JointHessianOperator {
-    pub fn apply(&self, vector: &Array1<f64>) -> Result<Array1<f64>, CustomFamilyError> {
-        let mut out = Array1::<f64>::zeros(self.diagonal.len());
-        self.apply_into(vector, &mut out)?;
-        Ok(out)
-    }
-
-    pub(crate) fn apply_into(
-        &self,
-        vector: &Array1<f64>,
-        out: &mut Array1<f64>,
-    ) -> Result<(), CustomFamilyError> {
-        if !self.workspace.hessian_matvec_into(vector, out)? {
-            return Err(self.without_products());
-        }
-        if out.iter().any(|value| !value.is_finite()) {
-            return Err(CustomFamilyError::NumericalFailure {
-                reason: format!("{}: operator matvec returned non-finite values", self.context),
-            });
-        }
-        Ok(())
-    }
-
-    /// The workspace's own dense build, or one batched product with the identity, which sweeps
-    /// the rows once for all columns.
-    fn to_dense(&self) -> Result<Array2<f64>, CustomFamilyError> {
-        let total = self.diagonal.len();
-        if let Some(matrix) = self.workspace.hessian_dense_forced()? {
-            return symmetrized_square_matrix(matrix, total, &self.context);
-        }
-        let mut matrix = Array2::<f64>::zeros((total, total));
-        if !self.workspace.hessian_apply_mat(&Array2::eye(total), &mut matrix)? {
-            return Err(self.without_products());
-        }
-        symmetrized_square_matrix(matrix, total, &self.context)
-    }
-
-    fn without_products(&self) -> CustomFamilyError {
-        CustomFamilyError::UnsupportedConfiguration {
-            reason: format!("{}: the workspace announced Hessian products and served none", self.context),
-        }
-    }
-}
-
-/// Refuse a dense joint Hessian past the memory governor's single-materialization cap. The same
-/// cap decides when conjugate gradients are the only solve (`JointHessianWork::pcg_attempt`), so
-/// a Hessian whose step may be handed to the dense route is never refused here.
+/// Refuse a joint Hessian past the memory governor's single-materialization cap. The certificate
+/// of a mode reads its spectrum, so no solve can do without the matrix.
 pub(crate) fn ensure_exact_joint_hessian_dense_budget(
     total: usize,
     context: &str,
@@ -120,23 +62,9 @@ pub(crate) fn ensure_exact_joint_hessian_dense_budget(
 }
 
 /// Refuse a curvature with a non-finite entry, naming the first: its spectrum is NaN, so no
-/// certificate could ever be met and no step is defined (gam#1088). An operator is read at its
-/// diagonal, where a collapsed row weight shows.
-pub(crate) fn joint_hessian_source_finite_check(
-    source: &JointHessianSource,
-) -> Result<(), CustomFamilyError> {
-    let offender = match source {
-        JointHessianSource::Dense(hessian) => {
-            hessian.indexed_iter().find(|(_, value)| !value.is_finite())
-        }
-        JointHessianSource::Operator(operator) => operator
-            .diagonal
-            .iter()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-            .map(|(index, value)| ((index, index), value)),
-    };
-    match offender {
+/// certificate could ever be met and no step is defined (gam#1088).
+pub(crate) fn joint_hessian_finite_check(hessian: &Array2<f64>) -> Result<(), CustomFamilyError> {
+    match hessian.indexed_iter().find(|(_, value)| !value.is_finite()) {
         None => Ok(()),
         Some(((row, col), value)) => Err(CustomFamilyError::NumericalFailure {
             reason: format!(
@@ -146,67 +74,30 @@ pub(crate) fn joint_hessian_source_finite_check(
     }
 }
 
-pub(crate) fn materialize_joint_hessian_source(
-    source: &JointHessianSource,
-    total: usize,
-    context: &str,
-) -> Result<Array2<f64>, CustomFamilyError> {
-    match source {
-        JointHessianSource::Dense(matrix) => Ok(matrix.clone()),
-        JointHessianSource::Operator(operator) => {
-            ensure_exact_joint_hessian_dense_budget(total, context)?;
-            operator.to_dense()
-        }
-    }
-}
-
-/// The workspace's joint Hessian in the form it prefers for the inner solve, or `None` where it
-/// offers none. A workspace that prefers products and lacks them is refused.
-pub fn exact_newton_joint_hessian_source_from_workspace(
+/// The joint Hessian of a workspace, or `None` where it offers none: its own dense build, or one
+/// batched product with the identity, which sweeps the rows once for all columns.
+pub fn exact_newton_joint_hessian_from_workspace(
     workspace: &Arc<dyn ExactNewtonJointHessianWorkspace>,
     total: usize,
     context: &str,
-) -> Result<Option<JointHessianSource>, CustomFamilyError> {
-    let prefers_products =
-        workspace.hessian_source_preference() == JointHessianSourcePreference::Operator;
-    if !prefers_products && let Some(hessian) = workspace.hessian_dense()? {
-        return symmetrized_square_matrix(hessian, total, context)
-            .map(|hessian| Some(JointHessianSource::Dense(hessian)));
-    }
-    let diagonal = if workspace.hessian_matvec_available() {
-        workspace.hessian_diagonal()?
-    } else {
-        None
-    };
-    let Some(diagonal) = diagonal else {
-        if prefers_products {
-            return Err(CustomFamilyError::UnsupportedConfiguration {
-                reason: format!(
-                    "{context}: the workspace prefers Hessian products and does not provide them \
-                     with a diagonal"
-                ),
-            });
+) -> Result<Option<Array2<f64>>, CustomFamilyError> {
+    ensure_exact_joint_hessian_dense_budget(total, context)?;
+    let matrix = match workspace.hessian_dense()? {
+        Some(matrix) => matrix,
+        None if workspace.hessian_matvec_available() => {
+            let mut matrix = Array2::<f64>::zeros((total, total));
+            if !workspace.hessian_apply_mat(&Array2::eye(total), &mut matrix)? {
+                return Err(CustomFamilyError::UnsupportedConfiguration {
+                    reason: format!(
+                        "{context}: the workspace announced Hessian products and served none"
+                    ),
+                });
+            }
+            matrix
         }
-        return Ok(None);
+        None => return Ok(None),
     };
-    if diagonal.len() != total {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "{context}: operator diagonal length mismatch: got {}, expected {total}",
-                diagonal.len()
-            ),
-        });
-    }
-    if diagonal.iter().any(|value| !value.is_finite()) {
-        return Err(CustomFamilyError::NumericalFailure {
-            reason: format!("{context}: operator diagonal contains non-finite values"),
-        });
-    }
-    Ok(Some(JointHessianSource::Operator(JointHessianOperator {
-        workspace: Arc::clone(workspace),
-        diagonal,
-        context: context.to_string(),
-    })))
+    symmetrized_square_matrix(matrix, total, context).map(Some)
 }
 
 pub(crate) fn symmetrized_square_matrix(
@@ -431,6 +322,7 @@ pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'st
         compute_d2h,
         compute_d2h_many,
         second_correction_traces: workspace.cloned().map(second_correction_traces),
+        stationarity: None,
     }
 }
 
@@ -804,54 +696,6 @@ pub(crate) fn joint_trust_region_metric_step_norm(
 pub(crate) const JOINT_TRUST_RADIUS_FLOOR: f64 = 1.0e-12;
 pub(crate) const JOINT_TRUST_RADIUS_CEILING: f64 = 1.0e6;
 
-/// Powell's dogleg in the trust metric: the Newton step when it fits the ball,
-/// otherwise the point where the path through the Cauchy point leaves it. As the
-/// radius falls the step turns to preconditioned steepest descent.
-pub(crate) fn joint_dogleg_step(
-    newton: &Array1<f64>,
-    cauchy: &Array1<f64>,
-    metric_diag: &Array1<f64>,
-    radius: f64,
-) -> Array1<f64> {
-    if joint_trust_region_metric_step_norm(newton, metric_diag) <= radius {
-        return newton.clone();
-    }
-    let cauchy_norm = joint_trust_region_metric_step_norm(cauchy, metric_diag);
-    if cauchy_norm >= radius {
-        return cauchy * (radius / cauchy_norm);
-    }
-    let leg = newton - cauchy;
-    let weighted_leg = &leg * metric_diag;
-    let a = leg.dot(&weighted_leg);
-    let half_b = cauchy.dot(&weighted_leg);
-    let c = cauchy_norm * cauchy_norm - radius * radius;
-    let fraction = ((half_b * half_b - a * c).max(0.0).sqrt() - half_b) / a;
-    cauchy + &(leg * fraction.clamp(0.0, 1.0))
-}
-
-/// The Cauchy point of the joint quadratic model along `p_sd = M⁻¹·rhs`, with `h_psd = H·p_sd`
-/// for the model's own Hessian. Along a direction without positive curvature the model has no
-/// minimum, and the step is `p_sd` itself, which the dogleg cuts at the radius.
-pub(crate) fn joint_cauchy_step(
-    rhs: &Array1<f64>,
-    p_sd: &Array1<f64>,
-    h_psd: &Array1<f64>,
-) -> Array1<f64> {
-    let directional = rhs.dot(p_sd);
-    if !directional.is_finite() || directional <= 0.0 {
-        return Array1::zeros(p_sd.len());
-    }
-    let curvature = p_sd.dot(h_psd);
-    let mut delta = p_sd.clone();
-    if curvature.is_finite() && curvature > 0.0 {
-        let tau = directional / curvature;
-        if tau.is_finite() && tau > 0.0 {
-            delta.mapv_inplace(|v| tau * v);
-        }
-    }
-    delta
-}
-
 /// The radius after a refused step: a quarter of the last one, and never long
 /// enough to admit the same step again.
 pub(crate) fn shrunk_trust_radius(radius: f64, refused_step_norm: f64) -> f64 {
@@ -910,233 +754,6 @@ pub(crate) fn compute_joint_feasibility_alpha<F: CustomFamily + ?Sized>(
         }
     }
     Ok((joint_alpha, limiting_block))
-}
-
-pub(crate) const PCG_ETA_MAX: f64 = 1.0e-1;
-
-pub(crate) const PCG_GAMMA: f64 = 0.9;
-
-pub(crate) const PCG_ALPHA: f64 = 1.618_033_988_749_895;
-
-/// The smallest relative residual worth asking of the CG solve `(H + S)δ = rhs` (gam#3285).
-///
-/// `rounding_band` is the `∞`-norm band `rhs` itself is known to, so a residual below it
-/// buys no accuracy in the step. `‖r‖₂ ≤ band` implies `‖r‖∞ ≤ band`, the norm the
-/// certificate measures. The floor is capped at `PCG_ETA_MAX`, so that an iterate within its
-/// band still gets a contracting step, and it is never below `γ_rows`, what the recurrence can
-/// resolve.
-pub(crate) fn joint_pcg_forcing_floor(rounding_band: f64, rhs_norm_2: f64, rows: usize) -> f64 {
-    let arithmetic = gam_linalg::roundoff::accumulation_growth(rows.max(1));
-    let band_ratio = rounding_band / rhs_norm_2;
-    let resolution = if band_ratio.is_nan() {
-        0.0
-    } else {
-        band_ratio.min(PCG_ETA_MAX)
-    };
-    resolution.max(arithmetic)
-}
-
-/// The Eisenstat–Walker forcing `γ·(‖r_cur‖/‖r_prev‖)^α`, between `resolution_floor`
-/// ([`joint_pcg_forcing_floor`]) and `PCG_ETA_MAX`. The first cycle has no ratio and solves
-/// loosely; a pair without a finite ratio says nothing and is solved to the floor.
-pub(crate) fn joint_pcg_eisenstat_walker_forcing(
-    prev_kkt_norm: Option<f64>,
-    current_kkt_norm: f64,
-    resolution_floor: f64,
-) -> f64 {
-    let eisenstat_walker = if !current_kkt_norm.is_finite() || current_kkt_norm < 0.0 {
-        resolution_floor
-    } else {
-        match prev_kkt_norm {
-            None => PCG_ETA_MAX,
-            Some(prev_kkt_norm) => {
-                let ratio = current_kkt_norm / prev_kkt_norm;
-                if !prev_kkt_norm.is_finite() || prev_kkt_norm <= 0.0 || !ratio.is_finite() {
-                    resolution_floor
-                } else {
-                    (PCG_GAMMA * ratio.powf(PCG_ALPHA)).min(PCG_ETA_MAX)
-                }
-            }
-        }
-    };
-    eisenstat_walker.max(resolution_floor)
-}
-
-#[cfg(test)]
-mod joint_pcg_forcing_tests {
-    use super::{
-        PCG_ALPHA, PCG_ETA_MAX, PCG_GAMMA, joint_pcg_eisenstat_walker_forcing,
-        joint_pcg_forcing_floor,
-    };
-
-    #[test]
-    fn forcing_floor_is_the_rhs_resolution_capped_below_one_3285() {
-        let rows = 50;
-        let arithmetic = gam_linalg::roundoff::accumulation_growth(rows);
-        // Between the arithmetic's resolution and the cap, the band binds.
-        let floor = joint_pcg_forcing_floor(1.0e-9, 1.0e-3, rows);
-        assert!((floor - 1.0e-6).abs() <= 1.0e-18, "floor {floor:e}");
-        // An iterate already stationary within its band keeps a contracting
-        // forcing `η < 1`, and a zero right-hand side does too.
-        assert_eq!(joint_pcg_forcing_floor(1.0, 1.0e-3, rows), PCG_ETA_MAX);
-        assert_eq!(joint_pcg_forcing_floor(1.0, 0.0, rows), PCG_ETA_MAX);
-        // Below the arithmetic's resolution only `γ_rows` remains.
-        assert_eq!(joint_pcg_forcing_floor(0.0, 1.0, rows), arithmetic);
-        assert_eq!(joint_pcg_forcing_floor(f64::NAN, 1.0, rows), arithmetic);
-    }
-
-    #[test]
-    fn eisenstat_walker_forcing_never_asks_below_the_resolution_floor_3285() {
-        let floor = 1.0e-6;
-        // Near the mode Eisenstat–Walker asks for about `1e-11`, digits the
-        // right-hand side does not have; the floor holds the forcing there.
-        assert_eq!(joint_pcg_eisenstat_walker_forcing(Some(1.0), 1.0e-7, floor), floor);
-        // Far from the mode the forcing is looser than the floor and unchanged.
-        let ratio = 0.1_f64;
-        assert_eq!(
-            joint_pcg_eisenstat_walker_forcing(Some(1.0), ratio, floor),
-            PCG_GAMMA * ratio.powf(PCG_ALPHA)
-        );
-        assert_eq!(joint_pcg_eisenstat_walker_forcing(Some(1.0), 10.0, floor), PCG_ETA_MAX);
-        assert_eq!(joint_pcg_eisenstat_walker_forcing(None, 1.0, floor), PCG_ETA_MAX);
-        // A residual pair with no finite ratio solves to the resolution floor.
-        assert_eq!(joint_pcg_eisenstat_walker_forcing(Some(0.0), 1.0, floor), floor);
-        assert_eq!(joint_pcg_eisenstat_walker_forcing(Some(f64::INFINITY), 1.0, floor), floor);
-        assert_eq!(joint_pcg_eisenstat_walker_forcing(Some(1.0), f64::NAN, floor), floor);
-        assert_eq!(joint_pcg_eisenstat_walker_forcing(None, f64::NAN, floor), floor);
-    }
-}
-
-/// The penalized Hessian spectrum a dense joint-Newton step measured, kept to
-/// price the CG route of the steps after it (gam#3285).
-///
-/// `lower` and `upper` are the extreme eigenvalues of `B = D^{-½}(H + S)D^{-½}`
-/// for the trust metric `D` the dense step whitened by.
-#[derive(Clone, Debug)]
-pub(crate) struct JointPcgConditionRecord {
-    lower: f64,
-    upper: f64,
-    metric: Array1<f64>,
-}
-
-impl JointPcgConditionRecord {
-    /// The record of a positive-definite `H + S`. A spectrum whose smallest
-    /// eigenvalue is at or below its machine-rank floor `λ_max·√p·ε` (or is not
-    /// finite) is numerically singular and gives CG no condition number, so it
-    /// records nothing and the next step stays dense.
-    pub(crate) fn from_spectrum(
-        spectrum: &WhitenedHessianSpectrum,
-    ) -> Option<Self> {
-        let (lower, upper) = spectrum
-            .gamma
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &g| {
-                (lo.min(g), hi.max(g))
-            });
-        if !(lower.is_finite() && upper.is_finite() && lower > spectrum.numerical_floor.max(0.0)) {
-            return None;
-        }
-        let metric = spectrum.d_inv_sqrt.mapv(|s| 1.0 / (s * s));
-        metric
-            .iter()
-            .all(|d| d.is_finite() && *d > 0.0)
-            .then_some(Self {
-                lower,
-                upper,
-                metric,
-            })
-    }
-
-    /// A bound on the condition number of the CG operator
-    /// `M^{-½}(H + S)M^{-½}` for the Jacobi preconditioner `M`, at the Hessian this
-    /// record measured.
-    ///
-    /// With `E² = D/M` the operator is `E B E`, whose eigenvalues lie in
-    /// `[lower·min E², upper·max E²]` (Ostrowski). The bound is exact for the recorded
-    /// `H`; it does not account for the change of `H` between that step's `β` and this
-    /// one.
-    pub(crate) fn preconditioned_condition(&self, preconditioner: &Array1<f64>) -> Option<f64> {
-        if preconditioner.len() != self.metric.len() {
-            return None;
-        }
-        let mut e2_min = f64::INFINITY;
-        let mut e2_max = 0.0_f64;
-        for (&d, &m) in self.metric.iter().zip(preconditioner.iter()) {
-            if !(m.is_finite() && m > 0.0) {
-                return None;
-            }
-            let e2 = d / m;
-            e2_min = e2_min.min(e2);
-            e2_max = e2_max.max(e2);
-        }
-        let low = self.lower * e2_min;
-        let condition = self.upper * e2_max / low;
-        (condition.is_finite() && low > 0.0).then_some(condition.max(1.0))
-    }
-
-    /// The iterations of the CG route when it is cheaper than the dense one.
-    ///
-    /// CG needs [`gam_linalg::pcg::pcg_iteration_bound`] iterations at the
-    /// forcing tolerance `rel_tol` and spends [`gam_linalg::pcg::pcg_products`]
-    /// of them. The route is CG only when that is fewer than `dense_products`,
-    /// the dense route's cost in products; otherwise it is `None` and the step
-    /// goes dense.
-    pub(crate) fn cg_iterations(
-        &self,
-        preconditioner: &Array1<f64>,
-        rel_tol: f64,
-        dense_products: usize,
-    ) -> Option<usize> {
-        let condition = self.preconditioned_condition(preconditioner)?;
-        let (m_min, m_max) = preconditioner
-            .iter()
-            .fold((f64::INFINITY, 0.0_f64), |(lo, hi), &m| {
-                (lo.min(m), hi.max(m))
-            });
-        let iterations = gam_linalg::pcg::pcg_iteration_bound(
-            condition,
-            m_max / m_min,
-            rel_tol,
-            preconditioner.len(),
-        )?;
-        (gam_linalg::pcg::pcg_products(iterations) < dense_products).then_some(iterations)
-    }
-}
-
-/// `out = (H + S)·vector`, with `penalty` as scratch space.
-pub(crate) fn apply_joint_penalized_hessian_into(
-    source: &JointHessianSource,
-    ranges: &[(usize, usize)],
-    s_lambdas: &[Array2<f64>],
-    vector: &Array1<f64>,
-    out: &mut Array1<f64>,
-    penalty_scratch: &mut Array1<f64>,
-    joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
-) -> Result<(), CustomFamilyError> {
-    match source {
-        JointHessianSource::Dense(h_joint) => {
-            gam_linalg::faer_ndarray::fast_av_view_into(h_joint, vector, out.view_mut());
-        }
-        JointHessianSource::Operator(operator) => operator.apply_into(vector, out)?,
-    }
-    penalty_scratch.fill(0.0);
-    apply_joint_penalty_curvature_into(
-        ranges,
-        s_lambdas,
-        vector,
-        penalty_scratch,
-        joint_full_width,
-    );
-    *out += &*penalty_scratch;
-    Ok(())
-}
-
-pub(crate) fn joint_quadratic_predicted_reduction(
-    rhs: &Array1<f64>,
-    hpen_delta: &Array1<f64>,
-    delta: &Array1<f64>,
-) -> f64 {
-    rhs.dot(delta) - 0.5 * delta.dot(hpen_delta)
 }
 
 pub(crate) fn joint_line_search_log_likelihood<F: CustomFamily + Clone + Send + Sync + 'static>(
@@ -1264,6 +881,7 @@ pub(crate) fn load_joint_gradient_evaluation<F: CustomFamily + Clone + Send + Sy
 #[cfg(test)]
 mod penalized_hessian_rank_tests {
     use super::*;
+    use crate::whitened_spectrum::WhitenedHessianSpectrum;
 
     /// gam#979: a small positive penalty mode is identified coefficient
     /// curvature, not a gauge. At the survival marginal-slope width (`p=26`),
@@ -1371,143 +989,6 @@ mod objective_accumulation_tests {
             empty.roundoff_ceiling(),
             0.0,
             "a sum of zero-magnitude summands is exact and carries no rounding"
-        );
-    }
-}
-
-#[cfg(test)]
-mod joint_pcg_route_tests {
-    use super::{JointPcgConditionRecord, WhitenedHessianSpectrum};
-    use ndarray::{Array1, Array2};
-
-    /// `A = Q diag(λ) Qᵀ` with a Householder `Q`, scaled to `D^{½} A D^{½}` so the
-    /// metric-whitened spectrum is exactly `λ`.
-    fn planted_hessian(eigenvalues: &[f64], metric: &Array1<f64>) -> Array2<f64> {
-        let p = eigenvalues.len();
-        let u = Array1::from_iter((0..p).map(|i| ((i as f64) * 0.7 + 0.3).sin()));
-        let u = &u / u.dot(&u).sqrt();
-        let mut q = Array2::<f64>::eye(p);
-        for i in 0..p {
-            for j in 0..p {
-                q[[i, j]] -= 2.0 * u[i] * u[j];
-            }
-        }
-        let mut a = Array2::<f64>::zeros((p, p));
-        for i in 0..p {
-            for j in 0..p {
-                let whitened: f64 = (0..p).map(|k| q[[i, k]] * eigenvalues[k] * q[[j, k]]).sum();
-                a[[i, j]] = metric[i].sqrt() * whitened * metric[j].sqrt();
-            }
-        }
-        a
-    }
-
-    fn record(hessian: &Array2<f64>, metric: &Array1<f64>) -> Option<JointPcgConditionRecord> {
-        let rhs = Array1::from_elem(metric.len(), 1.0);
-        let exact = Array1::zeros(metric.len());
-        let spectrum = WhitenedHessianSpectrum::decompose(hessian, &rhs, &exact, metric)
-            .expect("a finite symmetric matrix decomposes");
-        JointPcgConditionRecord::from_spectrum(&spectrum)
-    }
-
-    /// The exact condition number of `M^{-½}AM^{-½}`.
-    fn preconditioned_condition(a: &Array2<f64>, preconditioner: &Array1<f64>) -> f64 {
-        let p = preconditioner.len();
-        let mut operator = a.clone();
-        for i in 0..p {
-            for j in 0..p {
-                operator[[i, j]] /= (preconditioner[i] * preconditioner[j]).sqrt();
-            }
-        }
-        let rhs = Array1::from_elem(p, 1.0);
-        let spectrum = WhitenedHessianSpectrum::decompose(
-            &operator,
-            &rhs,
-            &Array1::zeros(p),
-            &Array1::from_elem(p, 1.0),
-        )
-        .expect("a finite symmetric matrix decomposes");
-        let lower = spectrum.gamma.iter().copied().fold(f64::INFINITY, f64::min);
-        let upper = spectrum
-            .gamma
-            .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
-        upper / lower
-    }
-
-    fn geometric(lower: f64, upper: f64, p: usize) -> Vec<f64> {
-        (0..p)
-            .map(|i| lower * (upper / lower).powf(i as f64 / (p - 1) as f64))
-            .collect()
-    }
-
-    #[test]
-    fn the_bound_is_exact_when_the_preconditioner_is_the_metric() {
-        let metric = Array1::from(geometric(0.2, 30.0, 10));
-        let a = planted_hessian(&geometric(1.0, 250.0, 10), &metric);
-        let bound = record(&a, &metric)
-            .expect("a positive-definite Hessian records its spectrum")
-            .preconditioned_condition(&metric)
-            .expect("a positive preconditioner has a condition bound");
-        assert!(
-            (bound / 250.0 - 1.0).abs() < 1e-9,
-            "bound {bound} vs planted 250"
-        );
-    }
-
-    #[test]
-    fn the_bound_contains_the_preconditioned_spectrum() {
-        let p = 10;
-        let metric = Array1::from(geometric(0.2, 30.0, p));
-        let a = planted_hessian(&geometric(0.5, 400.0, p), &metric);
-        let recorded = record(&a, &metric).expect("a positive-definite Hessian records");
-        for preconditioner in [
-            Array1::from(geometric(1.0, 5.0, p)),
-            Array1::from(geometric(40.0, 0.1, p)),
-            metric.mapv(|d| d * 3.0),
-        ] {
-            let exact = preconditioned_condition(&a, &preconditioner);
-            let bound = recorded
-                .preconditioned_condition(&preconditioner)
-                .expect("a positive preconditioner has a condition bound");
-            assert!(
-                exact <= bound * (1.0 + 1e-10),
-                "exact condition {exact} exceeds the bound {bound}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_non_positive_spectrum_records_nothing() {
-        let metric = Array1::from_elem(6, 1.0);
-        let indefinite = planted_hessian(&[-1.0, 0.5, 1.0, 2.0, 3.0, 4.0], &metric);
-        assert!(record(&indefinite, &metric).is_none());
-        let singular = planted_hessian(&[0.0, 0.5, 1.0, 2.0, 3.0, 4.0], &metric);
-        assert!(record(&singular, &metric).is_none());
-    }
-
-    #[test]
-    fn the_route_is_cg_only_when_its_bound_costs_less_than_the_dense_route() {
-        let p = 40;
-        let metric = Array1::from_elem(p, 1.0);
-        let tame = record(&planted_hessian(&geometric(1.0, 10.0, p), &metric), &metric)
-            .expect("a positive-definite Hessian records");
-        let iterations = gam_linalg::pcg::pcg_iteration_bound(10.0, 1.0, 1e-6, p)
-            .expect("a condition number has a bound");
-        let products = gam_linalg::pcg::pcg_products(iterations);
-        assert_eq!(tame.cg_iterations(&metric, 1e-6, products + 1), Some(iterations));
-        let condition = tame.preconditioned_condition(&metric).expect("a condition bound");
-        assert!((condition / 10.0 - 1.0).abs() < 1e-9);
-        assert!(
-            tame.cg_iterations(&metric, 1e-6, products).is_none(),
-            "a bound that costs as much as the dense route goes dense"
-        );
-        let stiff = record(&planted_hessian(&geometric(1.0, 1e10, p), &metric), &metric)
-            .expect("a positive-definite Hessian records");
-        assert!(
-            stiff.cg_iterations(&metric, 1e-6, products + 1).is_none(),
-            "an ill-conditioned bound goes dense"
         );
     }
 }

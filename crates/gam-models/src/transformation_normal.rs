@@ -36,7 +36,7 @@ pub(crate) use crate::custom_family::{
     ParameterBlockState, PenaltyMatrix, SharedCustomFamilyHyperLayout,
     evaluate_custom_family_joint_hyper_best_mode_shared, fit_custom_family,
     fit_custom_family_fixed_log_lambdas_from_mode_selection,
-    fit_custom_family_user_fixed_log_lambdas_from_mode_selection, shared_psi_operator,
+    fit_custom_family_user_fixed_log_lambdas_from_mode_selection,
     upgrade_custom_family_joint_hyper_mode_shared,
 };
 pub(crate) use crate::fit_orchestration::drivers::{
@@ -57,7 +57,6 @@ pub(crate) use gam_linalg::matrix::{
 pub(crate) use gam_problem::{
     ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
 };
-pub(crate) use gam_terms::basis::initializewiggle_knots_from_seed;
 pub(crate) use gam_terms::basis::{
     ISplineBoundary, ispline_function_penalties, ispline_modelling_interval,
     ispline_value_and_first_derivative,

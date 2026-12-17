@@ -27,7 +27,14 @@ print(model.predict(new, interval=0.95))  # table with bands
 The mean interval is a pointwise credible interval. It includes the uncertainty
 in the smoothing parameters whenever the fit could compute it; the result says so
 in `covariance_source`. For a band that covers a whole curve at once, see
-[Term effects](partial-effects.md).
+[Term effects](partial-effects.md). With `shape=` on a smooth, the interval is too
+narrow where the curve is flat: see
+[Shape constraints](formulas.md#shape-constrained-smooths).
+
+`predict` refuses every row when the data hardly determine the mean of one training
+row, because no posterior mean can be computed then. This happens in nearly separated
+yes/no models, and in others when one row lies far out. The fit and its summary still
+work. In a nearly separated model, fewer columns or more events help.
 
 ## Conformal intervals
 
@@ -40,7 +47,8 @@ full = model.predict(new, interval="conformal", training_data=train, conformal_l
 ```
 
 - `calibration` takes labelled rows that were not used in the fit. It works for
-  every standard family.
+  every standard family. If the model has weights, these rows and the new ones
+  both need the weight column, because a row with a larger weight has less noise.
 - `training_data` takes the training rows and needs no held-out data. It
   supports fewer models, and says so when it does not support yours. The column
   `conformal_certificate` is 0, 1 or 2 where the guarantee holds and negative
@@ -59,6 +67,17 @@ full = model.predict(new, interval="conformal", training_data=train, conformal_l
 
 [Marginal-slope](marginal-slope.md) models name the prediction `mean`, and
 multinomial models return one column per class.
+
+Under a logit or probit link every row has a prediction, also a row of a group without a
+single event. For such a row the prediction is an approximation. In simulated groups it
+missed the exact posterior mean by less than half its standard error, but a probability
+near zero could still be many times too large or too small. Read it together with its
+standard error.
+
+Under a log or cloglog link that holds only while the linear predictor of a row has a
+posterior standard deviation of at most 2. A row above that has no posterior mean: its
+prediction and its interval are NaN, `mean_plugin` is still given, and gamfit warns with
+the number of such rows. The other rows are not affected.
 
 `return_type="dict"` (or `"pandas"`, `"polars"`, `"pyarrow"`, `"numpy"`) sets the
 type of the table. `id_column="patient"` copies an identifier into it.
@@ -101,4 +120,8 @@ variance = np.einsum("ij,jk,ik->i", design.matrix, design.covariance_conditional
 ```
 
 `covariance_smoothing_corrected` also includes smoothing uncertainty, and is
-`None` when the fit has none.
+`None` when the fit has none. `predict` averages over the normal distribution nearest
+to the posterior. Under a curved link its centre `design.posterior_center` lies beside
+`design.coefficients`, and the covariances here are its own, which differ from those of
+the summary where the data say little. The centre is `None` when the data say too little
+to find it.

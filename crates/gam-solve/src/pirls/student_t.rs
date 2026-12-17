@@ -53,42 +53,6 @@ struct StudentTRow {
     log1p_q: f64,
 }
 
-/// Fixed-β θ-partials of one row, `θ = (ln σ, ln ν)`, unweighted.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct StudentTThetaJet {
-    /// `∂ℓ/∂θ_i`.
-    pub(crate) log_likelihood: [f64; 2],
-    /// `∂²ℓ/∂θ_i∂θ_j`.
-    pub(crate) log_likelihood2: [[f64; 2]; 2],
-    /// `∂u/∂θ_i`, `u = ∂ℓ/∂η`.
-    pub(crate) score: [f64; 2],
-    /// `∂²u/∂θ_i∂θ_j`.
-    pub(crate) score2: [[f64; 2]; 2],
-    /// `∂W_obs/∂θ_i`.
-    pub(crate) weight: [f64; 2],
-    /// `∂²W_obs/∂θ_i∂θ_j`.
-    pub(crate) weight2: [[f64; 2]; 2],
-    /// `∂²W_obs/∂θ_i∂η`.
-    pub(crate) weight_eta: [f64; 2],
-}
-
-impl StudentTThetaJet {
-    /// Multiply every partial by the row's prior weight.
-    pub(crate) fn scale_by(&mut self, w: f64) {
-        for i in 0..2 {
-            self.log_likelihood[i] *= w;
-            self.score[i] *= w;
-            self.weight[i] *= w;
-            self.weight_eta[i] *= w;
-            for j in 0..2 {
-                self.log_likelihood2[i][j] *= w;
-                self.score2[i][j] *= w;
-                self.weight2[i][j] *= w;
-            }
-        }
-    }
-}
-
 /// Partials of a row quantity `f(A, ν)` in the scale-free form
 /// `[A f_A, f_ν, A² f_AA, A f_Aν, f_νν]`.
 #[derive(Clone, Copy)]
@@ -123,7 +87,7 @@ impl StudentTScale {
         // `O(ν^{−k−1})` against polygammas of size `ln ν` or `ν^{−k}`, and their
         // direct difference keeps only seven digits of the ν-score at `ν ≈ 5·10⁷`.
         let [digamma_gap, trigamma_gap, ..] =
-            gam_math::special::polygamma_half_shift_gap_stack(0.5 * nu, 2);
+            gam_math::special::polygamma_shift_gap_stack(0.5 * nu, 0.5, 2);
         let half_digamma_gap = 0.5 * digamma_gap;
         let quarter_trigamma_gap = 0.25 * trigamma_gap;
         let scale = Self {
@@ -220,7 +184,7 @@ impl StudentTScale {
         row: usize,
         y: f64,
         eta: f64,
-    ) -> Result<StudentTThetaJet, EstimationError> {
+    ) -> Result<ParameterJet<2>, EstimationError> {
         let geometry = self.row(row, y, eta)?;
         let nu = self.nu;
         let nu1 = nu + 1.0;
@@ -257,7 +221,7 @@ impl StudentTScale {
             a_nu: 0.0,
             nu_nu: 0.0,
         };
-        let jet = StudentTThetaJet {
+        let jet = ParameterJet {
             log_likelihood: log_likelihood.first(nu),
             log_likelihood2: log_likelihood.second(nu),
             score: score.first(nu),
@@ -266,17 +230,7 @@ impl StudentTScale {
             weight2: weight.second(nu),
             weight_eta: weight_eta.first(nu),
         };
-        let finite = jet
-            .log_likelihood
-            .iter()
-            .chain(jet.score.iter())
-            .chain(jet.weight.iter())
-            .chain(jet.weight_eta.iter())
-            .chain(jet.log_likelihood2.iter().flatten())
-            .chain(jet.score2.iter().flatten())
-            .chain(jet.weight2.iter().flatten())
-            .all(|value| value.is_finite());
-        if !finite {
+        if !jet.is_finite() {
             return Err(EstimationError::pirls_row_geometry_unrepresentable(
                 row,
                 "Student-t hyperparameter jet",
@@ -565,7 +519,7 @@ mod tests {
             .unwrap()
     }
 
-    fn jet(y: f64, eta: f64, log_sigma: f64, log_nu: f64) -> StudentTThetaJet {
+    fn jet(y: f64, eta: f64, log_sigma: f64, log_nu: f64) -> ParameterJet<2> {
         StudentTScale::new(log_sigma.exp(), log_nu.exp())
             .unwrap()
             .theta_jet(0, y, eta)

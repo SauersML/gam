@@ -47,22 +47,39 @@
 //!
 //! # Strength re-selection, and the level walk it forces
 //!
-//! With one selected smoothing strength, each candidate level uses the
-//! augmented-data LAML objective at a unit-Frobenius penalty shape. Scaling
-//! the stored penalty changes neither that shape nor the deterministic zero
-//! coefficient start. The shared outer solver certifies a local solution in
-//! the augmented Gram's resolvability domain; this is not a proof of global
-//! LAML minimization. Selection failures propagate as errors, without a
-//! frozen-fit replacement. The score comparison remains a conservative
-//! numerical enclosure, now for the re-selecting fitting map.
-//!
-//! With `K ≥ 2` selected strengths the same holds over `ρ ∈ R^K` at
+//! With selected smoothing strengths, each candidate level is fitted at the
+//! strengths the augmented data select: the LAML objective over `ρ ∈ R^K` at
 //! `Σ_k e^{ρ_k} S_k`, each component at unit Frobenius norm and each coordinate
-//! bounded to its own resolvability interval (gam#4103). That map needs the
-//! components themselves, because its criterion's `log|Σ_k e^{ρ_k}S_k|₊` is not
-//! a function of their sum; a payload written before they were carried (v39 or
-//! older) keeps [`ConformalRefusal::MultiPenalty`]. Its search is
-//! gradient-based, with the `K × K` second derivative declared unavailable.
+//! bounded to its own resolvability interval (gam#4103). Scaling a stored penalty
+//! changes neither its shape nor the deterministic zero coefficient start. The
+//! criterion carries its exact gradient and Hessian, and the shared outer solver
+//! certifies a local solution; this is not a proof of global LAML minimization.
+//! Selection failures propagate as errors, without a frozen-fit replacement. The
+//! score comparison remains a conservative numerical enclosure, now for the
+//! re-selecting fitting map.
+//!
+//! One strength needs only the fitted penalty, which is its component up to
+//! scale. Several need the components themselves, because the criterion's
+//! `log|Σ_k e^{ρ_k}S_k|₊` is not a function of their sum; a payload written
+//! before they were carried (v39 or older) keeps
+//! [`ConformalRefusal::MultiPenalty`].
+//!
+//! Counts are unbounded, so their walk has to end, and a strength that moved
+//! with every level would never let it: at each fixed strength the test score
+//! rises with the candidate, but nothing orders the scores of two levels fitted
+//! at different strengths. The strengths of a count family are therefore selected
+//! on the augmented responses rounded and then capped. Each count `y` is rounded
+//! down to a multiple of `⌊√y⌋`, by less than the spread of a Poisson count at
+//! that mean and not at all below 4, and the cap is the second largest rounded
+//! response. The rounding is one fixed function and the cap a function of the
+//! multiset of augmented responses, so the fitting map stays symmetric and the
+//! rank argument is untouched; the fit and the scores use the responses as they
+//! are. All candidates that round alike share one strength, so the levels up to
+//! `m` take about `3√m` searches and not `m`. Once the candidate reaches the
+//! step of the largest labeled count the capped responses no longer contain it
+//! and every larger level is fitted at one strength. Within a step, and from
+//! there on, the frozen-penalty walk below decides the levels together, and the
+//! last walk closes on its own tail.
 //!
 //! Re-selection applies to the families whose likelihood carries no nuisance
 //! parameter beside the strength — Bernoulli-logit and Poisson-log. The Gamma
@@ -70,15 +87,9 @@
 //! responses, so re-selecting the strength alone would move the asymmetry
 //! rather than remove it, and those rows keep their frozen-penalty refusal.
 //!
-//! One substrate per level is what the honest map means, and it is why the
-//! candidate support below is walked level by level for the counts rather than
-//! bisected in the score coordinate. A frozen penalty makes `z ↦ u_*` monotone,
-//! which is what lets one tilt solve decide a whole run of counts; give each
-//! level its own `ρ̂(z)` and the counts no longer share a score map, so neither
-//! the bracket nor the monotonicity survives. The walk that replaces it, and
-//! the ρ-free tail that closes it, are in
-//! `GlmFullConformalSubstrate::honest_count_levels`. Scaling the penalty
-//! leaves its zero rows and columns zero, so the unpenalised intercept that
+//! Two steps of counts have different strengths and share no score map, so each
+//! is decided by its own walk. Scaling the penalty
+//! leaves its zero rows and columns zero, so the unpenalised intercept that the
 //! tail argument needs is the same column at every strength.
 //!
 //! Symmetry requires a fixed basis and penalty shape that treat all augmented
@@ -104,9 +115,9 @@
 //!
 //! * Bernoulli: both levels `{0, 1}` are tested, each at its own `ρ̂(z)` when
 //!   the map re-selects.
-//! * Poisson under the honest map: the levels `0, 1, 2, …` are walked directly,
-//!   each at its own `ρ̂(z)`, and the walk closes on the ρ-free score tail
-//!   below (see `GlmFullConformalSubstrate::honest_count_levels`).
+//! * Poisson under the honest map: the levels are walked as the frozen counts
+//!   are, one step of counts with its own `ρ̂` at a time, and the levels from the
+//!   step of the largest labeled count on in one walk.
 //! * Poisson (frozen) and NB: the counts are walked in the test-score coordinate, from
 //!   the score of the count `0` up to a tail score derived from the data,
 //!   beyond which no count can be in the set:
@@ -154,12 +165,15 @@
 use std::ops::Range;
 
 use faer::Side;
-use ndarray::{Array1, Array2, Axis};
+use ndarray::{ArcArray2, Array1, Array2, ArrayView1, Axis, s};
 
-use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh, fast_atv, fast_av, fast_xt_diag_x};
+use gam_linalg::faer_ndarray::{
+    FaerCholesky, FaerCholeskyFactor, FaerEigh, fast_atv, fast_av, fast_xt_diag_x,
+};
 use gam_math::special::{logistic as sigmoid, softplus};
 use gam_problem::types::LikelihoodSpec;
 use gam_problem::FamilySpecKind;
+use gam_runtime::resource::{ResourcePolicy, rows_for_target_bytes};
 use opt::{BacktrackConfig, backtracking_line_search};
 
 use super::full_conformal::{
@@ -364,9 +378,6 @@ impl ConformalGlmFamily {
     /// ([`Self::certificate`] refuses them before a jet is ever asked for), so
     /// this returns a curvature only where one is used rather than carrying an
     /// unreachable arm.
-    ///
-    /// The `K`-strength criterion ([`GlmFullConformalSubstrate::laml_gradient`])
-    /// reads `w` and `w′` only.
     fn weight_jet(self, eta: f64) -> Option<(f64, f64, f64)> {
         match self {
             Self::BernoulliLogit => {
@@ -511,39 +522,19 @@ pub struct GlmFullConformalSet {
     pub certificate: ConformalCertificate,
 }
 
-/// The single smoothing strength the honest map re-selects per candidate level.
+/// The smoothing strengths the honest map re-selects per candidate level
+/// (gam#4103).
 #[derive(Clone, Debug)]
 struct Reselection {
-    /// The fitted penalty at unit Frobenius norm, `S = Sλ/‖Sλ‖_F`; the map
-    /// fits at `e^ρ S`.
-    unit: Array2<f64>,
-    /// `rank(S)`, counted at the REML engine's positive-eigenvalue threshold.
-    rank: usize,
-    /// `XᵀX` of the labeled rows; the test row adds `x_* x_*ᵀ`.
-    gram: Array2<f64>,
-}
-
-/// One Laplace-REML evaluation of the honest map at `ρ`.
-struct LamlJet {
-    value: f64,
-    gradient: f64,
-    hessian: f64,
-    beta: Array1<f64>,
-}
-
-/// The `K ≥ 2` smoothing strengths the honest map re-selects per candidate
-/// level (gam#4103).
-#[derive(Clone, Debug)]
-struct MultiReselection {
-    /// Each penalty component at unit Frobenius norm, `S_k/‖S_k‖_F`; the map
-    /// fits at `Σ_k e^{ρ_k} S_k`, formed from these and never from the frozen
-    /// sum.
+    /// The penalty of each strength at unit Frobenius norm, `S_k/‖S_k‖_F`; the
+    /// map fits at `Σ_k e^{ρ_k} S_k`, formed from these. A lone strength's is
+    /// the fitted penalty itself.
     units: Vec<Array2<f64>>,
     /// `XᵀX` of the labeled rows; the test row adds `x_* x_*ᵀ`.
     gram: Array2<f64>,
 }
 
-impl MultiReselection {
+impl Reselection {
     /// `Σ_k λ_k S_k` over the unit components.
     fn penalty_at(&self, lambdas: &[f64]) -> Array2<f64> {
         let p = self.gram.nrows();
@@ -555,48 +546,40 @@ impl MultiReselection {
     }
 }
 
-/// One Laplace-REML evaluation of the `K`-strength honest map at `ρ ∈ R^K`:
-/// the value and its gradient. The `K × K` second derivative is not formed, and
-/// the selection declares it unavailable.
-struct LamlGradient {
+/// One Laplace-REML evaluation of the honest map at `ρ ∈ R^K`.
+struct LamlJet {
     value: f64,
     gradient: Array1<f64>,
+    hessian: Array2<f64>,
     beta: Array1<f64>,
 }
 
-/// Which re-selecting map an honest level is fitted under.
-#[derive(Clone, Copy)]
-enum HonestMap<'a> {
-    /// One strength, selected by [`GlmFullConformalSubstrate::select_strength`].
-    Single(&'a Reselection),
-    /// `K ≥ 2` strengths, selected by
-    /// [`GlmFullConformalSubstrate::select_strengths`].
-    Multi(&'a MultiReselection),
+/// The first and the last of the counts that share the strengths of the count `y`. The first is `y`
+/// rounded down to a multiple of `⌊√y⌋`, which is less than a Poisson standard deviation away.
+fn strength_step(y: f64) -> (f64, f64) {
+    let width = y.sqrt().floor().max(1.0);
+    let first = width * (y / width).floor();
+    (first, (first + width).min((width + 1.0).powi(2)) - 1.0)
 }
 
-/// Maximal runs of consecutive integers among the increasing `levels`.
-fn level_runs(levels: impl IntoIterator<Item = f64>) -> Vec<ConformalInterval> {
-    let mut runs = Vec::<ConformalInterval>::new();
-    for z in levels {
-        match runs.last_mut() {
-            Some(last) if last.hi + 1.0 == z => last.hi = z,
-            _ => runs.push(ConformalInterval::closed(z, z)),
+/// The maximal runs of consecutive integers that `runs` of integers cover, sorted.
+fn merged_runs(mut runs: Vec<ConformalInterval>) -> Vec<ConformalInterval> {
+    runs.retain(|run| run.lo <= run.hi);
+    runs.sort_by(|a, b| a.lo.total_cmp(&b.lo));
+    let mut merged = Vec::<ConformalInterval>::new();
+    for run in runs {
+        match merged.last_mut() {
+            Some(last) if run.lo <= last.hi + 1.0 => last.hi = last.hi.max(run.hi),
+            _ => merged.push(run),
         }
     }
-    runs
-}
-
-/// A symmetric penalty at unit Frobenius norm, with its rank.
-struct UnitPenalty {
-    unit: Array2<f64>,
-    /// Counted at the REML engine's positive-eigenvalue threshold.
-    rank: usize,
+    merged
 }
 
 /// `S/‖S‖_F` for a symmetric `S` whose largest entry magnitude is `largest`
 /// (nonzero), refusing a normalization that erases an entry or a penalty that
 /// is not resolved positive semidefinite with a nonzero rank.
-fn unit_penalty(penalty: &Array2<f64>, largest: f64) -> Result<UnitPenalty, String> {
+fn unit_penalty(penalty: &Array2<f64>, largest: f64) -> Result<Array2<f64>, String> {
     // Scale before squaring: a finite penalty of any magnitude
     // must not become an infinite norm or a false zero penalty.
     let scaled = penalty.mapv(|v| v / largest);
@@ -625,11 +608,10 @@ fn unit_penalty(penalty: &Array2<f64>, largest: f64) -> Result<UnitPenalty, Stri
     if evals.iter().any(|&v| !v.is_finite() || v < -threshold) {
         return Err("honest conformal: penalty is not resolved positive semidefinite".into());
     }
-    let rank = evals.iter().filter(|&&v| v > threshold).count();
-    if rank == 0 {
+    if !evals.iter().any(|&v| v > threshold) {
         return Err("honest conformal: nonzero penalty rank is unresolved".into());
     }
-    Ok(UnitPenalty { unit, rank })
+    Ok(unit)
 }
 
 /// Labeled rows, frozen penalty and warm start of a non-Gaussian full-conformal
@@ -638,9 +620,8 @@ fn unit_penalty(penalty: &Array2<f64>, largest: f64) -> Result<UnitPenalty, Stri
 #[derive(Clone, Debug)]
 pub struct GlmFullConformalSubstrate {
     family: ConformalGlmFamily,
-    x: Array2<f64>,
-    /// `Xᵀ` (p × n), the right-hand side of the leverage solve.
-    xt: Array2<f64>,
+    /// Shared by the copies at trial strengths and capped responses.
+    x: ArcArray2<f64>,
     y: Array1<f64>,
     offset: Array1<f64>,
     s_lambda: Array2<f64>,
@@ -652,10 +633,8 @@ pub struct GlmFullConformalSubstrate {
     /// checks the blocks it is given against.
     penalty_count: Option<usize>,
     certificate: ConformalCertificate,
-    /// The one-strength map; `None` whenever [`Self::multi_reselection`] is set.
+    /// The re-selecting map; `None` for a frozen penalty.
     reselection: Option<Reselection>,
-    /// The `K ≥ 2`-strength map; `None` whenever [`Self::reselection`] is set.
-    multi_reselection: Option<MultiReselection>,
 }
 
 impl GlmFullConformalSubstrate {
@@ -728,7 +707,6 @@ impl GlmFullConformalSubstrate {
                 && s_lambda.row(c).iter().all(|&v| v == 0.0)
                 && s_lambda.column(c).iter().all(|&v| v == 0.0)
         });
-        let xt = x.t().to_owned();
         if warm_start.iter().any(|v| !v.is_finite()) {
             return Err("full conformal: warm-start coefficients must be finite".into());
         }
@@ -748,18 +726,15 @@ impl GlmFullConformalSubstrate {
                         }
                     }
                 }
-                let normalized = unit_penalty(&s_lambda, largest)?;
                 reselection = Some(Reselection {
-                    unit: normalized.unit,
-                    rank: normalized.rank,
+                    units: vec![unit_penalty(&s_lambda, largest)?],
                     gram: x.t().dot(&x),
                 });
             }
         }
         Ok(Self {
             family,
-            x,
-            xt,
+            x: x.into_shared(),
             y,
             offset,
             s_lambda,
@@ -768,7 +743,6 @@ impl GlmFullConformalSubstrate {
             penalty_count,
             certificate,
             reselection,
-            multi_reselection: None,
         })
     }
 
@@ -779,12 +753,10 @@ impl GlmFullConformalSubstrate {
     /// Several strengths are re-selected against these blocks
     /// (`Self::select_strengths`), and only here does such a fit's certificate
     /// become [`ConformalCertificate::HonestRefit`]: the map that certificate
-    /// names exists once the blocks do. One strength keeps re-selecting off
-    /// `s_lambda` (`Self::select_strength`), whose criterion needs nothing
-    /// more, so its block is validated and not read.
+    /// names exists once the blocks do. One strength re-selects off `s_lambda`,
+    /// which is its block up to scale, so its block is validated and not read.
     ///
-    /// Each block is held at unit Frobenius norm, as the one-strength map holds
-    /// its penalty, so the selection does not depend on the units a block was
+    /// Each block is held at unit Frobenius norm, as a lone penalty is, so the selection does not depend on the units a block was
     /// stored in. The fitted `ln λ_k` are deliberately not an input: they were
     /// selected on the training rows alone, and a search started from them
     /// would treat the test row differently from the rows it joins. The outer
@@ -859,10 +831,10 @@ impl GlmFullConformalSubstrate {
             }
             // The rank is re-read by the criterion's pseudo-determinant over the
             // sum; here it only has to be resolved, which `unit_penalty` checks.
-            units.push(unit_penalty(&symmetric, largest).map_err(context)?.unit);
+            units.push(unit_penalty(&symmetric, largest).map_err(context)?);
         }
         self.certificate = certificate;
-        self.multi_reselection = Some(MultiReselection {
+        self.reselection = Some(Reselection {
             units,
             gram: self.x.t().dot(&self.x),
         });
@@ -925,13 +897,8 @@ impl GlmFullConformalSubstrate {
             offset: offset_star,
         };
         let tau = conformal_rank_threshold(alpha, self.n() + 1);
-        let honest = match (&self.reselection, &self.multi_reselection) {
-            (Some(reselection), _) => Some(HonestMap::Single(reselection)),
-            (None, Some(multi)) => Some(HonestMap::Multi(multi)),
-            (None, None) => None,
-        };
-        let intervals = if let Some(map) = honest {
-            self.honest_discrete_set(map, &row, tau, tie_uniform)?
+        let intervals = if let Some(reselection) = &self.reselection {
+            self.honest_discrete_set(reselection, &row, tau, tie_uniform)?
         } else if self.family.is_discrete() {
             self.discrete_set(&row, tau, tie_uniform)
         } else {
@@ -1005,16 +972,41 @@ impl GlmFullConformalSubstrate {
     }
 
     fn hessian(&self, state: &State, row: &TestRow<'_>) -> Array2<f64> {
-        let mut h = fast_xt_diag_x(&self.x, &state.weight) + &self.s_lambda;
-        if state.weight_star > 0.0 {
-            let p = self.p();
-            for a in 0..p {
-                for b in 0..p {
-                    h[[a, b]] += state.weight_star * row.x[a] * row.x[b];
-                }
+        self.gram(state.weight.view(), state.weight_star, row) + &self.s_lambda
+    }
+
+    /// `Σ_j w_j x_j x_jᵀ` over the labeled rows and the test row.
+    fn gram(
+        &self,
+        weights: ArrayView1<'_, f64>,
+        weight_star: f64,
+        row: &TestRow<'_>,
+    ) -> Array2<f64> {
+        let mut gram = fast_xt_diag_x(&self.x, &weights);
+        if weight_star != 0.0 {
+            for (mut column, &x) in gram.columns_mut().into_iter().zip(row.x) {
+                column.scaled_add(weight_star * x, row.x);
             }
         }
-        h
+        gram
+    }
+
+    /// `x_iᵀH⁻¹x_i` of every labeled row, in blocks so that a solve holds no copy of the design.
+    fn leverages(&self, factor: &FaerCholeskyFactor) -> Array1<f64> {
+        let block =
+            rows_for_target_bytes(ResourcePolicy::default_library().row_chunk_target_bytes, self.p());
+        let mut leverages = Array1::<f64>::zeros(self.n());
+        for (rows, mut out) in self
+            .x
+            .axis_chunks_iter(Axis(0), block)
+            .zip(leverages.axis_chunks_iter_mut(Axis(0), block))
+        {
+            let solved = factor.solve_mat(&rows.t().to_owned());
+            for ((value, row), solved) in out.iter_mut().zip(rows.rows()).zip(solved.columns()) {
+                *value = row.dot(&solved);
+            }
+        }
+        leverages
     }
 
     /// Same scale-invariant KKT acceptance as the Layer-2 homotopy's cold fit.
@@ -1113,10 +1105,7 @@ impl GlmFullConformalSubstrate {
             .cholesky(Side::Lower)
             .map_err(|e| format!("full conformal: augmented Hessian not SPD: {e:?}"))?;
         let nu = state.grad.dot(&chol.solvevec(&state.grad)).max(0.0).sqrt();
-        let h_inv_xt = chol.solve_mat(&self.xt);
-        let lever = (&self.x * &h_inv_xt.t())
-            .sum_axis(Axis(1))
-            .mapv(|v| v.max(0.0).sqrt());
+        let lever = self.leverages(&chol).mapv(|v| v.max(0.0).sqrt());
         let lever_star = row.x.dot(&chol.solvevec(row.x)).max(0.0).sqrt();
         let mut max_lever_hessian = lever.iter().fold(0.0_f64, |m, &v| m.max(v));
         if state.weight_star > 0.0 {
@@ -1187,12 +1176,14 @@ impl GlmFullConformalSubstrate {
         let k_max = (tau - u_tie).floor() as usize;
         let twin = self.twin_rows(row);
         if self.family != ConformalGlmFamily::BernoulliLogit {
-            return self.count_set(row, tau, u_tie, k_max, &twin);
+            return self.count_set(row, tau, u_tie, k_max, &twin, (0.0, f64::INFINITY));
         }
-        level_runs(
+        merged_runs(
             [0.0, 1.0]
                 .into_iter()
-                .filter(|&z| self.count_member(row, z, u_tie, &twin, tau)),
+                .filter(|&z| self.count_member(row, z, u_tie, &twin, tau))
+                .map(|z| ConformalInterval::closed(z, z))
+                .collect(),
         )
     }
 
@@ -1207,17 +1198,18 @@ impl GlmFullConformalSubstrate {
     }
 
     /// The discrete set of the honest map: each candidate level `z` is fitted at
-    /// the strength `ρ̂(z)` the augmented data select (a vector of them under
-    /// [`HonestMap::Multi`]), and its rank is decided by the certified solve at
-    /// that penalty. Returns the reason when a selection does not complete;
-    /// there is no frozen-fit substitution.
+    /// the strengths `ρ̂(z)` the augmented data select, and its rank is decided by
+    /// the certified solve at that penalty. Returns the reason when a selection
+    /// does not complete; there is no frozen-fit substitution.
     ///
-    /// Bernoulli has two levels and walks both. The count families walk
-    /// `z = 0, 1, 2, …`; [`Self::honest_count_levels`] says why a level walk
-    /// replaces the frozen arm's score-space bisection and what closes it.
+    /// The counts of one [`strength_step`] share their strengths, and so do all
+    /// counts from the step of the largest labeled one on
+    /// ([`Self::selection_cap`]), so [`Self::count_set`] decides each such range at
+    /// one penalty. A level alone in its step, as both Bernoulli levels are, is
+    /// decided by its own solve.
     fn honest_discrete_set(
         &self,
-        map: HonestMap<'_>,
+        reselection: &Reselection,
         row: &TestRow<'_>,
         tau: f64,
         u_tie: f64,
@@ -1225,347 +1217,87 @@ impl GlmFullConformalSubstrate {
         if tau < u_tie {
             return Ok(self.family.whole_support());
         }
+        let twin = self.twin_rows(row);
+        let k_max = (tau - u_tie).floor() as usize;
+        let counts = self.family != ConformalGlmFamily::BernoulliLogit;
+        let shared_from = if counts {
+            let largest = self.y.iter().fold(0.0_f64, |largest, &y| largest.max(y));
+            strength_step(largest).0
+        } else {
+            2.0
+        };
+        let mut runs = Vec::new();
+        let mut z = 0.0;
+        while z < shared_from {
+            let (_, last) = strength_step(z);
+            let refit = self.reselected(reselection, row, z)?;
+            if last > z {
+                runs.extend(refit.count_set(row, tau, u_tie, k_max, &twin, (z, last)));
+            } else if refit.count_member(row, z, u_tie, &twin, tau) {
+                runs.push(ConformalInterval::closed(z, z));
+            }
+            z = last + 1.0;
+        }
+        if counts {
+            let refit = self.reselected(reselection, row, shared_from)?;
+            let range = (shared_from, f64::INFINITY);
+            runs.extend(refit.count_set(row, tau, u_tie, k_max, &twin, range));
+        }
+        Ok(merged_runs(runs))
+    }
+
+    /// The cap on the rounded augmented responses the strengths of level `z` are
+    /// selected on: for a count family their second largest, or their largest when
+    /// only one is positive, so that a positive count remains; none for Bernoulli.
+    ///
+    /// It is a function of the multiset of the `n + 1` responses, so selecting on
+    /// the capped responses treats the test row as every other row. For every `z`
+    /// from the step of `max_i y_i > 0` on it is the first count of that step, the
+    /// capped responses are the labeled ones and that cap, and the selection no
+    /// longer depends on `z`.
+    fn selection_cap(&self, z: f64) -> f64 {
         if self.family == ConformalGlmFamily::BernoulliLogit {
-            // Only the level walk reads the twins, and only Bernoulli walks.
-            let twin = self.twin_rows(row);
-            let mut kept = Vec::with_capacity(2);
-            for z in [0.0, 1.0] {
-                if self.honest_level(map, row, z, tau, u_tie, &twin)?.0 {
-                    kept.push(z);
-                }
-            }
-            return Ok(level_runs(kept));
+            return f64::INFINITY;
         }
-        Ok(self.honest_count_levels())
-    }
-
-    /// One level of the honest walk: the strength `ρ̂(z)` the augmented rows
-    /// select, the membership the certified solve at `e^{ρ̂(z)} S` (at
-    /// `Σ_k e^{ρ̂_k(z)} S_k` under [`HonestMap::Multi`]) decides, and that
-    /// solve's certified lower bound on the test score `|u_*|`.
-    fn honest_level(
-        &self,
-        map: HonestMap<'_>,
-        row: &TestRow<'_>,
-        z: f64,
-        tau: f64,
-        u_tie: f64,
-        twin: &[bool],
-    ) -> Result<(bool, f64), String> {
-        let refit = match map {
-            HonestMap::Single(reselection) => {
-                let (rho, beta) = self.select_strength(reselection, row, z)?;
-                self.at_strength(reselection, rho, beta)?
+        let (mut largest, mut second) = (strength_step(z).0, 0.0);
+        for &y in &self.y {
+            let y = strength_step(y).0;
+            if y > largest {
+                (largest, second) = (y, largest);
+            } else if y > second {
+                second = y;
             }
-            HonestMap::Multi(multi) => {
-                let (rho, beta) = self.select_strengths(multi, row, z)?;
-                self.at_strengths(multi, &rho, beta)?
-            }
-        };
-        Ok(refit.count_member_scored(row, z, u_tie, twin, tau))
+        }
+        if second > 0.0 { second } else { largest }
     }
 
-    /// The honest count set is the whole support, because the walk that used to
-    /// narrow it could not prove where to stop (gam#4103).
-    ///
-    /// # What was here
-    ///
-    /// A level walk `z = 0, 1, 2, …`, each level fitted at the strength `ρ̂(z)`
-    /// the augmented rows select, closing at the first non-member whose own
-    /// certified score reached `s_top` — the tail past which the intercept KKT
-    /// row `Σ_i u_i + u_* = 0` with `u_i = y_i − μ_i < y_i` leaves too few
-    /// training rows above the test score for any rank to admit it.
-    ///
-    /// That tail bound holds at every strength, and it does prove the level it
-    /// is evaluated at is a non-member. It proves nothing about LARGER levels.
-    /// At a FIXED penalty `du_*/dz > 0` carries it up the walk, which is what
-    /// the frozen arm uses; re-selection gives every level its own penalty, and
-    /// this function's previous doc said so two paragraphs before the stop that
-    /// assumed otherwise. A conformal set narrowed on an unproven step is not
-    /// conservative, so it is gone rather than documented.
-    ///
-    /// # What the stop would have to be
-    ///
-    /// ```text
-    ///   stop at z₀  when  min over ρ ∈ [lower, upper] of u_*(z₀, ρ)  ≥  s_top.
-    /// ```
-    ///
-    /// [`Self::select_strength`] bounds `ρ` to the #2812 resolvability interval
-    /// of the augmented Gram, and that interval is a property of the Gram and
-    /// the penalty shape, so it is the SAME interval at every candidate level —
-    /// one quantifier over one fixed bounded set. At each fixed `ρ`, `z ↦ u_*`
-    /// is increasing, so `u_*(z', ρ) ≥ u_*(z₀, ρ)` pointwise for `z' ≥ z₀`, and
-    /// pointwise domination carries to the minima. That is what makes one
-    /// level's test decide every larger one.
-    ///
-    /// The minimum cannot be read at an endpoint. `u_*` is not monotone in `ρ`:
-    ///
-    /// ```text
-    ///   β̇ = −H⁻¹S_ρβ̂,    du_*/dρ = −μ_*·(x_*ᵀβ̇) = μ_*·x_*ᵀH⁻¹S_ρβ̂,
-    /// ```
-    ///
-    /// and `x_*` and `S_ρβ̂` are unrelated vectors, so that form has no
-    /// determined sign whatever `H⁻¹`'s definiteness.
-    /// `the_test_score_is_not_monotone_in_the_smoothing_strength_4103` measures
-    /// both signs on fitted scores rather than asserting the algebra.
-    ///
-    /// # What the follow-up needs
-    ///
-    /// A certified minimum over that interval. The derivative above is already
-    /// boundable from quantities this module forms: Cauchy-Schwarz in the `H⁻¹`
-    /// inner product, with `H = X_aᵀWX_a + S_ρ ⪰ S_ρ` giving
-    /// `S_ρ^{1/2}H⁻¹S_ρ^{1/2} ⪯ I`, yields
-    ///
-    /// ```text
-    ///   |du_*/dρ| ≤ μ_*·sqrt(l_*·β̂ᵀS_ρβ̂),
-    /// ```
-    ///
-    /// where `l_*` is [`Node::lever_star`] and `β̂ᵀS_ρβ̂` is [`Self::laml_jet`]'s
-    /// own penalty quadratic. What is missing is a bound on that product over
-    /// the WHOLE interval rather than at sampled strengths: `β̂ᵀS_ρβ̂` tends to
-    /// zero as `ρ` grows but is not shown monotone, so its supremum is not in
-    /// hand, and a constant read off the samples would be the same assumption
-    /// the stop already made.
-    ///
-    /// # Until then
-    ///
-    /// Bernoulli is unaffected: its support is `{0, 1}` and
-    /// [`Self::honest_discrete_set`] walks both levels, which needs no stop.
-    /// The count families return `[0, ∞)`, the same conservative answer this
-    /// module already gives wherever no tail is provable. Too wide keeps
-    /// coverage at or above `1 − α`; the truncation did not.
-    fn honest_count_levels(&self) -> Vec<ConformalInterval> {
-        self.family.whole_support()
-    }
-
-    /// This substrate at the penalty `e^ρ S`, warm-started at `beta`.
-    fn at_strength(
+    /// This substrate at the penalty the augmented rows of level `z` select.
+    fn reselected(
         &self,
         reselection: &Reselection,
-        rho: f64,
-        beta: Array1<f64>,
+        row: &TestRow<'_>,
+        z: f64,
     ) -> Result<Self, String> {
-        let mut refit = self.clone();
-        let strength = gam_problem::checked_exp_log_strength(rho)
-            .map_err(|e| format!("{} honest conformal strength: {e}", self.family.name()))?;
-        refit.s_lambda = reselection.unit.mapv(|v| strength * v);
-        refit.warm_start = beta;
-        refit.reselection = None;
-        Ok(refit)
+        let (rho, beta) = self.select_strengths(reselection, row, z)?;
+        self.at_strengths(reselection, &rho, beta)
     }
 
-    /// `ρ̂(z)`: a certified local Laplace-REML solution for the augmented rows in the
-    /// #2812 resolvability domain of their Gram against `S`, through the outer
-    /// engine from its own start, with the fitted coefficients at that optimum.
-    ///
-    /// The domain is a property of the augmented Gram and the penalty shape, so
-    /// it is the same interval at every candidate level; only the criterion
-    /// moves with `z`.
-    fn select_strength(
-        &self,
-        reselection: &Reselection,
-        row: &TestRow<'_>,
-        z: f64,
-    ) -> Result<(f64, Array1<f64>), String> {
-        use gam_problem::{Derivative, HessianValue, OuterEval};
-        use gam_solve::estimate::EstimationError;
-        use gam_solve::rho_optimizer::OuterProblem;
-
-        let p = self.p();
-        let mut gram = reselection.gram.clone();
-        for a in 0..p {
-            for b in 0..p {
-                gram[[a, b]] += row.x[a] * row.x[b];
-            }
-        }
-        let spectrum = gam_solve::estimate::rho_domain::penalty_range_gammas_from_gram(
-            &gram,
-            &reselection.unit,
-        )
-        .ok_or_else(|| {
-            format!(
-                "{} honest conformal: augmented penalty spectrum is unresolved",
-                self.family.name()
-            )
-        })?;
-        let interval = gam_solve::estimate::rho_domain::resolvability_interval(&spectrum)
-            .ok_or_else(|| {
-                format!(
-                    "{} honest conformal: smoothing domain is unresolved",
-                    self.family.name()
-                )
-            })?;
-        let (lower, upper) =
-            gam_solve::estimate::rho_domain::coordinate_domain(Some(interval), None);
-        let context = format!("{} honest full conformal at z={z}", self.family.name());
-        let refuse = |reason: String| EstimationError::TrialPointRefused { reason };
-        let problem = OuterProblem::new(1)
-            .with_problem_size(self.n() + 1, p)
-            .with_gradient(Derivative::Analytic)
-            .with_hessian(gam_problem::DeclaredHessianForm::Dense)
-            .with_bounds(Array1::from_elem(1, lower), Array1::from_elem(1, upper));
-        let mut objective = problem.build_objective(
-            Array1::<f64>::zeros(p),
-            |warm: &mut Array1<f64>, rho: &Array1<f64>| {
-                let jet = self
-                    .laml_jet(reselection, row, z, rho[0], warm)
-                    .map_err(refuse)?;
-                *warm = jet.beta;
-                Ok(jet.value)
-            },
-            |warm: &mut Array1<f64>, rho: &Array1<f64>| {
-                let jet = self
-                    .laml_jet(reselection, row, z, rho[0], warm)
-                    .map_err(refuse)?;
-                *warm = jet.beta;
-                Ok(OuterEval {
-                    cost: jet.value,
-                    gradient: Array1::from_vec(vec![jet.gradient]),
-                    hessian: HessianValue::Dense(Array2::from_elem((1, 1), jet.hessian)),
-                    inner_beta_hint: None,
-                })
-            },
-            None::<fn(&mut Array1<f64>)>,
-            None::<
-                fn(&mut Array1<f64>, &Array1<f64>) -> Result<gam_problem::EfsEval, EstimationError>,
-            >,
-        );
-        let result = problem
-            .run_certified(&mut objective, &context)
-            .map_err(|e| format!("{context}: {e}"))?;
-        let rho = result.rho()[0];
-        let jet = self.laml_jet(reselection, row, z, rho, &Array1::zeros(p))?;
-        Ok((rho, jet.beta))
+    /// `x_jᵀ direction` of the labeled rows, then of the test row.
+    fn on_augmented_rows(&self, row: &TestRow<'_>, direction: &Array1<f64>) -> Array1<f64> {
+        let mut index = Array1::<f64>::zeros(self.n() + 1);
+        index.slice_mut(s![..self.n()]).assign(&fast_av(&self.x, direction));
+        index[self.n()] = row.x.dot(direction);
+        index
     }
 
-    /// The Laplace-REML criterion of the `n + 1` augmented rows at
-    /// `Sρ = e^ρ S`, with its first two ρ-derivatives in closed form:
-    ///
-    /// ```text
-    ///   V(ρ) = Σ_j ℓ(η_j; y_j) + ½ β̂ᵀSρβ̂ + ½ ln|H| − ½ rank(S)·ρ,
-    ///   H    = X_aᵀ W X_a + Sρ,
-    /// ```
-    ///
-    /// `β̂` the certified augmented fit. With `β̇ = −H⁻¹Sρβ̂`, `η̇ = X_aβ̇`,
-    /// `Ḣ = Sρ + X_aᵀ diag(w′η̇) X_a`, `l_j² = x_jᵀH⁻¹x_j` and the family's own
-    /// curvature derivatives `w′`, `w″` from
-    /// [`ConformalGlmFamily::weight_jet`] (the only family-specific content
-    /// here; `ℓ` is already generic):
-    ///
-    /// ```text
-    ///   V′ = ½ β̂ᵀSρβ̂ + ½ tr(H⁻¹Ḣ) − ½ rank,
-    ///   V″ = ½ β̂ᵀSρβ̂ + β̂ᵀSρβ̇
-    ///        + ½ [tr(H⁻¹Ḧ) − tr((H⁻¹Ḣ)²)],
-    ///   Ḧ  = Sρ + X_aᵀ diag(w″η̇² + w′η̈) X_a,   η̈ = X_aβ̈,
-    ///   β̈  = −H⁻¹(Ḣβ̇ + Sρβ̂ + Sρβ̇).
-    /// ```
-    fn laml_jet(
-        &self,
-        reselection: &Reselection,
-        row: &TestRow<'_>,
-        z: f64,
-        rho: f64,
-        warm: &Array1<f64>,
-    ) -> Result<LamlJet, String> {
-        let n = self.n();
-        let p = self.p();
+    /// `λ_k = e^{ρ_k}` for one strength per component of `reselection`.
+    fn strengths(&self, reselection: &Reselection, rho: &Array1<f64>) -> Result<Vec<f64>, String> {
         let family = self.family.name();
-        let lambda = gam_problem::checked_exp_log_strength(rho)
-            .map_err(|error| format!("{family} honest full conformal: {error}"))?;
-        let s_rho = reselection.unit.mapv(|v| lambda * v);
-        let mut refit = self.clone();
-        refit.s_lambda = s_rho.clone();
-        refit.reselection = None;
-        let node = refit.solve(row, Augmentation::Response(z), warm)?;
-        if !node.certifies(node.error) {
-            return Err(format!(
-                "{family} honest full conformal: the augmented fit at ρ={rho} did not certify"
-            ));
-        }
-        let beta = node.beta;
-        let (x_aug, offset_aug, y_aug) = self.augmented_rows(row, z);
-        let eta = fast_av(&x_aug, &beta) + &offset_aug;
-        let mut w = Array1::<f64>::zeros(n + 1);
-        let mut w1 = Array1::<f64>::zeros(n + 1);
-        let mut w2 = Array1::<f64>::zeros(n + 1);
-        for j in 0..=n {
-            let (curvature, first, second) = self.family.weight_jet(eta[j]).ok_or_else(|| {
-                format!("{family} honest full conformal: this family has no re-selecting map")
-            })?;
-            w[j] = curvature;
-            w1[j] = first;
-            w2[j] = second;
-        }
-
-        let h = fast_xt_diag_x(&x_aug, &w) + &s_rho;
-        let chol = h.cholesky(Side::Lower).map_err(|e| {
-            format!("{family} honest full conformal: penalized Hessian not SPD: {e:?}")
-        })?;
-        let s_beta = s_rho.dot(&beta);
-        let penalty = beta.dot(&s_beta);
-        let mut value = 0.5 * penalty + chol.diag().iter().map(|d| d.ln()).sum::<f64>()
-            - 0.5 * reselection.rank as f64 * rho;
-        for j in 0..=n {
-            value += self.family.nll(eta[j], y_aug[j]);
-        }
-
-        let d_beta = chol.solvevec(&s_beta).mapv(|v| -v);
-        let d_eta = fast_av(&x_aug, &d_beta);
-        let h_dot = fast_xt_diag_x(&x_aug, &(&w1 * &d_eta)) + &s_rho;
-        let m = chol.solve_mat(&h_dot);
-        let trace_m: f64 = (0..p).map(|a| m[[a, a]]).sum();
-        let trace_m2: f64 = (0..p)
-            .flat_map(|a| (0..p).map(move |b| (a, b)))
-            .map(|(a, b)| m[[a, b]] * m[[b, a]])
-            .sum();
-        let gradient = 0.5 * penalty + 0.5 * trace_m - 0.5 * reselection.rank as f64;
-
-        let rhs = h_dot.dot(&d_beta) + &s_beta + s_rho.dot(&d_beta);
-        let dd_beta = chol.solvevec(&rhs).mapv(|v| -v);
-        let dd_eta = fast_av(&x_aug, &dd_beta);
-        let h_ddot = fast_xt_diag_x(&x_aug, &(&w2 * &d_eta * &d_eta + &w1 * &dd_eta)) + &s_rho;
-        let trace_ddot: f64 = {
-            let q = chol.solve_mat(&h_ddot);
-            (0..p).map(|a| q[[a, a]]).sum()
-        };
-        let hessian = 0.5 * penalty + d_beta.dot(&s_beta) + 0.5 * (trace_ddot - trace_m2);
-        if !(value.is_finite() && gradient.is_finite() && hessian.is_finite()) {
-            return Err(format!(
-                "{family} honest full conformal: criterion is not finite at ρ={rho}"
-            ));
-        }
-        Ok(LamlJet {
-            value,
-            gradient,
-            hessian,
-            beta,
-        })
-    }
-
-    /// The design, offsets and responses of the `n + 1` augmented rows: the
-    /// labeled rows, then the test row carrying the candidate `z`.
-    fn augmented_rows(&self, row: &TestRow<'_>, z: f64) -> (Array2<f64>, Array1<f64>, Array1<f64>) {
-        let n = self.n();
-        let mut x_aug = Array2::<f64>::zeros((n + 1, self.p()));
-        x_aug.slice_mut(ndarray::s![..n, ..]).assign(&self.x);
-        x_aug.row_mut(n).assign(row.x);
-        let mut offset_aug = Array1::<f64>::zeros(n + 1);
-        offset_aug.slice_mut(ndarray::s![..n]).assign(&self.offset);
-        offset_aug[n] = row.offset;
-        let mut y_aug = Array1::<f64>::zeros(n + 1);
-        y_aug.slice_mut(ndarray::s![..n]).assign(&self.y);
-        y_aug[n] = z;
-        (x_aug, offset_aug, y_aug)
-    }
-
-    /// `λ_k = e^{ρ_k}` for one strength per component of `multi`.
-    fn strengths(&self, multi: &MultiReselection, rho: &Array1<f64>) -> Result<Vec<f64>, String> {
-        let family = self.family.name();
-        if rho.len() != multi.units.len() {
+        if rho.len() != reselection.units.len() {
             return Err(format!(
                 "{family} honest full conformal: {} log-strength(s) for {} penalty component(s)",
                 rho.len(),
-                multi.units.len()
+                reselection.units.len()
             ));
         }
         gam_problem::checked_exp_log_strengths(rho.iter().copied())
@@ -1575,45 +1307,38 @@ impl GlmFullConformalSubstrate {
     /// This substrate at the penalty `Σ_k e^{ρ_k} S_k`, warm-started at `beta`.
     fn at_strengths(
         &self,
-        multi: &MultiReselection,
+        reselection: &Reselection,
         rho: &Array1<f64>,
         beta: Array1<f64>,
     ) -> Result<Self, String> {
-        let lambdas = self.strengths(multi, rho)?;
-        let mut refit = self.clone();
-        refit.s_lambda = multi.penalty_at(&lambdas);
-        refit.warm_start = beta;
-        refit.reselection = None;
-        refit.multi_reselection = None;
-        Ok(refit)
+        let lambdas = self.strengths(reselection, rho)?;
+        Ok(Self {
+            s_lambda: reselection.penalty_at(&lambdas),
+            warm_start: beta,
+            reselection: None,
+            ..self.clone()
+        })
     }
 
     /// `ρ̂(z) ∈ R^K`: a certified local Laplace-REML solution for the augmented
-    /// rows over `Σ_k e^{ρ_k} S_k`, with the fitted coefficients at it
-    /// (gam#4103). Like [`Self::select_strength`] it is a local solution, not a
-    /// proof of global minimization, and a failure propagates as an error.
+    /// rows of level `z` over `Σ_k e^{ρ_k} S_k`, their responses rounded to the
+    /// start of their [`strength_step`] and capped at [`Self::selection_cap`], with
+    /// the fitted coefficients at it (gam#4103). It comes from the outer engine's
+    /// own start, and a failure propagates.
     ///
     /// Each coordinate is bounded to its #2812 resolvability interval against
-    /// the augmented Gram, as [`Self::select_strength`] bounds its one
-    /// coordinate. The interval is the workspace's per-coordinate reading of a
-    /// component among the others on its columns
-    /// (`resolvability_domain_from_gram_blocks`), which widens a component's
-    /// own interval by the strengths at which its companions pin or free the
-    /// directions it shares with them. That reading keeps the precision box for
-    /// a coordinate it cannot project; this map refuses such a component
-    /// instead, exactly as the one-strength map refuses an unresolved spectrum,
-    /// by requiring each component's own interval first. A lone component has
-    /// no companions, so at `K = 1` the box is the one-strength map's interval.
-    /// Like it, the box is a property of the augmented Gram and the shapes, the
-    /// same at every candidate level.
-    ///
-    /// The search is gradient-based: [`Self::laml_gradient`] forms the value
-    /// and the `K`-gradient, and the `K × K` second derivative is declared
-    /// unavailable rather than derived, so the planner takes its quasi-Newton
-    /// route inside the same bounds and under the same terminal certificate.
+    /// the augmented Gram, the workspace's per-coordinate reading of a component
+    /// among the others on its columns (`resolvability_domain_from_gram_blocks`),
+    /// which widens a component's own interval by the strengths at which its
+    /// companions pin or free the directions it shares with them. That reading
+    /// keeps the precision box for a coordinate it cannot project; this map
+    /// refuses such a component instead, by requiring each component's own
+    /// interval first. The box is a property of the augmented Gram and the
+    /// penalty shapes, the same at every candidate level; only the criterion
+    /// moves with `z`.
     fn select_strengths(
         &self,
-        multi: &MultiReselection,
+        reselection: &Reselection,
         row: &TestRow<'_>,
         z: f64,
     ) -> Result<(Array1<f64>, Array1<f64>), String> {
@@ -1627,13 +1352,13 @@ impl GlmFullConformalSubstrate {
 
         let p = self.p();
         let family = self.family.name();
-        let mut gram = multi.gram.clone();
+        let mut gram = reselection.gram.clone();
         for a in 0..p {
             for b in 0..p {
                 gram[[a, b]] += row.x[a] * row.x[b];
             }
         }
-        for (index, unit) in multi.units.iter().enumerate() {
+        for (index, unit) in reselection.units.iter().enumerate() {
             let spectrum = penalty_range_gammas_from_gram(&gram, unit).ok_or_else(|| {
                 format!(
                     "{family} honest conformal: augmented penalty spectrum of component {index} \
@@ -1649,34 +1374,40 @@ impl GlmFullConformalSubstrate {
         }
         let (lower, upper) = resolvability_domain_from_gram_blocks(
             &gram,
-            multi.units.iter().map(|unit| (0..p, unit)),
-            multi.units.len(),
+            reselection.units.iter().map(|unit| (0..p, unit)),
+            reselection.units.len(),
         );
         let context = format!("{family} honest full conformal at z={z}");
-        let refuse = |reason: String| EstimationError::TrialPointRefused { reason };
-        let problem = OuterProblem::new(multi.units.len())
+        let cap = self.selection_cap(z);
+        let selected_on = |y: f64| strength_step(y).0.min(cap);
+        let level = selected_on(z);
+        let capped = Self {
+            y: self.y.mapv(selected_on),
+            ..self.clone()
+        };
+        let evaluate = |warm: &mut Array1<f64>,
+                        rho: &Array1<f64>|
+         -> Result<LamlJet, EstimationError> {
+            let jet = capped
+                .laml_jet(reselection, row, level, rho, warm)
+                .map_err(|reason| EstimationError::TrialPointRefused { reason })?;
+            warm.assign(&jet.beta);
+            Ok(jet)
+        };
+        let problem = OuterProblem::new(reselection.units.len())
             .with_problem_size(self.n() + 1, p)
             .with_gradient(Derivative::Analytic)
-            .with_hessian(gam_problem::DeclaredHessianForm::Unavailable)
+            .with_hessian(gam_problem::DeclaredHessianForm::Dense)
             .with_bounds(lower, upper);
         let mut objective = problem.build_objective(
             Array1::<f64>::zeros(p),
+            |warm: &mut Array1<f64>, rho: &Array1<f64>| Ok(evaluate(warm, rho)?.value),
             |warm: &mut Array1<f64>, rho: &Array1<f64>| {
-                let jet = self
-                    .laml_gradient(multi, row, z, rho, warm)
-                    .map_err(refuse)?;
-                *warm = jet.beta;
-                Ok(jet.value)
-            },
-            |warm: &mut Array1<f64>, rho: &Array1<f64>| {
-                let jet = self
-                    .laml_gradient(multi, row, z, rho, warm)
-                    .map_err(refuse)?;
-                *warm = jet.beta;
+                let jet = evaluate(warm, rho)?;
                 Ok(OuterEval {
                     cost: jet.value,
                     gradient: jet.gradient,
-                    hessian: HessianValue::Unavailable,
+                    hessian: HessianValue::Dense(jet.hessian),
                     inner_beta_hint: None,
                 })
             },
@@ -1689,12 +1420,13 @@ impl GlmFullConformalSubstrate {
             .run_certified(&mut objective, &context)
             .map_err(|e| format!("{context}: {e}"))?;
         let rho = result.rho().clone();
-        let jet = self.laml_gradient(multi, row, z, &rho, &Array1::zeros(p))?;
+        let jet = capped.laml_jet(reselection, row, level, &rho, &Array1::zeros(p))?;
         Ok((rho, jet.beta))
     }
 
     /// The Laplace-REML criterion of the `n + 1` augmented rows at
-    /// `Sρ = Σ_k e^{ρ_k} S_k`, with its `ρ`-gradient in closed form (gam#4103):
+    /// `Sρ = Σ_k e^{ρ_k} S_k`, with its first two `ρ`-derivatives in closed form
+    /// (gam#4103):
     ///
     /// ```text
     ///   V(ρ) = Σ_j ℓ(η_j; y_j) + ½ β̂ᵀSρβ̂ + ½ ln|H| − ½ ln|Sρ|₊,
@@ -1702,69 +1434,63 @@ impl GlmFullConformalSubstrate {
     /// ```
     ///
     /// `β̂` the certified augmented fit. With `S_kρ = e^{ρ_k} S_k`,
-    /// `β̇_k = −H⁻¹S_kρβ̂`, `η̇_k = X_aβ̇_k` and
-    /// `Ḣ_k = S_kρ + X_aᵀ diag(w′η̇_k) X_a`:
+    /// `β̇_k = −H⁻¹S_kρβ̂`, `η̇_k = X_aβ̇_k`, `Ḣ_k = S_kρ + X_aᵀ diag(w′η̇_k) X_a`
+    /// and the family's own curvature derivatives `w′`, `w″` from
+    /// [`ConformalGlmFamily::weight_jet`]:
     ///
     /// ```text
-    ///   ∂V/∂ρ_k = ½ β̂ᵀS_kρβ̂ + ½ tr(H⁻¹Ḣ_k) − ½ tr(Sρ⁺ S_kρ).
+    ///   V_k  = ½ β̂ᵀS_kρβ̂ + ½ tr(H⁻¹Ḣ_k) − ½ ∂_k ln|Sρ|₊,
+    ///   V_kl = ½ δ_kl β̂ᵀS_kρβ̂ + β̂ᵀS_kρβ̇_l
+    ///          + ½ [tr(H⁻¹Ḧ_kl) − tr(H⁻¹Ḣ_k H⁻¹Ḣ_l)] − ½ ∂²_kl ln|Sρ|₊,
+    ///   Ḧ_kl = δ_kl S_kρ + X_aᵀ diag(w″η̇_kη̇_l + w′η̈_kl) X_a,   η̈_kl = X_aβ̈_kl,
+    ///   β̈_kl = −H⁻¹(Ḣ_lβ̇_k + S_kρβ̇_l + δ_kl S_kρβ̂).
     /// ```
     ///
-    /// The last term is the one a sum cannot supply. `ln|Sρ|₊` and its gradient
-    /// are read from the components through the workspace's one
-    /// pseudo-determinant, which prices them off the stacked scaled roots
-    /// rather than the assembled sum and holds the structural rank fixed as the
-    /// strengths spread (#2644, #1237).
-    ///
-    /// At `K = 1`, `tr(Sρ⁺ e^ρ S) = rank(S)` and `ln|e^ρ S|₊ = rank(S)·ρ +
-    /// ln|S|₊`, so the gradient is [`Self::laml_jet`]'s `V′` and the value
-    /// differs from its `V` by the constant `−½ ln|S|₊`. Every other term is
-    /// formed by the same operations on the same operands, so the two
-    /// gradients differ only by the pseudo-determinant's rounding;
-    /// `the_k_strength_gradient_at_one_strength_is_the_scalar_jet_4103` holds
-    /// that identity.
-    fn laml_gradient(
+    /// Each `tr(H⁻¹X_aᵀ diag(v) X_a)` is `Σ_j v_j x_jᵀH⁻¹x_j`, so a pair of
+    /// strengths costs one solve and `O(np)`. `ln|Sρ|₊` and its derivatives are
+    /// read from the components through the workspace's one pseudo-determinant,
+    /// which prices them off the stacked scaled roots rather than the assembled
+    /// sum and holds the structural rank fixed as the strengths spread (#2644,
+    /// #1237).
+    fn laml_jet(
         &self,
-        multi: &MultiReselection,
+        reselection: &Reselection,
         row: &TestRow<'_>,
         z: f64,
         rho: &Array1<f64>,
         warm: &Array1<f64>,
-    ) -> Result<LamlGradient, String> {
+    ) -> Result<LamlJet, String> {
         let n = self.n();
-        let p = self.p();
         let family = self.family.name();
-        let lambdas = self.strengths(multi, rho)?;
-        let s_rho = multi.penalty_at(&lambdas);
-        let mut refit = self.clone();
-        refit.s_lambda = s_rho.clone();
-        refit.reselection = None;
-        refit.multi_reselection = None;
+        let lambdas = self.strengths(reselection, rho)?;
+        let refit = self.at_strengths(reselection, rho, warm.clone())?;
         let node = refit.solve(row, Augmentation::Response(z), warm)?;
         if !node.certifies(node.error) {
             return Err(format!(
                 "{family} honest full conformal: the augmented fit at ρ={rho} did not certify"
             ));
         }
+        let s_rho = &refit.s_lambda;
         let beta = node.beta;
-        let (x_aug, offset_aug, y_aug) = self.augmented_rows(row, z);
-        let eta = fast_av(&x_aug, &beta) + &offset_aug;
+        let mut eta = self.on_augmented_rows(row, &beta);
+        eta.slice_mut(s![..n]).scaled_add(1.0, &self.offset);
+        eta[n] += row.offset;
         let mut w = Array1::<f64>::zeros(n + 1);
         let mut w1 = Array1::<f64>::zeros(n + 1);
+        let mut w2 = Array1::<f64>::zeros(n + 1);
         for j in 0..=n {
-            let jet = self.family.weight_jet(eta[j]).ok_or_else(|| {
+            (w[j], w1[j], w2[j]) = self.family.weight_jet(eta[j]).ok_or_else(|| {
                 format!("{family} honest full conformal: this family has no re-selecting map")
             })?;
-            w[j] = jet.0;
-            w1[j] = jet.1;
         }
 
-        let h = fast_xt_diag_x(&x_aug, &w) + &s_rho;
+        let h = self.gram(w.slice(s![..n]), w[n], row) + s_rho;
         let chol = h.cholesky(Side::Lower).map_err(|e| {
             format!("{family} honest full conformal: penalized Hessian not SPD: {e:?}")
         })?;
         let pseudo_logdet =
             gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet::from_components(
-                &multi.units,
+                &reselection.units,
                 &lambdas,
                 0.0,
             )
@@ -1774,34 +1500,87 @@ impl GlmFullConformalSubstrate {
                      {error}"
                 )
             })?;
-        let logdet_gradient = pseudo_logdet.rho_derivatives(&multi.units, &lambdas).0;
-        let penalty = beta.dot(&s_rho.dot(&beta));
-        let mut value = 0.5 * penalty + chol.diag().iter().map(|d| d.ln()).sum::<f64>()
+        let (logdet_gradient, logdet_hessian) =
+            pseudo_logdet.rho_derivatives(&reselection.units, &lambdas);
+        let mut value = 0.5 * beta.dot(&s_rho.dot(&beta))
+            + chol.diag().iter().map(|d| d.ln()).sum::<f64>()
             - 0.5 * pseudo_logdet.value();
-        for j in 0..=n {
-            value += self.family.nll(eta[j], y_aug[j]);
+        for (&eta, &y) in eta.iter().zip(self.y.iter().chain([&z])) {
+            value += self.family.nll(eta, y);
         }
 
-        let mut gradient = Array1::<f64>::zeros(lambdas.len());
-        for (k, (unit, &lambda)) in multi.units.iter().zip(&lambdas).enumerate() {
-            let s_k = unit.mapv(|v| lambda * v);
-            let s_k_beta = s_k.dot(&beta);
-            let penalty_k = beta.dot(&s_k_beta);
-            let d_beta = chol.solvevec(&s_k_beta).mapv(|v| -v);
-            let d_eta = fast_av(&x_aug, &d_beta);
-            let h_dot = fast_xt_diag_x(&x_aug, &(&w1 * &d_eta)) + &s_k;
-            let m = chol.solve_mat(&h_dot);
-            let trace_m: f64 = (0..p).map(|a| m[[a, a]]).sum();
-            gradient[k] = 0.5 * penalty_k + 0.5 * trace_m - 0.5 * logdet_gradient[k];
+        let leverage = self.leverages(&chol);
+        let leverage_star = row.x.dot(&chol.solvevec(row.x));
+        struct Direction {
+            s_beta: Array1<f64>,
+            /// `β̂ᵀS_kρβ̂`.
+            penalty: f64,
+            /// `tr(H⁻¹S_kρ)`.
+            trace_s: f64,
+            d_beta: Array1<f64>,
+            d_eta: Array1<f64>,
+            s: Array2<f64>,
+            h_dot: Array2<f64>,
+            /// `H⁻¹Ḣ_k`.
+            m: Array2<f64>,
         }
-        if !(value.is_finite() && gradient.iter().all(|g| g.is_finite())) {
+        let directions: Vec<Direction> = reselection
+            .units
+            .iter()
+            .zip(&lambdas)
+            .map(|(unit, &lambda)| {
+                let s = unit.mapv(|v| lambda * v);
+                let s_beta = s.dot(&beta);
+                let d_beta = chol.solvevec(&s_beta).mapv(|v| -v);
+                let d_eta = self.on_augmented_rows(row, &d_beta);
+                let h_dot = self.gram((&w1 * &d_eta).slice(s![..n]), w1[n] * d_eta[n], row) + &s;
+                Direction {
+                    penalty: beta.dot(&s_beta),
+                    trace_s: chol.solve_mat(&s).diag().sum(),
+                    m: chol.solve_mat(&h_dot),
+                    s_beta,
+                    d_beta,
+                    d_eta,
+                    s,
+                    h_dot,
+                }
+            })
+            .collect();
+        let k_total = directions.len();
+        let mut gradient = Array1::<f64>::zeros(k_total);
+        let mut hessian = Array2::<f64>::zeros((k_total, k_total));
+        for (k, first) in directions.iter().enumerate() {
+            let trace_m = first.m.diag().sum();
+            gradient[k] = 0.5 * first.penalty + 0.5 * trace_m - 0.5 * logdet_gradient[k];
+            for (l, second) in directions.iter().enumerate().take(k + 1) {
+                let mut rhs = second.h_dot.dot(&first.d_beta) + first.s.dot(&second.d_beta);
+                let mut own = 0.0;
+                let mut trace_ddot = 0.0;
+                if k == l {
+                    rhs += &first.s_beta;
+                    own = 0.5 * first.penalty;
+                    trace_ddot = first.trace_s;
+                }
+                let dd_eta = self.on_augmented_rows(row, &chol.solvevec(&rhs).mapv(|v| -v));
+                let d_weight = &w2 * &first.d_eta * &second.d_eta + &w1 * &dd_eta;
+                trace_ddot += d_weight.slice(s![..n]).dot(&leverage) + d_weight[n] * leverage_star;
+                let trace_mm = (&first.m * &second.m.t()).sum();
+                let entry = own + first.s_beta.dot(&second.d_beta)
+                    + 0.5 * (trace_ddot - trace_mm)
+                    - 0.5 * logdet_hessian[[k, l]];
+                hessian[[k, l]] = entry;
+                hessian[[l, k]] = entry;
+            }
+        }
+        if !(value.is_finite() && gradient.iter().chain(&hessian).all(|v| v.is_finite())) {
             return Err(format!(
                 "{family} honest full conformal: criterion is not finite at ρ={rho}"
             ));
         }
-        Ok(LamlGradient {
+        Ok(LamlJet {
             value,
             gradient,
+            hessian,
             beta,
         })
     }
@@ -1811,34 +1590,18 @@ impl GlmFullConformalSubstrate {
     /// response counted as ties. A solve that fails or does not certify keeps
     /// `z`.
     fn count_member(&self, row: &TestRow<'_>, z: f64, u_tie: f64, twin: &[bool], tau: f64) -> bool {
-        self.count_member_scored(row, z, u_tie, twin, tau).0
-    }
-
-    /// [`Self::count_member`] together with a certified LOWER bound on the test
-    /// score `|u_*|` that the same solve reports, which the honest walk's tail
-    /// test reads. The bound is `0` whenever the solve fails or does not
-    /// certify — the value that closes nothing, matching the membership this
-    /// returns in the same case.
-    fn count_member_scored(
-        &self,
-        row: &TestRow<'_>,
-        z: f64,
-        u_tie: f64,
-        twin: &[bool],
-        tau: f64,
-    ) -> (bool, f64) {
         let Ok(node) = self.solve(row, Augmentation::Response(z), &self.warm_start) else {
-            return (true, 0.0);
+            return true;
         };
         if !node.certifies(node.error) {
-            return (true, 0.0);
+            return true;
         }
         let t = node.score_star.abs();
         let err = 2.0 * node.weight_star * node.lever_star * node.error;
         let tied: Vec<bool> = (0..self.n()).map(|i| twin[i] && self.y[i] == z).collect();
         let ties = tied.iter().filter(|&&is_tied| is_tied).count();
         let self_weight = u_tie * (1 + ties) as f64;
-        let member = self.verdict(
+        self.verdict(
             &node,
             node.error,
             (t - err).max(0.0),
@@ -1846,8 +1609,7 @@ impl GlmFullConformalSubstrate {
             self_weight,
             tau,
             Some(&tied),
-        ) != Verdict::NonMember;
-        (member, (t - err).max(0.0))
+        ) != Verdict::NonMember
     }
 
     /// The test score past which no count can be in the set, from the
@@ -1870,10 +1632,11 @@ impl GlmFullConformalSubstrate {
         (tail_score > 0.0 && tail_score.is_finite()).then_some(tail_score)
     }
 
-    /// Certified walk over the test-score coordinate for the count families.
+    /// Certified walk over the test-score coordinate for the count families, for
+    /// the counts `from..=to`, where `to` may be infinite.
     ///
-    /// The candidate counts map increasingly onto test scores `s ∈ [s(0),
-    /// s_tail]`, and the response fit at `z` is the tilt fit at `s = u_*(z)`,
+    /// The candidate counts map increasingly onto test scores `s ∈ [s(from),
+    /// min(s(to), s_tail)]`, and the response fit at `z` is the tilt fit at `s = u_*(z)`,
     /// so the score interval is bisected as in [`Self::continuous_set`], one
     /// solve deciding a whole sub-interval. A run of member pieces covers the
     /// counts strictly inside the images of its end scores, each mapped by its
@@ -1888,18 +1651,25 @@ impl GlmFullConformalSubstrate {
         u_tie: f64,
         k_max: usize,
         twin: &[bool],
+        (from, to): (f64, f64),
     ) -> Vec<ConformalInterval> {
-        let whole = self.family.whole_support();
-        let Some(s_top) = self.count_score_tail(row, k_max) else {
+        let whole = vec![ConformalInterval::closed(from, to)];
+        // The test score of one count between its certified ends, with the fit.
+        let score_of = |z: f64| {
+            let node = self.solve(row, Augmentation::Response(z), &self.warm_start).ok()?;
+            let error = 2.0 * node.weight_star * node.lever_star * node.error;
+            let ends = (node.score_star - error, node.score_star + error);
+            node.certifies(node.error).then_some((ends, node.beta))
+        };
+        let tail = self.count_score_tail(row, k_max);
+        let end = if to.is_finite() {
+            score_of(to).map(|((_, highest), _)| tail.map_or(highest, |tail| tail.min(highest)))
+        } else {
+            tail
+        };
+        let (Some(s_top), Some(((mut s_bot, _), start))) = (end, score_of(from)) else {
             return whole;
         };
-        let Ok(base) = self.solve(row, Augmentation::Response(0.0), &self.warm_start) else {
-            return whole;
-        };
-        if !base.certifies(base.error) {
-            return whole;
-        }
-        let mut s_bot = base.score_star - 2.0 * base.weight_star * base.lever_star * base.error;
         // NB scores exceed `−θ`, where `z(s)` stops increasing in `η_*`.
         if let ConformalGlmFamily::NegativeBinomialLog { theta } = self.family {
             s_bot = s_bot.max(-theta);
@@ -1924,7 +1694,7 @@ impl GlmFullConformalSubstrate {
             warm: Array1<f64>,
         }
         let mut leaves = Vec::<Leaf>::new();
-        let mut stack = vec![(s_bot, s_top, base.beta)];
+        let mut stack = vec![(s_bot, s_top, start)];
         while let Some((a, b, warm)) = stack.pop() {
             let m = 0.5 * (a + b);
             let half = 0.5 * (b - a);
@@ -1933,8 +1703,8 @@ impl GlmFullConformalSubstrate {
                 kind: Kind::Unknown,
                 s_lo: a,
                 s_hi: b,
-                z_lo: 0.0,
-                z_hi: f64::INFINITY,
+                z_lo: from,
+                z_hi: to,
                 warm,
             };
             let node = match self.solve(row, Augmentation::Tilt(m), &warm) {
@@ -1999,8 +1769,8 @@ impl GlmFullConformalSubstrate {
                     .response_enclosure(node.eta_star - slack, node.eta_star + slack, s, s),
             )
         };
-        // Counts `lo..=hi` of a real range, clipped to the support.
-        let counts = |lo: f64, hi: f64| (lo.max(0.0).ceil(), hi.floor());
+        // The counts `lo..=hi` of a real range that lie in `from..=to`.
+        let counts = |lo: f64, hi: f64| (lo.max(from).ceil(), hi.min(to).floor());
         let mut ranges = Vec::<ConformalInterval>::new();
         let mut exact = Vec::<f64>::new();
         let push_exact = |lo: f64, hi: f64, exact: &mut Vec<f64>| {
@@ -2037,7 +1807,7 @@ impl GlmFullConformalSubstrate {
                             push_exact(z_min, z_max, &mut exact);
                             z_max.floor() + 1.0
                         }
-                        None => first.z_lo.max(0.0).ceil(),
+                        None => first.z_lo.max(from).ceil(),
                     };
                     let hi = match image(last.s_hi, &last.warm) {
                         Some((z_min, z_max)) => {
@@ -2046,13 +1816,13 @@ impl GlmFullConformalSubstrate {
                         }
                         None => last.z_hi.floor(),
                     };
-                    ranges.push(ConformalInterval::closed(lo.max(0.0), hi));
+                    ranges.push(ConformalInterval::closed(lo.max(from), hi.min(to)));
                 }
             }
             i = j + 1;
         }
         for (i, &is_twin) in twin.iter().enumerate() {
-            if is_twin {
+            if is_twin && (from..=to).contains(&self.y[i]) {
                 exact.push(self.y[i]);
             }
         }
@@ -2062,15 +1832,7 @@ impl GlmFullConformalSubstrate {
             .into_iter()
             .partition(|&z| self.count_member(row, z, u_tie, twin, tau));
         ranges.extend(kept.into_iter().map(|z| ConformalInterval::closed(z, z)));
-        ranges.retain(|r| r.lo <= r.hi);
-        ranges.sort_by(|p, q| p.lo.total_cmp(&q.lo));
-        let mut merged = Vec::<ConformalInterval>::new();
-        for piece in ranges {
-            match merged.last_mut() {
-                Some(last) if piece.lo <= last.hi + 1.0 => last.hi = last.hi.max(piece.hi),
-                _ => merged.push(piece),
-            }
-        }
+        let mut merged = merged_runs(ranges);
         // A count decided out by its own solve leaves every range it is in.
         for z in dropped {
             merged = merged
@@ -2700,8 +2462,9 @@ mod tests {
     fn rank_threshold_at_a_decimal_level_is_the_intended_integer() {
         // 1 − 0.9 is 0.0999…98 in binary, so the raw product is below 6 and
         // would admit the sixth-smallest rank as well.
-        assert!((1.0 - 0.9) * 60.0 < 6.0);
-        assert_eq!(conformal_rank_threshold(1.0 - 0.9, 60), 6.0);
+        let level = 0.9;
+        assert!((1.0 - level) * 60.0 < 6.0);
+        assert_eq!(conformal_rank_threshold(1.0 - level, 60), 6.0);
         assert_eq!(conformal_rank_threshold(1.0 - 0.95, 100), 5.0);
         assert_eq!(conformal_rank_threshold(0.1, 51), 0.1 * 51.0);
     }
@@ -2850,7 +2613,8 @@ mod tests {
     /// `H⁻¹` is positive definite and `μ_* > 0`, but `x_*` and `S_ρβ̂` are
     /// unrelated vectors, so that bilinear form has no determined sign. This
     /// reads the sign off fitted scores rather than off the algebra, which is
-    /// why the stop is gone rather than moved to an endpoint.
+    /// why the count strengths are selected on capped responses, which stop moving,
+    /// rather than the stop being read at an end of the selection domain.
     ///
     /// A red here means the ladder found one sign only. That does not restore
     /// monotonicity — the derivative still has no sign — it means this fixture
@@ -2887,7 +2651,7 @@ mod tests {
             let mut scores = Vec::with_capacity(ladder.len());
             for &rho in &ladder {
                 let refit = sub
-                    .at_strength(reselection, rho, Array1::zeros(3))
+                    .at_strengths(reselection, &Array1::from_elem(1, rho), Array1::zeros(3))
                     .expect("the substrate re-penalizes at a finite strength");
                 let node = refit
                     .solve(&test, Augmentation::Response(level), &refit.warm_start)
@@ -3340,6 +3104,15 @@ mod reselection_tests {
         }
     }
 
+    /// Rows are solved in parallel, each at many trial strengths.
+    #[test]
+    fn a_trial_strength_shares_the_labeled_design() {
+        let sub = fixture(1.0, Array1::zeros(2));
+        let selected = sub.reselection.as_ref().unwrap();
+        let trial = sub.at_strengths(selected, &array![0.5], Array1::zeros(2)).unwrap();
+        assert_eq!(trial.x.as_ptr(), sub.x.as_ptr());
+    }
+
     #[test]
     fn criterion_gradient_and_hessian_match_independent_differences() {
         let sub = fixture(1.0, Array1::zeros(2));
@@ -3363,7 +3136,7 @@ mod reselection_tests {
                 // `1e-4` this pin used before the step was derived.
                 let h = GLM_CONVERGENCE_RTOL.cbrt() * (1. + f64::abs(rho));
                 let evaluate = |r: f64| {
-                    sub.laml_jet(selected, &row, z, r, &Array1::zeros(2))
+                    sub.laml_jet(selected, &row, z, &array![r], &Array1::zeros(2))
                         .unwrap()
                 };
                 let mid = evaluate(rho);
@@ -3374,18 +3147,18 @@ mod reselection_tests {
                 let (fd_gradient, gradient_bar) =
                     richardson_first(|r| evaluate(r).value, rho, h, evaluation_error);
                 let (fd_hessian, hessian_bar) =
-                    richardson_first(|r| evaluate(r).gradient, rho, h, evaluation_error);
+                    richardson_first(|r| evaluate(r).gradient[0], rho, h, evaluation_error);
                 resolved[0] = resolved[0].max(fd_gradient.abs() / gradient_bar);
                 resolved[1] = resolved[1].max(fd_hessian.abs() / hessian_bar);
                 assert!(
-                    (mid.gradient - fd_gradient).abs() <= gradient_bar,
+                    (mid.gradient[0] - fd_gradient).abs() <= gradient_bar,
                     "rho={rho} z={z}: gradient={} reference={fd_gradient} bar={gradient_bar:e}",
-                    mid.gradient
+                    mid.gradient[0]
                 );
                 assert!(
-                    (mid.hessian - fd_hessian).abs() <= hessian_bar,
+                    (mid.hessian[[0, 0]] - fd_hessian).abs() <= hessian_bar,
                     "rho={rho} z={z}: hessian={} reference={fd_hessian} bar={hessian_bar:e}",
-                    mid.hessian
+                    mid.hessian[[0, 0]]
                 );
             }
         }
@@ -3414,15 +3187,15 @@ mod reselection_tests {
             let sub = fixture(scale, array![30., -25.]);
             assert_eq!(sub.certificate, ConformalCertificate::HonestRefit);
             assert_eq!(
-                sub.reselection.as_ref().unwrap().unit,
-                baseline.reselection.as_ref().unwrap().unit
+                sub.reselection.as_ref().unwrap().units,
+                baseline.reselection.as_ref().unwrap().units
             );
             for z in [0., 1.] {
                 let (rho, beta) = sub
-                    .select_strength(sub.reselection.as_ref().unwrap(), &row, z)
+                    .select_strengths(sub.reselection.as_ref().unwrap(), &row, z)
                     .unwrap();
                 let (expected, expected_beta) = baseline
-                    .select_strength(baseline.reselection.as_ref().unwrap(), &row, z)
+                    .select_strengths(baseline.reselection.as_ref().unwrap(), &row, z)
                     .unwrap();
                 assert_eq!(rho, expected);
                 assert_eq!(beta, expected_beta);
@@ -3466,8 +3239,8 @@ mod reselection_tests {
             assert_eq!(set.intervals, permuted.intervals);
             for z in [0., 1.] {
                 let selected = sub.reselection.as_ref().unwrap();
-                let (rho, beta) = sub.select_strength(selected, &row, z).unwrap();
-                let refit = sub.at_strength(selected, rho, beta.clone()).unwrap();
+                let (rho, beta) = sub.select_strengths(selected, &row, z).unwrap();
+                let refit = sub.at_strengths(selected, &rho, beta.clone()).unwrap();
                 let node = refit
                     .solve(&row, Augmentation::Response(z), &Array1::zeros(2))
                     .unwrap();
@@ -3502,7 +3275,10 @@ mod reselection_tests {
         let sub = fixture(1., Array1::zeros(2));
         let selected = sub.reselection.as_ref().unwrap();
         for rho in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e6] {
-            assert!(sub.at_strength(selected, rho, Array1::zeros(2)).is_err());
+            assert!(
+                sub.at_strengths(selected, &array![rho], Array1::zeros(2))
+                    .is_err()
+            );
         }
         let mut invalid = sub.clone();
         invalid.reselection.as_mut().unwrap().gram.fill(f64::NAN);
@@ -3520,7 +3296,7 @@ mod reselection_tests {
         assert!(
             GlmFullConformalSubstrate::new(
                 sub.family,
-                sub.x.clone(),
+                sub.x.to_owned(),
                 sub.y.clone(),
                 sub.offset.clone(),
                 sub.s_lambda.clone(),
@@ -3541,7 +3317,7 @@ mod reselection_tests {
             [1., 1.41]
         ];
         let y = array![0., 0., 1., 0., 1., 1.];
-        let mut reference: Option<(f64, Array1<f64>)> = None;
+        let mut reference: Option<(Array1<f64>, Array1<f64>)> = None;
         let mut accepted = 0usize;
         for held in 0..6 {
             let retained: Vec<usize> = (0..6).filter(|&i| i != held).collect();
@@ -3561,11 +3337,11 @@ mod reselection_tests {
                 offset: 0.,
             };
             let (rho, beta) = sub
-                .select_strength(sub.reselection.as_ref().unwrap(), &row, y[held])
+                .select_strengths(sub.reselection.as_ref().unwrap(), &row, y[held])
                 .unwrap();
             if let Some((expected, coefficients)) = &reference {
                 assert!(
-                    (rho - expected).abs() < 1e-8,
+                    (rho[0] - expected[0]).abs() < 1e-8,
                     "held={held}, rho={rho}, reference={expected}"
                 );
                 assert!(
@@ -3635,7 +3411,7 @@ mod reselection_tests {
                 // `1e-4` this pin used before the step was derived.
                 let h = GLM_CONVERGENCE_RTOL.cbrt() * (1. + f64::abs(rho));
                 let evaluate = |r: f64| {
-                    sub.laml_jet(selected, &row, z, r, &Array1::zeros(2))
+                    sub.laml_jet(selected, &row, z, &array![r], &Array1::zeros(2))
                         .unwrap()
                 };
                 let mid = evaluate(rho);
@@ -3646,18 +3422,18 @@ mod reselection_tests {
                 let (fd_gradient, gradient_bar) =
                     richardson_first(|r| evaluate(r).value, rho, h, evaluation_error);
                 let (fd_hessian, hessian_bar) =
-                    richardson_first(|r| evaluate(r).gradient, rho, h, evaluation_error);
+                    richardson_first(|r| evaluate(r).gradient[0], rho, h, evaluation_error);
                 resolved[0] = resolved[0].max(fd_gradient.abs() / gradient_bar);
                 resolved[1] = resolved[1].max(fd_hessian.abs() / hessian_bar);
                 assert!(
-                    (mid.gradient - fd_gradient).abs() <= gradient_bar,
+                    (mid.gradient[0] - fd_gradient).abs() <= gradient_bar,
                     "rho={rho} z={z}: gradient={} reference={fd_gradient} bar={gradient_bar:e}",
-                    mid.gradient
+                    mid.gradient[0]
                 );
                 assert!(
-                    (mid.hessian - fd_hessian).abs() <= hessian_bar,
+                    (mid.hessian[[0, 0]] - fd_hessian).abs() <= hessian_bar,
                     "rho={rho} z={z}: hessian={} reference={fd_hessian} bar={hessian_bar:e}",
-                    mid.hessian
+                    mid.hessian[[0, 0]]
                 );
             }
         }
@@ -3674,204 +3450,154 @@ mod reselection_tests {
         }
     }
 
-    /// The walk is one substrate per level, not one substrate: the levels of a
-    /// single test row select strengths that are not all equal. Without this the
-    /// level walk would be an expensive way to reproduce the frozen arm.
+    /// The steps partition the counts, a count and its step's first one are less than a Poisson
+    /// standard deviation apart, and the counts up to `m` have about `3√m` steps.
     #[test]
-    fn poisson_levels_select_their_own_strengths() {
-        let sub = poisson_fixture(1., Array1::zeros(2));
-        let selected = sub.reselection.as_ref().unwrap();
-        let star = array![1., 0.35];
-        let row = TestRow {
-            x: &star,
-            offset: 0.1,
-        };
-        let rhos: Vec<f64> = [0., 3., 8.]
-            .into_iter()
-            .map(|z| sub.select_strength(selected, &row, z).unwrap().0)
-            .collect();
-        assert!(
-            rhos.windows(2).any(|pair| pair[0] != pair[1]),
-            "every level selected the same strength, so this is one substrate: {rhos:?}"
-        );
-    }
-
-    /// The honest count set is the whole support since gam#4103 removed the
-    /// stop it could not prove ([`GlmFullConformalSubstrate::honest_count_levels`]),
-    /// and it still carries the honest certificate. Each level's own selected
-    /// refit still selects and certifies, and some level is a non-member of it,
-    /// so the whole support is the conservative answer, strictly wider than the
-    /// levels' own verdicts. This held "the walk closes" before that change,
-    /// which is what it can no longer do.
-    #[test]
-    fn poisson_honest_set_is_the_whole_support_and_wider_than_its_levels_4103() {
-        let sub = poisson_fixture(1., Array1::zeros(2));
-        let selected = sub.reselection.as_ref().unwrap();
-        let star = array![1., 0.35];
-        let offset = 0.1;
-        let alpha = 0.3;
-        let u_tie = 0.6;
-        let row = TestRow { x: &star, offset };
-        let set = sub
-            .prediction_set_with_uniform(&star, offset, alpha, u_tie)
-            .unwrap();
-        assert_eq!(set.certificate, ConformalCertificate::HonestRefit);
-        assert_eq!(set.intervals, sub.family.whole_support());
-        let tau = conformal_rank_threshold(alpha, sub.n() + 1);
-        let twin = sub.twin_rows(&row);
-        let verdicts: Vec<bool> = (0..=12)
-            .map(|z| {
-                sub.honest_level(
-                    HonestMap::Single(selected),
-                    &row,
-                    z as f64,
-                    tau,
-                    u_tie,
-                    &twin,
-                )
-                .unwrap()
-                .0
-            })
-            .collect();
-        assert!(
-            verdicts.iter().any(|&member| !member),
-            "every level on 0..=12 is a member of its own refit, so this fixture cannot show \
-             the whole support is wider than the levels' verdicts: {verdicts:?}"
-        );
-    }
-
-    /// The one-strength map's penalty as a `K = 1` component list, so the
-    /// `K`-strength map can be run on exactly the problem the scalar map solves.
-    fn one_component(reselection: &Reselection) -> MultiReselection {
-        MultiReselection {
-            units: vec![reselection.unit.clone()],
-            gram: reselection.gram.clone(),
+    fn strength_steps_partition_the_counts_within_their_own_spread() {
+        let (mut first, mut steps) = (0.0, 0);
+        while first <= 50_000.0 {
+            let (_, last) = strength_step(first);
+            assert!(last >= first && last - first < first.sqrt().max(1.0), "{first}..={last}");
+            for y in [first, last] {
+                assert_eq!(strength_step(y), (first, last));
+            }
+            assert!(first >= 4.0 || first == last, "{first}..={last}");
+            first = last + 1.0;
+            steps += 1;
         }
+        assert!(steps <= 3 * 224, "{steps} steps");
     }
 
-    /// gam#4103's self-check: at one strength the `K`-strength criterion's
-    /// gradient IS [`GlmFullConformalSubstrate::laml_jet`]'s `V′`.
-    ///
-    /// `laml_gradient` forms `½β̂ᵀS_ρβ̂ + ½tr(H⁻¹Ḣ)` by the same operations on
-    /// the same operands as `laml_jet` (at `K = 1` its `Σ_k e^{ρ_k}S_k` is
-    /// `0 + λ·S`, the same bits as `λ·S`), so the two share that partial sum
-    /// bit for bit. They differ only in the last term: `½ rank(S)` there, and
-    /// `½ λ·tr(S_ρ⁺S)` here, read off the pseudo-determinant. That trace is a
-    /// sum of `rank` unit ratios `σ̂_i/σ̂_i`, each formed from two separately
-    /// computed estimates of one resolved eigenvalue `σ_i` of `S`, and a
-    /// backward-stable symmetric eigensolver places each within its Weyl band
-    /// `p·ε·‖S‖₂` (`symmetric_spectrum_rounding_band`); scaling by `λ` scales
-    /// both the eigenvalue and the band, so the ratio's error is `λ`-free. Summing
-    /// the `rank` ratios adds `accumulation_band(rank, rank)`. The final
-    /// subtraction rounds once on each side.
-    ///
-    /// A rank miscounted by one moves the gradient by `½`, so the bar is
-    /// required to sit below that: the identity has to be able to fail.
+    /// Levels below the step of the largest labeled count select strengths of their
+    /// own; from it on they all select one, which is what lets the walk end.
     #[test]
-    fn the_k_strength_gradient_at_one_strength_is_the_scalar_jet_4103() {
-        use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
-
+    fn poisson_strengths_stop_moving_at_the_largest_labeled_count() {
+        let sub = poisson_fixture(1., Array1::zeros(2));
+        let selected = sub.reselection.as_ref().unwrap();
         let star = array![1., 0.35];
         let row = TestRow {
             x: &star,
             offset: 0.1,
         };
-        let cases = [
-            (fixture(1.0, Array1::zeros(2)), vec![0., 1.]),
-            (poisson_fixture(1.0, Array1::zeros(2)), vec![0., 2., 5.]),
-        ];
-        for (sub, levels) in &cases {
-            let selected = sub.reselection.as_ref().unwrap();
-            let multi = one_component(selected);
-            let evals = selected.unit.eigh(Side::Lower).unwrap().0.to_vec();
-            let threshold =
-                gam_solve::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold(&evals);
-            let spectrum_band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&evals);
-            let rank = selected.rank as f64;
-            let trace_band = evals
-                .iter()
-                .filter(|&&sigma| sigma > threshold)
-                .map(|&sigma| 2.0 * spectrum_band / sigma)
-                .sum::<f64>()
-                + gam_linalg::roundoff::accumulation_band(selected.rank, rank);
-            for &z in levels {
-                for rho in [-3., -0.5, 1., 3.] {
-                    let pseudo =
-                        PenaltyPseudologdet::from_components(&multi.units, &[f64::exp(rho)], 0.0)
-                            .unwrap();
+        let rho = |z: f64| sub.select_strengths(selected, &row, z).unwrap().0[0];
+        assert_ne!(rho(0.), rho(3.));
+        let shared = rho(6.);
+        assert_ne!(rho(3.), shared);
+        for z in [7., 40., 1e6] {
+            assert_eq!(rho(z), shared, "z={z}");
+        }
+        // Five rounds to four.
+        assert_eq!([0., 5., 6., 7.].map(|z| sub.selection_cap(z)), [4., 4., 6., 6.]);
+        assert_eq!(rho(4.), rho(5.));
+        let mut lone = sub.clone();
+        lone.y.fill(0.);
+        lone.y[4] = 3.;
+        // Capped at the second largest response, no count would be left.
+        assert_eq!([0., 2., 9.].map(|z| lone.selection_cap(z)), [3., 2., 3.]);
+    }
+
+    /// The honest Poisson set is finite and is the set of levels that are members
+    /// of their own selected refit, each decided here by a direct solve far past
+    /// the set's end (gam#4103: this returned the whole support).
+    #[test]
+    fn poisson_honest_set_is_its_levels_own_verdicts_and_ends_4103() {
+        let sub = poisson_fixture(1., Array1::zeros(2));
+        let selected = sub.reselection.as_ref().unwrap();
+        let alpha = 0.3;
+        let tau = conformal_rank_threshold(alpha, sub.n() + 1);
+        for (x, offset) in [(0.35, 0.1), (1.7, 0.), (-1.3, 1.)] {
+            let star = array![1., x];
+            let row = TestRow { x: &star, offset };
+            let twin = sub.twin_rows(&row);
+            for u_tie in [0.1, 0.6, 0.95] {
+                let set = sub
+                    .prediction_set_with_uniform(&star, offset, alpha, u_tie)
+                    .unwrap();
+                assert_eq!(set.certificate, ConformalCertificate::HonestRefit);
+                for z in (0..=60).map(f64::from) {
+                    let member = sub
+                        .reselected(selected, &row, z)
+                        .unwrap()
+                        .count_member(&row, z, u_tie, &twin, tau);
                     assert_eq!(
-                        pseudo.rank(),
-                        selected.rank,
-                        "{:?} rho={rho}: the pseudo-determinant counts a different rank",
-                        sub.family
-                    );
-                    let scalar = sub
-                        .laml_jet(selected, &row, z, rho, &Array1::zeros(2))
-                        .unwrap();
-                    let general = sub
-                        .laml_gradient(&multi, &row, z, &array![rho], &Array1::zeros(2))
-                        .unwrap();
-                    assert_eq!(
-                        general.beta, scalar.beta,
-                        "the two maps solved different fits"
-                    );
-                    let shared = scalar.gradient + 0.5 * rank;
-                    let rounding = 2.0
-                        * gam_linalg::roundoff::accumulation_band(
-                            1,
-                            shared.abs() + 0.5 * (rank + trace_band),
-                        );
-                    let bar = 0.5 * trace_band + rounding;
-                    assert!(
-                        bar < 0.5,
-                        "{:?}: the bar {bar:e} cannot see a rank miscounted by one",
-                        sub.family
-                    );
-                    assert!(
-                        (general.gradient[0] - scalar.gradient).abs() <= bar,
-                        "{:?} z={z} rho={rho}: K-strength gradient {} against the scalar jet's \
-                         {} (bar {bar:e})",
-                        sub.family,
-                        general.gradient[0],
-                        scalar.gradient
+                        set.intervals.iter().any(|run| run.contains(z)),
+                        member,
+                        "x={x} U={u_tie} z={z}: {:?}",
+                        set.intervals
                     );
                 }
+                let end = set.intervals.last().map_or(0., |run| run.hi);
+                assert!(end < 60., "x={x} U={u_tie}: the set runs to {end}");
             }
         }
     }
 
-    /// The `K`-strength map at one strength reaches the scalar map's verdict on
-    /// every level: the same membership of both Bernoulli labels at each tie
-    /// uniform. The two searches take different routes (the scalar one carries
-    /// its analytic second derivative, this one declares none), so their
-    /// selected strengths agree to the outer certificate rather than to the bit,
-    /// and the verdicts are what must not move.
+    /// Counts in the hundreds, whose steps are up to 24 counts wide: the walk over each step
+    /// decides every count as that count's own solve does.
     #[test]
-    fn the_k_strength_map_at_one_strength_keeps_the_scalar_verdicts_4103() {
-        let sub = fixture(1., Array1::zeros(2));
+    fn a_step_of_counts_is_decided_as_each_of_its_counts() {
+        let mut sub = poisson_fixture(1., Array1::zeros(2));
+        sub.y.mapv_inplace(|y| (60. * y + 7. * y * y).round());
         let selected = sub.reselection.as_ref().unwrap();
-        let multi = one_component(selected);
+        let (alpha, u_tie) = (0.3, 0.6);
+        let tau = conformal_rank_threshold(alpha, sub.n() + 1);
         let star = array![1., 0.35];
-        let row = TestRow {
-            x: &star,
-            offset: 0.1,
-        };
-        let tau = conformal_rank_threshold(0.3, sub.n() + 1);
+        let row = TestRow { x: &star, offset: 0. };
         let twin = sub.twin_rows(&row);
-        for uniform in [0.1, 0.6, 0.9] {
-            for z in [0., 1.] {
-                let scalar = sub
-                    .honest_level(HonestMap::Single(selected), &row, z, tau, uniform, &twin)
-                    .unwrap();
-                let general = sub
-                    .honest_level(HonestMap::Multi(&multi), &row, z, tau, uniform, &twin)
-                    .unwrap();
+        let set = sub.prediction_set_with_uniform(&star, 0., alpha, u_tie).unwrap();
+        let end = set.intervals.last().map_or(0., |run| run.hi);
+        assert!(end > 20. && end < 600., "{:?}", set.intervals);
+        let (mut first, mut members) = (0., 0);
+        while first <= 620. {
+            let (_, last) = strength_step(first);
+            let refit = sub.reselected(selected, &row, first).unwrap();
+            let mut z = first;
+            while z <= last {
+                let member = refit.count_member(&row, z, u_tie, &twin, tau);
+                members += usize::from(member);
                 assert_eq!(
-                    general.0, scalar.0,
-                    "U={uniform} z={z}: the K-strength map moved the verdict"
+                    set.intervals.iter().any(|run| run.contains(z)),
+                    member,
+                    "z={z}: {:?}",
+                    set.intervals
                 );
+                z += 1.;
+            }
+            first = last + 1.;
+        }
+        assert!(members > 20, "{:?}", set.intervals);
+    }
+
+    /// [`two_penalty_honest_set_covers_at_its_rank_4103`] for counts: every split
+    /// of six exchangeable rows augments to one multiset, so half the (row, `U`)
+    /// pairs are kept at `α = 0.5`. One held-out row carries the largest count,
+    /// which the shared-strength walk decides, and the others are decided alone.
+    #[test]
+    fn poisson_honest_set_covers_at_its_rank() {
+        let xs = [-1.2_f64, -0.83, -0.19, 0.36, 0.77, 1.41];
+        let y = array![1., 0., 2., 1., 4., 7.];
+        let x = Array2::from_shape_fn((6, 2), |(i, j)| xs[i].powi(j as i32));
+        let mut accepted = 0usize;
+        for held in 0..6 {
+            let retained: Vec<usize> = (0..6).filter(|&i| i != held).collect();
+            let sub = GlmFullConformalSubstrate::new(
+                ConformalGlmFamily::PoissonLog,
+                x.select(Axis(0), &retained),
+                y.select(Axis(0), &retained),
+                Array1::zeros(5),
+                array![[0., 0.], [0., 1.]],
+                Some(1),
+                Array1::zeros(2),
+            )
+            .unwrap();
+            for uniform in [0.125, 0.375, 0.625, 0.875] {
+                let set = sub
+                    .prediction_set_with_uniform(&x.row(held).to_owned(), 0., 0.5, uniform)
+                    .unwrap();
+                accepted += usize::from(set.intervals.iter().any(|run| run.contains(y[held])));
             }
         }
+        assert_eq!(accepted, 12);
     }
 
     /// Two strengths on the same two columns: a first-difference penalty and a
@@ -3917,11 +3643,10 @@ mod reselection_tests {
         let y = array![0., 0., 1., 0., 0., 1., 0., 1., 0., 1., 1., 1.];
         let honest = two_penalty_fixture(&TWO_PENALTY_XS, y.clone());
         assert_eq!(honest.certificate, ConformalCertificate::HonestRefit);
-        assert!(honest.reselection.is_none());
-        assert_eq!(honest.multi_reselection.as_ref().unwrap().units.len(), 2);
+        assert_eq!(honest.reselection.as_ref().unwrap().units.len(), 2);
         let frozen = GlmFullConformalSubstrate::new(
             ConformalGlmFamily::BernoulliLogit,
-            honest.x.clone(),
+            honest.x.to_owned(),
             y.clone(),
             Array1::zeros(12),
             honest.s_lambda.clone(),
@@ -3935,10 +3660,10 @@ mod reselection_tests {
             frozen.certificate,
             ConformalCertificate::Refused(ConformalRefusal::MultiPenalty)
         );
-        assert!(frozen.reselection.is_none() && frozen.multi_reselection.is_none());
+        assert!(frozen.reselection.is_none());
         let short = GlmFullConformalSubstrate::new(
             ConformalGlmFamily::BernoulliLogit,
-            honest.x.clone(),
+            honest.x.to_owned(),
             y.clone(),
             Array1::zeros(12),
             honest.s_lambda.clone(),
@@ -3955,7 +3680,7 @@ mod reselection_tests {
         // its rows honest.
         let gamma = GlmFullConformalSubstrate::new(
             ConformalGlmFamily::GammaLog,
-            honest.x.clone(),
+            honest.x.to_owned(),
             y.mapv(|v| v + 0.5),
             Array1::zeros(12),
             honest.s_lambda.clone(),
@@ -3969,32 +3694,35 @@ mod reselection_tests {
             gamma.certificate,
             ConformalCertificate::Refused(ConformalRefusal::GlmFrozenPenalty)
         );
-        assert!(gamma.multi_reselection.is_none());
+        assert!(gamma.reselection.is_none());
     }
 
-    /// The two-strength criterion's gradient against independent differences
-    /// of its value, one coordinate at a time, as the one-strength criterion is
-    /// held (`criterion_gradient_and_hessian_match_independent_differences`).
-    /// At `K = 1` the self-check above pins the gradient to the scalar jet; at
-    /// `K = 2` the pseudo-determinant's cross-strength term is new, and only
-    /// this reads it.
+    /// The two-strength criterion's gradient and Hessian against independent
+    /// differences of its value and gradient, one coordinate at a time, as the
+    /// one-strength criterion is held
+    /// (`criterion_gradient_and_hessian_match_independent_differences`). At
+    /// `K = 2` the pseudo-determinant's and the fit's cross-strength terms are
+    /// new, and only this reads them.
     #[test]
-    fn two_penalty_criterion_gradient_matches_independent_differences_4103() {
+    fn two_penalty_criterion_derivatives_match_independent_differences_4103() {
         let y = array![0., 0., 1., 0., 0., 1., 0., 1., 0., 1., 1., 1.];
         let sub = two_penalty_fixture(&TWO_PENALTY_XS, y);
-        let multi = sub.multi_reselection.as_ref().unwrap();
+        let selected = sub.reselection.as_ref().unwrap();
         let star = array![1., 0.35, 0.35 * 0.35];
         let row = TestRow {
             x: &star,
             offset: 0.1,
         };
-        // How far the differences stand clear of their own bars, per coordinate.
-        let mut resolved = [0.0_f64; 2];
+        let jet = |z: f64, rho: &Array1<f64>| {
+            sub.laml_jet(selected, &row, z, rho, &Array1::zeros(3)).unwrap()
+        };
+        // How far the differences stand clear of their own bars: each gradient
+        // coordinate, then each Hessian entry.
+        let mut resolved = [0.0_f64; 6];
         for z in [0., 1.] {
             for rho in [array![-2., 1.], array![0.5, -1.5], array![2., 2.]] {
-                let mid = sub
-                    .laml_gradient(multi, &row, z, &rho, &Array1::zeros(3))
-                    .unwrap();
+                let mid = jet(z, &rho);
+                assert_eq!(mid.hessian[[0, 1]], mid.hessian[[1, 0]]);
                 // One evaluation is a certified augmented solve, so its band is
                 // the certificate's relative tolerance on the criterion's own
                 // scale, as in the one-strength pin.
@@ -4004,25 +3732,29 @@ mod reselection_tests {
                     let along = |r: f64| {
                         let mut at = rho.clone();
                         at[k] = r;
-                        sub.laml_gradient(multi, &row, z, &at, &Array1::zeros(3))
-                            .unwrap()
-                            .value
+                        jet(z, &at)
                     };
-                    let (fd, bar) = richardson_first(along, rho[k], h, evaluation_error);
-                    resolved[k] = resolved[k].max(fd.abs() / bar);
-                    assert!(
-                        (mid.gradient[k] - fd).abs() <= bar,
-                        "z={z} rho={rho} coordinate {k}: gradient={} reference={fd} \
-                         bar={bar:e}",
-                        mid.gradient[k]
-                    );
+                    let mut check = |slot: usize, analytic: f64, read: &dyn Fn(&LamlJet) -> f64| {
+                        let (fd, bar) =
+                            richardson_first(|r| read(&along(r)), rho[k], h, evaluation_error);
+                        resolved[slot] = resolved[slot].max(fd.abs() / bar);
+                        assert!(
+                            (analytic - fd).abs() <= bar,
+                            "z={z} rho={rho} along {k}, derivative {slot}: {analytic} \
+                             reference={fd} bar={bar:e}"
+                        );
+                    };
+                    check(k, mid.gradient[k], &|at| at.value);
+                    for l in 0..2 {
+                        check(2 + 2 * k + l, mid.hessian[[k, l]], &|at| at.gradient[l]);
+                    }
                 }
             }
         }
-        for (k, &ratio) in resolved.iter().enumerate() {
+        for (slot, &ratio) in resolved.iter().enumerate() {
             assert!(
                 ratio > 1.0,
-                "the differences never resolve coordinate {k}'s gradient on this grid \
+                "the differences never resolve derivative {slot} on this grid \
                  (best |reference|/bar = {ratio:.3}), so its pin decides nothing"
             );
         }

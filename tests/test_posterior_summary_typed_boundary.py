@@ -28,7 +28,6 @@ def _draws() -> PosteriorSamples:
         exact=True,
         covariance_source="conditional",
         model_class="standard",
-        family_kind="identity",
         config=SamplingConfig(
             n_samples=3,
             n_warmup=2,

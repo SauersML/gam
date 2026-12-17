@@ -174,7 +174,7 @@ impl FaceModel {
                 Some(active.as_slice()),
             )
             .map_err(|error| CustomFamilyError::trial_point(error.to_string()))?;
-            let length = joint_trust_region_metric_step_norm(&delta, &self.metric);
+            let length = self.length(&delta);
             if length <= radius {
                 return Ok((delta, rows));
             }
@@ -190,13 +190,15 @@ impl FaceModel {
         }
     }
 
-    fn reduction(&self, delta: &Array1<f64>) -> f64 {
-        joint_quadratic_predicted_reduction(&self.rhs, &self.curvature_along(delta), delta)
+    /// How far the model falls along `delta`, across the pinned walls as well as along them.
+    pub(crate) fn reduction(&self, delta: &Array1<f64>) -> f64 {
+        let hessian = self.unprojected.as_ref().unwrap_or(&self.hessian);
+        self.rhs.dot(delta) - 0.5 * delta.dot(&hessian.dot(delta))
     }
 
-    /// The Hessian times `delta`, across the pinned walls as well as along them.
-    pub(crate) fn curvature_along(&self, delta: &Array1<f64>) -> Array1<f64> {
-        self.unprojected.as_ref().unwrap_or(&self.hessian).dot(delta)
+    /// The length of `delta` in the trust metric.
+    pub(crate) fn length(&self, delta: &Array1<f64>) -> f64 {
+        joint_trust_region_metric_step_norm(delta, &self.metric)
     }
 
     /// Unit length in the trust metric.
@@ -481,7 +483,7 @@ mod tests {
         let (_, step) = solve(&hessian, &rhs, &metric, &beta, &set, 100.0);
         assert_close(&step, &[0.5, (1.0 - 0.5) / 3.0], 1e-9);
         let (model, short) = solve(&hessian, &rhs, &metric, &beta, &set, 0.8);
-        let length = joint_trust_region_metric_step_norm(&short, &metric);
+        let length = model.length(&short);
         assert!(length <= 0.8 * (1.0 + 1e-12), "length {length}");
         assert!(model.reduction(&short) > 0.0);
     }

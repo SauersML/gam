@@ -155,18 +155,6 @@ impl FitConfig {
         policy
     }
 
-    /// Opt in to cross-process warm starts at the exact supplied root.
-    ///
-    /// The path is neither canonicalized nor relocated through temp/cache
-    /// discovery. Opening remains lazy until a real fit performs its first
-    /// persistence operation.
-    pub fn with_persistent_warm_start_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
-        self.persistent_warm_start_store = Some(
-            gam_solve::persistent_warm_start::configured_store(root.into()),
-        );
-        self
-    }
-
     /// Normalize and validate the canonical configuration contract.
     ///
     /// CLI and JSON layers translate syntax only. Model-family legality and
@@ -200,10 +188,10 @@ impl FitConfig {
         // by the score column; any other family or no score is refused rather
         // than dropping the features on a path that never reads them.
         if !self.residual_columns.is_empty() {
-            let names_another_family = self.family.as_deref().is_some_and(|family| {
-                let canonical = family.to_ascii_lowercase().replace('_', "-");
-                canonical != "bernoulli-marginal-slope" && canonical != "binary-marginal-slope"
-            });
+            let names_another_family = self
+                .family
+                .as_deref()
+                .is_some_and(|family| !super::materialize::names_bernoulli_marginal_slope(family));
             if names_another_family
                 || self.z_column.is_none()
                 || self.survival_likelihood.as_deref() == Some("marginal-slope")
@@ -218,8 +206,7 @@ impl FitConfig {
         // The materializer's own predicate, so every spelling it fits as
         // transformation-normal also carries its config.
         if self.transformation_normal_config.is_some()
-            && !(self.transformation_normal
-                || family_requests_transformation_normal(self.family.as_deref()))
+            && !family_requests_transformation_normal(self.family.as_deref())
         {
             return Err("transformation_normal_config requires a transformation-normal fit".to_string());
         }
@@ -281,22 +268,6 @@ impl FitConfig {
                 );
             }
         }
-        if self
-            .persistent_warm_start_store
-            .as_ref()
-            .is_some_and(|store| store.root().as_os_str().is_empty())
-        {
-            return Err("persistent_warm_start_root must not be empty".to_string());
-        }
-
-        // Normalize the survival time-anchor override through its one validator,
-        // so the CLI flag, a `--request` document, a `gamfit.fit` kwarg and a
-        // direct Rust caller are all held to the same contract and report the
-        // same message (#2631).
-        self.survival_time_anchor = self
-            .survival_time_anchor
-            .map(crate::survival::validate_survival_time_anchor_override)
-            .transpose()?;
         self.frailty.validate().map_err(|error| error.to_string())?;
         self.spatial_optimization.validate()?;
         let likelihood_mode = parse_survival_likelihood_mode(self.resolved_survival_likelihood())?;
@@ -320,9 +291,10 @@ impl FitConfig {
     /// `expectile_tau` with any other family (including an inferred one) is an
     /// error rather than an ignored field. `Err` also when an expectile request
     /// is malformed: a level outside `(0, 1)`, levels that are not strictly
-    /// increasing, or inline levels that contradict `expectile_tau`. When
-    /// neither spelling pins the levels, the single median level `[0.5]` (the
-    /// ordinary mean fit) is the default.
+    /// increasing, inline levels that contradict `expectile_tau`, a
+    /// `noise_formula` beside a single level, or a frailty. When neither
+    /// spelling pins the levels, the single median level `[0.5]` (the ordinary
+    /// mean fit) is the default.
     pub fn resolved_expectile_levels(&self) -> Result<Option<Vec<f64>>, String> {
         let trimmed = self.family.as_deref().map(str::trim).unwrap_or("");
         let lower = trimmed.to_ascii_lowercase();
@@ -383,6 +355,14 @@ impl FitConfig {
             return Err(format!(
                 "expectile levels must be strictly increasing with no duplicates; got {levels:?}"
             ));
+        }
+        if levels.len() == 1 && self.noise_formula.is_some() {
+            return Err("an expectile fit at one level estimates no scale, so it does not read \
+                        noise_formula; name several levels in expectile_tau to fit a scale"
+                .to_string());
+        }
+        if self.frailty.is_active() {
+            return Err("an expectile fit does not support frailty".to_string());
         }
         Ok(Some(levels))
     }
@@ -464,14 +444,43 @@ mod tests {
         assert_eq!(median.resolved_expectile_levels(), Ok(Some(vec![0.5])));
     }
 
+    /// What an expectile fit does not read is refused before any work: a scale
+    /// formula at a single level, and a frailty at any.
+    #[test]
+    fn resolve_refuses_what_an_expectile_fit_does_not_read() {
+        let config = |levels: &[f64]| FitConfig {
+            family: Some("expectile".to_string()),
+            expectile_tau: Some(levels.to_vec()),
+            ..FitConfig::default()
+        };
+        let with_a_scale = |levels: &[f64]| FitConfig {
+            noise_formula: Some("x".to_string()),
+            ..config(levels)
+        };
+        let error = with_a_scale(&[0.9]).resolve().unwrap_err();
+        assert!(error.contains("does not read noise_formula"), "{error}");
+        assert!(with_a_scale(&[0.1, 0.9]).resolve().is_ok());
+        for levels in [&[0.9][..], &[0.1, 0.9]] {
+            let frail = FitConfig {
+                frailty: FrailtySpec::GaussianShift {
+                    scale: crate::survival::lognormal_kernel::FrailtyScale::Learned {
+                        initial_sigma: 0.5,
+                    },
+                },
+                ..config(levels)
+            };
+            let error = frail.resolve().unwrap_err();
+            assert!(error.contains("does not support frailty"), "{levels:?}: {error}");
+        }
+    }
+
     /// `transformation_normal_config` is legal on exactly the requests the
     /// materializer fits as transformation-normal; family names are
     /// case-insensitive.
     #[test]
     fn transformation_normal_config_follows_the_materializer_family_predicate() {
-        let request = |family: Option<&str>, flag: bool| FitConfig {
+        let request = |family: Option<&str>| FitConfig {
             family: family.map(str::to_string),
-            transformation_normal: flag,
             transformation_normal_config: Some(TransformationNormalConfig::default()),
             ..FitConfig::default()
         };
@@ -484,13 +493,12 @@ mod tests {
                 family_requests_transformation_normal(Some(family)),
                 "{family}: the materializer fits this spelling as transformation-normal"
             );
-            request(Some(family), false)
+            request(Some(family))
                 .resolve()
                 .unwrap_or_else(|error| panic!("{family}: {error}"));
         }
-        request(None, true).resolve().expect("the flag spelling");
         for family in [None, Some("gaussian"), Some("transformation")] {
-            let error = request(family, false).resolve().unwrap_err();
+            let error = request(family).resolve().unwrap_err();
             assert_eq!(
                 error, "transformation_normal_config requires a transformation-normal fit",
                 "{family:?}"
@@ -579,7 +587,7 @@ mod tests {
         assert!(request(None, Some("z"), None).is_ok());
         assert!(request(Some("auto"), Some("z"), None).is_ok());
         assert!(request(Some("bernoulli-marginal-slope"), Some("z"), None).is_ok());
-        assert!(refused(request(Some("binomial-probit"), Some("z"), None)));
+        assert!(refused(request(Some("binomial(probit)"), Some("z"), None)));
         assert!(refused(request(None, None, None)));
         assert!(refused(request(None, Some("z"), Some("marginal-slope"))));
     }

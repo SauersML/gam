@@ -303,8 +303,6 @@ where
             limit = ContractFeasibleStep {
                 fraction,
                 blocking_row: Some(row),
-                blocking_scaled_slack: slack,
-                blocking_scaled_drift: drift,
             };
         }
     }
@@ -327,11 +325,6 @@ pub struct ContractFeasibleStep {
     pub fraction: f64,
     /// Row that limited `fraction`, if any.
     pub blocking_row: Option<usize>,
-    /// Scaled slack `(a·β − b)/‖a‖` of `blocking_row` at `β`.
-    pub blocking_scaled_slack: f64,
-    /// Scaled drift `(a·δ)/‖a‖` of `blocking_row` (strictly negative when a
-    /// row blocks).
-    pub blocking_scaled_drift: f64,
 }
 
 impl ContractFeasibleStep {
@@ -339,8 +332,6 @@ impl ContractFeasibleStep {
     pub(crate) const UNLIMITED: Self = Self {
         fraction: 1.0,
         blocking_row: None,
-        blocking_scaled_slack: f64::INFINITY,
-        blocking_scaled_drift: 0.0,
     };
 
 }
@@ -653,33 +644,6 @@ impl KhatriRaoConeConstraints {
     pub fn to_dense(&self) -> Result<LinearInequalityConstraints, String> {
         let all: Vec<usize> = (0..self.nrows()).collect();
         self.gather_rows(&all)
-    }
-}
-
-/// A row index in a [`ConstraintSet`]'s OWN constraint-row space — the space
-/// addressed by [`ConstraintSet::values`], [`ConstraintSet::bound`] and
-/// [`ConstraintSet::row_norm`], i.e. `0..nrows()`.
-///
-/// This is NOT a coefficient (β) index. The two spaces have different sizes
-/// (`nrows()` vs `ncols()`) and different meanings, and they coincide only in
-/// the special case of a square carrier whose row `r` is exactly the box
-/// `β_r ≥ 0`. A block-diagonal composition breaks that coincidence: its row ids
-/// are the CONCATENATION of the member row counts while its columns are the
-/// concatenation of the member column ranges, so as soon as one member has
-/// `nrows() < ncols()` (a monotone sub-basis alongside unconstrained intercept /
-/// covariate columns) row id `r` of a later block names a β coordinate owned by
-/// an EARLIER block. The newtype exists so that mistake cannot be made silently.
-/// `ConstraintSet` exposes no row-to-coefficient map.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ConstraintRowId(pub usize);
-
-impl ConstraintRowId {
-    /// The raw index, for addressing a `values()` / `bound()` / `row_norm()`
-    /// result. Deliberately explicit: reach for this only when indexing
-    /// something that really is in constraint-row space.
-    #[inline]
-    pub fn index(self) -> usize {
-        self.0
     }
 }
 

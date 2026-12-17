@@ -76,7 +76,7 @@ pub use gam_math::probability::normal_logsf;
 /// existing callers.
 pub use gam_math::probability::signed_probit_logcdf_and_mills_ratio;
 
-/// Standard normal quantile Φ⁻¹(p) using Acklam's rational approximation.
+/// Standard normal quantile Φ⁻¹(p).
 /// Implementation lives in `gam-math`; re-exported to keep
 /// `crate::probability::standard_normal_quantile` resolving for all existing callers.
 pub use gam_math::probability::standard_normal_quantile;
@@ -286,8 +286,8 @@ fn inverse_gaussian_quantile(p: f64, mu: f64, lambda: f64) -> f64 {
 /// inverse-Gaussian family, keeping its right skew.
 ///
 /// Returns `None` for degenerate inputs (non-positive or non-finite mean or
-/// variance) or a mis-ordered pair, in which case the caller keeps the
-/// symmetric edges.
+/// variance) or a mis-ordered pair, in which case the caller refuses the
+/// interval.
 pub fn inverse_gaussian_moment_matched_interval(
     mu: f64,
     total_var: f64,
@@ -442,65 +442,10 @@ pub(crate) fn negative_binomial_quantile(p: f64, mu: f64, theta: f64) -> f64 {
     count_quantile_bracket_bisect(&cdf, seed, p)
 }
 
-/// Equal-tailed predictive interval for a Negative-Binomial count response whose
-/// conditional law has mean `mu > 0` and dispersion `theta > 0`, widened for
-/// estimation uncertainty to a total predictive variance `total_var`
-/// (estimation + observation noise). Returns the pair of integer NB quantiles at
-/// lower-tail probabilities `p_lo < p_hi` — the skew-correct, zero-atom-aware
-/// replacement for a symmetric `mu ± z·σ` band, which on right-skewed counts
-/// sits below the true upper quantile and under-covers the upper tail (#1193).
-///
-/// Estimation uncertainty is folded in through an *effective dispersion*: an NB
-/// with mean `μ` has variance `μ + μ²/θ`, so the `θ_eff` matching the inflated
-/// total variance solves `μ + μ²/θ_eff = total_var`, i.e.
-/// `θ_eff = μ² / (total_var − μ)`. When estimation uncertainty vanishes
-/// (`total_var → μ + μ²/θ`) this is *exact*: `θ_eff → θ`, recovering the
-/// conditional `NB(μ, θ)`. With nonzero estimation variance `θ_eff < θ` widens
-/// the band — the minimal skew-correct widening that stays inside the NB family.
-///
-/// Returns `None` for degenerate inputs (non-positive mean / variance,
-/// non-finite), or a numerically mis-ordered pair, in which case the caller
-/// falls back to the symmetric edges.
-pub fn negative_binomial_moment_matched_interval(
-    mu: f64,
-    theta: f64,
-    total_var: f64,
-    p_lo: f64,
-    p_hi: f64,
-) -> Option<(f64, f64)> {
-    if let Some(band) = zero_point_mass(mu, total_var) {
-        return Some(band);
-    }
-    CountPredictive::negative_binomial(mu, theta, total_var)?.band(p_lo, p_hi)
-}
-
-/// Mass the Negative-Binomial predictive of
-/// [`negative_binomial_moment_matched_interval`] — the same law, with the same
-/// effective dispersion — puts on the integer set `{lower, …, upper}`.
-///
-/// A discrete law's quantile set cannot carry an arbitrary mass: the band read at
-/// tail masses `p_lo < p_hi` carries `F(upper) − F(lower − 1) ≥ p_hi − p_lo`, the
-/// excess being the atoms at its edges. That excess is the coverage the band
-/// promises, so a coverage audit targets this content rather than `p_hi − p_lo`.
-/// `None` for the moments the interval also refuses.
-pub fn negative_binomial_moment_matched_content(
-    mu: f64,
-    theta: f64,
-    total_var: f64,
-    lower: f64,
-    upper: f64,
-) -> Option<f64> {
-    if let Some(content) = zero_point_mass_content(mu, total_var, lower, upper) {
-        return Some(content);
-    }
-    Some(CountPredictive::negative_binomial(mu, theta, total_var)?.content(lower, upper))
-}
-
 /// The moment-matched count predictive a count band and its content are both read
-/// from: the exact conditional Poisson, or the Gamma–Poisson Negative-Binomial
-/// whose dispersion carries the estimation variance. One constructor per family
-/// fixes the law, so the edges and the mass reported for them cannot come from
-/// two different laws.
+/// from: the exact conditional Poisson, or the Negative-Binomial that carries the
+/// excess variance. One constructor fixes the law, so the edges and the mass
+/// reported for them cannot come from two different laws.
 #[derive(Clone, Copy, Debug)]
 enum CountPredictive {
     Poisson { mu: f64 },
@@ -508,37 +453,10 @@ enum CountPredictive {
 }
 
 impl CountPredictive {
-    /// Negative-Binomial predictive with mean `mu` and total variance `total_var`:
-    /// the effective dispersion `θ_eff = μ²/(total_var − μ)` matches the inflated
-    /// variance (see [`negative_binomial_moment_matched_interval`]).
-    fn negative_binomial(mu: f64, theta: f64, total_var: f64) -> Option<Self> {
-        if !(mu.is_finite()
-            && mu > 0.0
-            && theta.is_finite()
-            && theta > 0.0
-            && total_var.is_finite()
-            && total_var > 0.0)
-        {
-            return None;
-        }
-        // `total_var = SE(μ̂)² + (μ + μ²/θ) > μ` always, so the excess is positive;
-        // fall back to the nominal dispersion only if a degenerate caller breaks it.
-        let excess = total_var - mu;
-        let theta_eff = if excess > 0.0 {
-            mu * mu / excess
-        } else {
-            theta
-        };
-        Some(Self::NegativeBinomial {
-            mu,
-            theta: theta_eff,
-        })
-    }
-
-    /// Poisson-response predictive with mean `mu` and total variance
-    /// `total_var ≥ μ`: the Gamma–Poisson NB carrying the excess, or the exact
+    /// Count predictive with mean `mu` and total variance `total_var ≥ μ`: the
+    /// Gamma–Poisson NB carrying the excess, or the exact
     /// Poisson when there is none (see [`poisson_moment_matched_interval`]).
-    fn poisson(mu: f64, total_var: f64) -> Option<Self> {
+    fn new(mu: f64, total_var: f64) -> Option<Self> {
         if !(mu.is_finite() && mu > 0.0 && total_var.is_finite() && total_var > 0.0) {
             return None;
         }
@@ -657,8 +575,10 @@ pub(crate) fn poisson_quantile(p: f64, mu: f64) -> f64 {
 /// observation noise). Returns the pair of integer quantiles at lower-tail
 /// probabilities `p_lo < p_hi` — the skew-correct, zero-atom-aware replacement
 /// for a symmetric `mu ± z·σ` band, which on low-rate counts sits below the true
-/// upper quantile and under-covers the upper tail (the #817 defect, Poisson
-/// sibling of #1193).
+/// upper quantile and under-covers the upper tail (#817, #1193).
+///
+/// A Negative-Binomial response has variance `μ + μ²/θ`, so it is the same law: its
+/// `total_var` recovers `θ_eff = θ` exactly without estimation uncertainty.
 ///
 /// A pure Poisson has no free dispersion parameter to absorb estimation
 /// uncertainty, so the widening is carried by the *conjugate over-dispersed count
@@ -672,7 +592,7 @@ pub(crate) fn poisson_quantile(p: f64, mu: f64) -> f64 {
 ///
 /// Returns `None` for degenerate inputs (non-positive mean, non-finite, or a
 /// total variance below the Poisson floor `μ`), or a numerically mis-ordered
-/// pair, in which case the caller falls back to the symmetric edges.
+/// pair, in which case the caller refuses the interval.
 pub fn poisson_moment_matched_interval(
     mu: f64,
     total_var: f64,
@@ -682,14 +602,16 @@ pub fn poisson_moment_matched_interval(
     if let Some(band) = zero_point_mass(mu, total_var) {
         return Some(band);
     }
-    CountPredictive::poisson(mu, total_var)?.band(p_lo, p_hi)
+    CountPredictive::new(mu, total_var)?.band(p_lo, p_hi)
 }
 
 /// Mass the count predictive of [`poisson_moment_matched_interval`] — the same
-/// law, in the same regime — puts on the integer set `{lower, …, upper}`: at
-/// least the `p_hi − p_lo` the band was read at, by the atoms at its edges (see
-/// [`negative_binomial_moment_matched_content`]). `None` for the moments the
-/// interval also refuses.
+/// law, in the same regime — puts on the integer set `{lower, …, upper}`.
+///
+/// A discrete law's quantile set cannot carry an arbitrary mass: it carries
+/// `F(upper) − F(lower − 1) ≥ p_hi − p_lo`, the excess being the atoms at its
+/// edges. That is the coverage the band promises, so a coverage audit targets it
+/// rather than `p_hi − p_lo`. `None` for the moments the interval also refuses.
 pub fn poisson_moment_matched_content(
     mu: f64,
     total_var: f64,
@@ -699,7 +621,7 @@ pub fn poisson_moment_matched_content(
     if let Some(content) = zero_point_mass_content(mu, total_var, lower, upper) {
         return Some(content);
     }
-    Some(CountPredictive::poisson(mu, total_var)?.content(lower, upper))
+    Some(CountPredictive::new(mu, total_var)?.content(lower, upper))
 }
 
 /// Equal-tailed predictive interval for the observed proportion `K/m` of a new
@@ -719,9 +641,9 @@ pub fn poisson_moment_matched_content(
 /// `Binomial(m, μ)`, and with `m = 1` it is `Bernoulli(μ)` for every `v`,
 /// because a single trial sees only the mean of `p`.
 ///
-/// Rows of few trials are walked count by count ([`walked_count_band`]); past
-/// [`WALKED_TRIALS`] the tails come from a sum whose length does not depend on
-/// `m` ([`beta_binomial::count_band`]). Both give the same edges.
+/// Rows of few trials are walked count by count (`walked_count_band`); past
+/// `WALKED_TRIALS` the tails come from a sum whose length does not depend on
+/// `m` (`beta_binomial::count_band`). Both give the same edges.
 ///
 /// Returns `None` when the inputs are not the moments of a probability (negative
 /// or non-finite, or a variance at or past the Bernoulli ceiling `μ(1−μ)`,
@@ -1012,7 +934,7 @@ pub(crate) fn tweedie_quantile(q: f64, mu: f64, phi: f64, power: f64) -> f64 {
 ///
 /// Returns `None` for degenerate inputs (non-positive mean / variance,
 /// non-finite, power outside `(1, 2)`) or a mis-ordered pair, in which case the
-/// caller falls back to the symmetric edges.
+/// caller refuses the interval.
 pub fn tweedie_moment_matched_interval(
     mu: f64,
     phi: f64,
@@ -1822,10 +1744,6 @@ mod tests {
             zero
         );
         assert_eq!(
-            negative_binomial_moment_matched_interval(0.0, 1.5, 0.0, 0.025, 0.975),
-            zero
-        );
-        assert_eq!(
             tweedie_moment_matched_interval(0.0, 1.0, 1.5, 0.0, 0.025, 0.975),
             zero
         );
@@ -1968,46 +1886,15 @@ mod tests {
     }
 
     #[test]
-    fn negative_binomial_moment_matched_interval_is_exact_conditional_when_se_vanishes() {
+    fn count_interval_is_the_exact_negative_binomial_when_se_vanishes() {
         // SE(μ̂) = 0 ⇒ total_var = μ + μ²/θ ⇒ θ_eff = θ, recovering the exact
         // conditional NB quantiles.
         let mu = 1.6_f64;
         let theta = 1.5_f64;
         let total_var = mu + mu * mu / theta;
-        let (lo, hi) =
-            negative_binomial_moment_matched_interval(mu, theta, total_var, 0.025, 0.975).unwrap();
+        let (lo, hi) = poisson_moment_matched_interval(mu, total_var, 0.025, 0.975).unwrap();
         assert_eq!(lo, negative_binomial_quantile(0.025, mu, theta));
         assert_eq!(hi, negative_binomial_quantile(0.975, mu, theta));
-    }
-
-    #[test]
-    fn negative_binomial_moment_matched_interval_widens_with_estimation_uncertainty() {
-        // Adding estimation variance lowers θ_eff (more overdispersion) and must
-        // not shrink the band; with enough added variance the upper edge grows.
-        let mu = 8.0_f64;
-        let theta = 4.0_f64;
-        let obs_var = mu + mu * mu / theta;
-        let (lo0, hi0) =
-            negative_binomial_moment_matched_interval(mu, theta, obs_var, 0.025, 0.975).unwrap();
-        let (lo1, hi1) =
-            negative_binomial_moment_matched_interval(mu, theta, obs_var + 40.0, 0.025, 0.975)
-                .unwrap();
-        assert!(
-            lo1 <= lo0 && hi1 > hi0,
-            "band did not widen: [{lo0},{hi0}] -> [{lo1},{hi1}]"
-        );
-    }
-
-    #[test]
-    fn negative_binomial_moment_matched_interval_rejects_degenerate_inputs() {
-        assert!(negative_binomial_moment_matched_interval(0.0, 1.5, 1.0, 0.025, 0.975).is_none());
-        assert!(negative_binomial_moment_matched_interval(-1.0, 1.5, 1.0, 0.025, 0.975).is_none());
-        assert!(negative_binomial_moment_matched_interval(2.0, 0.0, 1.0, 0.025, 0.975).is_none());
-        assert!(negative_binomial_moment_matched_interval(2.0, 1.5, 0.0, 0.025, 0.975).is_none());
-        assert!(
-            negative_binomial_moment_matched_interval(f64::NAN, 1.5, 1.0, 0.025, 0.975).is_none()
-        );
-        assert!(negative_binomial_moment_matched_interval(2.0, 1.5, 6.0, 0.025, 0.975).is_some());
     }
 
     #[test]
@@ -2471,28 +2358,9 @@ mod tests {
                 "NB(mu={mu}, theta={theta_eff}) band [{lo},{hi}] content {content} vs {want}, tol {nb_tol}"
             );
             assert!(content > p_hi - p_lo, "NB(mu={mu}) content {content}");
-
-            // The Negative-Binomial family reads the same law.
-            let theta = 4.0;
-            let total_var = mu + mu * mu / theta + excess;
-            let (lo, hi) =
-                negative_binomial_moment_matched_interval(mu, theta, total_var, p_lo, p_hi).unwrap();
-            let content =
-                negative_binomial_moment_matched_content(mu, theta, total_var, lo, hi).unwrap();
-            assert_eq!(
-                content,
-                CountPredictive::negative_binomial(mu, theta, total_var)
-                    .unwrap()
-                    .content(lo, hi)
-            );
-            assert!(content > p_hi - p_lo, "NB family (mu={mu}) content {content}");
         }
         // The point mass at zero carries its whole mass on the band `[0, 0]`.
         assert_eq!(poisson_moment_matched_content(0.0, 0.0, 0.0, 0.0), Some(1.0));
-        assert_eq!(
-            negative_binomial_moment_matched_content(0.0, 1.5, 0.0, 0.0, 0.0),
-            Some(1.0)
-        );
         assert!(poisson_moment_matched_content(2.0, 1.0, 0.0, 4.0).is_none());
     }
 

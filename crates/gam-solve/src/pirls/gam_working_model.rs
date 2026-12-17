@@ -65,51 +65,12 @@ pub(crate) struct GamWorkingModel<'a> {
     last_rows: CandidateRows,
     /// `S_λ` for a model that solves in sparse storage.
     sparse_penalty: Option<SparseColMat<usize, f64>>,
-    /// Whether the Gamma dispersion shape has been estimated and frozen for the
-    /// duration of this inner P-IRLS solve. The shape (= 1/φ) is a nuisance
-    /// scale that multiplies both the working weight (`w = shape·prior`) and the
-    /// reported deviance (`2·shape·Σ wᵢ dᵢ`). Re-estimating it per inner Newton/LM
-    /// iterate moves the product φ·λ that the penalized argmin β̂ depends on, so
-    /// the LM gain ratio compares two different objectives and the solve stalls.
-    /// The shape is therefore estimated once from the warm-start η on the first
-    /// curvature build and held fixed; it refreshes naturally across *outer*
-    /// iterations because a fresh `GamWorkingModel` is built per inner solve.
-    /// See issue #511 (regression of #359).
-    pub(crate) gamma_shape_locked: bool,
-    /// Whether the Beta-regression precision `phi` has been estimated and frozen
-    /// for the duration of this inner P-IRLS solve. Like the Gamma shape, `phi`
-    /// is a nuisance scale entering the working weight `w ∝ (1+phi)` and the
-    /// variance `Var(y)=mu(1-mu)/(1+phi)`; re-estimating it per Newton/LM iterate
-    /// moves the penalized argmin, so it is estimated once from the warm-start η
-    /// and held fixed within the inner solve, refreshing across outer iterations
-    /// (a fresh working model is built per inner solve). Issue #567.
-    pub(crate) beta_phi_locked: bool,
-    /// Whether the Tweedie dispersion `phi` has been estimated and frozen for the
-    /// duration of this inner P-IRLS solve. Like the Gamma shape, `phi` is a
-    /// nuisance scale entering only the working weight (`prior·μ^{2−p}/phi`) and
-    /// not the working response, so re-estimating it per Newton/LM iterate would
-    /// move the product `φ·λ` the penalized argmin β̂ depends on and stall the LM
-    /// gain ratio. It is therefore estimated once from the warm-start η and held
-    /// fixed within the inner solve, refreshing across outer iterations (a fresh
-    /// working model is built per inner solve). Issue #771.
-    pub(crate) tweedie_phi_locked: bool,
-    /// Whether the Gaussian (non-identity link) or inverse Gaussian dispersion
-    /// `phi` has been estimated and frozen for this inner P-IRLS solve. `phi`
-    /// scales the whole data term (`W ∝ prior/φ`, score `∝ 1/φ`), so, like the
-    /// Tweedie `phi`, it is estimated once from the warm-start η and held fixed
-    /// within the inner solve so the product `φ·λ` stays a stationary target.
-    pub(crate) dispersion_phi_locked: bool,
-    /// Whether the Negative-Binomial overdispersion `theta` has been estimated
-    /// and frozen for the duration of this inner P-IRLS solve. `theta` enters the
-    /// working weight `W = μθ/(θ+μ)` (the NB2 Fisher information) and the working
-    /// response, so — like the Beta precision, and unlike the scale-free Gamma
-    /// shape — re-estimating it per Newton/LM iterate would move the penalized
-    /// argmin β̂ and stall the LM gain ratio. It is therefore estimated once from
-    /// the warm-start η and held fixed within the inner solve, refreshing across
-    /// outer iterations (a fresh working model is built per inner solve). The
-    /// converged-η joint refresh in `loop_driver` re-arms this lock so the
-    /// reported `theta` is exactly the ML estimate at the reported η. Issue #802.
-    pub(crate) negbin_theta_locked: bool,
+    /// Whether an estimated scale (Gamma shape, Beta precision, dispersion, negative-binomial `θ`)
+    /// already has its value for this solve. The scale is part of the objective: estimated anew at
+    /// every step it would move the minimum itself, the gain ratio would compare two objectives and
+    /// the solve would stall (#511). So the first evaluation estimates it, and
+    /// `loop_driver::settle_scale` does so again at the converged predictor of the reported fit.
+    pub(crate) scale_held: bool,
     /// Frozen-weight first-Fisher-step data-fit Gram `XᵀWX` (#1111 / #1033
     /// mechanism (c)), in the same *original* (conditioned `x_fit`) frame
     /// `penalized_hessian` forms `compute_xtwx_blas(self.x_original, ...)` in,
@@ -304,11 +265,7 @@ impl<'a> GamWorkingModel<'a> {
             last_d3mu_deta3: Array1::zeros(n),
             last_rows: CandidateRows::default(),
             sparse_penalty,
-            gamma_shape_locked: false,
-            beta_phi_locked: false,
-            tweedie_phi_locked: false,
-            dispersion_phi_locked: false,
-            negbin_theta_locked: false,
+            scale_held: false,
             glm_first_step_gram,
             firth_design_factor: None,
             last_firth_hessian: None,
@@ -342,10 +299,10 @@ impl<'a> GamWorkingModel<'a> {
             )
         };
         // The factor lives in the basis of the inner objective.
-        let factor = Arc::new(match &self.transform {
+        let factor = match &self.transform {
             Some(transform) => build(&fast_ab(x_original, &transform.0))?,
             None => build(x_original)?,
-        });
+        };
         self.firth_design_factor = Some(factor.clone());
         Ok(factor)
     }
@@ -360,19 +317,19 @@ impl<'a> GamWorkingModel<'a> {
         mut out: ndarray::ArrayViewMut2<'_, f64>,
     ) -> Result<(), EstimationError> {
         if let Some(factor) = self.firth_design_factor.as_ref() {
-            if rows.end > factor.x_dense.nrows()
-                || out.dim() != (rows.len(), factor.x_dense.ncols())
+            if rows.end > factor.x().nrows()
+                || out.dim() != (rows.len(), factor.x().ncols())
             {
                 crate::bail_invalid_estim!(
                     "PIRLS square-root Firth design rows {:?} do not fit design={}x{} into chunk={}x{}",
                     rows,
-                    factor.x_dense.nrows(),
-                    factor.x_dense.ncols(),
+                    factor.x().nrows(),
+                    factor.x().ncols(),
                     out.nrows(),
                     out.ncols()
                 );
             }
-            out.assign(&factor.x_dense.slice(ndarray::s![rows, ..]));
+            out.assign(&factor.x().slice(ndarray::s![rows, ..]));
             return Ok(());
         }
         match &self.transform {
@@ -726,134 +683,23 @@ impl<'a> GamWorkingModel<'a> {
         self.transformed_matvec_into(beta, &mut eta);
         eta += &self.offset;
         self.workspace.eta_buf = eta;
-        let resolved_likelihood_scale = self
-            .likelihood
-            .resolved_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-
-        // Estimate the Gamma dispersion shape once from the warm-start η and
-        // freeze it for the remainder of this inner solve. Holding the shape
-        // fixed keeps the product φ·λ constant, so the penalized argmin β̂ is a
-        // stationary target and the LM gain ratio stays consistent across trial
-        // and accepted iterates. The shape refreshes across outer iterations
-        // because a fresh model is built per inner solve. See issue #511.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::Gamma {
-                estimated: true,
-                ..
-            }
-        ) && !self.gamma_shape_locked
-        {
-            let shape =
-                estimate_gamma_shape_from_eta(
-                &self.likelihood.spec.link,
-                self.y,
-                &self.workspace.eta_buf,
-                self.priorweights,
-                // Warm-start seed: no converged mean model exists yet to charge
-                // edf for; the reported fit re-estimates on n₊ − edf (#4075).
-                0.0,
-            )?;
-            self.likelihood = self.likelihood.clone().with_gamma_shape(shape);
-            self.gamma_shape_locked = true;
-        }
-
-        // Estimate the Beta precision φ once from the warm-start η and freeze it
-        // for this inner solve (issue #567). φ enters the IRLS weights and the
-        // variance `Var(y)=mu(1-mu)/(1+φ)`; holding it fixed within the inner
-        // solve keeps the penalized argmin β̂ stationary (mirroring the Gamma
-        // shape lock above), and it refreshes across outer iterations as a fresh
-        // working model is built per inner solve. With φ pinned at the seed of 1
-        // the mean smooth was over-penalized / under-fit on precise data.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::BetaPrecision {
-                estimated: true,
-                ..
-            }
-        ) && !self.beta_phi_locked
-        {
-            let phi =
-                estimate_beta_phi_from_eta(self.y, &self.workspace.eta_buf, self.priorweights)?;
-            self.likelihood = self.likelihood.clone().with_beta_phi(phi);
-            self.beta_phi_locked = true;
-        }
-
-        // Estimate the Tweedie dispersion φ once from the warm-start η and freeze
-        // it for this inner solve (issue #771). φ enters the IRLS weight
-        // `prior·μ^{2−p}/φ` (and so the covariance Vb = H⁻¹, giving SE ∝ √φ);
-        // holding it fixed within the inner solve keeps the product φ·λ — hence
-        // the penalized argmin β̂ — a stationary LM target (mirroring the Gamma
-        // shape and Beta φ locks above), and it refreshes across outer iterations
-        // as a fresh working model is built per inner solve.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::Tweedie {
-                estimated: true,
-                ..
-            }
-        ) && !self.tweedie_phi_locked
-        {
-            if let ResponseFamily::Tweedie { p } = self.likelihood.spec.response {
-                let phi = estimate_tweedie_phi_from_eta(
+        if !self.scale_held {
+            let estimated = self
+                .likelihood
+                .estimated_scale()
+                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+            if estimated.is_some() {
+                // No mean is fitted yet, so there are no degrees of freedom to charge (#4075).
+                let scale = estimate_scale_from_eta(
+                    &self.likelihood,
                     self.y,
                     &self.workspace.eta_buf,
                     self.priorweights,
-                    p,
-                    // Warm-start seed; see the Gamma shape seed above.
                     0.0,
                 )?;
-                self.likelihood = self.likelihood.clone().with_tweedie_phi(phi);
-                self.tweedie_phi_locked = true;
+                self.likelihood = self.likelihood.clone().with_estimated_scale(scale);
             }
-        }
-
-        // Estimate the Gaussian (non-identity link) / inverse Gaussian dispersion
-        // φ once from the warm-start η and freeze it for this inner solve, exactly
-        // as the Tweedie φ above: φ scales the working weight and the score
-        // uniformly, so holding it fixed keeps φ·λ — hence β̂ — stationary.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::Dispersion {
-                estimated: true,
-                ..
-            }
-        ) && !self.dispersion_phi_locked
-        {
-            let phi = estimate_dispersion_phi_from_eta(
-                &self.likelihood.spec.response,
-                &self.likelihood.spec.link,
-                self.y,
-                &self.workspace.eta_buf,
-                self.priorweights,
-                // Warm-start seed; see the Gamma shape seed above.
-                0.0,
-            )?;
-            self.likelihood = self.likelihood.clone().with_dispersion_phi(phi);
-            self.dispersion_phi_locked = true;
-        }
-
-        // Estimate the Negative-Binomial overdispersion `theta` once from the
-        // warm-start η and freeze it for this inner solve (issue #802). `theta`
-        // enters the working weight `W = μθ/(θ+μ)` (the NB2 Fisher information)
-        // and the working response, so holding it fixed within the inner solve
-        // keeps the penalized argmin β̂ a stationary LM target (mirroring the Beta
-        // φ lock above); it refreshes across outer iterations as a fresh working
-        // model is built per inner solve. With `theta` frozen at the seed every
-        // coefficient/η SE ignored the data's overdispersion.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::NegativeBinomial {
-                estimated: true,
-                ..
-            }
-        ) && !self.negbin_theta_locked
-        {
-            let theta =
-                estimate_negbin_theta_from_eta(self.y, &self.workspace.eta_buf, self.priorweights)?;
-            self.likelihood = self.likelihood.clone().with_negbin_theta(theta);
-            self.negbin_theta_locked = true;
+            self.scale_held = true;
         }
 
         let derivatives = WorkingDerivativeBuffersMut {
@@ -898,7 +744,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // `/φ`), reading the SAME `self.likelihood` the weights are built from,
         // so the gain-ratio objective `k·D + penalty` is exactly consistent with
         // the k-scaled gradient/Hessian. For a Gamma smooth this is the locked
-        // shape refreshed once per inner solve (see `gamma_shape_locked`).
+        // shape refreshed once per inner solve (see `scale_held`).
         super::curvature::penalized_objective_deviance_scale(&self.likelihood)
     }
 

@@ -42,7 +42,7 @@ print(fits[-1].summary().smooth_terms_frame())
 ```
 
 `compare_models` ranks the fits by AIC corrected for smoothing-parameter
-selection and reports each one's Akaike evidence ratio against the winner;
+selection and reports each one's Akaike evidence ratio against the lowest;
 the full model wins by a ratio of about a hundred over the model without
 `year`. The term table
 shows `s(year, k=5)` with an edf near 1: `year` has only seven distinct
@@ -104,20 +104,20 @@ poisson = gamfit.fit(firms, formula)
 negbin = gamfit.fit(firms, formula, family="negative-binomial")
 
 for model in (poisson, negbin):
-    check = model.basis_check(firms)[0]
+    check = model.summary().basis_checks[0]
     print(f"{model.summary().family_name:22s} edf of s(log_assets)={check['edf']:.2f}  "
-          f"basis check p={check['p_value']:.2g}")
+          f"basis check p={check['p_value']} ({check['provenance']})")
 ```
 
 The Poisson fit spends about seven degrees of freedom on
-`s(log_assets)`, and `basis_check` reports structure left in its
-residuals (a tiny p-value). The counts vary far more than a Poisson
+`s(log_assets)`. The counts vary far more than a Poisson
 allows, and the smooth is soaking up that extra variance as wiggles. The
+basis check can end without a p-value on such a fit; the reason stands in
+brackets. The
 negative binomial fit estimates the overdispersion. Its smooth relaxes to
-nearly a straight line in log assets (edf about 1), and its basis check
-finds nothing left over. `compare_models` refuses to rank these two fits
-against each other, because Poisson and negative binomial likelihoods are
-on different base measures; the residual check is the evidence here.
+nearly a straight line in log assets (edf about 1). `compare_models`
+refuses to rank these two fits against each other, because Poisson and
+negative binomial likelihoods are on different base measures.
 
 ## Binary outcomes with string labels (Mroz)
 
@@ -202,5 +202,6 @@ when both coordinates share one scale.
 ## Where next
 
 - [Predictions](predictions.md) lists every column `predict` can return.
-- [Checking a fit](diagnostics.md) covers `summary()`, `basis_check()` and plots.
+- [Checking a fit](diagnostics.md) covers `summary()`, basis checks and plots.
 - [Benchmarks](benchmarks.md) compares speed, memory and accuracy with mgcv and pyGAM, losses first.
+- [Accuracy](accuracy.md) compares the error with a well tuned mgcv on 34 kinds of simulated data.

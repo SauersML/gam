@@ -33,8 +33,6 @@ pub struct ConeNormalizerInput {
     /// `∇F(β̂)`, the penalized inner objective's unprojected gradient at the mode (the KKT
     /// gradient `A_actᵀμ` plus the certified residual), in the objective's own (unscaled) units.
     pub gradient: Array1<f64>,
-    /// How that gradient moves with the outer coordinates.
-    pub gradient_motion: ConeGradientMotion,
     /// How the CONSTRAINT SYSTEM moves with the ψ coordinates, for a family whose rows are a
     /// function of one (gam#3171). `None` where the rows are fixed along every coordinate,
     /// which is every family whose cone is a statement about coefficients alone and the whole
@@ -82,20 +80,8 @@ pub trait ConeRowMotionSource: std::fmt::Debug + Send + Sync {
     ) -> Result<Option<crate::constrained_posterior::ConeRowMotion>, String>;
 }
 
-/// How the KKT gradient `g = ∇F(β̂(θ), θ)` moves along an outer coordinate (gam#2765).
-#[derive(Clone, Debug)]
-pub enum ConeGradientMotion {
-    /// No row is active, so the mode is stationary and `ġ = 0`.
-    Stationary,
-    /// An active face `Z`: `ġ = M_true β̂̇ + ∂_θ∇F`, with `M_true` the inner stationarity
-    /// Hessian in the operator's (scaled) units.
-    OnFace(Arc<Array2<f64>>),
-    /// Every direction is pinned, so `β̂̇ = 0` and `ġ = ∂_θ∇F`.
-    Pinned,
-}
-
-/// The constrained Laplace term `L = ½ln|M| + C` priced at one inner mode (gam#2765), with how
-/// the KKT gradient it reads moves along the outer coordinates.
+/// The constrained Laplace term `L = ½ln|M| + C` priced at one inner mode (gam#2765), with the
+/// face the mode sits on.
 ///
 /// [`crate::constrained_posterior::ConeLaplace`] prices `L` in the natural parameters of its
 /// constraint sites, so it never forms `M⁻¹`, `W` or `ln|M|` and its precision
@@ -109,13 +95,15 @@ pub enum ConeGradientMotion {
 pub struct ConeNormalizerTerm {
     /// `L` at this mode, with the state its outer derivatives contract.
     pub laplace: crate::constrained_posterior::ConeLaplace,
-    /// How `∇F(β̂)` moves along an outer coordinate.
-    pub gradient_motion: ConeGradientMotion,
+    /// What the term was priced from: its gradient gives the face's multipliers, and its row
+    /// motion moves the term and the mode (gam#3171).
+    pub input: Arc<ConeNormalizerInput>,
+    /// The face of the active rows, on which `∇F(β̂)` moves by `Mβ̂̇ + ∂_θ∇F`. `None` where no row
+    /// is active: the mode is then stationary, and the gradient stays zero.
+    pub face: Option<Arc<ActiveFace>>,
     /// The state a profiled scale's own motion moves, `None` at fixed dispersion where `φ̂` is
     /// not a function of the outer coordinates.
     pub profiled: Option<ProfiledConeScale>,
-    /// The constraint system's ψ motion, carried verbatim from the input (gam#3171).
-    pub constraint_motion: Option<Arc<dyn ConeRowMotionSource>>,
 }
 
 /// What a profiled Gaussian scale contributes to the constrained Laplace term's derivatives
@@ -168,7 +156,7 @@ impl ConeNormalizerTerm {
     /// calls it as it builds a solution and installs the returned precision as that solution's
     /// `hessian_op`; nothing else may form a second one.
     pub fn price(
-        input: &ConeNormalizerInput,
+        input: &Arc<ConeNormalizerInput>,
         beta: &Array1<f64>,
         precision: &Array2<f64>,
     ) -> Result<(Self, Array2<f64>), crate::constrained_posterior::ConeLaplaceRefusal> {
@@ -218,9 +206,9 @@ impl ConeNormalizerTerm {
         Ok((
             Self {
                 laplace,
-                gradient_motion: input.gradient_motion.clone(),
+                input: Arc::clone(input),
+                face: None,
                 profiled,
-                constraint_motion: input.constraint_motion.clone(),
             },
             lambda,
         ))
@@ -229,7 +217,7 @@ impl ConeNormalizerTerm {
 
 /// A pair callback that evaluates each fixed-β pair object once per solution: every object is a
 /// function of the one mode the solution carries, so a second request returns the first result.
-fn memoized_pair_fn(pair_fn: HyperCoordPairFn) -> HyperCoordPairFn {
+pub(crate) fn memoized_pair_fn(pair_fn: HyperCoordPairFn) -> HyperCoordPairFn {
     let memo: Arc<std::sync::Mutex<std::collections::HashMap<(usize, usize), gam_problem::HyperCoordPair>>> =
         Arc::default();
     Arc::new(move |i: usize, j: usize| {
@@ -268,6 +256,10 @@ pub struct InnerSolution<'dp> {
     /// for non-canonical links. Using expected Fisher H_Fisher = X'W_Fisher X + S
     /// would make this a PQL surrogate rather than the exact Laplace approximation.
     /// See response.md Section 3 for the mathematical justification.
+    ///
+    /// The exception is a family with a `CustomFamily::criterion_curvature_family` (gam#2748),
+    /// whose Hessian has a term that can cancel the curvature at the mode without widening the
+    /// likelihood. This operator leaves that term out and [`Self::mode_response_op`] has it.
     pub hessian_op: Arc<dyn HessianFactorization>,
 
     /// OPTIONAL distinct operator for the IFT mode response `v_k = ∂β̂/∂θ_k`.
@@ -279,7 +271,8 @@ pub struct InnerSolution<'dp> {
     ///
     /// The two part company when the criterion's `log|·|` is deliberately taken
     /// on a curvature surrogate rather than on the inner objective's true
-    /// Hessian. The Jeffreys/Firth path is the live case (#2612): the LAML
+    /// Hessian. A `CustomFamily::criterion_curvature_family` is one case (gam#2748). The
+    /// Jeffreys/Firth path is the other (#2612): the LAML
     /// logdet and its trace kernel share the divided-difference
     /// `M_DD = H + S_λ + H_Φ`, because folding the second-order completion into
     /// the scalar would need the completion's own β-drift (third directional
@@ -289,6 +282,9 @@ pub struct InnerSolution<'dp> {
     /// the derivative of a different function than the criterion's value,
     /// because `v_k` enters the gradient through the drift trace
     /// `½ tr(M_DD⁻¹ D_β M_DD[v_k])`.
+    ///
+    /// A Firth fit of one linear predictor is another: its remainder completes
+    /// `½log|H|` on `XᵀWX + S_λ`, while the inner mode solves `XᵀWX + S_λ − H_φ`.
     ///
     /// Set this ONLY to a genuinely different operator; leaving it `None` keeps
     /// every existing lane byte-identical.
@@ -442,18 +438,11 @@ pub struct InnerSolution<'dp> {
     /// wrapper projects via `ZᵀMZ` in `trace_logdet_*`.
     pub fixed_drift_deriv: Option<SharedFixedDriftDerivFn>,
 
-    /// Direction-contracted second-order ψ hook for the profiled θ-HVP (#740).
-    /// When present, the outer-Hessian operator builder skips the `K²` per-pair
-    /// `base_h2` ψψ assembly and instead applies this once per matvec to obtain
-    /// every output row's `tr(K · D²_ψ H_L[ψ_i, ψ(α)])` in a single family row
-    /// pass. `None` keeps the exact per-pair assembly. See
+    /// Direction-contracted second-order ψ hook (#740). The outer Hessian applies
+    /// it once per ψ axis, which answers a column of ψψ pairs in one family row
+    /// pass, in place of `ext_coord_pair_fn`'s pass per pair. See
     /// [`ContractedPsiSecondOrderFn`].
     pub contracted_psi_second_order: Option<ContractedPsiSecondOrderFn>,
-
-    /// Optional log-barrier configuration for monotonicity-constrained coefficients.
-    /// When present, the barrier cost and Hessian corrections are added to the
-    /// outer REML/LAML objective.
-    pub barrier_config: Option<BarrierConfig>,
 
     /// Optional inner KKT residual `r = ∇_β L_pen(β̂)` at the converged β̂,
     /// already projected onto the free subspace (see [`ProjectedKktResidual`]
@@ -466,16 +455,9 @@ pub struct InnerSolution<'dp> {
     pub kkt_residual: Option<ProjectedKktResidual>,
 
     /// Optional active linear-inequality constraints at the converged inner
-    /// iterate. `Some(rows)` means the joint constraint matrix's row indices
-    /// in `rows.active_indices` are pinned (treated as equality constraints
-    /// at the cert point). The unified evaluator combines this with the
-    /// `penalty_subspace_trace` to form the **constraint-aware** kernel
-    /// `K_T = K_S − K_S Aᵀ (A K_S Aᵀ)⁻¹ A K_S` for per-coordinate IFT mode
-    /// responses `v_k = ∂β/∂ρ_k`. See [`ConstrainedSubspaceKernel`] for
-    /// the full derivation and consistency with `log|U_Tᵀ H U_T|`.
-    ///
-    /// `None` is the legacy/unconstrained path (no active inequality
-    /// constraints to project against).
+    /// iterate. The evaluator restricts every mode response `v_k = ∂β/∂ρ_k` to
+    /// their tangent ([`FaceModeResponse`]); the value and trace geometry is
+    /// the solution's own. `None` prices an unconstrained mode.
     pub active_constraints: Option<Arc<ActiveLinearConstraintBlock>>,
 
     /// The constrained Laplace term `L = ½ln|M| + C` priced at this mode (gam#2765). `Some`
@@ -483,41 +465,6 @@ pub struct InnerSolution<'dp> {
     /// integral over the feasible cone, which names no active set, so the criterion stays
     /// continuous where the active set changes. `None` prices no truncation.
     pub cone_normalizer: Option<Arc<ConeNormalizerTerm>>,
-}
-
-/// Builder for `InnerSolution` that provides sensible defaults and
-/// auto-computes derived quantities (nullspace_dim).
-pub struct InnerSolutionBuilder<'dp> {
-    // Required fields
-    pub(crate) log_likelihood: f64,
-    pub(crate) penalty_quadratic: f64,
-    pub(crate) hessian_op: Arc<dyn HessianFactorization>,
-    pub(crate) mode_response_op: Option<Arc<dyn HessianFactorization>>,
-    pub(crate) beta: Array1<f64>,
-    pub(crate) penalty_coords: Vec<PenaltyCoordinate>,
-    pub(crate) penalty_logdet: PenaltyLogdetDerivs,
-    pub(crate) n_observations: usize,
-    pub(crate) dispersion: DispersionHandling,
-    // Optional fields with defaults
-    pub(crate) deriv_provider: Box<dyn HessianDerivativeProvider + 'dp>,
-    pub(crate) firth: Option<ExactJeffreysTerm>,
-    pub(crate) hessian_logdet_correction: f64,
-    pub(crate) penalty_subspace_trace: Option<Arc<PenaltySubspaceTrace>>,
-    pub(crate) rho_curvature_scale: f64,
-    pub(crate) rho_prior: gam_problem::RhoPrior,
-    pub(crate) nullspace_dim_override: Option<f64>,
-    // Extended hyperparameter coordinates
-    pub(crate) ext_coords: Vec<HyperCoord>,
-    pub(crate) ext_coord_pair_fn: Option<HyperCoordPairFn>,
-    pub(crate) rho_ext_pair_fn: Option<HyperCoordPairFn>,
-    pub(crate) fixed_drift_deriv: Option<SharedFixedDriftDerivFn>,
-    pub(crate) contracted_psi_second_order: Option<ContractedPsiSecondOrderFn>,
-    pub(crate) barrier_config: Option<BarrierConfig>,
-    pub(crate) kkt_residual: Option<ProjectedKktResidual>,
-    pub(crate) active_constraints: Option<Arc<ActiveLinearConstraintBlock>>,
-    pub(crate) cone_normalizer: Option<Arc<ConeNormalizerTerm>>,
-    pub(crate) gaussian_weight_log_sum_half: f64,
-    pub(crate) dp_floor_scale: f64,
 }
 
 impl InnerSolution<'_> {
@@ -532,10 +479,37 @@ impl InnerSolution<'_> {
             None => &*self.hessian_op,
         }
     }
+
+    /// The profiled Gaussian scale at this mode, `None` where the dispersion is fixed.
+    pub(crate) fn profiled_scale(&self) -> Result<Option<ProfiledGaussianScale>, String> {
+        match self.dispersion {
+            DispersionHandling::Fixed { .. } => Ok(None),
+            DispersionHandling::ProfiledGaussian => profiled_gaussian_scale(
+                self.log_likelihood,
+                self.penalty_quadratic,
+                self.n_observations,
+                self.nullspace_dim,
+                self.dp_floor_scale,
+            )
+            .map(Some),
+        }
+    }
+
+    /// Whether the criterion prices `log|H|` and whether it prices `log|S|₊`.
+    pub(crate) fn priced_determinants(&self) -> (bool, bool) {
+        match self.dispersion {
+            DispersionHandling::ProfiledGaussian => (true, true),
+            DispersionHandling::Fixed { include_logdet_h, include_logdet_s, .. } => {
+                (include_logdet_h, include_logdet_s)
+            }
+        }
+    }
 }
 
-impl<'dp> InnerSolutionBuilder<'dp> {
-    /// Create a builder with the required core fields.
+impl<'dp> InnerSolution<'dp> {
+    /// A solution with the parts every fit has and nothing optional: a Gaussian mode with one
+    /// curvature, no Jeffreys term, no constraint and no coordinate beyond ρ. The nullspace is
+    /// what the penalties leave free.
     pub fn new(
         log_likelihood: f64,
         penalty_quadratic: f64,
@@ -546,288 +520,34 @@ impl<'dp> InnerSolutionBuilder<'dp> {
         penalty_logdet: PenaltyLogdetDerivs,
         dispersion: DispersionHandling,
     ) -> Self {
+        let penalty_rank: usize = penalty_coords.iter().map(PenaltyCoordinate::rank).sum();
         Self {
             log_likelihood,
             penalty_quadratic,
             hessian_op,
             mode_response_op: None,
+            nullspace_dim: beta.len().saturating_sub(penalty_rank) as f64,
             beta,
             penalty_coords,
             penalty_logdet,
-            n_observations,
-            dispersion,
             deriv_provider: Box::new(GaussianDerivatives),
             firth: None,
             hessian_logdet_correction: 0.0,
             penalty_subspace_trace: None,
             rho_curvature_scale: 1.0,
             rho_prior: gam_problem::RhoPrior::Flat,
-            nullspace_dim_override: None,
+            n_observations,
+            gaussian_weight_log_sum_half: 0.0,
+            dp_floor_scale: 1.0,
+            dispersion,
             ext_coords: Vec::new(),
             ext_coord_pair_fn: None,
             rho_ext_pair_fn: None,
             fixed_drift_deriv: None,
             contracted_psi_second_order: None,
-            barrier_config: None,
             kkt_residual: None,
             active_constraints: None,
             cone_normalizer: None,
-            gaussian_weight_log_sum_half: 0.0,
-            dp_floor_scale: 1.0,
-        }
-    }
-
-    /// Install a distinct operator for the IFT mode response; see
-    /// [`InnerSolution::mode_response_op`]. `None` (the default) keeps the mode
-    /// response on `hessian_op`.
-    pub fn mode_response_op(mut self, op: Option<Arc<dyn HessianFactorization>>) -> Self {
-        self.mode_response_op = op;
-        self
-    }
-
-    pub fn deriv_provider(mut self, p: Box<dyn HessianDerivativeProvider + 'dp>) -> Self {
-        self.deriv_provider = p;
-        self
-    }
-
-    /// Install a pre-built Jeffreys/Firth term (Tier-A operator-backed via
-    /// `ExactJeffreysTerm::new`, or the Tier-B value-only carrier via
-    /// `ExactJeffreysTerm::value_only`).
-    pub(crate) fn firth_term(mut self, term: Option<ExactJeffreysTerm>) -> Self {
-        self.firth = term;
-        self
-    }
-
-    pub fn hessian_logdet_correction(mut self, correction: f64) -> Self {
-        self.hessian_logdet_correction = correction;
-        self
-    }
-
-    /// Install the projected-logdet trace kernel that pairs with the
-    /// `hessian_logdet_correction` on a rank-deficient penalty surface.
-    /// See [`PenaltySubspaceTrace`] for the derivation and when it is
-    /// required for gradient consistency.
-    pub fn penalty_subspace_trace(mut self, kernel: Option<Arc<PenaltySubspaceTrace>>) -> Self {
-        self.penalty_subspace_trace = kernel;
-        self
-    }
-
-    pub fn rho_curvature_scale(mut self, scale: f64) -> Self {
-        self.rho_curvature_scale = scale;
-        self
-    }
-
-    pub fn rho_prior(mut self, prior: gam_problem::RhoPrior) -> Self {
-        self.rho_prior = prior;
-        self
-    }
-
-    /// Override the auto-computed nullspace dimension.
-    ///
-    /// By default, `build()` computes nullspace_dim as
-    /// `beta.len() - sum(penalty_coord.rank())`. Use this when the caller
-    /// has a different authoritative value (e.g. from stored per-penalty dims).
-    pub(crate) fn nullspace_dim_override(mut self, dim: f64) -> Self {
-        self.nullspace_dim_override = Some(dim);
-        self
-    }
-
-    pub fn ext_coords(mut self, coords: Vec<HyperCoord>) -> Self {
-        self.ext_coords = coords;
-        self
-    }
-
-    pub fn ext_coord_pair_fn(
-        mut self,
-        f: Box<dyn Fn(usize, usize) -> HyperCoordPairResult + Send + Sync>,
-    ) -> Self {
-        // `Arc::from(Box<dyn …>)` is a zero-cost re-tag of the existing
-        // allocation; storing it as `Arc` lets the projected solution clone
-        // the callback through.
-        self.ext_coord_pair_fn = Some(HyperCoordPairFn::from(f));
-        self
-    }
-
-    pub fn rho_ext_pair_fn(
-        mut self,
-        f: Box<dyn Fn(usize, usize) -> HyperCoordPairResult + Send + Sync>,
-    ) -> Self {
-        self.rho_ext_pair_fn = Some(HyperCoordPairFn::from(f));
-        self
-    }
-
-    pub fn fixed_drift_deriv(mut self, f: FixedDriftDerivFn) -> Self {
-        // `Arc::from(Box<dyn …>)` re-tags the existing allocation for shared
-        // ownership so the projected solution can clone the callback through.
-        self.fixed_drift_deriv = Some(SharedFixedDriftDerivFn::from(f));
-        self
-    }
-
-    /// Install the direction-contracted second-order ψ hook (#740). When set,
-    /// the outer-Hessian operator builder uses it instead of the `K²` per-pair
-    /// `base_h2` ψψ assembly. See [`ContractedPsiSecondOrderFn`].
-    pub fn contracted_psi_second_order(mut self, f: Option<ContractedPsiSecondOrderFn>) -> Self {
-        self.contracted_psi_second_order = f;
-        self
-    }
-
-    pub fn barrier_config(mut self, config: Option<BarrierConfig>) -> Self {
-        self.barrier_config = config;
-        self
-    }
-
-    pub fn kkt_residual(mut self, residual: Option<ProjectedKktResidual>) -> Self {
-        self.kkt_residual = residual;
-        self
-    }
-
-    /// Stash the active linear-inequality constraint block carried alongside the
-    /// inner solution. Used by `PenaltySubspaceTrace::with_active_constraints`
-    /// at REML/LAML evaluation time to form the constraint-aware kernel
-    /// `K_T = K_S − K_S Aᵀ (A K_S Aᵀ)⁻¹ A K_S`.
-    pub fn active_constraints(mut self, block: Option<Arc<ActiveLinearConstraintBlock>>) -> Self {
-        self.active_constraints = block;
-        self
-    }
-
-    /// Stash the constrained Laplace term priced at this mode (gam#2765).
-    pub fn cone_normalizer(mut self, term: Option<Arc<ConeNormalizerTerm>>) -> Self {
-        self.cone_normalizer = term;
-        self
-    }
-
-    /// Build the `InnerSolution`, auto-computing nullspace_dim from penalty coordinates.
-    pub fn build(self) -> InnerSolution<'dp> {
-        let beta_dim = self.beta.len();
-        let penalty_dim = self.penalty_coords.len();
-        assert_eq!(
-            self.hessian_op.dim(),
-            beta_dim,
-            "InnerSolutionBuilder: Hessian dimension {} does not match beta length {}",
-            self.hessian_op.dim(),
-            beta_dim
-        );
-        for (idx, coord) in self.penalty_coords.iter().enumerate() {
-            assert_eq!(
-                coord.dim(),
-                beta_dim,
-                "InnerSolutionBuilder: penalty coordinate {idx} has dimension {} but beta length is {}",
-                coord.dim(),
-                beta_dim
-            );
-        }
-        assert_eq!(
-            self.penalty_logdet.first.len(),
-            penalty_dim,
-            "InnerSolutionBuilder: penalty logdet first-derivative length {} does not match penalty coordinate count {}",
-            self.penalty_logdet.first.len(),
-            penalty_dim
-        );
-        if let Some(second) = self.penalty_logdet.second.as_ref() {
-            assert!(
-                second.nrows() == penalty_dim && second.ncols() == penalty_dim,
-                "InnerSolutionBuilder: penalty logdet Hessian shape {}x{} does not match penalty coordinate count {}",
-                second.nrows(),
-                second.ncols(),
-                penalty_dim
-            );
-        }
-        if let Some(barrier_config) = self.barrier_config.as_ref() {
-            assert_eq!(
-                barrier_config.constrained_indices.len(),
-                barrier_config.lower_bounds.len(),
-                "InnerSolutionBuilder: barrier constrained index count {} does not match lower-bound count {}",
-                barrier_config.constrained_indices.len(),
-                barrier_config.lower_bounds.len()
-            );
-            assert_eq!(
-                barrier_config.constrained_indices.len(),
-                barrier_config.bound_signs.len(),
-                "InnerSolutionBuilder: barrier constrained index count {} does not match bound-direction count {}",
-                barrier_config.constrained_indices.len(),
-                barrier_config.bound_signs.len()
-            );
-            assert!(
-                barrier_config.tau.is_finite() && barrier_config.tau >= 0.0,
-                "InnerSolutionBuilder: barrier tau must be finite and non-negative, got {}",
-                barrier_config.tau
-            );
-            for ((&idx, &lower_bound), &sign) in barrier_config
-                .constrained_indices
-                .iter()
-                .zip(barrier_config.lower_bounds.iter())
-                .zip(barrier_config.bound_signs.iter())
-            {
-                assert!(
-                    idx < beta_dim,
-                    "InnerSolutionBuilder: barrier constrained index {idx} out of bounds for beta length {beta_dim}"
-                );
-                assert!(
-                    lower_bound.is_finite(),
-                    "InnerSolutionBuilder: barrier lower bound for beta[{idx}] must be finite, got {lower_bound}"
-                );
-                assert!(
-                    sign == 1.0 || sign == -1.0,
-                    "InnerSolutionBuilder: barrier bound direction for beta[{idx}] must be ±1, got {sign}"
-                );
-            }
-        }
-        if let Some(active_constraints) = self.active_constraints.as_ref() {
-            assert_eq!(
-                active_constraints.a.ncols(),
-                beta_dim,
-                "InnerSolutionBuilder: active constraint width {} does not match beta length {}",
-                active_constraints.a.ncols(),
-                beta_dim
-            );
-        }
-        // A criterion that prices the constrained Laplace term reads each fixed-β pair object twice,
-        // once in its own outer Hessian and once in the log-determinant's (gam#2765).
-        let (ext_coord_pair_fn, rho_ext_pair_fn) = if self.cone_normalizer.is_some() {
-            (
-                self.ext_coord_pair_fn.map(memoized_pair_fn),
-                self.rho_ext_pair_fn.map(memoized_pair_fn),
-            )
-        } else {
-            (self.ext_coord_pair_fn, self.rho_ext_pair_fn)
-        };
-        let nullspace_dim = self.nullspace_dim_override.unwrap_or_else(|| {
-            let penalty_rank: usize = self
-                .penalty_coords
-                .iter()
-                .map(PenaltyCoordinate::rank)
-                .sum();
-            beta_dim.saturating_sub(penalty_rank) as f64
-        });
-
-        InnerSolution {
-            log_likelihood: self.log_likelihood,
-            penalty_quadratic: self.penalty_quadratic,
-            hessian_op: self.hessian_op,
-            mode_response_op: self.mode_response_op,
-            beta: self.beta,
-            penalty_coords: self.penalty_coords,
-            penalty_logdet: self.penalty_logdet,
-            deriv_provider: self.deriv_provider,
-            firth: self.firth,
-            hessian_logdet_correction: self.hessian_logdet_correction,
-            penalty_subspace_trace: self.penalty_subspace_trace,
-            rho_curvature_scale: self.rho_curvature_scale,
-            rho_prior: self.rho_prior,
-            n_observations: self.n_observations,
-            nullspace_dim,
-            gaussian_weight_log_sum_half: self.gaussian_weight_log_sum_half,
-            dp_floor_scale: self.dp_floor_scale,
-            dispersion: self.dispersion,
-            ext_coords: self.ext_coords,
-            ext_coord_pair_fn,
-            rho_ext_pair_fn,
-            fixed_drift_deriv: self.fixed_drift_deriv,
-            contracted_psi_second_order: self.contracted_psi_second_order,
-            barrier_config: self.barrier_config,
-            kkt_residual: self.kkt_residual,
-            active_constraints: self.active_constraints,
-            cone_normalizer: self.cone_normalizer,
         }
     }
 }

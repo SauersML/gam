@@ -51,6 +51,10 @@ from the column; see [Families and links](families-and-links.md).
 - `x:z` is an interaction, `x*z` is `x + z + x:z`, `x/z` is `x + x:z`, and
   `(x + z + w)^2` is all main effects and pairs. These work on plain columns, not
   on `s(...)`; use `te` or `s(x, z)` for a smooth interaction.
+- With a factor, `x:g` and `g:h` have one effect per level or combination of levels,
+  shrunk together. No level is the reference, so renaming the levels changes nothing.
+  In `x*g` the slopes are measured from the mean of `x`, so the effects of `g` are the
+  differences there, not at `x = 0`.
 - `0 +` or `- 1` removes the intercept. It has an effect only when no other term
   can represent a constant: `0 + x` is a line through the origin, but `0 + s(x)`
   and `0 + site` are the same models as without the `0`.
@@ -90,8 +94,8 @@ them and name the term.
 | Term | Meaning |
 | --- | --- |
 | `site`, `factor(site)` | One effect per level. |
-| `group(site)`, `s(site, bs="re")` | The same, and an unseen level is predicted at the average. |
-| `s(x, site, bs="re")` | A random slope in `x` per level. Add `group(site)` for the intercepts; when `site` is a number, it is required. |
+| `group(site)`, `s(site, bs="re")` | The same, and an unseen level is predicted as a new group. |
+| `s(x, site, bs="re")` | A random line in `x` per level: an intercept and a slope, `site` and `site:x` in the summary. When `site` is a number, add `group(site)` to say which of the two is the group. |
 | `s(x, by=site)` | A separate curve per level, with its own smoothness. |
 | `fs(x, site)` | A curve per level, all sharing one smoothness. Good for many small groups. |
 | `s(x) + sz(site, x)` | A common curve, plus each level's deviation from it. |
@@ -104,6 +108,14 @@ estimates. With plenty of rows per level the shrinkage is negligible. Use
 In `y ~ x + s(x, site, bs="re")` and `y ~ s(x) + fs(x, site)`, the standard error of the
 common part is for the population the groups come from, so it includes how much they
 differ. For the groups in the data alone, use `sz(site, x)`.
+
+The prediction for an unseen level is the average over the groups that could be there, and its
+intervals include how much groups differ. Rows of the same new group share its effect, so
+their errors are not independent. `mean_plugin` puts the effect at zero. In these cases the
+whole prediction still does, and the intervals of an unseen level are **too narrow**:
+location-scale, survival, marginal-slope, transformation-normal and multinomial models;
+fits with a shape constraint or a flexible link; `s(x, site, bs="re")` with `by=`; and
+`sample` and `sample_replicates`.
 
 `s(x, by=site)` adds the level offsets for you. With a numeric `by=`, do not add
 `dose` as a separate term, because the curve already contains its constant part.
@@ -133,31 +145,34 @@ data set its size and its smoothness.
 
 ### Choosing `k` {#choosing-k}
 
-Leave it out. The fit starts small and adds basis functions for as long as they
-improve the model. An explicit `k` is a ceiling on flexibility, not the
+Leave it out. The fit starts small and adds basis functions until what is still to be
+gained is too small to matter: about what a 1% larger error would be worth. An explicit `k` is a ceiling on flexibility, not the
 flexibility itself: REML decides how much of it to use, so a `k` that is too large
 costs time, not accuracy. A `k` that is too small cannot be repaired by REML.
-`model.basis_check(data)` tests for that:
+`model.summary().basis_checks` tests for that:
 
 ```python
 x = np.sort(rng.uniform(0, 1, 1000))
 wave = pd.DataFrame({"x": x, "y": np.sin(12 * np.pi * x) + rng.normal(0, 0.3, x.size)})
 
 for formula in ["y ~ s(x, k=12)", "y ~ s(x)"]:
-    check = gamfit.fit(wave, formula).basis_check(wave)[0]
+    check = gamfit.fit(wave, formula).summary().basis_checks[0]
     print(f"{formula:16s} edf={check['edf']:.1f} of {check['basis_dim']}, p={check['p_value']:.2g}")
 ```
 
 `te`, `cyclic`, `fs`, `sz` and `sphere` grow by themselves too, as do
-thin-plate and Duchon smooths of up to three variables. These do not: anything
-with an explicit size, `matern`, spline smooths with `by=`, and larger radial
-smooths. Check those, and raise `k` when the p-value is small.
+thin-plate and Duchon smooths of up to three variables. With `by=site`, each level
+gets the size that its own rows need. These do not grow: anything with an explicit
+size, `matern`, and larger radial smooths. Check those, and raise `k` when the
+p-value is small.
 
 ### Shape constraints {#shape-constrained-smooths}
 
 `shape=` takes `monotone_increasing`, `monotone_decreasing`, `convex`, `concave`,
 or a list such as `[monotone_increasing, concave]`. The constraint holds
-everywhere on the range of the data, not only at the data points.
+everywhere on the range of the data, not only at the data points. At a step or a
+corner of the true curve, the intervals of a constrained smooth cover less than they
+state.
 
 ```python
 dose = rng.uniform(0, 1, 300)
@@ -168,6 +183,30 @@ model = gamfit.fit(trial, "y ~ s(dose, shape=[monotone_increasing, concave])")
 `te(x, z, shape=[monotone_increasing, none])` constrains one direction of a
 surface. Shapes need a B-spline basis, so `cyclic`, `bs=cr`, `ti` and the radial
 smooths refuse them. A constrained term has no p-value.
+
+**Its intervals are too narrow at a step or a corner.** The fitted curve is the mean of
+the curves that have the shape, weighted as a fit without the shape weighs them at the
+same smoothing. That mean rounds off what is sharp. In simulations with 200 rows and
+normal noise (120 data sets for each curve), the 95% intervals held this share of the
+true curve:
+
+| True curve | `shape=` | held |
+|---|---|---|
+| rises | increasing | 95% |
+| a bowl | convex | 97% |
+| flat | increasing | 92% |
+| a straight line | convex | 91% |
+| a steep step, flat on both sides | increasing | 69% |
+| a sharp corner | convex | 70% |
+
+If your curve may have a step or a corner, take the interval from the same model without
+`shape=`. Where the data contradict the shape, compare the intervals with the closest
+curve that has it: they held 88% to 97% of that one, and 63% with a Gamma response. A
+better method is being tested ([#4633](https://github.com/SauersML/gam/issues/4633)).
+
+Shapes, bounds on a slope and `bounded` hold in standard fits only. A fit with
+`noise_formula`, a survival response, a marginal slope, a transformation or a link
+wiggle refuses a constrained term.
 
 ### Fixed ends {#boundary-conditioned-1d-smooths}
 
@@ -194,6 +233,7 @@ and its slope meet at 0 and 24. `origin=` moves the start. See
 | `sphere(lat, lon)` | Points on a globe. Degrees unless `radians=true`. | `k`, `method=harmonic` |
 | `curv(x, y)` | Estimating whether a space is curved. | `kappa` |
 | `mjs(x, y, z)` | Data that lie near a curve or sheet in a larger space. | `length_scale` |
+| `pca(x1, x2, x3, basis=[[0.6, 0], [0.8, 0], [0, 1]])` | A linear effect of a few known projections, such as principal components. `basis` has a row per variable and a column per projection. | `centered` |
 
 - **Length scale.** `matern` learns its length scale. A number, such as
   `length_scale=0.5`, fixes it.
@@ -219,7 +259,7 @@ size of the learned correction to the link.
 
 ## Survival terms
 
-`timewiggle(internal_knots=8)` lets the baseline hazard of a location-scale or
-marginal-slope model depart from a Weibull or Gompertz shape, and
+`timewiggle(internal_knots=8)` lets the baseline hazard of a marginal-slope
+model depart from a Weibull or Gompertz shape, and
 `survmodel(distribution=logistic)` sets the residual distribution of a
 location-scale model. See [Survival models](survival.md).

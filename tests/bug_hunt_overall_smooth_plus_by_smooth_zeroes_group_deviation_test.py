@@ -2,7 +2,7 @@
 zeroes the group-specific deviation.
 
 `y ~ s(x) + s(x, by=g)` is the canonical mgcv "shared trend + per-group
-deviation" model, explicitly recommended in `docs/difference-smooths.md`. The
+deviation" model. The
 overall `s(x)` carries the population shape; each `by=g` level smooth is that
 group's deviation from it.
 

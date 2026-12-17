@@ -49,6 +49,17 @@ def test_each_table_option_alone_gives_a_table(fitted) -> None:
     assert list(model.predict(new, interval=0.9).columns) == POINT + BAND
 
 
+@pytest.mark.parametrize(
+    "ids", [[2**53 + 1, 7, -3], list(pd.date_range("2026-01-01", periods=3)), [1.5, None, "c"]]
+)
+def test_row_identifiers_come_back_as_they_are(fitted, ids) -> None:
+    model, new = fitted
+    keyed = model.predict(new.assign(who=pd.Series(ids, dtype=object)), id_column="who")
+    assert keyed["who"].tolist() == ids
+    with pytest.raises(gamfit.errors.FormulaError, match="id_column 'nobody'"):
+        model.predict(new, id_column="nobody")
+
+
 def test_a_table_says_which_covariance_it_used(fitted) -> None:
     model, new = fitted
     conditional = model.predict(

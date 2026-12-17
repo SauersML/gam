@@ -15,18 +15,18 @@ use super::covariance::{
     empirical_bayes_ridge,
 };
 use super::marginal::{
-    Evaluation, SubjectInputs, expected_intensities, forward_filter, pairwise_sum,
+    Coefficients, Evaluation, SubjectInputs, expected_intensities, forward_filter, pairwise_sum,
     subject_marginal,
 };
 use super::preserve::{ReferenceGrid, ReferenceStrata, stratum_normalisers};
-use super::scalar::{Tangent, add_real, recip};
+use super::scalar::{Jet, OneSeed, Rows, TANGENT_WIDTH, TwoSeed, add_real, recip};
 use gam_custom_family::fit_custom_family;
 use gam_problem::custom_family::{
     BlockwiseFitOptions, CustomFamily, ExactNewtonJointGradientEvaluation, FamilyEvaluation,
+    JeffreysCompletionOuterDerivatives, JeffreysThirdInformationDerivative,
 };
 use gam_problem::{BlockWorkingSet, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
-use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
 use gam_math::nested_dual::JetField;
 use gam_problem::CoefficientCoordinate;
 use gam_solve::model_types::UnifiedFitResult;
@@ -35,31 +35,26 @@ use gam_terms::smooth::{
     TermCollectionDesign, TermCollectionSpec, build_term_collection_design,
     freeze_term_collection_from_design,
 };
-use ndarray::{Array1, Array2, ArrayView2, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 
+#[path = "jeffreys.rs"]
+mod jeffreys;
 #[path = "objective.rs"]
 mod objective;
+use objective::unit_tangents;
 
 /// A scalar that can be seeded with up to two directions and read back.
-pub(crate) trait Directional: JetField + Send + Sync {
+pub(crate) trait Directional: Jet + Send + Sync {
     fn seeded(value: f64, u: f64, v: f64) -> Self;
     fn eps(&self) -> f64;
     fn eps_del(&self) -> f64;
 }
 
-#[inline]
-fn validate_seed_directions(directions: [f64; 2]) {
-    assert!(
-        directions.into_iter().all(f64::is_finite),
-        "event-history derivative seed directions must be finite",
-    );
-}
-
 impl Directional for f64 {
     fn seeded(value: f64, u: f64, v: f64) -> Self {
-        validate_seed_directions([u, v]);
+        assert!(u == 0.0 && v == 0.0, "a plain value carries no direction");
         value
     }
     fn eps(&self) -> f64 {
@@ -70,40 +65,28 @@ impl Directional for f64 {
     }
 }
 
-fn scalar0(value: f64) -> Order2<0> {
-    <Order2<0> as JetScalar<0>>::constant(value)
-}
-
-impl Directional for OneSeed<0> {
+impl Directional for OneSeed {
     fn seeded(value: f64, u: f64, v: f64) -> Self {
-        validate_seed_directions([u, v]);
-        OneSeed {
-            base: scalar0(value),
-            eps: scalar0(u),
-        }
+        assert!(v == 0.0, "a one-seed dual carries one direction");
+        Rows::seed(value, [u])
     }
     fn eps(&self) -> f64 {
-        self.eps.value()
+        self.rows[0]
     }
     fn eps_del(&self) -> f64 {
         0.0
     }
 }
 
-impl Directional for TwoSeed<0> {
+impl Directional for TwoSeed {
     fn seeded(value: f64, u: f64, v: f64) -> Self {
-        TwoSeed {
-            base: scalar0(value),
-            eps: scalar0(u),
-            del: scalar0(v),
-            eps_del: scalar0(0.0),
-        }
+        Rows::seed(Rows::seed(value, [u]), [v])
     }
     fn eps(&self) -> f64 {
-        self.eps.value()
+        self.base.rows[0]
     }
     fn eps_del(&self) -> f64 {
-        self.eps_del.value()
+        self.rows[0].rows[0]
     }
 }
 
@@ -147,6 +130,9 @@ pub struct EventHistoryFamily {
     /// The reference population's grid and designs, when the baselines are
     /// the risk sets' marginal rates.
     reference: Option<Arc<ReferenceTables>>,
+    /// What penalties and events bound, where they leave a direction open; Jeffreys'
+    /// prior acts on its kernel ([`Self::with_penalties`]).
+    bounded: Option<Arc<Array2<f64>>>,
     /// The last joint evaluation, keyed on the exact state it was made at.
     cache: Arc<Mutex<Option<(Vec<f64>, Arc<JointEvaluation>)>>>,
     /// The reference step the latest evaluation refused, typed. Evaluations
@@ -162,14 +148,9 @@ pub struct EventHistoryFamily {
 /// profile order, risk masks, coefficients, and numerical evolution travel
 /// together when the snapshot is saved or used for prediction.
 ///
-/// Everything here describes the REFERENCE population — its profiles, the
-/// grid it is run forward on, and the evolution those coefficients give it —
-/// and nothing here describes a training participant. That is what lets a
-/// snapshot be a serving artifact's reference law (gam#2966): a saved
-/// predictor carries the population the baselines are normalised against, not
-/// the people the model was fitted on. The placement of each TRAINING node on
-/// the grid belongs to `ReferenceTables`, which the fit holds and a
-/// prediction never reads.
+/// It describes the reference population only, never a training participant, so
+/// a saved predictor can carry it. The placement of the training nodes on the
+/// grid belongs to `ReferenceTables`.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RiskSetCentring {
     pub grid: ReferenceGrid,
@@ -275,6 +256,21 @@ impl ReferenceTables {
         }
         out
     }
+
+    /// The transpose of [`Self::carry_rows`] over the node rows from `first`:
+    /// a sum over nodes weighted by `values`, added to `held` as the weights the
+    /// same sum has on the reference grid.
+    pub(crate) fn gather_rows<S: JetField>(&self, values: &[S], marks: usize, first: usize, held: &mut [S]) {
+        for (n, values) in values.chunks_exact(marks).enumerate() {
+            let row = first + n;
+            let lower = (self.node_stratum[row] * self.grid.len() + self.node_lower[row]) * marks;
+            for (d, value) in values.iter().enumerate() {
+                let above = value.scale(self.node_weight[row]);
+                held[lower + d] = held[lower + d].add(&value.sub(&above));
+                held[lower + marks + d] = held[lower + marks + d].add(&above);
+            }
+        }
+    }
 }
 
 /// The reference population's own grid, its per-stratum design rows, and
@@ -292,27 +288,20 @@ pub(crate) struct ReferenceTables {
     pub(crate) strata: usize,
     /// Per cohort node: its subject's stratum, the reference node below it and
     /// the weight of the one above. These are the only training-shaped fields
-    /// here, they are read by [`Self::carry_rows`] alone, and a table built
-    /// for prediction ([`Self::for_prediction`]) leaves them empty — a serving
-    /// artifact has no training nodes to place, and [`Self::check_carry`]
-    /// refuses such a table at fit time for exactly that reason (gam#2966).
+    /// here, they are read by [`Self::carry_rows`] alone, and a table without a
+    /// cohort ([`Self::new`]) leaves them empty: a saved predictor has no
+    /// training nodes to place, and [`Self::check_carry`] refuses such a table
+    /// at fit time.
     node_stratum: Vec<usize>,
     node_lower: Vec<usize>,
     node_weight: Vec<f64>,
 }
 
 impl ReferenceTables {
-    /// The reference population's tables rebuilt for prediction, from the
-    /// grid, the profiles, the mark kinds and the frozen term specifications
-    /// — everything a saved predictor carries and nothing else (gam#2966).
-    ///
-    /// The designs are not saved because they are derived: [`reference_tables`]
-    /// builds them by crossing the profiles with the grid times and handing
-    /// those rows to `build_term_collection_design` under the same frozen
-    /// specification, and nothing of the training cohort enters. Running the
-    /// same function over the same rows returns the same bits, so a reloaded
-    /// predictor evaluates the reference law the fit evaluated.
-    pub(crate) fn for_prediction(
+    /// The tables of a reference population from its grid, its profiles, the
+    /// mark kinds and the frozen term specifications: everything a saved
+    /// predictor carries, so it evaluates the law the fit evaluated.
+    pub(crate) fn new(
         grid: ReferenceGrid,
         profiles: Array2<f64>,
         kinds: Vec<MarkKind>,
@@ -426,6 +415,7 @@ impl EventHistoryFamily {
             quadrature_tolerance,
             time_scale,
             reference: None,
+            bounded: None,
             cache: Arc::new(Mutex::new(None)),
             reference_refusal: Arc::new(Mutex::new(None)),
         })
@@ -438,11 +428,6 @@ impl EventHistoryFamily {
         self.cache = Arc::new(Mutex::new(None));
         self.reference_refusal = Arc::new(Mutex::new(None));
         self
-    }
-
-    /// The reference law at exactly the supplied coefficient state.
-    pub(crate) fn refresh_normaliser(&self, states: &[ParameterBlockState]) -> Result<RiskSetCentring, EventHistoryError> {
-        self.computed_reference(states)
     }
 
     /// Start of an evaluation: a refusal an earlier evaluation left is gone.
@@ -476,25 +461,14 @@ impl EventHistoryFamily {
 
     /// Every atom's dimensionless rate `ν` at a latent block state: the
     /// chart of the coefficient for a free rate, the held value otherwise.
-    pub(crate) fn atom_rates(&self, latent_beta: &Array1<f64>) -> Vec<f64> {
-        atom_rates_of(
-            self.rate_band,
-            &self.held_rates,
-            self.marks() * self.atoms,
-            latent_beta,
-        )
+    pub(crate) fn atom_rates<S: JetField>(&self, latent: &[S]) -> Vec<S> {
+        atom_rates_of(self.rate_band, &self.held_rates, self.marks() * self.atoms, latent)
     }
 
     /// Whether each atom's rate is a coefficient of the latent block, as a
     /// saved predictor records it.
     pub(crate) fn held_rates(&self) -> &[Option<f64>] {
         &self.held_rates
-    }
-
-    /// The reference population this family normalises against, when it has
-    /// one.
-    pub(crate) fn reference_population(&self) -> Option<&Arc<ReferenceTables>> {
-        self.reference.as_ref()
     }
 
     /// The band of dimensionless rates the cohort's breakpoints resolve, `(ν_min, ν_max)`.
@@ -551,11 +525,25 @@ impl EventHistoryFamily {
         self.atoms > 0
     }
 
+    /// The measured marks, in mark order: those with a noise scale.
+    pub(crate) fn measured_marks(&self) -> impl Iterator<Item = usize> {
+        self.nodes.units.iter().map(|unit| unit.mark)
+    }
+
+    /// Every measured mark with its log noise scale `ln σ_d`, in the units of
+    /// `CohortNodes::units`. They end the coefficient vector, so `coefficients` may
+    /// be any tail of it that holds them.
+    fn log_noise<S: Clone>(&self, coefficients: &[S]) -> Vec<(usize, S)> {
+        let noise = &coefficients[coefficients.len() - self.nodes.units.len()..];
+        self.measured_marks().zip(noise.iter().cloned()).collect()
+    }
+
+    /// The width of every block: one per mark, then the latent block of a model with
+    /// atoms, then the noise block of one with measured marks.
     fn block_widths(&self) -> Vec<usize> {
         let mut widths: Vec<usize> = self.designs.iter().map(|d| d.ncols()).collect();
-        if self.has_latent_block() {
-            widths.push(self.latent_width());
-        }
+        widths.extend(self.has_latent_block().then(|| self.latent_width()));
+        widths.extend(Some(self.nodes.units.len()).filter(|&width| width > 0));
         widths
     }
 
@@ -570,22 +558,19 @@ impl EventHistoryFamily {
         offsets
     }
 
-    /// Total coefficient count: every mark block then the latent block.
+    /// Total coefficient count.
     pub fn total_width(&self) -> usize {
         self.block_widths().iter().sum()
     }
 
     fn validate_states(&self, states: &[ParameterBlockState]) -> Result<(), String> {
         let marks = self.marks();
-        let expected = marks + usize::from(self.has_latent_block());
-        if states.len() != expected {
+        let widths = self.block_widths();
+        if states.len() != widths.len() {
             return Err(format!(
-                "event-history family expects {expected} blocks (one per mark{}), got {}",
-                if self.has_latent_block() {
-                    " plus the latent block"
-                } else {
-                    ""
-                },
+                "event-history family of {marks} marks and {} atoms expects {} blocks, got {}",
+                self.atoms,
+                widths.len(),
                 states.len()
             ));
         }
@@ -605,12 +590,13 @@ impl EventHistoryFamily {
                 ));
             }
         }
-        if self.has_latent_block() && states[marks].beta.len() != self.latent_width() {
-            return Err(format!(
-                "latent block has {} coefficients, expected {}",
-                states[marks].beta.len(),
-                self.latent_width()
-            ));
+        for (state, width) in states.iter().zip(&widths).skip(marks) {
+            if state.beta.len() != *width {
+                return Err(format!(
+                    "a block after the marks' has {} coefficients, expected {width}",
+                    state.beta.len()
+                ));
+            }
         }
         Ok(())
     }
@@ -627,270 +613,54 @@ impl EventHistoryFamily {
         key
     }
 
-    /// Value, gradient and Hessian (of the log-likelihood) in coefficient
-    /// space, generic in the scalar so a seeded scalar yields directional
-    /// derivatives.
+    /// Value and Louis Hessian (of the log-likelihood) in coefficient space,
+    /// generic in the scalar so a seeded scalar yields directional derivatives.
     fn evaluate_generic<S: Directional>(
         &self,
         states: &[ParameterBlockState],
         u: Option<&Array1<f64>>,
         v: Option<&Array1<f64>>,
-        derivatives: bool,
-    ) -> Result<(S, Vec<S>, Vec<S>), String> {
+    ) -> Result<(S, Vec<S>), String> {
         self.validate_states(states)?;
-        if self.differentiates_the_computed_path() {
-            return self.computed_joint(states, u, v, derivatives);
-        }
-        let marks = self.marks();
-        let atoms = self.atoms;
-        let offsets = self.block_offsets();
-        let total = self.total_width();
-        let latent_offset = offsets[marks];
-        let empty = Array1::<f64>::zeros(0);
-        let latent_beta: &Array1<f64> = if self.has_latent_block() {
-            &states[marks].beta
-        } else {
-            &empty
-        };
         for direction in [u, v].into_iter().flatten() {
-            if direction.len() != total {
-                return Err(format!(
-                    "event-history direction has length {}, expected {total}",
-                    direction.len()
-                ));
-            }
-            if let Some((index, value)) = direction
-                .iter()
-                .copied()
-                .enumerate()
-                .find(|(_, value)| !value.is_finite())
-            {
-                return Err(format!(
-                    "event-history direction contains non-finite value {value} at coefficient {index}",
-                ));
+            if direction.len() != self.total_width() || direction.iter().any(|x| !x.is_finite()) {
+                return Err("invalid event-history derivative direction".to_string());
             }
         }
-        let component =
-            |dir: Option<&Array1<f64>>, index: usize| -> f64 { dir.map_or(0.0, |d| d[index]) };
-        let loadings: Vec<S> = (0..marks * atoms)
-            .map(|q| {
-                S::seeded(
-                    latent_beta[q],
-                    component(u, latent_offset + q),
-                    component(v, latent_offset + q),
-                )
-            })
+        let along = |direction: Option<&Array1<f64>>, q: usize| direction.map_or(0.0, |x| x[q]);
+        let beta: Vec<S> = states
+            .iter()
+            .flat_map(|state| state.beta.iter())
+            .enumerate()
+            .map(|(q, value)| S::seeded(*value, along(u, q), along(v, q)))
             .collect();
-        let slots = self.free_rate_slots();
-        let band = self.rate_band;
-        let charts: Vec<Option<S>> = (0..atoms)
-            .map(|k| {
-                slots[k].map(|q| {
-                    S::seeded(
-                        latent_beta[q],
-                        component(u, latent_offset + q),
-                        component(v, latent_offset + q),
-                    )
-                })
-            })
-            .collect();
-        let rates: Vec<S> = (0..atoms)
-            .map(|k| match charts[k].as_ref() {
-                Some(chart) => rate_from_chart(band, chart),
-                None => S::seeded(
-                    self.held_rates[k].expect("a rate without a coefficient is held"),
-                    0.0,
-                    0.0,
-                ),
-            })
-            .collect();
-        // A subject's local derivatives are laid out with one rate slot per
-        // atom; a held rate has no coefficient, so its slot is dropped.
-        let local_total = latent_offset + marks * atoms + atoms;
-        let global_index: Vec<Option<usize>> = (0..local_total)
-            .map(|q| {
-                if q < latent_offset + marks * atoms {
-                    Some(q)
-                } else {
-                    slots[q - latent_offset - marks * atoms].map(|slot| latent_offset + slot)
-                }
-            })
-            .collect();
-        let designs = &self.designs;
-        let subjects = &self.nodes.subjects;
-        let gh = &self.gh;
-        let time_scale = self.time_scale;
-        let evaluation = if derivatives {
-            Evaluation::Derivatives { tolerance: self.quadrature_tolerance }
-        } else {
-            Evaluation::Value
-        };
-        let row_direction = |dir: Option<&Array1<f64>>, d: usize, row: usize| -> f64 {
-            dir.map_or(0.0, |dir| {
-                let design = &designs[d];
-                let mut acc = 0.0;
-                for (j, x) in design.row(row).iter().enumerate() {
-                    acc += x * dir[offsets[d] + j];
-                }
-                acc
-            })
-        };
-        let per_subject: Result<Vec<(S, Vec<S>, Vec<S>)>, String> = subjects
-            .par_iter()
-            .map(|subject| {
-                let n = subject.len();
-                let first = subject.first_row;
-                let mut eta0 = Vec::with_capacity(n * marks);
-                for node in 0..n {
-                    let row = first + node;
-                    for d in 0..marks {
-                        eta0.push(S::seeded(
-                            states[d].eta[row],
-                            row_direction(u, d, row),
-                            row_direction(v, d, row),
-                        ));
-                    }
-                }
-                let views: Vec<ArrayView2<'_, f64>> = designs
-                    .iter()
-                    .map(|design| design.slice(s![first..first + n, ..]))
-                    .collect();
-                let inputs = SubjectInputs {
-                    nodes: subject,
-                    eta0: &eta0,
-                    loadings: &loadings,
-                    rates: &rates,
-                    time_scale,
-                    gh,
-                    continuation_gap: 0.0,
-                    designs: derivatives.then_some(views.as_slice()),
-                    log_normaliser: None,
-                };
-                let local = subject_marginal(&inputs, evaluation).map_err(|e| e.to_string())?;
-                if derivatives
-                    && (local.gradient.len() != local_total
-                        || local.hessian.len() != local_total * local_total)
-                {
-                    return Err(format!(
-                        "subject {} produced {} gradient entries for {local_total} local coordinates",
-                        first,
-                        local.gradient.len()
-                    ));
-                }
-                Ok((local.loglik, local.gradient, local.hessian))
-            })
-            .collect();
-        let per_subject = per_subject?;
-        let zero = per_subject
-            .first()
-            .map(|(l, _, _)| l.constant_like(0.0))
-            .ok_or_else(|| "event-history family has no subjects".to_string())?;
-        let subject_logliks: Vec<S> = per_subject.iter().map(|(l, _, _)| l.clone()).collect();
-        let loglik = pairwise_sum(&subject_logliks, &zero);
-        let mut gradient = vec![zero.clone(); if derivatives { total } else { 0 }];
-        let mut hessian = vec![zero.clone(); if derivatives { total * total } else { 0 }];
-        if derivatives {
-            for (_, g, hh) in &per_subject {
-                for (q, x) in g.iter().enumerate() {
-                    if let Some(gq) = global_index[q] {
-                        gradient[gq] = gradient[gq].add(x);
-                    }
-                }
-                for q in 0..local_total {
-                    let Some(gq) = global_index[q] else { continue };
-                    for r in 0..local_total {
-                        let Some(gr) = global_index[r] else { continue };
-                        let acc = &mut hessian[gq * total + gr];
-                        *acc = acc.add(&hh[q * local_total + r]);
-                    }
-                }
-            }
-            // The rate slots, from the rate to its chart coordinate: with
-            // `ν = ν(u)`, `∂ℓ/∂u = ∂ℓ/∂ν · ν'`, `∂²ℓ/∂u² = ∂²ℓ/∂ν² · ν'² +
-            // ∂ℓ/∂ν · ν''`, `∂²ℓ/∂u∂x = ∂²ℓ/∂ν∂x · ν'`. The factors are
-            // jets of the seeded coordinate, so every directional channel of
-            // the conversion rides along.
-            let chart_slots: Vec<(usize, S, S)> = charts
-                .iter()
-                .zip(slots.iter())
-                .filter_map(|(chart, slot)| {
-                    chart.as_ref().zip(*slot).map(|(chart, slot)| {
-                        let (first, second) = rate_chart_derivatives(band, chart);
-                        (latent_offset + slot, first, second)
-                    })
-                })
-                .collect();
-            let rate_gradients: Vec<S> = chart_slots
-                .iter()
-                .map(|(slot, _, _)| gradient[*slot].clone())
-                .collect();
-            for (a, (slot_a, first_a, second_a)) in chart_slots.iter().enumerate() {
-                for (b, (slot_b, first_b, _)) in chart_slots.iter().enumerate() {
-                    let raw = hessian[slot_a * total + slot_b].clone();
-                    hessian[slot_a * total + slot_b] = if a == b {
-                        raw.mul(first_a)
-                            .mul(first_a)
-                            .add(&rate_gradients[a].mul(second_a))
-                    } else {
-                        raw.mul(first_a).mul(first_b)
-                    };
-                }
-                for q in 0..total {
-                    if chart_slots.iter().any(|(slot, _, _)| *slot == q) {
-                        continue;
-                    }
-                    let value = hessian[slot_a * total + q].mul(first_a);
-                    hessian[slot_a * total + q] = value.clone();
-                    hessian[q * total + slot_a] = value;
-                }
-                gradient[*slot_a] = rate_gradients[a].mul(first_a);
-            }
-        }
-        Ok((loglik, gradient, hessian))
+        Ok(self.louis_joint(states, &beta)?)
     }
 
     /// Exact gradient of the computed log-likelihood in coefficient space.
     ///
     /// The forward filter is replayed on forward-mode duals seeded with the
-    /// design rows, so every tangent slot is the derivative of the very
-    /// arithmetic that produced the value. The Fisher-identity gradient of the
-    /// exact marginal differs from this by the quadrature error, and a
-    /// trust-region Newton with a value-based acceptance test cannot converge
-    /// on a gradient that is not the derivative of the value it tests.
+    /// design rows, `TANGENT_WIDTH` coefficients to a sweep, so every tangent
+    /// slot is the derivative of the very arithmetic that produced the value.
+    /// The Fisher-identity gradient of the exact marginal differs from this by
+    /// the quadrature error, and a trust-region Newton with a value-based
+    /// acceptance test cannot converge on a gradient that is not the derivative
+    /// of the value it tests.
     fn exact_gradient(&self, states: &[ParameterBlockState]) -> Result<Vec<f64>, String> {
         self.clear_reference_refusal();
-        let total = self.total_width();
-        let mut gradient = vec![0.0; total];
-        self.exact_gradient_chunks::<{ super::scalar::TANGENT_WIDTH }>(states, &mut gradient)?;
-        Ok(gradient)
-    }
-
-    /// One `W`-wide sweep of tangent slots at a time over the coefficient
-    /// vector, each sweep a full forward filter per subject.
-    fn exact_gradient_chunks<const W: usize>(
-        &self,
-        states: &[ParameterBlockState],
-        gradient: &mut [f64],
-    ) -> Result<(), String> {
         let values: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
         // Independent sweeps, run together so one sweep's serial reference
         // evolution overlaps the others' work.
-        let starts: Vec<usize> = (0..values.len()).step_by(W).collect();
-        let results: Vec<Result<Tangent<W>, EventHistoryError>> = starts.par_iter().map(|&start| {
-            let beta: Vec<Tangent<W>> = values.iter().enumerate().map(|(q, value)| {
-                let mut grad = [0.0; W];
-                if q >= start && q < start + W { grad[q - start] = 1.0; }
-                Tangent::seeded(*value, grad)
-            }).collect();
-            self.path_value(states, &beta)
-        }).collect();
-        for (&start, result) in starts.iter().zip(results) {
-            let result = result?;
-            for (slot, value) in result.grad.iter().enumerate().take((values.len() - start).min(W)) {
-                gradient[start + slot] = *value;
-            }
-        }
-        Ok(())
+        let starts: Vec<usize> = (0..values.len()).step_by(TANGENT_WIDTH).collect();
+        let sweeps: Vec<Rows<f64, TANGENT_WIDTH>> = starts
+            .par_iter()
+            .map(|&start| {
+                let beta: Vec<_> =
+                    values.iter().enumerate().map(|(q, value)| Rows::seed(*value, unit_tangents(start, q))).collect();
+                self.path_value(states, &beta)
+            })
+            .collect::<Result<_, EventHistoryError>>()?;
+        Ok(sweeps.iter().flat_map(|sweep| sweep.rows).take(values.len()).collect())
     }
 
     /// The log-likelihood and its derivative along one direction of the
@@ -909,10 +679,10 @@ impl EventHistoryFamily {
                 reason: "invalid event-history derivative direction".to_string(),
             });
         }
-        let beta: Vec<Tangent<1>> = values.iter().enumerate().map(|(q, value)|
-            Tangent::seeded(*value, [direction[q]])).collect();
+        let beta: Vec<OneSeed> = values.iter().zip(direction)
+            .map(|(value, along)| Rows::seed(*value, [*along])).collect();
         let result = self.path_value(states, &beta)?;
-        Ok((result.value, result.grad[0]))
+        Ok((result.base, result.rows[0]))
     }
 
     /// The martingale residuals of every subject at `states`: per node and
@@ -920,7 +690,12 @@ impl EventHistoryFamily {
     /// `c = w E[λ | past]`, both under the FILTERED density, which is what
     /// makes them the increments of a martingale — uncorrelated under the
     /// null, with `Σ_n c_n` as the exact predictable variation the
-    /// covariance score subtracts.
+    /// covariance score subtracts. A reading's score is that of its own predictive
+    /// density `p(y | past)` in the predictor `η`, and its curvature the information
+    /// there: `(y − E[η | past])/S` and `1/S` for the predictive variance `S`. Both
+    /// are read as `E[(y − η)/σ² | y, past]` and `1/σ² − Var(η | y, past)/σ⁴`, on the
+    /// grid the reading placed. For marks read together `S` is a matrix, and the scores
+    /// covary by `S⁻¹`.
     pub(crate) fn residuals(
         &self,
         states: &[ParameterBlockState],
@@ -928,14 +703,10 @@ impl EventHistoryFamily {
         self.validate_states(states)?;
         let marks = self.marks();
         let atoms = self.atoms;
-        let empty = Array1::<f64>::zeros(0);
-        let latent: &Array1<f64> = if self.has_latent_block() {
-            &states[marks].beta
-        } else {
-            &empty
-        };
-        let loadings: Vec<f64> = latent.iter().take(marks * atoms).copied().collect();
-        let rates: Vec<f64> = self.atom_rates(latent);
+        let latent: Vec<f64> = states[marks..].iter().flat_map(|state| state.beta.iter().copied()).collect();
+        let loadings = &latent[..marks * atoms];
+        let rates = self.atom_rates(&latent);
+        let log_noise = self.log_noise(&latent);
         let centring = if let Some(reference) = self.reference.as_ref() {
             let values = self.refresh_normaliser(states)?;
             Some(reference.carry_to_nodes(
@@ -963,23 +734,25 @@ impl EventHistoryFamily {
                 let inputs = SubjectInputs {
                     nodes: subject,
                     eta0: &eta0,
-                    loadings: &loadings,
+                    loadings,
                     rates: &rates,
                     time_scale,
                     gh,
                     continuation_gap: 0.0,
-                    designs: None,
                     log_normaliser: normaliser.as_deref(),
+                    log_noise: &log_noise,
                 };
-                let pass = forward_filter(&inputs, None, &all_marks).map_err(|e| e.to_string())?;
                 let mut scores = Vec::with_capacity(n * marks);
                 let mut curvatures = Vec::with_capacity(n * marks);
-                for node in 0..n {
+                let mut fourth_cumulants = Vec::with_capacity(n * marks);
+                let mut pairs = Vec::new();
+                let mut node = 0;
+                forward_filter(&inputs, None, &all_marks, !log_noise.is_empty(), &mut |filtered| {
                     let intensities = expected_intensities(
-                        &pass.grids[node],
-                        &pass.log_predicted[node],
+                        &filtered.grid,
+                        &filtered.log_predicted,
                         &eta0[node * marks..(node + 1) * marks],
-                        &loadings,
+                        loadings,
                         normaliser.as_ref().map(|m| &m[node * marks..(node + 1) * marks]),
                         marks,
                         atoms,
@@ -988,12 +761,23 @@ impl EventHistoryFamily {
                         let c = subject.exposures[[node, d]] * intensities[d];
                         scores.push(subject.counts[[node, d]] - c);
                         curvatures.push(c);
+                        fourth_cumulants.push(c);
                     }
-                }
+                    let (own, together) = filtered.reading_scores();
+                    for (mark, score, information) in own {
+                        scores[node * marks + mark] = score;
+                        curvatures[node * marks + mark] = information;
+                    }
+                    pairs.extend(together.into_iter().map(|(a, b, covariance)| (node, a, b, covariance)));
+                    node += 1;
+                })
+                .map_err(|e| e.to_string())?;
                 Ok(SubjectResiduals {
                     times: subject.times.clone(),
                     scores,
                     curvatures,
+                    fourth_cumulants,
+                    pairs,
                 })
             })
             .collect()
@@ -1021,8 +805,8 @@ impl EventHistoryFamily {
         {
             return Ok(Arc::clone(value));
         }
-        let (loglik, computed_gradient, hessian) = self.evaluate_generic::<f64>(states, None, None, true)?;
-        let gradient = if self.reference.is_some() && self.atoms > 0 { computed_gradient } else { self.exact_gradient(states)? };
+        let (loglik, hessian) = self.evaluate_generic::<f64>(states, None, None)?;
+        let gradient = self.exact_gradient(states)?;
         let total = self.total_width();
         let mut negative_hessian = Array2::<f64>::zeros((total, total));
         for i in 0..total {
@@ -1044,8 +828,9 @@ impl EventHistoryFamily {
     /// Log-likelihood only (forward filter, no derivatives).
     pub fn log_likelihood(&self, states: &[ParameterBlockState]) -> Result<f64, String> {
         self.clear_reference_refusal();
-        let (loglik, _, _) = self.evaluate_generic::<f64>(states, None, None, false)?;
-        Ok(loglik)
+        self.validate_states(states)?;
+        let beta: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
+        Ok(self.path_value(states, &beta)?)
     }
 
     /// `D_β H[u]` for the negative log-likelihood Hessian `H`.
@@ -1056,7 +841,7 @@ impl EventHistoryFamily {
     ) -> Result<Array2<f64>, String> {
         self.clear_reference_refusal();
         let total = self.total_width();
-        let (_, _, hessian) = self.evaluate_generic::<OneSeed<0>>(states, Some(u), None, true)?;
+        let (_, hessian) = self.evaluate_generic::<OneSeed>(states, Some(u), None)?;
         let mut out = Array2::<f64>::zeros((total, total));
         for i in 0..total {
             for j in 0..total {
@@ -1075,8 +860,7 @@ impl EventHistoryFamily {
     ) -> Result<Array2<f64>, String> {
         self.clear_reference_refusal();
         let total = self.total_width();
-        let (_, _, hessian) =
-            self.evaluate_generic::<TwoSeed<0>>(states, Some(u), Some(v), true)?;
+        let (_, hessian) = self.evaluate_generic::<TwoSeed>(states, Some(u), Some(v))?;
         let mut out = Array2::<f64>::zeros((total, total));
         for i in 0..total {
             for j in 0..total {
@@ -1109,21 +893,17 @@ fn rate_band(nodes: &CohortNodes, time_scale: f64) -> Result<(f64, f64), EventHi
 /// The loadings come first in the latent block, then the free rates in atom
 /// order, so the coefficient of the `i`-th free rate sits at
 /// `loading_width + i`. A held rate has no coefficient and is its own value.
-pub(crate) fn atom_rates_of(
+pub(crate) fn atom_rates_of<S: JetField>(
     band: (f64, f64),
     held: &[Option<f64>],
     loading_width: usize,
-    latent_beta: &Array1<f64>,
-) -> Vec<f64> {
-    let mut next = loading_width;
+    latent: &[S],
+) -> Vec<S> {
+    let mut free = latent[loading_width..].iter();
     held.iter()
         .map(|held| match held {
-            Some(value) => *value,
-            None => {
-                let slot = next;
-                next += 1;
-                rate_from_chart(band, &latent_beta[slot])
-            }
+            Some(value) => latent[0].constant_like(*value),
+            None => rate_from_chart(band, free.next().expect("a rate that is not held has a coefficient")),
         })
         .collect()
 }
@@ -1132,7 +912,7 @@ pub(crate) fn atom_rates_of(
 /// population's own grid and profiles beside the evolution those coefficients
 /// gave it.
 ///
-/// One assembly, two callers. `EventHistoryFamily::reference_at` produces the
+/// One assembly, two callers. [`EventHistoryFamily::refresh_normaliser`] produces the
 /// normalisers through the family, which relays a `ReferenceStep` refusal back
 /// typed for the custom-family engine; a prediction produces them through
 /// `reference_normalisers` and has no engine to relay through
@@ -1173,7 +953,7 @@ pub(crate) struct ReferenceLawShape<'a> {
 /// which is what lets a saved predictor evaluate the same law the fit
 /// evaluated: [`EventHistoryFamily::reference_values`] is this function plus
 /// the family's typed-refusal relay (gam#2966).
-pub(crate) fn reference_normalisers<S: JetField>(
+pub(crate) fn reference_normalisers<S: Jet>(
     tables: &ReferenceTables,
     shape: &ReferenceLawShape<'_>,
     beta: &[S],
@@ -1228,7 +1008,7 @@ pub(crate) fn rate_from_chart<S: JetField>(band: (f64, f64), u: &S) -> S {
 
 /// `ν'(u)` and `ν''(u)` of [`rate_from_chart`]:
 /// `ν' = 2Δ u / (1 + u²)²`, `ν'' = 2Δ (1 − 3u²) / (1 + u²)³`.
-fn rate_chart_derivatives<S: JetField>(band: (f64, f64), u: &S) -> (S, S) {
+fn rate_chart_derivatives<S: JetField>(band: (f64, f64), u: &S) -> [S; 2] {
     let delta = band.1 - band.0;
     let square = u.mul(u);
     let inverse = recip(&add_real(&square, 1.0));
@@ -1238,7 +1018,7 @@ fn rate_chart_derivatives<S: JetField>(band: (f64, f64), u: &S) -> (S, S) {
         .mul(&inverse2)
         .mul(&inverse)
         .scale(2.0 * delta);
-    (first, second)
+    [first, second]
 }
 
 /// The inverse chart: the coordinate `u ≥ 0` at which [`rate_from_chart`]
@@ -1289,30 +1069,6 @@ impl CustomFamily for EventHistoryFamily {
         true
     }
 
-    /// A family whose derivatives come from the computed path streams its
-    /// inner Newton curvature as Hessian-vector products, and hands the matrix
-    /// only to the consumers that factor or read it (#2965).
-    fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        specs.len() == self.marks() + usize::from(self.has_latent_block())
-            && self.differentiates_the_computed_path()
-    }
-
-    fn inner_joint_workspace_gradient_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        self.inner_coefficient_hessian_hvp_available(specs)
-    }
-
-    fn exact_newton_joint_hessian_workspace(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Arc<dyn gam_problem::custom_family::ExactNewtonJointHessianWorkspace>>, String> {
-        if !self.inner_coefficient_hessian_hvp_available(specs) {
-            return Ok(None);
-        }
-        self.validate_states(block_states)?;
-        Ok(Some(Arc::new(objective::ComputedHessianWorkspace::new(self.clone(), block_states.to_vec()))))
-    }
-
     fn inner_coefficient_objective_is_globally_convex(&self) -> bool {
         false
     }
@@ -1347,13 +1103,7 @@ impl CustomFamily for EventHistoryFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
-        if specs.len() != block_states.len() {
-            return Err(format!(
-                "event-history joint gradient: {} specs for {} block states",
-                specs.len(),
-                block_states.len()
-            ));
-        }
+        self.check_blocks(block_states, specs.len())?;
         let joint = self.joint_evaluation(block_states)?;
         Ok(Some(ExactNewtonJointGradientEvaluation {
             log_likelihood: joint.log_likelihood,
@@ -1380,6 +1130,62 @@ impl CustomFamily for EventHistoryFamily {
             d_beta_u_flat,
             d_betav_flat,
         )?))
+    }
+
+    fn joint_jeffreys_term_required(&self) -> bool {
+        self.bounded.is_some()
+    }
+
+    fn jeffreys_span_aggregate_penalty(&self) -> Result<Option<Array2<f64>>, String> {
+        Ok(self.bounded.as_deref().cloned())
+    }
+
+    fn joint_jeffreys_information_matches_observed_hessian(&self) -> bool {
+        false
+    }
+
+    fn joint_jeffreys_information_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+    ) -> Result<Option<Array2<f64>>, String> {
+        self.mark_information(block_states, specs.len(), None, &[]).map(Some)
+    }
+
+    fn joint_jeffreys_information_directional_derivative_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        d_beta_flat: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        self.mark_information(block_states, specs.len(), None, &[d_beta_flat]).map(Some)
+    }
+
+    fn joint_jeffreys_information_second_directional_derivative_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        d_beta_u_flat: &Array1<f64>,
+        d_beta_v_flat: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        self.mark_information(block_states, specs.len(), None, &[d_beta_u_flat, d_beta_v_flat]).map(Some)
+    }
+
+    fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        weight: &Array2<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        self.mark_information(block_states, specs.len(), Some(weight), &[]).map(Some)
+    }
+
+    fn jeffreys_third_information_derivative(&self) -> Option<&dyn JeffreysThirdInformationDerivative> {
+        Some(self)
+    }
+
+    fn jeffreys_completion_outer_derivatives(&self) -> Option<&dyn JeffreysCompletionOuterDerivatives> {
+        Some(self)
     }
 }
 
@@ -1519,8 +1325,6 @@ pub struct EventHistoryFit {
     pub quadrature: QuadratureCertificate,
     /// Every rank step the evidence judged, in order.
     pub rank_path: Vec<RankStep>,
-    /// The decrease of the outer LAML criterion each accepted atom brought.
-    pub atom_evidence: Vec<f64>,
     /// Per reference grid the selection ran on, in order, the first-order
     /// move of any fitted coefficient the next grid makes at the fitted
     /// coefficients, in posterior standard deviations ([`RefinementCheck`]).
@@ -1541,119 +1345,7 @@ pub struct EventHistoryFit {
     pub inference_notes: FitNotes,
 }
 
-/// `log M_d(t)` for one stratum under a reference evolution, by the same
-/// linear interpolation in the log of the normaliser the fit used. Empty when
-/// there is no evolution, which is what tells the filter to centre on the
-/// stationary prior instead.
-///
-/// One rule, read by two owners: [`EventHistoryFit::risk_set_normaliser_at`]
-/// reads the fit's own snapshot, and a posterior-predictive average reads the
-/// evolution of the state it is currently at (`super::posterior`). A
-/// prediction must not be able to take one from the fit while the rest of it
-/// runs at another state's coefficients.
-pub(crate) fn risk_set_normaliser_of(
-    snapshot: Option<&RiskSetCentring>,
-    marks: usize,
-    stratum: usize,
-    t: f64,
-) -> Result<Vec<f64>, EventHistoryError> {
-    let Some(snapshot) = snapshot else {
-        if stratum != 0 {
-            return Err(EventHistoryError::InvalidInput {
-                reason: "a model without reference strata requires stratum zero".to_string(),
-            });
-        }
-        return Ok(Vec::new());
-    };
-    if stratum >= snapshot.profiles.nrows() {
-        return Err(EventHistoryError::InvalidInput {
-            reason: format!(
-                "reference stratum {stratum} is outside 0..{}",
-                snapshot.profiles.nrows()
-            ),
-        });
-    }
-    let grid = &snapshot.grid;
-    let nodes = grid.len();
-    let (lower, weight) = grid.locate(t)?;
-    let base = stratum * nodes;
-    Ok((0..marks)
-        .map(|d| {
-            let low = snapshot.log_normaliser[(base + lower) * marks + d];
-            let high = snapshot.log_normaliser[(base + lower + 1) * marks + d];
-            low + weight * (high - low)
-        })
-        .collect())
-}
-
 impl EventHistoryFit {
-    /// `log M_d(t)` for one stratum at an arbitrary time, by the same linear
-    /// interpolation in the log of the normaliser the fit used. Empty when
-    /// the baselines are centred on the stationary prior.
-    pub fn risk_set_normaliser_at(&self, stratum: usize, t: f64) -> Result<Vec<f64>, EventHistoryError> {
-        risk_set_normaliser_of(self.centring.as_ref(), self.marks(), stratum, t)
-    }
-
-    /// The fit's coefficients in the family's layout: the mark blocks in mark
-    /// order, then the latent block. This is the vector the posterior
-    /// covariance is expressed in, so it is also the centre a
-    /// posterior-predictive rule steps away from
-    /// (`super::posterior::ParameterState`).
-    pub fn fitted_coefficients(&self) -> Vec<f64> {
-        self.fit
-            .block_states
-            .iter()
-            .flat_map(|state| state.beta.iter().copied())
-            .collect()
-    }
-
-    /// Where each block starts in [`Self::fitted_coefficients`], with the
-    /// total width last.
-    pub(crate) fn coefficient_block_offsets(&self) -> Vec<usize> {
-        self.family.block_offsets()
-    }
-
-    /// Everything a prediction reads, borrowed from this fit and the cohort
-    /// whose vocabulary a served history is encoded against.
-    ///
-    /// The cohort lends its encoder — the mark vocabulary and kinds, the
-    /// covariate names and their level codes — and nothing else; no subject's
-    /// history and no training row reaches the returned view. That is what
-    /// lets the same prediction code run over an [`EventHistoryPredictor`]
-    /// loaded from a file, which has no cohort at all (gam#2966).
-    pub(crate) fn prediction_model<'a>(
-        &'a self,
-        cohort: &'a EventHistoryCohort,
-    ) -> Result<crate::predictor::PredictionModel<'a>, EventHistoryError> {
-        if cohort.mark_kinds != self.mark_kinds {
-            return Err(EventHistoryError::InvalidInput {
-                reason: "the forecast cohort's mark kinds differ from the fit's".to_string(),
-            });
-        }
-        Ok(crate::predictor::PredictionModel {
-            marks: self.marks(),
-            atoms: self.rank(),
-            time_column: self.nodes.time_column,
-            mark_names: &cohort.mark_names,
-            mark_kinds: &self.mark_kinds,
-            covariate_names: &cohort.covariate_names,
-            covariate_levels: &cohort.covariate_levels,
-            frozen_specs: &self.frozen_specs,
-            quadrature_order: self.quadrature_order,
-            mesh_refinement: self.mesh_refinement,
-            time_scale: self.time_scale,
-            gh: self.family.gauss_hermite(),
-            quadrature_tolerance: self.family.quadrature_tolerance(),
-            block_offsets: self.coefficient_block_offsets(),
-            rate_band: self.family.rate_band(),
-            held_rates: self.family.held_rates(),
-            reference: self.family.reference_population().map(|tables| &**tables),
-            fitted_coefficients: self.fitted_coefficients(),
-            fitted: crate::posterior::ParameterState::fitted(self),
-            posterior_covariance: self.fit.beta_covariance_corrected(),
-        })
-    }
-
     /// The rank of the latent covariance the fit carries: the rank the
     /// evidence supports, unless [`Self::unresolved_growth`] reports that the
     /// path stopped on a decision it could not resolve.
@@ -1664,7 +1356,12 @@ impl EventHistoryFit {
     /// The growth the rank path could not resolve, when it stopped for that
     /// reason rather than on the evidence.
     pub fn unresolved_growth(&self) -> Option<&UnresolvedGrowth> {
-        self.rank_path.last().and_then(|step| step.growth_unresolved.as_ref())
+        self.rank_path.last().and_then(RankStep::unresolved)
+    }
+
+    /// The decrease of the outer LAML criterion each accepted atom brought.
+    pub fn atom_evidence(&self) -> Vec<f64> {
+        self.rank_path.iter().filter(|step| step.accepted()).map(|step| step.evidence_gain).collect()
     }
 
     /// `C(Δ) = Σ_k E[a_k a_kᵀ] e^{−r_k |Δ|}`: the latent covariance across a
@@ -1682,10 +1379,25 @@ impl EventHistoryFit {
         self.nodes.marks
     }
 
+    /// `ln σ` of every measured mark, in the units of `CohortNodes::units`; `None`
+    /// without one.
+    pub(crate) fn log_noise(&self) -> Option<&Array1<f64>> {
+        self.fit.block_states.last().map(|state| &state.beta).filter(|_| !self.nodes.units.is_empty())
+    }
+
+    /// Every measured mark with the standard deviation of a reading about its
+    /// predictor and the latent state, in the mark's own unit.
+    pub fn measurement_noise(&self) -> Vec<(usize, f64)> {
+        let log_noise = self.log_noise().into_iter().flatten();
+        self.nodes.units.iter().zip(log_noise).map(|(unit, log)| (unit.mark, unit.scale * log.exp())).collect()
+    }
+
     /// Fitted coefficients of the mark-`d` block: the coefficients of the
     /// population log-intensity surface `η⁰`. `exp(η⁰)` is the intensity
     /// averaged over the latent state, since the latent term enters as
     /// `−½|a_d|² + a_d · z`, whose Gaussian mixing the shift cancels exactly.
+    /// For a measured mark `η⁰` is the mean reading, as `(value − centre)/scale`
+    /// of its `MeasuredUnit`.
     pub fn mark_coefficients(&self, d: usize) -> &Array1<f64> {
         &self.fit.block_states[d].beta
     }
@@ -1806,8 +1518,24 @@ pub(crate) fn latent_block_spec(
         initial_beta: Some(initial_beta),
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
+    })
+}
+
+/// The log noise scales of the measured marks. `None` starts every one at its mark's
+/// own standard deviation, one in the model's units.
+fn noise_block_spec(n_obs: usize, measured: usize, start: Option<&Array1<f64>>) -> Result<ParameterBlockSpec, EventHistoryError> {
+    Ok(ParameterBlockSpec {
+        name: "noise".to_string(),
+        design: DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(identity_pattern_design(n_obs, measured)?))),
+        offset: Array1::zeros(n_obs),
+        penalties: Vec::new(),
+        nullspace_dims: Vec::new(),
+        initial_log_lambdas: Array1::zeros(0),
+        initial_beta: Some(start.cloned().unwrap_or_else(|| Array1::zeros(measured))),
+        gauge_priority: 100,
+        jacobian_callback: None,
+        ..ParameterBlockSpec::defaults()
     })
 }
 
@@ -1823,8 +1551,7 @@ pub(crate) fn mark_block_spec(name: &str, design: &TermCollectionDesign) -> Para
         initial_beta: None,
         gauge_priority: 150,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -1936,47 +1663,36 @@ impl Built {
     }
 }
 
-/// Bytes the family's evaluation may hold at once: the streamed backward
-/// kernel row for one gap, the carried `P × S` conditional expectations,
-/// the per-node densities of every node and the one forward kernel built at
-/// a time (`G³` Lagrange bases and `2G²` inner coordinates per axis, and the
-/// log ratio and inner weights over the grid), per parallel subject, in the widest scalar the outer solve uses (sixteen channels
-/// for mixed reference sensitivities nested over two outer directions).
-fn transient_footprint_bytes(
-    order: usize,
-    atoms: usize,
-    max_nodes: usize,
-    marks: usize,
-    total_width: usize,
-) -> Result<f64, EventHistoryError> {
-    let s = product_grid_size(order, atoms)? as f64;
-    let g = order as f64;
-    let n = max_nodes as f64;
-    let per_subject = 4.0 * s
-        + total_width as f64 * s
-        + n * s * (4.0 + marks as f64)
-        + atoms as f64 * (g * g * g + 2.0 * g * g)
-        + 2.0 * s;
-    let channels = 16.0;
-    let bytes = 8.0 * channels * per_subject * rayon::current_num_threads() as f64;
-    Ok(bytes)
+/// Bytes the family's evaluation may hold at once, one subject per thread.
+///
+/// Every path holds a node or two and one forward kernel: a few densities on the
+/// grid, one row's bases and inner points, and `3K + 1` numbers per target point.
+/// The gradient's sweeps keep nothing else, in `1 + TANGENT_WIDTH` channels, and
+/// neither does the reference law, whose second derivatives take
+/// `4 (1 + TANGENT_WIDTH)²` (the block jet under two outer directions). Louis'
+/// sweep has at most four channels, and keeps every node's densities and four
+/// functions on the grid per coefficient.
+fn transient_footprint_bytes(order: usize, size: EvaluationSize) -> Result<f64, EventHistoryError> {
+    let s = product_grid_size(order, size.axes)? as f64;
+    let marks = size.marks as f64;
+    let step = s * (2.0 * (order as f64 + 1.0) + 3.0 * size.axes as f64 + 1.0 + 2.0 * (6.0 + marks));
+    let chain = s * (4.0 * size.width as f64 + size.nodes as f64 * (4.0 + marks));
+    let sweep = 1.0 + TANGENT_WIDTH as f64;
+    let block = if size.reference { 4.0 * sweep * sweep } else { sweep };
+    Ok(8.0 * (block * step).max(4.0 * (step + chain)) * rayon::current_num_threads() as f64)
 }
 
-fn preflight(
-    order: usize,
-    atoms: usize,
-    max_nodes: usize,
-    marks: usize,
-    total_width: usize,
-) -> Result<(), EventHistoryError> {
-    let bytes = transient_footprint_bytes(order, atoms, max_nodes, marks, total_width)?;
+fn preflight(order: usize, size: EvaluationSize) -> Result<(), EventHistoryError> {
+    let bytes = transient_footprint_bytes(order, size)?;
     let budget = gam_runtime::resource::ResourcePolicy::default_library()
         .max_single_materialization_bytes as f64;
     if bytes > budget {
         return Err(EventHistoryError::InvalidInput {
             reason: format!(
-                "an event-history evaluation at Gauss-Hermite order {order} over {atoms} atoms ({} grid points) with {max_nodes} nodes per subject needs about {:.1} GiB across {} threads, above this machine's {:.1} GiB materialisation budget; offer fewer atoms or a shorter follow-up per subject",
-                product_grid_size(order, atoms)?,
+                "an event-history evaluation at Gauss-Hermite order {order} over {} atoms ({} grid points) with {} nodes per subject needs about {:.1} GiB across {} threads, above this machine's {:.1} GiB materialisation budget; offer fewer atoms or a shorter follow-up per subject",
+                size.axes,
+                product_grid_size(order, size.axes)?,
+                size.nodes,
                 bytes / f64::from(1u32 << 30),
                 rayon::current_num_threads(),
                 budget / f64::from(1u32 << 30)
@@ -1993,6 +1709,8 @@ pub(crate) struct RankStart {
     /// so a candidate starts its population surfaces where the fit one rank
     /// down left them rather than from zero; empty when nothing is carried.
     pub mark_betas: Vec<Array1<f64>>,
+    /// Its log noise scales; `None` without measured marks or without an incumbent.
+    pub log_noise: Option<Array1<f64>>,
     /// The rank-`K` loadings, `marks × K` row-major.
     pub loadings: Vec<f64>,
     /// `ln(rate · T̄)` of every atom the fit already has.
@@ -2009,21 +1727,16 @@ pub(crate) struct RankStart {
 }
 
 impl RankStart {
-    /// A start that carries the given atoms and grows by none.
-    pub fn carried(
-        mark_betas: Vec<Array1<f64>>,
-        loadings: Vec<f64>,
-        log_rates: Vec<f64>,
-        log_lambdas: Vec<f64>,
-        rate_held: Vec<bool>,
-    ) -> Self {
+    /// The start a converged fit gives: its own atoms, and `atom` beside them.
+    pub(crate) fn of(fit: &EventHistoryFit, atom: Option<NewAtom>) -> Self {
         Self {
-            mark_betas,
-            loadings,
-            log_rates,
-            log_lambdas,
-            rate_held,
-            atom: None,
+            mark_betas: fit.fit.block_states[..fit.marks()].iter().map(|s| s.beta.clone()).collect(),
+            log_noise: fit.log_noise().cloned(),
+            loadings: fit.loadings.iter().copied().collect(),
+            log_rates: fit.log_rates.clone(),
+            log_lambdas: fit.atom_log_lambdas.clone(),
+            rate_held: fit.rate_held.clone(),
+            atom,
         }
     }
 
@@ -2137,20 +1850,49 @@ pub struct RankStep {
     /// The realised increase of the marginal log-likelihood at the mode from
     /// the rank before to the fitted candidate; zero if no fit was attempted.
     pub log_likelihood_gain: f64,
-    /// The prior places the loading's posterior mode away from zero, so the
-    /// atom was fitted.
-    pub accepted: bool,
-    /// Whether the rank-`K+1` model reached a certified optimum. A
-    /// candidate that cannot be fitted is refused: a fit object may only
-    /// come from a converged optimisation, so an atom whose model has no
-    /// certified optimum is not one the fit can carry.
-    pub converged: bool,
-    /// Growth the incumbent's setting could not resolve: set when the path
-    /// stopped here because an integral the decision reads is unresolved at
-    /// the ladder's top certifiable rung, not because the evidence refused the
-    /// atom. The returned model is the certified incumbent, and its rank is
-    /// not one the evidence selected over the next.
-    pub growth_unresolved: Option<UnresolvedGrowth>,
+    pub outcome: RankOutcome,
+}
+
+/// What became of a proposed atom.
+#[derive(Clone, Debug)]
+pub enum RankOutcome {
+    /// The fitted candidate lowered the outer criterion: the atom entered.
+    Accepted,
+    /// The evidence keeps the loading at zero, or the fitted candidate did not
+    /// lower the outer criterion.
+    Refused,
+    /// An integral the decision reads is unresolved at the ladder's top
+    /// certifiable rung. The returned model is the certified incumbent, and its
+    /// rank is not one the evidence selected over the next.
+    Unresolved(UnresolvedGrowth),
+}
+
+impl RankStep {
+    fn new(rank: usize, atom: &NewAtom, time_scale: f64, outcome: RankOutcome) -> Self {
+        Self {
+            rank,
+            score_eigenvalue: atom.eigenvalue,
+            standardised_gain: atom.standardised_gain,
+            proposed_rate: atom.log_rate.exp() / time_scale,
+            at_resolution_limit: atom.at_upper_limit,
+            rate_held: atom.rate_held(),
+            ridge_log_lambda: atom.ridge.log_lambda,
+            evidence_gain: 0.0,
+            log_likelihood_gain: 0.0,
+            outcome,
+        }
+    }
+
+    pub fn accepted(&self) -> bool {
+        matches!(self.outcome, RankOutcome::Accepted)
+    }
+
+    pub fn unresolved(&self) -> Option<&UnresolvedGrowth> {
+        match &self.outcome {
+            RankOutcome::Unresolved(growth) => Some(growth),
+            RankOutcome::Accepted | RankOutcome::Refused => None,
+        }
+    }
 }
 
 /// An integral a rank decision reads.
@@ -2296,14 +2038,11 @@ pub(crate) fn refinement_shift(
 /// `second`, the next grid to the one after. A move is a norm of `V (g′ − g)`,
 /// so the move to the limit grid is at most the sum of the steps, and were
 /// every step to contract by `q` that sum would be the geometric tail
-/// `d₁ + d₂/(1 − q)`, `q = d₂/d₁`. Each step is read at the edge of its rounding band against
-/// the certificate: `d₁ + b₁`, `d₂ + b₂` and `q = (d₂ + b₂)/(d₁ − b₁)`. The
-/// ratio is read from these two steps only, so the tail is an estimate, not
-/// a bound on the move: it covers the move only while the later steps
-/// contract at least that fast, and they need not (#2986: on seed 11 the later ratios were 0.62 and 0.34 after
-/// 0.059, and the direct move to the grid four halvings finer, 2.19e-4
-/// posterior sd, exceeded the tail, 2.12e-4), so the fit log prints every
-/// step it read.
+/// `d₁ + d₂/(1 − q)`, `q = d₂/d₁`. Each step is read at the edge of its
+/// rounding band against the certificate: `d₁ + b₁`, `d₂ + b₂` and
+/// `q = (d₂ + b₂)/(d₁ − b₁)`. The ratio is read from these two steps only, so
+/// the tail is an estimate, not a bound on the move: later steps can contract
+/// more slowly than the first two.
 /// - `None` when the steps do not contract (`q ≥ 1`): the grid has no tail of
 ///   its own, and `select_reference_grid` charges it its step to the next
 ///   grid and reads that grid's tail.
@@ -2337,9 +2076,7 @@ pub(crate) fn reference_tail(first: Shift, second: Shift) -> Result<Option<f64>,
 /// finer grid plus that grid's move: a grid is certified by its steps, each at
 /// its band's edge, to the finest grid read, plus that grid's tail estimate
 /// ([`reference_tail`]). A grid whose own steps do not contract is therefore
-/// charged its step, not refitted (#2986: seed 4's grid-2 steps 2.40e-4 and
-/// 2.45e-4 posterior sd have no tail, and grid 3's tail 3.21e-4 certifies grid
-/// 2 at 5.61e-4 against 0.05). `step(level)` is the fixed-coefficient move
+/// charged its step, not refitted. `step(level)` is the fixed-coefficient move
 /// from grid `level` to grid `level + 1`, asked once per level, in order from
 /// `refinement`: a finer tail is read only after every coarser one certified
 /// no grid, so the selection reads no step past the one after the grid whose
@@ -2395,7 +2132,6 @@ fn reference_tables(
     nodes: &CohortNodes,
 ) -> Result<ReferenceTables, EventHistoryError> {
     strata.validate(cohort.subjects.len(), cohort.covariates.nrows())?;
-    let marks = cohort.marks();
     let entry = cohort
         .subjects
         .iter()
@@ -2440,82 +2176,68 @@ fn reference_tables(
             ),
         });
     }
-    let mut node_data = Array2::<f64>::zeros((strata.strata() * grid.len(), cohort.covariates.ncols() + 1));
-    for (s, &profile) in strata.rows.iter().enumerate() {
-        for (n, &time) in grid.times.iter().enumerate() {
-            let row = s * grid.len() + n;
-            for c in 0..cohort.covariates.ncols() { node_data[[row, c]] = cohort.covariates[[profile, c]]; }
-            node_data[[row, cohort.covariates.ncols()]] = time;
-        }
-    }
-    let mut designs = Vec::with_capacity(marks);
-    let mut offsets = Vec::with_capacity(marks);
-    for d in 0..marks {
-        let design = build_term_collection_design(node_data.view(), &frozen_specs[d])
-            .map_err(|error| EventHistoryError::Fit {
-                reason: format!("reference design for mark {d}: {error}"),
-            })?;
-        let dense = design
-            .design
-            .try_to_dense_arc("event-history reference design")
-            .map_err(|error| EventHistoryError::Fit {
-                reason: error.to_string(),
-            })?;
-        designs.push(dense);
-        offsets.push(design.affine_offset.clone());
-    }
+    let profiles = cohort.covariates.select(ndarray::Axis(0), &strata.rows);
+    let mut tables = ReferenceTables::new(grid, profiles, cohort.mark_kinds.clone(), frozen_specs)?;
     // Every cohort node's place on the reference grid: its subject's stratum,
     // the reference node below it and the weight of the one above.
-    let total = nodes.total_nodes;
-    let mut node_stratum = vec![0usize; total];
-    let mut node_lower = vec![0usize; total];
-    let mut node_weight = vec![0.0; total];
-    for (i, subject) in nodes.subjects.iter().enumerate() {
-        for (n, &time) in subject.times.iter().enumerate() {
-            let row = subject.first_row + n;
-            let (lower, weight) = grid.locate(time)?;
-            node_stratum[row] = strata.subject[i];
-            node_lower[row] = lower;
-            node_weight[row] = weight;
+    for (subject, &stratum) in nodes.subjects.iter().zip(&strata.subject) {
+        for &time in &subject.times {
+            let (lower, weight) = tables.grid.locate(time)?;
+            tables.node_stratum.push(stratum);
+            tables.node_lower.push(lower);
+            tables.node_weight.push(weight);
         }
     }
-    Ok(ReferenceTables {
-        grid,
-        profiles: cohort.covariates.select(ndarray::Axis(0), &strata.rows),
-        kinds: cohort.mark_kinds.clone(),
-        designs,
-        offsets,
-        strata: strata.rows.len(),
-        node_stratum,
-        node_lower,
-        node_weight,
-    })
+    Ok(tables)
 }
 
-/// Whether a fit at Gauss-Hermite `order` over `axes` interpolated latent axes
-/// can be certified: its certificate reads the next rung, `2·order − 1`, and
-/// that rule's tensor-product Lagrange interpolant, whose Lebesgue constant is
-/// the per-axis one to the power `axes`
-/// ([`GaussHermite::tensor_lebesgue_constant`], gam#4585), must amplify
-/// roundoff over the longest subject by no more than the certificate's
-/// tolerance.
-pub(crate) fn certifiable(order: usize, axes: usize, max_subject_nodes: usize, tolerance: f64) -> bool {
-    GaussHermite::new(2 * order - 1).is_ok_and(|rule| {
-        rule.tensor_lebesgue_constant(axes) * f64::EPSILON * max_subject_nodes as f64 <= tolerance
-    })
+/// What the memory of one family evaluation depends on beside its order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EvaluationSize {
+    /// The latent axes integrated over.
+    pub axes: usize,
+    /// The nodes of the longest subject.
+    pub nodes: usize,
+    pub marks: usize,
+    /// The coefficients of every block together.
+    pub width: usize,
+    /// Whether a reference population centres the factors.
+    pub reference: bool,
+}
+
+impl EvaluationSize {
+    fn of(family: &EventHistoryFamily) -> Self {
+        Self {
+            axes: family.atoms,
+            nodes: family.nodes.max_subject_nodes(),
+            marks: family.marks(),
+            width: family.total_width(),
+            reference: family.reference.is_some(),
+        }
+    }
+
+    /// The evaluation a rank decision over `family` reads: one more atom, with
+    /// a loading per mark and a rate.
+    pub(crate) fn grown(family: &EventHistoryFamily) -> Self {
+        let size = Self::of(family);
+        Self { axes: size.axes + 1, width: size.width + size.marks + 1, ..size }
+    }
+}
+
+/// Whether a fit at Gauss-Hermite `order` can be certified: its certificate
+/// reads the next rung, `2·order − 1`, whose rule must exist and whose
+/// evaluation must fit the memory budget ([`preflight`]).
+pub(crate) fn certifiable(order: usize, size: EvaluationSize) -> bool {
+    let next_order = 2 * order - 1;
+    GaussHermite::new(next_order).is_ok() && preflight(next_order, size).is_ok()
 }
 
 /// The Gauss-Hermite order a decision the grid cannot resolve is raised to,
 /// `2·order − 1`, when that rung is itself [`certifiable`]; `None` at the
 /// ladder's top certifiable rung.
-fn next_certifiable_order(
-    order: usize,
-    axes: usize,
-    max_subject_nodes: usize,
-    tolerance: f64,
-) -> Option<usize> {
+fn next_certifiable_order(order: usize, size: EvaluationSize) -> Option<usize> {
     let next_order = 2 * order - 1;
-    certifiable(next_order, axes, max_subject_nodes, tolerance).then_some(next_order)
+    certifiable(next_order, size).then_some(next_order)
 }
 
 /// The certified fit at ONE rank: the Gauss-Hermite order and the time mesh
@@ -2630,6 +2352,10 @@ pub(crate) fn fit_at_rank(
                 rate_band(&nodes, time_scale)?,
             )?);
         }
+        if !nodes.units.is_empty() {
+            let start = start.and_then(|start| start.log_noise.as_ref());
+            specs.push(noise_block_spec(nodes.total_nodes, nodes.units.len(), start)?);
+        }
         let family = EventHistoryFamily::new(
             Arc::clone(&nodes),
             dense.clone(),
@@ -2639,14 +2365,9 @@ pub(crate) fn fit_at_rank(
             start.map_or_else(Vec::new, RankStart::held_rates),
             spec.quadrature_tolerance,
         )?;
-        let family = family.with_reference(reference);
-        preflight(
-            order,
-            atoms,
-            nodes.max_subject_nodes(),
-            marks,
-            family.total_width(),
-        )?;
+        let family = family.with_reference(reference).with_penalties(&specs)
+            .map_err(|reason| EventHistoryError::NumericalFailure { reason })?;
+        preflight(order, EvaluationSize::of(&family))?;
         Ok(Built {
             nodes,
             family,
@@ -2737,29 +2458,12 @@ pub(crate) fn fit_at_rank(
             .family
             .exact_gradient(&fit.block_states)
             .map_err(|reason| typed_failure(&built.family, reason))?;
-        // Gauss-Hermite refinement: admissible while the interpolant's
-        // roundoff amplification stays below the certificate's tolerance.
+        let unchecked = |candidate| RefinementCheck { candidate, coefficient_shift: 0.0, log_likelihood: value };
         // Without a latent block there is no latent integral to certify.
         let next_order = 2 * order - 1;
-        let max_nodes = built.nodes.max_subject_nodes();
         let gauss_hermite = if atoms == 0 || pinned.is_some() {
-            RefinementCheck {
-                candidate: order,
-                coefficient_shift: 0.0,
-                log_likelihood: value,
-            }
+            unchecked(order)
         } else {
-            let rule = GaussHermite::new(next_order)?;
-            if !built.family.held_rates.iter().all(|r| *r == Some(0.0))
-                && !certifiable(order, atoms, max_nodes, spec.quadrature_tolerance)
-            {
-                return Err(EventHistoryError::NumericalFailure {
-                    reason: format!(
-                        "the Gauss-Hermite certificate cannot be checked at order {next_order}: the Lagrange interpolant's Lebesgue constant {:.3e} over {atoms} axes amplifies roundoff above the tolerance {} over {max_nodes} nodes; the latent integral at order {order} is uncertified",
-                        rule.tensor_lebesgue_constant(atoms), spec.quadrature_tolerance
-                    ),
-                });
-            }
             let order_candidate = build(next_order, refinement)?;
             let mut gauss_hermite =
                 check(&order_candidate, &fit, &current_gradient, &covariance, &sd)?;
@@ -2776,41 +2480,29 @@ pub(crate) fn fit_at_rank(
             }
             gauss_hermite
         };
+        let quadrature = |gauss_hermite, mesh| QuadratureCertificate {
+            gauss_hermite_order: order,
+            mesh_refinement: refinement,
+            log_likelihood: value,
+            gauss_hermite,
+            mesh,
+        };
         if pinned.is_some() {
-            let mesh = RefinementCheck {
-                candidate: refinement,
-                coefficient_shift: 0.0,
-                log_likelihood: value,
-            };
-            return assemble(
-                cohort,
-                spec,
-                frozen_specs,
-                time_scale,
-                Assembled {
-                    built,
-                    fit,
-                    covariance,
-                    atoms,
-                    order,
-                    refinement,
-                    value,
-                    gauss_hermite,
-                    mesh,
-                },
-            );
-        }
-        if refinement + 1 > mesh_ceiling {
-            return Err(EventHistoryError::NumericalFailure {
-                reason: format!(
-                    "the fitted coefficients are still moving under mesh refinement at level {refinement}, where every cell is already narrower than the shortest interval this cohort's own breakpoints distinguish; the fit is not resolved by refining time further"
-                ),
-            });
+            let quadrature = quadrature(gauss_hermite, unchecked(refinement));
+            return assemble(cohort, spec, frozen_specs, built, fit, &covariance, quadrature);
         }
         let mesh_candidate = build(order, refinement + 1)?;
         let mut mesh = check(&mesh_candidate, &fit, &current_gradient, &covariance, &sd)?;
         mesh.candidate = refinement + 1;
         if mesh.coefficient_shift > spec.quadrature_tolerance {
+            if refinement >= mesh_ceiling {
+                return Err(EventHistoryError::NumericalFailure {
+                    reason: format!(
+                        "mesh refinement {refinement} still moves the fitted coefficients by {:.3} posterior sd at the next level, where every cell is already narrower than the shortest interval this cohort's own breakpoints distinguish; the fit is not resolved by refining time further",
+                        mesh.coefficient_shift
+                    ),
+                });
+            }
             log::debug!(
                 "[event-history] mesh refinement {refinement} moves the coefficients by {:.3} posterior sd at refinement {}; refitting",
                 mesh.coefficient_shift,
@@ -2821,38 +2513,9 @@ pub(crate) fn fit_at_rank(
             warm(&mut built, &fit);
             continue;
         }
-        return assemble(
-            cohort,
-            spec,
-            frozen_specs,
-            time_scale,
-            Assembled {
-                built,
-                fit,
-                covariance,
-                atoms,
-                order,
-                refinement,
-                value,
-                gauss_hermite,
-                mesh,
-            },
-        );
+        let quadrature = quadrature(gauss_hermite, mesh);
+        return assemble(cohort, spec, frozen_specs, built, fit, &covariance, quadrature);
     }
-}
-
-/// The fitted model at one rank and one certified discretisation.
-struct Assembled {
-    built: Built,
-    fit: UnifiedFitResult,
-    /// The fit's posterior covariance over every coefficient.
-    covariance: Array2<f64>,
-    atoms: usize,
-    order: usize,
-    refinement: usize,
-    value: f64,
-    gauss_hermite: RefinementCheck,
-    mesh: RefinementCheck,
 }
 
 /// The latent objects a fit reports, read from the latent block's mode and
@@ -2886,7 +2549,7 @@ fn latent_report(
             loadings[[d, k]] = latent[d * atoms + k];
         }
     }
-    let log_rates: Vec<f64> = family.atom_rates(latent).iter().map(|nu| nu.ln()).collect();
+    let log_rates: Vec<f64> = family.atom_rates(&latent.to_vec()).iter().map(|nu| nu.ln()).collect();
     let rate_held = family.rate_held();
     // E[a_k a_kᵀ | data] = â_k â_kᵀ + Cov(a_k): the mode plus the posterior
     // spread of the loadings, which is what the posterior mean of a quadratic
@@ -2980,20 +2643,13 @@ fn assemble(
     cohort: &EventHistoryCohort,
     spec: &EventHistorySpec,
     frozen_specs: Vec<TermCollectionSpec>,
-    time_scale: f64,
-    assembled: Assembled,
+    built: Built,
+    fit: UnifiedFitResult,
+    covariance: &Array2<f64>,
+    quadrature: QuadratureCertificate,
 ) -> Result<EventHistoryFit, EventHistoryError> {
-    let Assembled {
-        built,
-        fit,
-        covariance,
-        atoms,
-        order,
-        refinement,
-        value,
-        gauss_hermite,
-        mesh,
-    } = assembled;
+    let atoms = built.family.atoms();
+    let time_scale = built.family.time_scale();
     let marks = cohort.marks();
     let empty = Array1::<f64>::zeros(0);
     let latent: &Array1<f64> = if atoms > 0 {
@@ -3010,7 +2666,7 @@ fn assemble(
         .skip(n_lambda.saturating_sub(atoms))
         .copied()
         .collect();
-    let report = latent_report(&built.family, latent, &covariance, &atom_log_lambdas)?;
+    let report = latent_report(&built.family, latent, covariance, &atom_log_lambdas)?;
     let rates: Vec<f64> = report
         .log_rates
         .iter()
@@ -3045,16 +2701,9 @@ fn assemble(
         atom_log_lambdas: report.atom_log_lambdas,
         time_scale,
         quadrature_order: spec.quadrature_order,
-        mesh_refinement: refinement,
-        quadrature: QuadratureCertificate {
-            gauss_hermite_order: order,
-            mesh_refinement: refinement,
-            log_likelihood: value,
-            gauss_hermite,
-            mesh,
-        },
+        mesh_refinement: quadrature.mesh_refinement,
+        quadrature,
         rank_path: Vec::new(),
-        atom_evidence: Vec::new(),
         reference_refinements: Vec::new(),
         centring,
         reference_certificate: None,
@@ -3062,29 +2711,40 @@ fn assemble(
     })
 }
 
-/// Construct the enlarged model with a zero new loading and fixed rates.
-fn added_atom_probe(fit: &EventHistoryFit, log_rate: f64) -> Result<(EventHistoryFamily, Vec<ParameterBlockState>), EventHistoryError> {
+/// The model one atom up at `fit`'s coefficients: a zero new loading, every
+/// rate fixed, on the given nodes with the marks' designs, block states and
+/// reference tables there.
+fn added_atom_probe(
+    fit: &EventHistoryFit,
+    log_rate: f64,
+    nodes: Arc<CohortNodes>,
+    designs: Vec<Arc<Array2<f64>>>,
+    mut states: Vec<ParameterBlockState>,
+    reference: Option<Arc<ReferenceTables>>,
+) -> Result<(EventHistoryFamily, Vec<ParameterBlockState>), EventHistoryError> {
     let marks = fit.marks();
     let atoms = fit.rank() + 1;
-    preflight(fit.family.gh.order, atoms, fit.nodes.max_subject_nodes(), marks,
-        fit.family.block_offsets()[marks] + marks * atoms)?;
-    let mut rates: Vec<Option<f64>> = fit.log_rates.iter().map(|r| Some(r.exp())).collect();
-    rates.push(Some(log_rate.exp()));
-    let probe = EventHistoryFamily::new(fit.nodes.clone(), fit.family.designs.clone(),
-        atoms, fit.family.gh.order, fit.time_scale, rates, fit.family.quadrature_tolerance)?
-        .with_reference(fit.family.reference.clone());
-    let mut states = fit.fit.block_states[..marks].to_vec();
+    let order = fit.family.gh.order;
+    let rates = fit.log_rates.iter().chain([&log_rate]).map(|rate| Some(rate.exp())).collect();
     let mut loadings = Array1::zeros(marks * atoms);
     for d in 0..marks {
-        for k in 0..fit.rank() { loadings[d * atoms + k] = fit.loadings[[d, k]]; }
+        for k in 0..fit.rank() {
+            loadings[d * atoms + k] = fit.loadings[[d, k]];
+        }
     }
-    states.push(ParameterBlockState { beta: loadings, eta: Array1::zeros(fit.nodes.total_nodes) });
+    for beta in std::iter::once(loadings).chain(fit.log_noise().cloned()) {
+        states.push(ParameterBlockState { beta, eta: Array1::zeros(nodes.total_nodes) });
+    }
+    let probe = EventHistoryFamily::new(
+        nodes, designs, atoms, order, fit.time_scale, rates, fit.family.quadrature_tolerance,
+    )?
+    .with_reference(reference);
+    preflight(order, EvaluationSize::of(&probe))?;
     Ok((probe, states))
 }
 
-/// [`added_atom_probe`] on the time mesh at `refinement`: the fit's own
-/// coefficients, its frozen bases evaluated on that mesh's nodes, and the
-/// reference tables built on those nodes, so an integral the rank decision
+/// [`added_atom_probe`] on the time mesh at `refinement`: the frozen bases and
+/// the reference tables on that mesh's nodes, so an integral the rank decision
 /// reads can be read one mesh rung up at the same coefficients.
 fn added_atom_probe_on_mesh(
     fit: &EventHistoryFit,
@@ -3094,130 +2754,46 @@ fn added_atom_probe_on_mesh(
     log_rate: f64,
     reference_refinement: usize,
 ) -> Result<(EventHistoryFamily, Vec<ParameterBlockState>), EventHistoryError> {
-    let marks = fit.marks();
-    let atoms = fit.rank() + 1;
     let nodes = Arc::new(expand_nodes(cohort, spec.quadrature_order, refinement)?);
-    let mut dense = Vec::with_capacity(marks);
-    let mut states = Vec::with_capacity(marks + 1);
-    for d in 0..marks {
-        let design = build_term_collection_design(nodes.node_data.view(), &fit.frozen_specs[d])
-            .map_err(|error| EventHistoryError::Fit {
-                reason: format!("design for mark {d} on mesh refinement {refinement}: {error}"),
-            })?;
+    let mut dense = Vec::with_capacity(fit.marks());
+    let mut states = Vec::with_capacity(fit.marks() + 1);
+    for (d, frozen) in fit.frozen_specs.iter().enumerate() {
+        let failed = |error: String| EventHistoryError::Fit {
+            reason: format!("design for mark {d} on mesh refinement {refinement}: {error}"),
+        };
+        let design = build_term_collection_design(nodes.node_data.view(), frozen)
+            .map_err(|error| failed(error.to_string()))?;
         let matrix = design
             .design
             .try_to_dense_arc("event-history mark design")
-            .map_err(|error| EventHistoryError::Fit {
-                reason: error.to_string(),
-            })?;
-        let beta = fit.fit.block_states[d].beta.clone();
+            .map_err(|error| failed(error.to_string()))?;
+        let beta = fit.mark_coefficients(d).clone();
         let eta = matrix.dot(&beta) + &design.affine_offset;
         states.push(ParameterBlockState { beta, eta });
         dense.push(matrix);
     }
-    let reference = match &spec.reference {
-        Some(strata) => Some(Arc::new(reference_tables(
-            cohort,
-            strata,
-            &fit.frozen_specs,
-            &dense.iter().map(|design| design.ncols()).collect::<Vec<_>>(),
-            spec.quadrature_order,
-            reference_refinement,
-            &nodes,
-        )?)),
-        None => None,
-    };
-    let mut rates: Vec<Option<f64>> = fit.log_rates.iter().map(|r| Some(r.exp())).collect();
-    rates.push(Some(log_rate.exp()));
-    let probe = EventHistoryFamily::new(
-        Arc::clone(&nodes),
-        dense,
-        atoms,
-        fit.family.gh.order,
-        fit.time_scale,
-        rates,
-        fit.family.quadrature_tolerance,
-    )?
-    .with_reference(reference);
-    preflight(fit.family.gh.order, atoms, nodes.max_subject_nodes(), marks, probe.total_width())?;
-    let mut loadings = Array1::zeros(marks * atoms);
-    for d in 0..marks {
-        for k in 0..fit.rank() {
-            loadings[d * atoms + k] = fit.loadings[[d, k]];
-        }
-    }
-    states.push(ParameterBlockState {
-        beta: loadings,
-        eta: Array1::zeros(nodes.total_nodes),
-    });
-    probe
-        .validate_states(&states)
-        .map_err(|reason| EventHistoryError::InvalidInput { reason })?;
-    Ok((probe, states))
+    let widths: Vec<usize> = dense.iter().map(|design| design.ncols()).collect();
+    let reference = spec.reference.as_ref().map(|strata| reference_tables(
+        cohort, strata, &fit.frozen_specs, &widths, spec.quadrature_order, reference_refinement, &nodes,
+    )).transpose()?.map(Arc::new);
+    added_atom_probe(fit, log_rate, nodes, dense, states, reference)
 }
 
-/// The added-factor curvature at a probe's Gauss-Hermite order and one ladder
-/// rung up.
-struct CurvaturePair {
-    coarse: Array2<f64>,
-    refined: Array2<f64>,
-    next_order: usize,
-}
-
-/// Boundary curvature of the computed latent-marginal likelihood. Unlike a
-/// product of filtered residual means, this integrates the existing process
-/// under the full observation law and differentiates reference centring too.
-/// `None` where no ladder rung remains to check it against.
-fn added_atom_curvature(fit: &EventHistoryFit, log_rate: f64, tolerance: f64) -> Result<Option<CurvaturePair>, EventHistoryError> {
-    let (probe, states) = added_atom_probe(fit, log_rate)?;
-    added_factor_curvature_pair(&probe, &states, tolerance)
-}
-
-/// The curvature over the added atom's loadings, one per mark: the block of
-/// the computed Hessian those coordinates span, from block sweeps rather than
-/// one path evaluation per pair of marks (#2965).
+/// The log-likelihood's curvature over the added atom's loadings, one per mark.
 fn loading_curvature(probe: &EventHistoryFamily, states: &[ParameterBlockState]) -> Result<Array2<f64>, EventHistoryError> {
     let marks = probe.marks();
-    let values: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
-    let offset = probe.block_offsets()[marks];
-    let coordinates: Vec<usize> = (0..marks).map(|d| offset + d * probe.atoms + probe.atoms - 1).collect();
-    let (_, _, hessian) = probe.coordinate_hessian(states, &values, &coordinates)?;
-    Ok(Array2::from_shape_fn((marks, marks), |(d, e)| hessian[d * marks + e]))
-}
-
-/// A correct derivative of an unresolved integral is still unresolved, so the
-/// curvature is read at the probe's order and at the ladder's next rung
-/// (`2·order − 1`, the step the fit's certificate takes), and the proposal
-/// prices the difference by what it moves ([`proposal_start_shift`]). `None`
-/// where that rung would amplify interpolation roundoff past `tolerance`
-/// ([`next_certifiable_order`]): the curvature at this order can no longer be
-/// checked. A factor held static has no interpolant and is always checkable.
-fn added_factor_curvature_pair(
-    probe: &EventHistoryFamily,
-    states: &[ParameterBlockState],
-    tolerance: f64,
-) -> Result<Option<CurvaturePair>, EventHistoryError> {
-    let order = probe.gh.order;
-    let next_order = 2 * order - 1;
-    let interpolates = !probe.held_rates.iter().all(|r| *r == Some(0.0));
-    if interpolates && !certifiable(order, probe.atoms, probe.nodes.max_subject_nodes(), tolerance) {
-        return Ok(None);
-    }
-    let coarse = loading_curvature(probe, states)?;
-    preflight(next_order, probe.atoms, probe.nodes.max_subject_nodes(), probe.marks(), probe.total_width())?;
-    let mut fine = probe.clone();
-    fine.gh = Arc::new(GaussHermite::new(next_order)?);
-    let refined = loading_curvature(&fine, states)?;
-    if coarse.iter().chain(refined.iter()).any(|x| !x.is_finite()) {
+    let beta: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
+    let (_, hessian) = probe.louis_joint(states, &beta)?;
+    if hessian.iter().any(|x| !x.is_finite()) {
         return Err(EventHistoryError::NumericalFailure {
-            reason: format!("added-factor curvature is not finite at Gauss-Hermite order {order} or {next_order}"),
+            reason: format!(
+                "added-factor curvature is not finite at Gauss-Hermite order {} over {} nodes",
+                probe.gh.order, probe.nodes.total_nodes
+            ),
         });
     }
-    Ok(Some(CurvaturePair {
-        coarse,
-        refined,
-        next_order,
-    }))
+    let slot = |d: usize| probe.block_offsets()[marks] + d * probe.atoms + probe.atoms - 1;
+    Ok(Array2::from_shape_fn((marks, marks), |(d, e)| hessian[slot(d) * probe.total_width() + slot(e)]))
 }
 
 /// How far a rung's worth of added-factor curvature error moves the loadings
@@ -3275,204 +2851,146 @@ enum Proposal {
 
 /// The atom `best_new_atom` proposes, completed at the incumbent's setting: its
 /// direction from the added-factor curvature, its prior from the directional
-/// profiles, and its start loading. Unresolved when a rung's worth of
-/// curvature error moves that start by more than `tolerance` posterior sd
-/// ([`proposal_start_shift`]), when the profiles one Gauss-Hermite rung up
-/// decide the atom otherwise or move its start by more than `tolerance`
-/// posterior sd, or when no rung remains to check the curvature against.
+/// profiles, and its start loading.
+///
+/// The start seeds the joint fit, whose own certificate resolves its
+/// coefficients, so what this has to resolve is whether the evidence takes the
+/// atom. It is unresolved when no Gauss-Hermite rung remains to check that, or
+/// when the next rung's log-likelihood at the loading the decision turns on would
+/// change it. Two orders can also agree on the verdict while the likelihood of one
+/// of them means nothing, so where the atom is accepted neither the next order nor
+/// a mesh rung of curvature error ([`proposal_start_shift`]) may move the start by
+/// more than `tolerance` posterior sd: on a mesh too coarse for the atom's rate
+/// the joint fit has no interior mode to find (#2627).
 fn propose_atom(
     fit: &EventHistoryFit,
     cohort: &EventHistoryCohort,
     spec: &EventHistorySpec,
     mut atom: NewAtom,
-    time_scale: f64,
     tolerance: f64,
     reference_refinement: usize,
 ) -> Result<Proposal, EventHistoryError> {
     let marks = fit.marks();
     let rank = fit.rank();
     let order = fit.family.gh.order;
-    let curvature = match added_atom_curvature(fit, atom.log_rate, tolerance) {
-        Ok(Some(curvature)) => curvature,
-        Ok(None) => {
-            return Ok(Proposal::Unresolved(
-                DecisionIntegral::AddedFactorCurvature,
-                Rung::GaussHermite,
-                format!("no Gauss-Hermite rung above order {order} checks the added-factor curvature"),
-            ));
-        }
-        Err(error) => return Err(error),
-    };
-    // `coordinate_hessian` writes each mirrored pair from one channel, so both
-    // curvatures and their difference are mirrored.
-    let mirrored = gam_linalg::roundoff::SymmetricAssembly::Mirrored;
-    let (values, vectors) = super::covariance::eigenmodes(&curvature.coarse, mirrored)?;
-    let (refined_values, refined_vectors) =
-        super::covariance::eigenmodes(&curvature.refined, mirrored)?;
-    {
-        // Whether the top of the spectrum is a cluster inside which one
-        // eigenvector is not identified: the gaps to the top against the
-        // rung's own perturbation of the curvature.
-        let (delta_values, _) =
-            super::covariance::eigenmodes(&(&curvature.refined - &curvature.coarse), mirrored)?;
-        let delta_norm = delta_values.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-        let gaps = Array1::from_iter(values.iter().skip(1).map(|mu| values[0] - mu));
-        let shifts = Array1::from_iter(
-            values
-                .iter()
-                .zip(refined_values.iter())
-                .map(|(a, b)| (b - a).abs()),
-        );
-        let alignment = vectors
-            .column(0)
-            .dot(&refined_vectors.column(0))
-            .abs()
-            .min(1.0);
-        log::debug!(
-            "[event-history] rank {rank} → {}: curvature spectrum at Gauss-Hermite orders {order}/{}: eigenvalues {values:.4e}, refined {refined_values:.4e}, gaps to the top {gaps:.3e}, rung shifts {shifts:.3e}, rung perturbation ‖ΔC‖₂ {delta_norm:.3e}, top-eigenvector angle {:.3e} rad",
-            rank + 1,
-            curvature.next_order,
-            alignment.acos()
-        );
-    }
-    atom.eigenvalue = values[0];
-    atom.direction = vectors.column(0).to_vec();
-    // The residual statistic supplies a proposal rate only. Every direction is
-    // checked against a sampled profile of the actual likelihood, even when the
-    // residual proxy refused it.
-    let alongs: Vec<NewAtom> = (0..marks)
-        .map(|d| {
-            let mut along = atom.clone();
-            along.direction = vectors.column(d).to_vec();
-            along.ridge.mode_scale = (atom.ridge.mode_scale.powi(2) + 1.0 / (1.0 + values[d].abs())).sqrt();
-            along
-        })
-        .collect();
-    // The product of directional profiles proposes the prior, and each profile
-    // must resolve its tail under the prior that product selects: every
-    // direction is first sampled under its proposal precision, and any whose
-    // tail at the selected `λ̂` is shallower than `resolved_profile_depth` is
-    // sampled again under `λ̂`. Final acceptance uses the jointly fitted
-    // criterion.
-    //
-    // A profile is a likelihood integral along the whole direction, and far
-    // from zero loading it reads posteriors the curvature at zero never saw,
-    // so every direction is sampled at the probe's order and at the ladder's
-    // next rung, and the proposal both profiles make is compared below.
-    let mut priors: Vec<f64> = alongs
-        .iter()
-        .map(|along| 1.0 / (along.ridge.mode_scale * along.ridge.mode_scale))
-        .collect();
-    let (refined, directions, rung_ridge) = loop {
-        let mut directions = Vec::with_capacity(marks);
-        let mut rung_directions = Vec::with_capacity(marks);
-        for (along, prior) in alongs.iter().zip(priors.iter()) {
-            let (profile, rung_profile) =
-                direction_profile(fit, along, time_scale, *prior, curvature.next_order)?;
-            directions.push(DirectionEvidence::Sampled(profile));
-            rung_directions.push(DirectionEvidence::Sampled(rung_profile));
-        }
-        let refined = empirical_bayes_ridge(&directions)?;
-        let rung_ridge = empirical_bayes_ridge(&rung_directions)?;
-        let shallow = |directions: &[DirectionEvidence], lambda: f64, d: usize| match &directions[d] {
-            DirectionEvidence::Sampled(profile) if lambda.is_finite() => {
-                let n = profile.points.len();
-                let penalised = |i: usize| {
-                    profile.values[i] - 0.5 * lambda * profile.points[i] * profile.points[i]
-                };
-                let peak = (0..n).map(penalised).fold(f64::NEG_INFINITY, f64::max);
-                peak - penalised(n - 1) < resolved_profile_depth()
-            }
-            _ => false,
-        };
-        let lambdas = [refined.log_lambda.exp(), rung_ridge.log_lambda.exp()];
-        let unresolved: Vec<usize> = (0..marks)
-            .filter(|&d| shallow(&directions, lambdas[0], d) || shallow(&rung_directions, lambdas[1], d))
-            .collect();
-        if unresolved.is_empty() {
-            break (refined, directions, rung_ridge);
-        }
-        // The smaller selected precision is the wider prior, whose tail
-        // reaches furthest.
-        let lambda = lambdas.iter().copied().filter(|l| l.is_finite()).fold(f64::INFINITY, f64::min);
-        log::debug!(
-            "[event-history] rank {rank} → {}: directions {unresolved:?} are not resolved under the selected prior precisions {:.4e} and {:.4e} at Gauss-Hermite orders {order}/{}; sampling them again under {lambda:.4e}",
-            rank + 1,
-            lambdas[0],
-            lambdas[1],
-            curvature.next_order
-        );
-        for d in unresolved {
-            priors[d] = lambda;
-        }
-    };
-    let lambda = refined.log_lambda.exp();
-    if refined.accepted != rung_ridge.accepted {
+    if !certifiable(order, EvaluationSize::grown(&fit.family)) {
         return Ok(Proposal::Unresolved(
             DecisionIntegral::DirectionalProfile,
             Rung::GaussHermite,
-            format!(
-                "the directional profiles at Gauss-Hermite orders {order} and {} disagree on the atom: evidence {:.3e} against {:.3e} nats, accepted {} against {}",
-                curvature.next_order, refined.gain, rung_ridge.gain, refined.accepted, rung_ridge.accepted
-            ),
+            format!("no Gauss-Hermite rung above order {order} checks the added factor's likelihood"),
         ));
     }
-    if refined.accepted && lambda.is_finite() {
-        let spreads: Vec<f64> = directions
-            .iter()
-            .map(|evidence| match evidence {
-                DirectionEvidence::Sampled(profile) => profile.mode_spread(lambda),
-                DirectionEvidence::Quartic { .. } => f64::NAN,
-            })
-            .collect();
-        let shift = proposal_start_shift(
-            (&values, &vectors),
-            (&refined_values, &refined_vectors),
-            refined.mode_scale,
-            &spreads,
-        );
-        log::debug!(
-            "[event-history] rank {rank} → {}: a rung of curvature error moves the proposed start by {shift:.3e} posterior sd (mode scale {:.4e}, posterior sd along each direction {spreads:?})",
-            rank + 1,
-            refined.mode_scale
-        );
-        if !(shift <= tolerance) {
-            return Ok(Proposal::Unresolved(
-                DecisionIntegral::AddedFactorCurvature,
-                Rung::GaussHermite,
-                format!(
-                    "the added-factor curvature between Gauss-Hermite orders {order} and {} moves the proposed start by {shift:.3e} posterior sd, above the tolerance {tolerance}",
-                    curvature.next_order
-                ),
-            ));
+    let probe = ProfileSampler::new(fit, atom.log_rate, order)?;
+    // The Louis sweep writes each mirrored pair from one number.
+    let mirrored = gam_linalg::roundoff::SymmetricAssembly::Mirrored;
+    let (values, vectors) =
+        super::covariance::eigenmodes(&loading_curvature(&probe.family, &probe.states)?, mirrored)?;
+    log::debug!(
+        "[event-history] rank {rank} → {}: added-factor curvature {values:.4e} at Gauss-Hermite order {order}",
+        rank + 1
+    );
+    atom.eigenvalue = values[0];
+    atom.direction = vectors.column(0).to_vec();
+    // The product of directional profiles proposes the prior, and each profile
+    // must resolve its tail under the prior that product selects: every
+    // direction is sampled until its tail is resolved under its own Laplace
+    // scale, and one whose tail at the selected `λ̂` is shallower than
+    // `resolved_profile_depth` is sampled further under `λ̂`. The residual
+    // statistic supplies a proposal rate only, so every direction is sampled,
+    // even when the residual proxy refused it. Final acceptance uses the jointly
+    // fitted criterion.
+    let mut profiles = Vec::with_capacity(marks);
+    for d in 0..marks {
+        let scale = (atom.ridge.mode_scale.powi(2) + 1.0 / (1.0 + values[d].abs())).sqrt();
+        let mut profile = DirectionProfile::at_origin();
+        if let Err(error) = probe.extend(&mut profile, vectors.column(d), scale / 4.0, 1.0 / (scale * scale)) {
+            return unresolved_sample(error);
         }
-        // The start is `s·v₀` with `s` the profiles' empirical-Bayes mode
-        // along `v₀`, so the rung's profiles move it by `|s′ − s| / σ₀`
-        // posterior sd; a spread that cannot price it leaves it unbounded.
-        let profile_shift = if spreads[0].is_finite() && spreads[0] > 0.0 {
-            (rung_ridge.mode_scale - refined.mode_scale).abs() / spreads[0]
-        } else {
-            f64::INFINITY
-        };
+        profiles.push(profile);
+    }
+    let evidence = |profiles: &[DirectionProfile]| {
+        empirical_bayes_ridge(&profiles.iter().cloned().map(DirectionEvidence::Sampled).collect::<Vec<_>>())
+    };
+    let refined = loop {
+        let refined = evidence(&profiles)?;
+        let lambda = refined.log_lambda.exp();
+        let unresolved: Vec<usize> = (0..marks)
+            .filter(|&d| lambda.is_finite() && profiles[d].tail_depth(lambda) < resolved_profile_depth())
+            .collect();
+        if unresolved.is_empty() {
+            break refined;
+        }
+        for d in unresolved {
+            if let Err(error) = probe.extend(&mut profiles[d], vectors.column(d), 0.0, lambda) {
+                return unresolved_sample(error);
+            }
+        }
+    };
+    let lambda = refined.log_lambda.exp();
+    // A profile is a likelihood integral, and far from zero loading it reads
+    // posteriors the curvature at zero never saw. The next rung is read at the
+    // one loading the decision turns on: the mode under the selected prior where
+    // the evidence takes the atom, and the likelihood's own maximiser along the
+    // top direction where it does not. An atom whose likelihood only falls away
+    // from zero has no such loading.
+    let turning = if refined.accepted { refined.mode_scale } else { profiles[0].peak() };
+    let spreads: Vec<f64> = if refined.accepted {
+        profiles.iter().map(|profile| profile.mode_spread(lambda)).collect()
+    } else {
+        Vec::new()
+    };
+    if turning > 0.0 {
+        let next_order = 2 * order - 1;
+        let next_probe = ProfileSampler::new(fit, atom.log_rate, next_order)?;
+        let read = |probe: &ProfileSampler| probe.gain(vectors.column(0), turning);
+        let ((value, slope), (next_value, next_slope)) =
+            match read(&probe).and_then(|here| Ok((here, read(&next_probe)?))) {
+                Ok(gains) => gains,
+                Err(error) => return unresolved_sample(error),
+            };
+        let mut corrected = profiles.clone();
+        corrected[0] = profiles[0].corrected(turning, next_value - value, next_slope - slope);
+        let next = evidence(&corrected)?;
         log::debug!(
-            "[event-history] rank {rank} → {}: the directional profiles at Gauss-Hermite order {} move the proposed start by {profile_shift:.3e} posterior sd (mode scale {:.4e} → {:.4e}, evidence {:.3e} → {:.3e} nats)",
+            "[event-history] rank {rank} → {}: {} samples along the directions; Gauss-Hermite order {next_order} moves the log-likelihood by {:.3e} nats at loading {turning:.4}, the evidence from {:.3} to {:.3} nats and the start from {:.4} to {:.4}",
             rank + 1,
-            curvature.next_order,
-            refined.mode_scale,
-            rung_ridge.mode_scale,
+            profiles.iter().map(|profile| profile.points.len() - 1).sum::<usize>(),
+            next_value - value,
             refined.gain,
-            rung_ridge.gain
+            next.gain,
+            refined.mode_scale,
+            next.mode_scale
         );
-        if !(profile_shift <= tolerance) {
+        if refined.accepted != next.accepted {
             return Ok(Proposal::Unresolved(
                 DecisionIntegral::DirectionalProfile,
                 Rung::GaussHermite,
                 format!(
-                    "the directional profiles between Gauss-Hermite orders {order} and {} move the proposed start by {profile_shift:.3e} posterior sd, above the tolerance {tolerance}",
-                    curvature.next_order
+                    "the added factor's likelihood at Gauss-Hermite orders {order} and {next_order} decides the atom differently: evidence {:.3e} against {:.3e} nats, accepted {} against {}",
+                    refined.gain, next.gain, refined.accepted, next.accepted
                 ),
             ));
         }
+        // To first order a slope error `Δg′` moves the mode by `Δg′·σ²`. A
+        // profile without a finite spread along some direction is not resolved
+        // at this order whatever the slope.
+        let order_shift = match spreads.first() {
+            None => 0.0,
+            Some(_) if spreads.iter().any(|spread| !(*spread > 0.0 && spread.is_finite())) => f64::INFINITY,
+            Some(spread) => (next_slope - slope).abs() * spread,
+        };
+        if !(order_shift <= tolerance) {
+            return Ok(Proposal::Unresolved(
+                DecisionIntegral::DirectionalProfile,
+                Rung::GaussHermite,
+                format!(
+                    "Gauss-Hermite order {next_order} moves the proposed start by {order_shift:.3e} posterior sd and the log-likelihood there by {:.3e} nats, above the tolerance {tolerance} sd",
+                    next_value - value
+                ),
+            ));
+        }
+    }
+    if refined.accepted && lambda.is_finite() {
         // The node quadrature of the latent path is part of the same integral,
         // so the curvature is also read one mesh rung up, at the same
         // coefficients and order, and priced the same way (#2627). Where no
@@ -3486,7 +3004,7 @@ fn propose_atom(
                 format!("no mesh rung above refinement {refinement} checks the added-factor curvature"),
             ));
         }
-        let (probe, states) = added_atom_probe_on_mesh(
+        let (mesh_probe, states) = added_atom_probe_on_mesh(
             fit,
             cohort,
             spec,
@@ -3494,15 +3012,8 @@ fn propose_atom(
             atom.log_rate,
             reference_refinement,
         )?;
-        let mesh_curvature = loading_curvature(&probe, &states)?;
-        if mesh_curvature.iter().any(|x| !x.is_finite()) {
-            return Err(EventHistoryError::NumericalFailure {
-                reason: format!(
-                    "added-factor curvature is not finite at mesh refinement {next_refinement}"
-                ),
-            });
-        }
-        let (mesh_values, mesh_vectors) = super::covariance::eigenmodes(&mesh_curvature, mirrored)?;
+        let (mesh_values, mesh_vectors) =
+            super::covariance::eigenmodes(&loading_curvature(&mesh_probe, &states)?, mirrored)?;
         let mesh_shift = proposal_start_shift(
             (&values, &vectors),
             (&mesh_values, &mesh_vectors),
@@ -3542,6 +3053,17 @@ fn propose_atom(
     Ok(Proposal::Resolved(atom))
 }
 
+/// A profile sample the filter cannot integrate at this order is read at the next one. Any other
+/// failure is no matter of the order.
+fn unresolved_sample(error: EventHistoryError) -> Result<Proposal, EventHistoryError> {
+    match error {
+        EventHistoryError::NumericalFailure { reason } => {
+            Ok(Proposal::Unresolved(DecisionIntegral::DirectionalProfile, Rung::GaussHermite, reason))
+        }
+        error => Err(error),
+    }
+}
+
 /// How far under its penalised peak a sampled profile's tail must reach before
 /// the evidence search that consumes it can see nothing more:
 /// `empirical_bayes_ridge` resolves the log evidence to `√ε`, so a tail more
@@ -3550,125 +3072,120 @@ fn resolved_profile_depth() -> f64 {
     -0.5 * f64::EPSILON.ln()
 }
 
-/// The log-likelihood sampled along `atom`'s direction at the incumbent's
-/// Gauss-Hermite order and at `rung_order`, on the same points, until under
-/// the prior precision `prior` both tails are [`resolved_profile_depth`]
-/// under their peaks.
-fn direction_profile(
-    fit: &EventHistoryFit,
-    atom: &NewAtom,
-    time_scale: f64,
-    prior: f64,
-    rung_order: usize,
-) -> Result<(DirectionProfile, DirectionProfile), EventHistoryError> {
-    let marks = fit.marks();
-    let carried = fit.rank();
-    let atoms = carried + 1;
-    let mut held: Vec<Option<f64>> = fit
-        .rate_held
-        .iter()
-        .zip(fit.log_rates.iter())
-        .map(|(&held, &rate)| held.then_some(rate.exp()))
-        .collect();
-    held.push(Some(atom.log_rate.exp()));
-    let build = |order: usize| -> Result<EventHistoryFamily, EventHistoryError> {
-        EventHistoryFamily::new(
+/// The model one factor up at one Gauss-Hermite order, whose log-likelihood is
+/// sampled along directions of the new factor's loadings with every other
+/// coefficient at the incumbent's.
+struct ProfileSampler {
+    family: EventHistoryFamily,
+    /// The coefficients with the new loadings at zero.
+    states: Vec<ParameterBlockState>,
+    /// The log-likelihood there: the incumbent's, at this order.
+    base: f64,
+}
+
+impl ProfileSampler {
+    fn new(fit: &EventHistoryFit, log_rate: f64, order: usize) -> Result<Self, EventHistoryError> {
+        let gh = Arc::new(GaussHermite::new(order)?);
+        let (mut family, states) = added_atom_probe(
+            fit,
+            log_rate,
             Arc::clone(&fit.nodes),
             fit.family.designs.clone(),
-            atoms,
-            order,
-            time_scale,
-            held.clone(),
-            fit.family.quadrature_tolerance,
-        ).map(|family| family.with_reference(fit.family.reference.clone()))
-    };
-    let probe = build(fit.family.gh.order)?;
-    let rung = build(rung_order)?;
-    let width = probe.latent_width();
-    let total = probe.total_width();
-    let latent_offset = probe.block_offsets()[marks];
-    let band = probe.rate_band();
-    let latent_at = |t: f64| -> Array1<f64> {
-        let mut beta = Array1::<f64>::zeros(width);
+            fit.fit.block_states[..fit.marks()].to_vec(),
+            fit.family.reference.clone(),
+        )?;
+        family.gh = Arc::clone(&gh);
+        let mut incumbent = fit.family.clone();
+        incumbent.gh = gh;
+        let base = incumbent
+            .log_likelihood(&fit.fit.block_states)
+            .map_err(|reason| typed_failure(&incumbent, reason))?;
+        Ok(Self { family, states, base })
+    }
+
+    /// The log-likelihood at loadings `t·direction`, less that at zero, and its
+    /// derivative in `t`.
+    fn gain(&self, direction: ArrayView1<'_, f64>, t: f64) -> Result<(f64, f64), EventHistoryError> {
+        let (marks, atoms) = (self.family.marks(), self.family.atoms());
+        let latent_offset = self.family.block_offsets()[marks];
+        let mut tangent = Array1::<f64>::zeros(self.family.total_width());
+        let mut states = self.states.clone();
         for d in 0..marks {
-            for k in 0..carried {
-                beta[d * atoms + k] = fit.loadings[[d, k]];
-            }
-            beta[d * atoms + carried] = t * atom.direction[d];
+            let loading = d * atoms + atoms - 1;
+            tangent[latent_offset + loading] = direction[d];
+            states[marks].beta[loading] = t * direction[d];
         }
-        let mut slot = marks * atoms;
-        for k in 0..carried {
-            if !fit.rate_held[k] {
-                beta[slot] = rate_chart(band, fit.log_rates[k].exp());
-                slot += 1;
-            }
+        let (value, slope) = self.family.directional_log_likelihood(&states, &tangent)?;
+        if !(value.is_finite() && slope.is_finite()) {
+            return Err(EventHistoryError::NumericalFailure {
+                reason: format!(
+                    "the log-likelihood along the proposed direction is not finite at t = {t:.3e}, Gauss-Hermite order {}: value {value}, slope {slope}",
+                    self.family.gh.order
+                ),
+            });
         }
-        beta
-    };
-    let states_at = |t: f64| -> Vec<ParameterBlockState> {
-        let mut states: Vec<ParameterBlockState> = fit.fit.block_states[..marks].to_vec();
-        states.push(ParameterBlockState {
-            beta: latent_at(t),
-            eta: Array1::zeros(fit.nodes.total_nodes),
-        });
-        states
-    };
-    let mut direction = Array1::<f64>::zeros(total);
-    for d in 0..marks {
-        direction[latent_offset + d * atoms + carried] = atom.direction[d];
+        Ok((value - self.base, slope))
     }
-    // Finite sampled profiles propose a prior. Every sample must be
-    // evaluated successfully at both rungs; a failed tail is an unresolved
-    // proposal, never an invented continuation.
-    let resolved_depth = resolved_profile_depth();
-    let families = [&probe, &rung];
-    let mut bases = [0.0; 2];
-    for (base, family) in bases.iter_mut().zip(families) {
-        *base = family.directional_log_likelihood(&states_at(0.0), &direction)?.0;
-    }
-    let mut step = atom.ridge.mode_scale / 8.0;
-    let start = DirectionProfile {
-        points: vec![0.0],
-        values: vec![0.0],
-        slopes: vec![0.0],
-    };
-    let mut profiles = [start.clone(), start];
-    let mut peaks = [0.0_f64; 2];
-    let mut t = 0.0;
-    loop {
-        t += step;
-        let mut resolved = true;
-        for (k, family) in families.iter().enumerate() {
-            let (value, slope) = family.directional_log_likelihood(&states_at(t), &direction)?;
-            let value = value - bases[k];
-            if !(value.is_finite() && slope.is_finite()) {
-                return Err(EventHistoryError::NumericalFailure {
-                    reason: format!(
-                        "the log-likelihood along the proposed direction is not finite at t = {t:.3e}, Gauss-Hermite order {}: value {value}, slope {slope}",
-                        family.gh.order
-                    ),
-                });
-            }
-            peaks[k] = peaks[k].max(value - 0.5 * prior * t * t);
-            profiles[k].points.push(t);
-            profiles[k].values.push(value);
-            profiles[k].slopes.push(slope);
+
+    /// Sample `profile` along `direction` from where it ends (from zero by
+    /// `first_step`), until under the prior precision `prior` its tail is
+    /// [`resolved_profile_depth`] under its peak.
+    ///
+    /// Between samples the profile is a Hermite cubic, off by `g⁗h⁴/384` across a
+    /// step `h`. After a step `p` the last cubic misses the next sample, `h` further
+    /// on, by `m = g⁗(h + p)²h²/24`, so across `2h` the error is `m (h/(h + p))²`. The
+    /// step doubles, up to four times the first, where that error times the integrand's
+    /// fall from its peak moves the log evidence by less than a shift of the fit's
+    /// tolerance in posterior sd does, and halves where the last one was too long.
+    ///
+    /// Every sample must be evaluated successfully; a failed tail is an
+    /// unresolved proposal, never an invented continuation.
+    fn extend(
+        &self,
+        profile: &mut DirectionProfile,
+        direction: ArrayView1<'_, f64>,
+        first_step: f64,
+        prior: f64,
+    ) -> Result<(), EventHistoryError> {
+        let mut step = match profile.points[..] {
+            [.., before, last] => last - before,
+            _ => first_step,
+        };
+        let shortest = profile.points.get(1).copied().unwrap_or(first_step);
+        let mut longest = 4.0 * shortest;
+        let negligible = 0.5 * self.family.quadrature_tolerance().powi(2);
+        loop {
+            let samples = profile.points.len();
+            let last = profile.points[samples - 1];
+            let t = last + step;
+            let (value, slope) = self.gain(direction, t)?;
+            let missed = (samples > 1).then(|| {
+                let share = step / (t - profile.points[samples - 2]);
+                (value - profile.continued(t)).abs() * share * share
+            });
+            profile.points.push(t);
+            profile.values.push(value);
+            profile.slopes.push(slope);
             // The evidence search integrates `exp(g(t) − ½·prior·t²)`, so the
             // tail is resolved once that integrand is falling and has dropped
-            // `resolved_depth` under its peak — whether or not the likelihood
-            // itself has turned down: a likelihood rising toward a finite
-            // limit still has a negligible penalised tail.
-            resolved &= slope - prior * t < 0.0 && value - 0.5 * prior * t * t < peaks[k] - resolved_depth;
-        }
-        if resolved {
-            break;
-        }
-        if profiles[0].points.len() % 128 == 0 {
-            step *= 2.0;
+            // far enough under its peak — whether or not the likelihood itself
+            // has turned down: a likelihood rising toward a finite limit still
+            // has a negligible penalised tail.
+            let depth = profile.tail_depth(prior);
+            if slope < prior * t && depth > resolved_profile_depth() {
+                return Ok(());
+            }
+            if samples % 32 == 0 {
+                longest *= 2.0;
+            }
+            let doubled = missed.map_or(f64::INFINITY, |missed| missed * (-depth).exp());
+            if doubled <= negligible {
+                step = (2.0 * step).min(longest);
+            } else if doubled > 16.0 * negligible {
+                step = (0.5 * step).max(shortest);
+            }
         }
     }
-    let [profile, rung_profile] = profiles;
-    Ok((profile, rung_profile))
 }
 
 /// Grow candidate ranks under one reference law and numerical setting.
@@ -3697,11 +3214,16 @@ fn fit_event_history_on_grid(
     // so while any is unresolved the incumbent is refitted one ladder rung up
     // and the proposal is formed again there. Where no certifiable rung
     // remains, the path stops at the certified incumbent and records the
-    // growth as unresolved (`RankStep::growth_unresolved`).
+    // growth as unresolved ([`RankOutcome::Unresolved`]).
     let mut rank_spec = spec.clone();
     let mut fit = certified_rank(cohort, &rank_spec, 0, None, None, 0, reference_refinement)?;
+    // Where nobody had an event or a reading, the likelihood rises along every loading towards
+    // its limit, with all of the rate on people nobody saw. The wider the loadings' prior, the
+    // higher its evidence: no finite prior is best, and there is no factor to find.
+    if cohort.subjects.iter().all(|subject| subject.events.is_empty() && subject.readings.is_empty()) {
+        return Ok(fit);
+    }
     let mut rank_path: Vec<RankStep> = Vec::new();
-    let mut atom_evidence: Vec<f64> = Vec::new();
     loop {
         let rank = fit.rank();
         let pin = Some((fit.quadrature.gauss_hermite_order, fit.quadrature.mesh_refinement));
@@ -3719,7 +3241,6 @@ fn fit_event_history_on_grid(
             cohort,
             spec,
             proposal,
-            time_scale,
             spec.quadrature_tolerance,
             reference_refinement,
         )? {
@@ -3731,42 +3252,17 @@ fn fit_event_history_on_grid(
                         continue;
                     }
                     None => {
-                        rank_path.push(RankStep {
-                            rank,
-                            score_eigenvalue: proposed.eigenvalue,
-                            standardised_gain: proposed.standardised_gain,
-                            proposed_rate: proposed.log_rate.exp() / time_scale,
-                            at_resolution_limit: proposed.at_upper_limit,
-                            rate_held: proposed.rate_held(),
-                            ridge_log_lambda: proposed.ridge.log_lambda,
-                            evidence_gain: 0.0,
-                            log_likelihood_gain: 0.0,
-                            accepted: false,
-                            converged: false,
-                            growth_unresolved: Some(UnresolvedGrowth {
-                                gauss_hermite_order: fit.quadrature.gauss_hermite_order,
-                                integral,
-                                reason,
-                            }),
-                        });
+                        let growth = UnresolvedGrowth {
+                            gauss_hermite_order: fit.quadrature.gauss_hermite_order,
+                            integral,
+                            reason,
+                        };
+                        let outcome = RankOutcome::Unresolved(growth);
+                        rank_path.push(RankStep::new(rank, &proposed, time_scale, outcome));
                         break;
                     }
                 }
             }
-        };
-        let mut step = RankStep {
-            rank,
-            score_eigenvalue: atom.eigenvalue,
-            standardised_gain: atom.standardised_gain,
-            proposed_rate: atom.log_rate.exp() / time_scale,
-            at_resolution_limit: atom.at_upper_limit,
-            rate_held: atom.rate_held(),
-            ridge_log_lambda: atom.ridge.log_lambda,
-            evidence_gain: 0.0,
-            log_likelihood_gain: 0.0,
-            accepted: atom.ridge.accepted,
-            converged: true,
-            growth_unresolved: None,
         };
         let limit = if atom.at_lower_limit {
             " (held: a static frailty)"
@@ -3786,25 +3282,10 @@ fn fit_event_history_on_grid(
                 atom.ridge.log_lambda,
                 atom.ridge.gain
             );
-            rank_path.push(step);
+            rank_path.push(RankStep::new(rank, &atom, time_scale, RankOutcome::Refused));
             break;
         }
-        let start = RankStart {
-            mark_betas: fit.fit.block_states[..marks]
-                .iter()
-                .map(|s| s.beta.clone())
-                .collect(),
-            loadings: fit.loadings.iter().copied().collect(),
-            log_rates: fit.log_rates.clone(),
-            log_lambdas: fit.atom_log_lambdas.clone(),
-            rate_held: fit.rate_held.clone(),
-            atom: Some(atom.clone()),
-        };
-        // A candidate fit is a whole solve of the next rank's model, and the
-        // path runs one per step whether or not the evidence accepts it, so a
-        // cohort that judges more candidates pays for them even at the same
-        // final rank. Its cost is reported on the same decomposition the
-        // certified rungs use (#2986).
+        let start = RankStart::of(&fit, Some(atom.clone()));
         let candidate_started = std::time::Instant::now();
         let grown = fit_at_rank(
             cohort,
@@ -3833,12 +3314,13 @@ fn fit_event_history_on_grid(
                             reason: "rank comparison requires a finite joint LAML criterion".to_string(),
                         })
                 };
+                let mut step = RankStep::new(rank, &atom, time_scale, RankOutcome::Accepted);
                 step.log_likelihood_gain = candidate.fit.log_likelihood - fit.fit.log_likelihood;
                 // Directional profile products propose a prior; they do not
                 // establish the evidence of the jointly fitted candidate.
                 step.evidence_gain = criterion(&fit)? - criterion(&candidate)?;
                 if step.evidence_gain <= 0.0 {
-                    step.accepted = false;
+                    step.outcome = RankOutcome::Refused;
                     rank_path.push(step);
                     break;
                 }
@@ -3856,18 +3338,8 @@ fn fit_event_history_on_grid(
                     candidate.fit.log_likelihood,
                     candidate.log_rates.last().copied().unwrap_or(f64::NAN)
                 );
-                atom_evidence.push(step.evidence_gain);
                 rank_path.push(step);
-                let start = RankStart::carried(
-                    candidate.fit.block_states[..marks]
-                        .iter()
-                        .map(|s| s.beta.clone())
-                        .collect(),
-                    candidate.loadings.iter().copied().collect(),
-                    candidate.log_rates.clone(),
-                    candidate.atom_log_lambdas.clone(),
-                    candidate.rate_held.clone(),
-                );
+                let start = RankStart::of(&candidate, None);
                 // The accepted model is certified from the mesh its rank was
                 // decided at, never below it. The candidate is a converged fit
                 // of the model the ladder certifies, at the setting it starts
@@ -3888,19 +3360,15 @@ fn fit_event_history_on_grid(
             // path at this rank.
             Err(refusal @ EventHistoryError::ReferenceStep { .. }) => return Err(refusal),
             Err(error) => {
-                // No certified optimum at the next rank: the path stops with
-                // the reason recorded rather than failing the whole fit.
-                log::debug!(
-                    "[event-history] rank {rank} → {}: the evidence accepted the atom but its model reached no certified optimum, refused ({error})",
-                    rank + 1
-                );
+                // The evidence takes the atom and its model reached no certified
+                // optimum. That is no evidence against the atom, so the fit
+                // without it isn't returned in its place.
                 return Err(EventHistoryError::Fit { reason: format!(
                     "rank search unresolved at candidate rank {}: {error}", rank + 1) });
             }
         }
     }
     fit.rank_path = rank_path;
-    fit.atom_evidence = atom_evidence;
     Ok(fit)
 }
 
@@ -3931,33 +3399,9 @@ fn certified_rank(
     Ok(fit)
 }
 
-/// One ladder rung's cost, decomposed (#2986).
-///
-/// Two cohorts of the same size can differ in wall time three ways, and this
-/// line carries all three: a rung's own wall splits into how many outer
-/// iterations it took and what each cost, both below, and how many rungs were
-/// run at all is the number of these lines a fit emits — the refinement ladder
-/// logs one per certified rank and the rank path one per candidate it judges,
-/// accepted or not.
-///
-/// A rung's wall is `outer iterations × the cost of one outer iteration`, and
-/// the cost of one outer iteration is set by the mesh the family evaluates on
-/// and by the latent grid's `G^K`. Reporting the wall alone cannot separate
-/// them, so this reports both factors beside it: how many outer iterations the
-/// search took and what they cost in inner cycles, and the size of what each
-/// evaluation walks — the node count, the longest subject's node count (which
-/// sets the Gauss-Hermite certificate's reach), the certified order and the
-/// certified mesh refinement. The derived seconds per outer iteration is what
-/// "costlier evaluations" means, and it is written out rather than left to the
-/// reader because which of the two factors moved IS the question.
-///
-/// Neither convergence flag is among them, and that is deliberate: a
-/// `UnifiedFitResult` is minted only from a converged optimization, and only
-/// `PirlsStatus::Converged` may mint one, so on every rung that returns a fit
-/// the outer flag is `true` and the inner status is `Converged`. Logging them
-/// would spend a field on a constant. The outer stationarity norm the
-/// certificate holds does vary, and it is what says whether a long search was
-/// a hard surface or a slow one.
+/// One ladder rung's cost for the log: its wall time as outer iterations times
+/// seconds each, and the size of what one evaluation walks (nodes, longest
+/// subject, Gauss-Hermite order, mesh).
 fn rung_cost(
     what: &str,
     rank: usize,
@@ -4019,9 +3463,7 @@ fn raise_incumbent(
             // proposed factor's, so the rung must be certifiable over both.
             let Some(next_order) = next_certifiable_order(
                 order,
-                rank + 1,
-                fit.nodes.max_subject_nodes(),
-                rank_spec.quadrature_tolerance,
+                EvaluationSize::grown(&fit.family),
             ) else {
                 log::debug!(
                     "[event-history] rank {rank} → {}: the decision is unresolved at Gauss-Hermite order {order} ({reason}), the ladder's top certifiable rung: the path stops at the certified rank-{rank} model with growth unresolved",
@@ -4052,16 +3494,7 @@ fn raise_incumbent(
             next
         }
     };
-    let start = RankStart::carried(
-        fit.fit.block_states[..fit.marks()]
-            .iter()
-            .map(|s| s.beta.clone())
-            .collect(),
-        fit.loadings.iter().copied().collect(),
-        fit.log_rates.clone(),
-        fit.atom_log_lambdas.clone(),
-        fit.rate_held.clone(),
-    );
+    let start = RankStart::of(fit, None);
     certified_rank(cohort, rank_spec, rank, Some(&start), None, from_refinement, reference_refinement).map(Some)
 }
 
@@ -4113,8 +3546,8 @@ pub(crate) fn fit_event_history(
         let mut next_grid = None;
         let (chosen, certificate, steps) = select_reference_grid(refinement, spec.quadrature_tolerance, |level| {
             let finer = level + 1;
-            preflight(fit.family.gh.order, fit.rank(), reference_intervals(spec.quadrature_order, finer)? + 1,
-                fit.marks(), total)?;
+            let nodes = reference_intervals(spec.quadrature_order, finer)? + 1;
+            preflight(fit.family.gh.order, EvaluationSize { nodes, ..EvaluationSize::of(&fit.family) })?;
             let tables = reference_tables(cohort, strata, &fit.frozen_specs, &widths,
                 spec.quadrature_order, finer, &fit.nodes)?;
             let family = fit.family.clone().with_reference(Some(Arc::new(tables)));

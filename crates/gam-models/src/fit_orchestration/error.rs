@@ -4,22 +4,6 @@ use gam_problem::{CustomFamilyError, ErrorCategory, EstimationError, FailureCate
 
 use crate::survival::marginal_slope::SurvivalMarginalSlopeError;
 
-pub(crate) trait WorkflowCauseCountResult {
-    fn into_workflow_result(self) -> Result<usize, String>;
-}
-
-impl WorkflowCauseCountResult for usize {
-    fn into_workflow_result(self) -> Result<usize, String> {
-        Ok(self)
-    }
-}
-
-impl<E: ToString> WorkflowCauseCountResult for Result<usize, E> {
-    fn into_workflow_result(self) -> Result<usize, String> {
-        self.map_err(|err| err.to_string())
-    }
-}
-
 /// Why a marginal-slope fit refuses the link its main formula or its `link` argument names.
 /// The calibrated de-nested kernel is probit-only, so every other request is refused with
 /// the rule it breaks rather than fitted as probit.
@@ -111,12 +95,8 @@ pub enum WorkflowError {
         /// It decides the failure's category; `reason` renders it (#2937).
         refit_failure: Option<Box<WorkflowError>>,
     },
-    /// Formula parsing / term-resolution failed before materialization; the
-    /// source retains the parser-layer category and argument context.
-    FormulaDsl {
-        context: &'static str,
-        source: gam_terms::inference::formula_dsl::FormulaDslError,
-    },
+    /// The formula cannot be parsed, or one of its terms cannot be resolved.
+    FormulaDsl(gam_terms::inference::formula_dsl::FormulaDslError),
     /// A formula referenced a column that does not exist in the input data.
     /// Carries the structured payload through to the FFI boundary so the
     /// Python side can raise `gamfit.errors.ColumnNotFoundError` with `column`,
@@ -174,10 +154,10 @@ impl std::fmt::Display for WorkflowError {
                 ..
             } => write!(
                 f,
-                "smooth term '{term}' remains under-resolved at {current_resolution}; its \
-                 refinement to {attempted_resolution} was not certified ({reason})"
+                "smooth term '{term}' needs a larger basis than {current_resolution}, and the fit with \
+                 {attempted_resolution} was not accepted: {reason}"
             ),
-            WorkflowError::FormulaDsl { context, source } => write!(f, "{context}: {source}"),
+            WorkflowError::FormulaDsl(error) => std::fmt::Display::fmt(error, f),
             WorkflowError::TermBuilder { source } => std::fmt::Display::fmt(source, f),
             // Reconstruct the display text from the structured payload so
             // CLI / `to_string()` consumers see the same prose the legacy
@@ -189,32 +169,13 @@ impl std::fmt::Display for WorkflowError {
                 available,
                 similar,
                 tsv_hint,
-            } => {
-                let label = match role {
-                    Some(r) => format!("{r} column '{name}'"),
-                    None => format!("column '{name}'"),
-                };
-                let tsv_suffix = if *tsv_hint {
-                    " — your file appears to be tab-separated; gam expects comma-separated CSV. \
-         Replace tabs with commas, or pre-convert with `tr '\\t' ',' < file.tsv > file.csv`."
-                } else {
-                    ""
-                };
-                if similar.is_empty() {
-                    write!(
-                        f,
-                        "{label} not found in data. Available columns: [{}]{tsv_suffix}",
-                        available.join(", ")
-                    )
-                } else {
-                    write!(
-                        f,
-                        "{label} not found in data. Did you mean one of [{}]? Full list: [{}]{tsv_suffix}",
-                        similar.join(", "),
-                        available.join(", ")
-                    )
-                }
-            }
+            } => f.write_str(&gam_data::column_not_found_message(
+                name,
+                role.as_deref(),
+                available,
+                similar,
+                *tsv_hint,
+            )),
             WorkflowError::MarginalSlopeLink { context, refusal } => match refusal {
                 MarginalSlopeLinkRefusal::NonProbit => write!(
                     f,
@@ -243,7 +204,7 @@ impl std::fmt::Display for WorkflowError {
                         "marginal-slope family controls"
                     }
                 };
-                write!(f, "transformation_normal cannot be combined with {control}")
+                write!(f, "the transformation-normal family cannot be combined with {control}")
             }
             WorkflowError::Data(source) => std::fmt::Display::fmt(source, f),
             WorkflowError::WarmStartRefused { refusal } => match refusal {
@@ -268,7 +229,7 @@ impl std::fmt::Display for WorkflowError {
 impl std::error::Error for WorkflowError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            WorkflowError::FormulaDsl { source, .. } => Some(source),
+            WorkflowError::FormulaDsl(error) => error.source(),
             // Renders exactly its failure, so it is transparent to the chain.
             WorkflowError::Fit(failure) => failure.source(),
             WorkflowError::InvalidConfig { .. }
@@ -333,7 +294,7 @@ impl WorkflowError {
             Self::SchemaMismatch { .. } | Self::InvalidData { .. } => ErrorCategory::Data,
             Self::InvalidConfig { .. }
             | Self::MissingDependency { .. }
-            | Self::FormulaDsl { .. }
+            | Self::FormulaDsl(_)
             | Self::ColumnNotFound { .. }
             | Self::MarginalSlopeLink { .. }
             | Self::TransformationNormalConflict { .. }
@@ -356,7 +317,7 @@ impl WorkflowError {
             | Self::SchemaMismatch { .. }
             | Self::MissingDependency { .. }
             | Self::InvalidData { .. }
-            | Self::FormulaDsl { .. }
+            | Self::FormulaDsl(_)
             | Self::ColumnNotFound { .. }
             // A marginal-slope link the fit cannot declare: a configuration refusal.
             | Self::MarginalSlopeLink { .. }
@@ -388,7 +349,7 @@ impl WorkflowError {
             Self::SchemaMismatch { .. } => "WorkflowError::SchemaMismatch",
             Self::MissingDependency { .. } => "WorkflowError::MissingDependency",
             Self::InvalidData { .. } => "WorkflowError::InvalidData",
-            Self::FormulaDsl { .. } => "WorkflowError::FormulaDsl",
+            Self::FormulaDsl(_) => "WorkflowError::FormulaDsl",
             Self::ColumnNotFound { .. } => "WorkflowError::ColumnNotFound",
             Self::MarginalSlopeLink { .. } => "WorkflowError::MarginalSlopeLink",
             Self::TransformationNormalConflict { .. } => {
@@ -1107,8 +1068,8 @@ mod fit_failure_tests {
             refit_failure: Some(Box::new(boundary)),
         };
         assert_eq!(refused.advice().as_deref(), Some(expected.as_str()));
-        // A failure whose estimation error has no remediation stays silent.
-        assert!(WorkflowError::from(FitFailure::from(seeds_refused())).advice().is_none());
+        // A fit that found no optimum says what to try.
+        assert!(WorkflowError::from(FitFailure::from(seeds_refused())).advice().is_some());
     }
 
     #[test]
@@ -1301,16 +1262,9 @@ impl From<crate::survival::lognormal_kernel::LognormalKernelError> for WorkflowE
     }
 }
 
-/// Cross-module cascade: a `FormulaDslError` raised inside `materialize` /
-/// `fit_from_formula` (via `parse_formula`, `parse_surv_response`, etc.) flows
-/// up with its parser-layer source attached instead of stringifying into a
-/// generic workflow configuration bucket.
 impl From<gam_terms::inference::formula_dsl::FormulaDslError> for WorkflowError {
-    fn from(err: gam_terms::inference::formula_dsl::FormulaDslError) -> Self {
-        Self::FormulaDsl {
-            context: "workflow formula materialization",
-            source: err,
-        }
+    fn from(error: gam_terms::inference::formula_dsl::FormulaDslError) -> Self {
+        Self::FormulaDsl(error)
     }
 }
 

@@ -15,7 +15,7 @@ pub use crate::products::{
     compensated_dot, fast_ab, fast_ab_into, fast_abt, fast_ata, fast_ata_into, fast_atb, fast_atb_with_parallelism,
     fast_atv, fast_av, fast_av_into, fast_av_view_into, fast_joint_hessian_2x2, fast_xt_diag_x,
     fast_xt_diag_x_with_parallelism, fast_xt_diag_y, matmul_parallelism,
-    stream_weighted_crossprod_into, symmetric_matvec_into,
+    stream_weighted_crossprod_into,
 };
 
 thread_local! {
@@ -320,8 +320,7 @@ const EVD_DEPLOYMENT_DEGREE: usize = 24;
 /// `self_adjoint_eigen`, `col_piv_qr().solve_lstsq`, the sparse LLT), which read
 /// `faer::get_global_parallelism()` internally and have no per-call parallelism
 /// argument, and [`pool_parallelism`], which it collapses to `Par::Seq`. When such a solver runs from inside a
-/// Rayon worker (e.g. the topology race fans candidate fits into per-candidate
-/// pools via `run_topology_race_parallel`), faer's default `Par::rayon(0)`
+/// Rayon worker, faer's default `Par::rayon(0)`
 /// dispatches the factorization through its `spindle` barrier pool, which
 /// `rayon::scope`-spawns as many tasks as the pool has threads and waits for all
 /// of them at a barrier. Under thread oversubscription those worker slots are
@@ -994,6 +993,17 @@ pub fn householder_r(mut a: Array2<f64>) -> Array2<f64> {
     mat_to_array(upper_trapezoid(qr.as_ref(), exponent).as_ref())
 }
 
+/// `R⁻¹` of an upper triangular `R` without a zero on its diagonal.
+pub fn inverse_of_upper(r: &Array2<f64>) -> Array2<f64> {
+    let mut inverse = Mat::<f64>::identity(r.nrows(), r.nrows());
+    faer::linalg::triangular_solve::solve_upper_triangular_in_place(
+        FaerArrayView::new(r).as_ref(),
+        inverse.as_mut(),
+        decomposition_parallelism(),
+    );
+    mat_to_array(inverse.as_ref())
+}
+
 /// The unit lower trapezoidal reflector basis of a factored `QR` buffer.
 fn reflector_basis(qr: MatRef<'_, f64>) -> Mat<f64> {
     let (m, n) = qr.shape();
@@ -1040,6 +1050,26 @@ fn apply_householder_on_the_left(basis: MatRef<'_, f64>, coeff: MatRef<'_, f64>,
     );
 }
 
+/// `target ← Qᵀ target` for the reflector sequence `Q` of a Householder factorization, at
+/// [`decomposition_parallelism`].
+fn apply_householder_transpose_on_the_left(basis: MatRef<'_, f64>, coeff: MatRef<'_, f64>, target: MatMut<'_, f64>) {
+    let columns = target.ncols();
+    faer::linalg::householder::apply_block_householder_sequence_transpose_on_the_left_in_place_with_conj(
+        basis,
+        coeff,
+        Conj::No,
+        target,
+        decomposition_parallelism(),
+        MemStack::new(&mut MemBuffer::new(
+            faer::linalg::householder::apply_block_householder_sequence_transpose_on_the_left_in_place_scratch::<f64>(
+                basis.nrows(),
+                coeff.nrows(),
+                columns,
+            ),
+        )),
+    );
+}
+
 /// Householder QR `A = Q R` at [`decomposition_parallelism`], keeping the
 /// reflectors so `Qᵀ` applies to a right-hand side without `Q` being formed.
 pub struct HouseholderQr {
@@ -1061,21 +1091,7 @@ impl HouseholderQr {
 
     /// `target ← Qᵀ target`, at [`decomposition_parallelism`].
     pub fn apply_transpose_on_the_left(&self, target: MatMut<'_, f64>) {
-        let columns = target.ncols();
-        faer::linalg::householder::apply_block_householder_sequence_transpose_on_the_left_in_place_with_conj(
-            self.basis.as_ref(),
-            self.coeff.as_ref(),
-            Conj::No,
-            target,
-            decomposition_parallelism(),
-            MemStack::new(&mut MemBuffer::new(
-                faer::linalg::householder::apply_block_householder_sequence_transpose_on_the_left_in_place_scratch::<f64>(
-                    self.basis.nrows(),
-                    self.coeff.nrows(),
-                    columns,
-                ),
-            )),
-        );
+        apply_householder_transpose_on_the_left(self.basis.as_ref(), self.coeff.as_ref(), target);
     }
 }
 
@@ -1177,6 +1193,108 @@ pub fn col_piv_qr_solve_lstsq(a: MatRef<'_, f64>, rhs: MatRef<'_, f64>) -> Mat<f
     );
     out.truncate(n, columns);
     out
+}
+
+/// The shortest `x` among those that minimize `‖A x − b‖`, and the factors of `A` it came from:
+/// column `order[j]` of `A`, divided by its size, is `range · factor[.., j]`.
+pub struct ShortestLeastSquares {
+    pub solution: Array1<f64>,
+    /// Orthonormal columns that span the range of `A`, one for each unit of its rank.
+    pub range: Array2<f64>,
+    /// Upper trapezoidal, one row for each unit of the rank.
+    pub factor: Array2<f64>,
+    /// The columns of `A` in the order of the pivots.
+    pub order: Vec<usize>,
+}
+
+/// [`ShortestLeastSquares`] by column-pivoted Householder QR of `A` itself. `size` is the length
+/// each column is measured by.
+///
+/// The rows are taken in the order of their length. With the pivoting, each then carries rounding
+/// of its own size (Cox and Higham, 1998): a row of weight `1e12` leaves one of weight one its
+/// digits. The heavy rows are used up by the first pivots, so a later pivot counts towards the rank
+/// when it is above `max(m, n)·ε` times the length of the rows that are left.
+pub fn shortest_least_squares(
+    a: &Array2<f64>,
+    b: &Array1<f64>,
+    size: &Array1<f64>,
+) -> Result<ShortestLeastSquares, FaerLinalgError> {
+    let (m, n) = a.dim();
+    if b.len() != m
+        || size.len() != n
+        || size.iter().any(|&length| !(length > 0.0))
+        || a.iter().chain(b).chain(size).any(|value| !value.is_finite())
+    {
+        return Err(FaerLinalgError::FactorizationFailed {
+            context: "shortest_least_squares: a non-finite input, or a row or column without its number",
+        });
+    }
+    if a.iter().all(|&value| value == 0.0) {
+        return Ok(ShortestLeastSquares {
+            solution: Array1::zeros(n),
+            range: Array2::zeros((m, 0)),
+            factor: Array2::zeros((0, n)),
+            order: (0..n).collect(),
+        });
+    }
+    let scaled = a / size;
+    let lengths = scaled.map_axis(ndarray::Axis(1), |row| row.dot(&row).sqrt());
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&one, &other| lengths[other].total_cmp(&lengths[one]));
+
+    let sorted = Mat::<f64>::from_fn(m, n, |i, j| scaled[[order[i], j]]);
+    let qr = ColumnPivotedQr::new(sorted.as_ref());
+    let r = qr.thin_r();
+    let mut left = vec![0.0_f64; m + 1];
+    for k in (0..m).rev() {
+        left[k] = left[k + 1].hypot(lengths[order[k]]);
+    }
+    let growth = m.max(n) as f64 * f64::EPSILON;
+    let rank = (0..m.min(n)).take_while(|&k| r[(k, k)].abs() > growth * left[k]).count();
+    let mut turned = Mat::<f64>::from_fn(m, 1, |i, _| b[order[i]]);
+    apply_householder_transpose_on_the_left(qr.basis.as_ref(), qr.coeff.as_ref(), turned.as_mut());
+    // `R = [T U]` over the kept rows. The first column of `T⁻¹[c U]` solves for the pivots with
+    // the other columns at zero, the rest say what those columns are made of.
+    let free = n - rank;
+    let mut solved = Mat::<f64>::from_fn(rank, 1 + free, |i, j| {
+        if j == 0 { turned[(i, 0)] } else { r[(i, rank + j - 1)] }
+    });
+    faer::linalg::triangular_solve::solve_upper_triangular_in_place(
+        r.submatrix(0, 0, rank, rank),
+        solved.as_mut(),
+        decomposition_parallelism(),
+    );
+    let mut solution = Array1::<f64>::zeros(n);
+    let mut unseen = Array2::<f64>::zeros((n, free));
+    for (i, &column) in qr.forward[..rank].iter().enumerate() {
+        solution[column] = solved[(i, 0)] / size[column];
+        for j in 0..free {
+            unseen[[column, j]] = -solved[(i, 1 + j)] / size[column];
+        }
+    }
+    for (j, &column) in qr.forward[rank..].iter().enumerate() {
+        unseen[[column, j]] = size[column].recip();
+    }
+    if free > 0 {
+        let (basis, _) = unseen.qr()?;
+        solution -= &basis.dot(&basis.t().dot(&solution));
+    }
+    if solution.iter().any(|value| !value.is_finite()) {
+        return Err(FaerLinalgError::FactorizationFailed {
+            context: "shortest_least_squares: non-finite solution",
+        });
+    }
+
+    let mut span = Mat::<f64>::identity(m, rank);
+    apply_householder_on_the_left(qr.basis.as_ref(), qr.coeff.as_ref(), span.as_mut());
+    let mut range = Array2::<f64>::zeros((m, rank));
+    for (i, &row) in order.iter().enumerate() {
+        for j in 0..rank {
+            range[[row, j]] = span[(i, j)];
+        }
+    }
+    let factor = Array2::from_shape_fn((rank, n), |(i, j)| r[(i, j)]);
+    Ok(ShortestLeastSquares { solution, range, factor, order: qr.forward })
 }
 
 pub enum FaerSymmetricFactor {
@@ -1466,107 +1584,80 @@ impl<'a> FaerColView<'a> {
     }
 }
 
+/// `U`, the singular values in decreasing order, and `Vᵀ`: `min(m, n)` of each, and the vectors
+/// only where they were asked for.
+pub type ThinSvd = (Option<Array2<f64>>, Array1<f64>, Option<Array2<f64>>);
+
 pub trait FaerSvd {
-    fn svd(
-        &self,
-        compute_u: bool,
-        computevt: bool,
-    ) -> Result<(Option<Array2<f64>>, Array1<f64>, Option<Array2<f64>>), FaerLinalgError>;
+    fn svd(&self, compute_u: bool, computevt: bool) -> Result<ThinSvd, FaerLinalgError>;
 }
 
 impl<S: Data<Elem = f64>> FaerSvd for ArrayBase<S, Ix2> {
-    fn svd(
-        &self,
-        compute_u: bool,
-        computevt: bool,
-    ) -> Result<(Option<Array2<f64>>, Array1<f64>, Option<Array2<f64>>), FaerLinalgError> {
-        let faerview = FaerArrayView::new(self);
-        let faer_mat = faerview.as_ref();
-        if !compute_u && !computevt {
-            let (rows, cols) = faer_mat.shape();
-            let mut singular = Diag::<f64>::zeros(rows.min(cols));
-            let par = decomposition_parallelism();
-            let mut mem = MemBuffer::new(svd::svd_scratch::<f64>(
-                rows,
-                cols,
-                ComputeSvdVectors::No,
-                ComputeSvdVectors::No,
-                par,
-                Default::default(),
-            ));
-            let stack = MemStack::new(&mut mem);
-            svd::svd(
-                faer_mat,
-                singular.as_mut(),
-                None,
-                None,
-                par,
-                stack,
-                Default::default(),
-            )
-            .map_err(|_| FaerLinalgError::SvdNoConvergence {
-                context: "faer SVD singular values only",
-            })?;
-            let singularvalues = diag_to_array(singular.as_ref());
-            return Ok((None, singularvalues, None));
-        }
-
-        let (rows, cols) = faer_mat.shape();
-        let rank = rows.min(cols);
-        let compute_u_flag = if compute_u {
-            ComputeSvdVectors::Thin
-        } else {
-            ComputeSvdVectors::No
-        };
-        let computev_flag = if computevt {
-            ComputeSvdVectors::Thin
-        } else {
-            ComputeSvdVectors::No
-        };
-
-        let mut singular = Diag::<f64>::zeros(rows.min(cols));
-        let mut u_storage = compute_u.then(|| Mat::<f64>::zeros(rows, rank));
-        let mut v_storage = computevt.then(|| Mat::<f64>::zeros(cols, rank));
-
-        let par = decomposition_parallelism();
-        let mut mem = MemBuffer::new(svd::svd_scratch::<f64>(
-            rows,
-            cols,
-            compute_u_flag,
-            computev_flag,
-            par,
-            Default::default(),
-        ));
-        let stack = MemStack::new(&mut mem);
-
-        svd::svd(
-            faer_mat.as_ref(),
-            singular.as_mut(),
-            u_storage.as_mut().map(|mat| mat.as_mut()),
-            v_storage.as_mut().map(|mat| mat.as_mut()),
-            par,
-            stack,
-            Default::default(),
-        )
-        .map_err(|_| FaerLinalgError::SvdNoConvergence {
-            context: "faer SVD with vectors",
-        })?;
-
-        let singularvalues = diag_to_array(singular.as_ref());
-        let u_opt = u_storage.map(|mat| mat_to_array(mat.as_ref()));
-        let vt_opt = v_storage.map(|mat| {
-            let mat_ref = mat.as_ref();
-            let mut out = Array2::<f64>::zeros((mat_ref.ncols(), mat_ref.nrows()));
-            for j in 0..mat_ref.nrows() {
-                for i in 0..mat_ref.ncols() {
-                    out[[i, j]] = mat_ref[(j, i)];
-                }
+    fn svd(&self, compute_u: bool, computevt: bool) -> Result<ThinSvd, FaerLinalgError> {
+        faer_svd(self.view(), compute_u, computevt).or_else(|refused| {
+            if self.iter().all(|value| value.is_finite()) {
+                svd_through_qr(self.view(), compute_u, computevt)
+            } else {
+                Err(refused)
             }
-            out
-        });
-
-        Ok((u_opt, singularvalues, vt_opt))
+        })
     }
+}
+
+/// The SVD of `A` from that of its triangular factor: with `A = QR` and `R = UΣVᵀ` it is
+/// `(QU)ΣVᵀ`, as accurate as the direct one. faer's iteration can give up on a matrix and converge
+/// on its `R`, as it did for an 11 × 11 stack of penalty roots of a cyclic smooth (#2581).
+fn svd_through_qr(
+    a: ndarray::ArrayView2<'_, f64>,
+    compute_u: bool,
+    computevt: bool,
+) -> Result<ThinSvd, FaerLinalgError> {
+    if a.nrows() < a.ncols() {
+        let (v, singular, ut) = svd_through_qr(a.t(), computevt, compute_u)?;
+        let transposed = |m: Array2<f64>| m.reversed_axes().as_standard_layout().into_owned();
+        return Ok((ut.map(transposed), singular, v.map(transposed)));
+    }
+    let (q, r) = a.qr()?;
+    let (u, singular, vt) = faer_svd(r.view(), compute_u, computevt)?;
+    Ok((u.map(|u| q.dot(&u)), singular, vt))
+}
+
+fn faer_svd(
+    a: ndarray::ArrayView2<'_, f64>,
+    compute_u: bool,
+    computevt: bool,
+) -> Result<ThinSvd, FaerLinalgError> {
+    let view = FaerArrayView::new(&a);
+    let (rows, cols) = a.dim();
+    let rank = rows.min(cols);
+    let vectors = |wanted| if wanted { ComputeSvdVectors::Thin } else { ComputeSvdVectors::No };
+    let mut singular = Diag::<f64>::zeros(rank);
+    let mut u = compute_u.then(|| Mat::<f64>::zeros(rows, rank));
+    let mut v = computevt.then(|| Mat::<f64>::zeros(cols, rank));
+    let par = decomposition_parallelism();
+    let mut memory = MemBuffer::new(svd::svd_scratch::<f64>(
+        rows,
+        cols,
+        vectors(compute_u),
+        vectors(computevt),
+        par,
+        Default::default(),
+    ));
+    svd::svd(
+        view.as_ref(),
+        singular.as_mut(),
+        u.as_mut().map(|mat| mat.as_mut()),
+        v.as_mut().map(|mat| mat.as_mut()),
+        par,
+        MemStack::new(&mut memory),
+        Default::default(),
+    )
+    .map_err(|_| FaerLinalgError::SvdNoConvergence { context: "faer SVD" })?;
+    Ok((
+        u.map(|u| mat_to_array(u.as_ref())),
+        diag_to_array(singular.as_ref()),
+        v.map(|v| Array2::from_shape_fn((rank, cols), |(i, j)| v[(j, i)])),
+    ))
 }
 
 pub trait FaerEigh {
@@ -1926,8 +2017,6 @@ pub struct PivotedQrRank {
     pub rank: usize,
     /// The backward-error band `‖ΔA‖_F` the trailing blocks are compared to.
     pub band: f64,
-    /// `T_k` for `k = 0..=min(m, n)`. `T_0 = ‖R̂‖_F` and `T_{min(m,n)} = 0`.
-    pub trailing_norms: Vec<f64>,
 }
 
 impl PivotedQrRank {
@@ -1951,6 +2040,7 @@ impl PivotedQrRank {
                 context: "pivoted QR rank: the factor has non-finite entries",
             });
         }
+        // `T_k` for `k = 0..=min(m, n)`: `T_0 = ‖R̂‖_F` and `T_{min(m,n)} = 0`.
         // Summed from the bottom, scaled by the largest entry so the squares
         // cannot overflow. The running sum only grows, so `T_k` is exactly
         // non-increasing in `k`.
@@ -1971,11 +2061,7 @@ impl PivotedQrRank {
             trailing_norms[0],
         );
         let rank = trailing_norms.iter().filter(|&&norm| norm > band).count();
-        Ok(Self {
-            rank,
-            band,
-            trailing_norms,
-        })
+        Ok(Self { rank, band })
     }
 }
 
@@ -2080,33 +2166,6 @@ pub fn rrqr_with_permutation<S: Data<Elem = f64>>(
     })
 }
 
-/// Result of a Gram-driven column-pivoted RRQR (see
-/// [`rrqr_from_gram_with_permutation`]). It carries the same rank, permutation
-/// and band as [`RrqrWithPermutation`], plus a `verdict_margin` that measures
-/// how unambiguous the rank cut is. A large margin means squaring the design
-/// into a Gram could not have flipped any rank decision. A small margin means
-/// the verdict sits near the cliff, and the caller should re-confirm it on the
-/// full (un-squared) design.
-pub struct RrqrFromGram {
-    pub rank: usize,
-    pub column_permutation: Vec<usize>,
-    /// The backward-error band [`PivotedQrRank::band`] the rank was read
-    /// against, priced for the tall `m_rows × p` design.
-    pub rank_tol: f64,
-    /// The smallest of three ratios, all `≥ 1` exactly when the verdict is
-    /// clear of its cliff:
-    ///
-    /// - `T_{rank−1} / band`: how far the smallest kept trailing block is
-    ///   above the band.
-    /// - `band / T_rank`: how far the largest dropped trailing block is below
-    ///   it.
-    /// - `min kept |R_ii| / (√ε·|R_00|)`: how far the smallest kept pivot is
-    ///   above the Gram-squaring precision floor.
-    ///
-    /// It is `∞` when no term applies, for example at rank 0 with a zero Gram.
-    pub verdict_margin: f64,
-}
-
 /// Column-pivoted rank-revealing QR computed from the design's `p × p` Gram
 /// `G = AᵀA` (or penalty-augmented `AᵀA + SᵀS`) instead of from the tall
 /// `m × p` design itself.
@@ -2122,8 +2181,7 @@ pub struct RrqrFromGram {
 /// Take any square-root factor `F` with `FᵀF = G`. Running col-piv QR on `F`
 /// reproduces the pivot order and the rows of `R` (up to sign) that col-piv QR
 /// on the original `m × p` matrix would produce, because both see the same
-/// column geometry. This lets the joint identifiability rank verdict run in
-/// `O(p³)` instead of streaming all `m ≈ 2·10⁵` rows again.
+/// column geometry. It costs `O(p³)` instead of another pass over all rows.
 ///
 /// # Band
 ///
@@ -2133,25 +2191,23 @@ pub struct RrqrFromGram {
 /// `‖R‖_F = ‖F‖_F = ‖A‖_F`, so the band ([`PivotedQrRank`]) is the one the tall
 /// [`rrqr_with_permutation`] computes, up to the rounding of `G`.
 ///
-/// # Finite-precision guard
+/// # Finite precision
 ///
-/// Forming `G = AᵀA` squares the condition number, so a rank decision that sits
-/// right at the band could in principle flip. The returned `verdict_margin`
-/// lets the caller detect that case and re-confirm on the tall design. In the
-/// common well-separated case (full column rank, every trailing block orders of
-/// magnitude above the band, every pivot far above the Gram floor) the margin
-/// is large and the tall pass is not needed.
+/// Forming `G = AᵀA` squares the condition number. A singular value below
+/// `√ε·σ_max` is lost in the rounding of `G`, and the square root brings it back
+/// as a pivot near `√ε·σ_max`, so an exactly dependent column can count towards
+/// the rank (gam#933). Read the rank of a design from the design; the pivot
+/// order, which still places such a column last, does not depend on that cut.
 pub fn rrqr_from_gram_with_permutation<S: Data<Elem = f64>>(
     gram: &ArrayBase<S, Ix2>,
     m_rows: usize,
-) -> Result<RrqrFromGram, FaerLinalgError> {
+) -> Result<RrqrWithPermutation, FaerLinalgError> {
     let p = gram.ncols();
     if p == 0 {
-        return Ok(RrqrFromGram {
+        return Ok(RrqrWithPermutation {
             rank: 0,
             column_permutation: Vec::new(),
             rank_tol: 0.0,
-            verdict_margin: 0.0,
         });
     }
     if gram.nrows() != p {
@@ -2184,69 +2240,11 @@ pub fn rrqr_from_gram_with_permutation<S: Data<Elem = f64>>(
     // against the tall design's band.
     let faer_f = FaerArrayView::new(&f);
     let qr = ColumnPivotedQr::new(faer_f.as_ref());
-    let r = qr.thin_r();
-    let resolved = PivotedQrRank::of(r, m_rows)?;
-    let rank = resolved.rank;
-    let band = resolved.band;
-    let diag_len = r.nrows().min(r.ncols());
-    let pivots: Vec<f64> = (0..diag_len).map(|i| r[(i, i)].abs()).collect();
-    let leading_diag = pivots.first().copied().unwrap_or(0.0);
-    let column_permutation = qr.forward.clone();
-    // Margin: how far the verdict is from the cliff, on both sides.
-    // `T_{rank−1} > band ≥ T_rank` by the rank rule.
-    let kept_margin = if rank == 0 {
-        f64::INFINITY
-    } else {
-        resolved.trailing_norms[rank - 1] / band
-    };
-    // An exactly zero trailing block sits infinitely far below any band.
-    let dropped_tail = resolved.trailing_norms[rank];
-    let dropped_margin = if dropped_tail == 0.0 {
-        f64::INFINITY
-    } else {
-        band / dropped_tail
-    };
-    // Gram-squaring precision floor. Forming `G = XᵀX` collapses the bottom
-    // half of the spectrum. A true singular value below `√ε · σ_max` is lost in
-    // the rounding of `G`, because its squared value `σ² < ε·σ_max²` is below
-    // the rounding of `G`'s largest entries. The eigen square root then
-    // RESURRECTS it as a SPURIOUS pivot of magnitude `≈ √(ε·σ_max²) = √ε·σ_max`,
-    // orders of magnitude ABOVE the true σ and above the band.
-    //
-    // That artefact makes col-piv QR on `F` KEEP a column the tall (un-squared)
-    // QR would demote. An EXACTLY collinear alias (true σ = 0, so `σ² = 0`
-    // rounded up to `≈ ε·σ_max²`) shows up as a kept pivot near `√ε·leading`.
-    // That over-ranks the design and drops nothing. In gam#933, a
-    // callback-owned column aliased with a higher-priority anchor was never
-    // demoted, so the reduction never ran, and the MAP-uniqueness check then
-    // fired on the raw collinear joint design.
-    //
-    // `T_{rank−1} / band` does NOT catch this. The spurious pivot sits
-    // comfortably above the band, so that margin reports a falsely confident
-    // verdict. The honest test is whether the smallest KEPT pivot is itself
-    // near the Gram precision floor `√ε·leading`. If it is, the Gram path cannot
-    // distinguish it from a true zero, and the verdict MUST be re-confirmed on
-    // the full-precision tall design.
-    //
-    // Encode that as a third margin term `min_kept / (√ε·leading)`. A kept
-    // pivot in the floor regime then shrinks `verdict_margin` below the
-    // caller's threshold. For a genuinely full-rank design, every kept pivot is
-    // `≫ √ε·leading`, so this term is large and the fast path stays intact. A
-    // kept pivot implies a positive leading pivot, so this floor is positive
-    // wherever it divides.
-    let min_kept = pivots[..rank].iter().copied().fold(f64::INFINITY, f64::min);
-    let gram_precision_floor = f64::EPSILON.sqrt() * leading_diag;
-    let kept_floor_margin = if rank == 0 {
-        f64::INFINITY
-    } else {
-        min_kept / gram_precision_floor
-    };
-    let verdict_margin = kept_margin.min(dropped_margin).min(kept_floor_margin);
-    Ok(RrqrFromGram {
-        rank,
-        column_permutation,
-        rank_tol: band,
-        verdict_margin,
+    let resolved = PivotedQrRank::of(qr.thin_r(), m_rows)?;
+    Ok(RrqrWithPermutation {
+        rank: resolved.rank,
+        column_permutation: qr.forward.clone(),
+        rank_tol: resolved.band,
     })
 }
 
@@ -2255,10 +2253,29 @@ mod tests {
     use super::*;
     use ndarray::{array, s};
 
-    /// Local mirror of the audit's `JOINT_GRAM_RRQR_MIN_VERDICT_MARGIN` fallback
-    /// threshold, used only by the regression tests below to assert the verdict
-    /// margin lands on the correct side of the cliff. Kept in sync by value (1e3).
-    const JOINT_GRAM_RRQR_TRUST_MARGIN_FOR_TEST: f64 = 1.0e3;
+    /// `svd` falls back on this factorization, so it has to be the same one.
+    #[test]
+    fn the_svd_through_the_triangular_factor_is_the_direct_one() {
+        for (rows, cols) in [(11, 11), (17, 5), (5, 17)] {
+            let a = Array2::from_shape_fn((rows, cols), |(i, j)| {
+                ((3 * i + 7 * j + i * j) as f64).sin()
+            });
+            let (u, singular, vt) = svd_through_qr(a.view(), true, true).expect("through R");
+            let (u, vt) = (u.expect("left vectors"), vt.expect("right vectors"));
+            let (_, direct, _) = a.svd(false, false).expect("direct");
+            let rank = rows.min(cols);
+            assert_eq!((u.dim(), singular.len(), vt.dim()), ((rows, rank), rank, (rank, cols)));
+            let near = |got: &Array2<f64>, want: &Array2<f64>| {
+                got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-12)
+            };
+            assert!(near(&(&u * &singular).dot(&vt), &a), "{rows} x {cols}: U S V' is not A");
+            assert!(near(&u.t().dot(&u), &Array2::eye(rank)), "{rows} x {cols}: U");
+            assert!(near(&vt.dot(&vt.t()), &Array2::eye(rank)), "{rows} x {cols}: V");
+            for (got, want) in singular.iter().zip(&direct) {
+                assert!((got - want).abs() < 1e-12, "{rows} x {cols}: {got} against {want}");
+            }
+        }
+    }
 
     fn sorted_spectrum(values: &Diag<f64>) -> Vec<f64> {
         let column = values.as_ref().column_vector();
@@ -2387,6 +2404,47 @@ mod tests {
 
         let singular = Mat::from_fn(2, 2, |i, j| [[1.0, 2.0], [2.0, 4.0]][i][j]);
         assert_eq!(FaerLu::new(singular.as_ref()).err(), Some(1));
+    }
+
+    /// Two equal columns share their coefficient, and a row of weight `1e12` leaves the fit of the
+    /// light rows its digits, wherever it stands.
+    #[test]
+    fn the_shortest_least_squares_solution_keeps_the_light_rows() {
+        let light = array![
+            [1.0, 1.0, 0.0, 2.0],
+            [1.0, 1.0, 1.0, -1.0],
+            [1.0, 1.0, 2.0, 0.5],
+            [1.0, 1.0, 3.0, 3.0],
+        ];
+        let expected = array![1.5, 1.5, -2.0, 0.25];
+        for heavy_first in [false, true] {
+            let mut a = Array2::<f64>::zeros((5, 4));
+            let mut b = Array1::<f64>::zeros(5);
+            let (at, tie) = if heavy_first { (1, 0) } else { (0, 4) };
+            a.slice_mut(s![at..at + 4, ..]).assign(&light);
+            b.slice_mut(s![at..at + 4]).assign(&light.dot(&expected));
+            // `x_2 + 8 x_3 = 0` holds for the expected solution, so its weight changes nothing.
+            a[[tie, 2]] = 1e12;
+            a[[tie, 3]] = 8e12;
+            let fit = shortest_least_squares(&a, &b, &Array1::ones(4)).expect("a finite system");
+            assert_eq!(fit.range.ncols(), 3, "rank with the heavy row first: {heavy_first}");
+            for (found, wanted) in fit.solution.iter().zip(&expected) {
+                assert!(
+                    (found - wanted).abs() < 1e-12,
+                    "{} with the heavy row first: {heavy_first}",
+                    fit.solution
+                );
+            }
+            let gram = fit.range.t().dot(&fit.range);
+            for ((i, j), value) in gram.indexed_iter() {
+                assert!((value - f64::from(u8::from(i == j))).abs() < 1e-14, "{gram}");
+            }
+            for ((row, j), value) in fit.range.dot(&fit.factor).indexed_iter() {
+                let wanted = a[[row, fit.order[j]]];
+                let size = if row == tie { 1e13 } else { 1.0 };
+                assert!((value - wanted).abs() < 1e-13 * size, "{value} for {wanted} in row {row}");
+            }
+        }
     }
 
     #[test]
@@ -2564,16 +2622,10 @@ mod tests {
         );
     }
 
-    /// gam#933 regression: the Gram-squared RRQR must NOT silently over-rank an
-    /// EXACTLY collinear design. The invariant is: either the Gram path finds the
-    /// correct rank (3) by itself — because the precision-floor logic demotes the
-    /// spurious near-zero pivot before it reaches the kept set — OR, if it
-    /// over-ranks (reports 4), the `verdict_margin` must collapse below the
-    /// caller's fallback threshold so the full-precision tall path is used
-    /// instead. Both outcomes prevent the original gam#933 bug (silent rank=4
-    /// with high-confidence margin that the caller trusts without verification).
+    /// An exactly duplicated column comes last in the Gram-driven pivot order
+    /// (gam#933): the caller names redundant columns by that order.
     #[test]
-    fn gram_rrqr_flags_low_margin_on_exact_collinearity_so_caller_falls_back() {
+    fn gram_rrqr_places_an_exact_duplicate_last() {
         // Joint design [1, x | x, x²] with x ∈ [-1, 1]: columns 1 and 2 are an
         // EXACT duplicate (the #933 callback-owned alias), so the true rank is 3.
         let n = 48usize;
@@ -2592,36 +2644,17 @@ mod tests {
         let tall = rrqr_with_permutation(&a).expect("tall RRQR should succeed");
         assert_eq!(tall.rank, 3, "tall RRQR must demote the exact alias");
 
-        // The Gram-squared RRQR must satisfy the gam#933 invariant:
-        //   rank == 3 (correct result)  OR  verdict_margin < threshold (force fallback)
-        //
-        // The precision-floor margin term was designed to catch the case where
-        // squaring the spectrum resurrects a spurious kept pivot near √ε·σ_max.
-        // When the eigen-square-root approach correctly demotes that pivot
-        // (yielding rank=3 without spurious kept columns), the margin is
-        // legitimately high — trusting the Gram result is then safe and correct.
-        // When it over-ranks (rank=4), the floor margin must be low so the
-        // caller falls back to the tall RRQR and gets the right answer.
         let unit = Array1::<f64>::ones(n);
         let gram = fast_xt_diag_x_with_parallelism(&a, &unit, faer::get_global_parallelism());
         let gram_rrqr =
             rrqr_from_gram_with_permutation(&gram, n).expect("Gram RRQR should succeed");
-        let ok =
-            gram_rrqr.rank == 3 || gram_rrqr.verdict_margin < JOINT_GRAM_RRQR_TRUST_MARGIN_FOR_TEST;
-        assert!(
-            ok,
-            "gam#933: Gram RRQR must either find correct rank=3 OR signal low margin \
-             (< {:.0e}) to force the tall fallback; got rank={} margin={:.3e}",
-            JOINT_GRAM_RRQR_TRUST_MARGIN_FOR_TEST, gram_rrqr.rank, gram_rrqr.verdict_margin,
-        );
+        let last = gram_rrqr.column_permutation[3];
+        assert!(last == 1 || last == 2, "a copy of x must come last, got column {last}");
     }
 
-    /// Companion to the regression above: a genuinely full-rank, moderately
-    /// conditioned design must keep a LARGE Gram verdict margin so the fast Gram
-    /// path is retained (the precision-floor term must not trip on real, small-
-    /// but-nonzero singular values).
+    /// A full-rank, moderately conditioned design keeps every column.
     #[test]
-    fn gram_rrqr_keeps_high_margin_on_full_rank_design() {
+    fn gram_rrqr_keeps_every_column_of_a_full_rank_design() {
         let n = 200usize;
         let p = 5usize;
         let mut a = Array2::<f64>::zeros((n, p));
@@ -2639,11 +2672,6 @@ mod tests {
         let gram_rrqr =
             rrqr_from_gram_with_permutation(&gram, n).expect("Gram RRQR should succeed");
         assert_eq!(gram_rrqr.rank, p, "full-rank design must keep all columns");
-        assert!(
-            gram_rrqr.verdict_margin >= JOINT_GRAM_RRQR_TRUST_MARGIN_FOR_TEST,
-            "full-rank design must keep a high margin (fast Gram path); got {:.3e}",
-            gram_rrqr.verdict_margin,
-        );
     }
 
     /// gam#4045: the rank is the number of trailing blocks of `R̂` above the
@@ -3079,12 +3107,6 @@ mod eigh_ordering_contract_tests {
     /// entirely, and return a basis that is not stable under the perturbation the
     /// function is named for. A silent wrong answer, from a dependency upgrade,
     /// with no test between it and the fit.
-    ///
-    /// Measured 2026-09-05 while attributing 1,383,210 `eigh` calls in one hung
-    /// SAE test: the exact-A spectral block is one of the two callers the native
-    /// stacks caught in the act, reached from `terminal_exact_newton_polish` ->
-    /// `materialize_exact_stationarity_geometry` -> `exact_hessian_spectral_block`.
-    /// The other is `gam_solve::arrow_schur::factorization::row_sub_floor_null_directions`.
     #[test]
     fn eigh_returns_eigenvalues_in_ascending_order() {
         fn hashed_unit(seed: u64) -> f64 {

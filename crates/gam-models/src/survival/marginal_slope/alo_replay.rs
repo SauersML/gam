@@ -9,6 +9,7 @@
 use super::*;
 use crate::bms::exact_runtime_from_saved;
 use crate::inference::model::{SavedAnchorKind, SavedCompiledFlexBlock};
+use gam_solve::inference::alo::{AloRowGeometry, AloRowProgram};
 
 pub struct SurvivalMarginalSlopeSavedAloReplayInput<'a> {
     pub design_entry: &'a DesignMatrix,
@@ -48,10 +49,8 @@ pub struct SurvivalMarginalSlopeSavedAloReplayInput<'a> {
     pub slope_beta: &'a Array1<f64>,
     pub score_warp_beta: Option<&'a Array1<f64>>,
     pub link_deviation_beta: Option<&'a Array1<f64>>,
-    pub influence_beta: Option<&'a Array1<f64>>,
     pub score_warp_runtime: Option<&'a SavedCompiledFlexBlock>,
     pub link_deviation_runtime: Option<&'a SavedCompiledFlexBlock>,
-    pub influence_design: Option<&'a Array2<f64>>,
     pub gaussian_frailty_sd: Option<f64>,
     /// The latent measure the saved fit integrated against (gam#2923). A
     /// declared empirical law is replayed by the anchored frame, exactly as the
@@ -70,16 +69,9 @@ pub struct SurvivalMarginalSlopeSavedAloReplayInput<'a> {
     pub local_law_conditioning: Option<&'a Array2<f64>>,
 }
 
-#[derive(Clone, Debug)]
-pub struct SurvivalMarginalSlopeSavedAloRowGeometry {
-    pub nll_score: Array1<f64>,
-    pub observed_hessian: Array2<f64>,
-    pub coordinate_values: Array1<f64>,
-}
-
-#[derive(Clone, Debug)]
 pub struct SurvivalMarginalSlopeSavedAloReplay {
-    pub rows: Vec<SurvivalMarginalSlopeSavedAloRowGeometry>,
+    /// A row's likelihood, every raw coefficient of which is its own coordinate.
+    pub row: AloRowProgram,
     pub block_dimensions: Vec<usize>,
 }
 
@@ -256,19 +248,6 @@ fn validate_replay_input(
             "saved survival marginal-slope ALO timewiggle tail exceeds time beta".to_string(),
         );
     }
-    match (input.influence_beta, input.influence_design) {
-        (None, None) => {}
-        (Some(beta), Some(design))
-            if !beta.is_empty()
-                && design.dim() == (n, beta.len())
-                && design.iter().all(|value| value.is_finite()) => {}
-        _ => {
-            return Err(
-                "saved survival marginal-slope ALO influence beta/design are inconsistent"
-                    .to_string(),
-            );
-        }
-    }
     for (label, runtime, beta) in [
         (
             "score-warp",
@@ -422,13 +401,12 @@ pub fn replay_saved_survival_marginal_slope_alo(
         slope_layout,
         score_warp,
         link_dev,
-        influence_absorber: input.influence_design.cloned(),
         time_linear_constraints: None,
         time_wiggle_knots: input.time_wiggle_knots.cloned(),
         time_wiggle_degree: input.time_wiggle_degree,
         time_wiggle_ncols: input.time_wiggle_ncols,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let mut block_states = vec![
         ParameterBlockState {
@@ -453,15 +431,8 @@ pub fn replay_saved_survival_marginal_slope_alo(
             eta: Array1::zeros(n),
         });
     }
-    if let (Some(beta), Some(design)) = (input.influence_beta, input.influence_design) {
-        block_states.push(ParameterBlockState {
-            beta: beta.clone(),
-            eta: design.dot(beta),
-        });
-    }
 
     let slices = block_slices(&family, &block_states);
-    let composition = family.row_composition(&block_states)?;
     let coordinate_values = Array1::from_iter(
         block_states
             .iter()
@@ -474,26 +445,22 @@ pub fn replay_saved_survival_marginal_slope_alo(
             slices.total,
         ));
     }
-    let mut rows = Vec::with_capacity(n);
-    for row in 0..n {
-        if input.prior_weights[row] == 0.0 {
-            rows.push(SurvivalMarginalSlopeSavedAloRowGeometry {
-                nll_score: Array1::zeros(slices.total),
-                observed_hessian: Array2::zeros((slices.total, slices.total)),
-                coordinate_values: coordinate_values.clone(),
-            });
-            continue;
-        }
-        let (nll_score, observed_hessian) = composition.row_score_hessian(row)?;
-        rows.push(SurvivalMarginalSlopeSavedAloRowGeometry {
+    let block_dimensions = block_states.iter().map(|state| state.beta.len()).collect();
+    let row = move |row: usize| -> Result<AloRowGeometry, String> {
+        let (nll_score, observed_hessian) = if family.weights[row] == 0.0 {
+            (Array1::zeros(slices.total), Array2::zeros((slices.total, slices.total)))
+        } else {
+            family.row_composition(&block_states)?.row_score_hessian(row)?
+        };
+        Ok(AloRowGeometry {
             nll_score,
             observed_hessian,
             coordinate_values: coordinate_values.clone(),
-        });
-    }
+        })
+    };
     Ok(SurvivalMarginalSlopeSavedAloReplay {
-        rows,
-        block_dimensions: block_states.iter().map(|state| state.beta.len()).collect(),
+        row: Box::new(row),
+        block_dimensions,
     })
 }
 
@@ -561,16 +528,14 @@ mod tests {
                 slope_beta: &slope_beta,
                 score_warp_beta: None,
                 link_deviation_beta: None,
-                influence_beta: None,
                 score_warp_runtime: None,
                 link_deviation_runtime: None,
-                influence_design: None,
                 gaussian_frailty_sd: None,
                 latent_measure: None,
                 local_law_conditioning: None,
             })
             .expect("rigid saved survival row replays");
-        let row = &replay.rows[1];
+        let row = (replay.row)(1).expect("row 1");
         let mills0 = normal_pdf(-q0) / normal_cdf(-q0);
         let mills1 = normal_pdf(-q1) / normal_cdf(-q1);
         let score0 = -weight * mills0;

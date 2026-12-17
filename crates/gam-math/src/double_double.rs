@@ -1,12 +1,12 @@
 //! Double-double arithmetic in binary64: the one owner of it in gam-math (#2946).
 //!
-//! A [`DoubleDouble`] is a pair `high + low` formed by error-free transformations, and it carries no bound.
-//! `BoundedDoubleDouble`, beside the tests of `probability::normal_table`, pairs one with `rounding`, a rigorous upper
-//! bound on `|high + low − exact|`, where `exact` is the value its operations would give on exact inputs.
+//! A [`DoubleDouble`] is a pair `high + low` formed by error-free transformations, and it carries no bound. The proofs
+//! in `probability::normal_table`'s tests pair one with `rounding`, a rigorous upper bound on `|high + low − exact|`,
+//! where `exact` is the value the operations that formed it would give on exact inputs.
 //!
 //! Every bound here rests only on IEEE-754 binary64 semantics under round-to-nearest, with no overflow:
 //! - [`DoubleDouble::two_sum`] (Knuth, *TAOCP* Vol. 2, §4.2.2; Møller 1965) gives `s + t = a + b` exactly.
-//! - [`two_product`] forms `p = fl(ab)` and `e = fma(a, b, −p)`. The fused multiply-add is correctly rounded, so
+//! - A fused product forms `p = fl(ab)` and `e = fma(a, b, −p)`. The fused multiply-add is correctly rounded, so
 //!   `|p + e − ab|` is at most `η/2` with `η = 2⁻¹⁰⁷⁴`, and zero while `|ab| ≥ 2⁻⁹⁷⁰`.
 //! - Any other correctly rounded `+ − × ÷ √` errs by at most `u·|x| + η/2` of its exact result `x`, with `u = ε/2`.
 //!   Against the computed result that is at most `u·|fl(x)|/(1 − u) + η/2`.
@@ -46,16 +46,6 @@ impl DoubleDouble {
             high: sum,
             low: (a - (sum - virtual_b)) + (b - virtual_b),
         }
-    }
-}
-
-/// `p = fl(ab)` and the remainder `e = fma(a, b, −p)`: `|p + e − ab| ≤ η/2`.
-#[inline(always)]
-pub(crate) fn two_product(a: f64, b: f64) -> DoubleDouble {
-    let product = a * b;
-    DoubleDouble {
-        high: product,
-        low: a.mul_add(b, -product),
     }
 }
 

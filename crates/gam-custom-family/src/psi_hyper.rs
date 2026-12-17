@@ -174,7 +174,24 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         hyper_layout.as_ref(),
         &inner,
     )?;
-    let mode = ModeCurvature::at(family, &inner, specs, options)?;
+    let solved = ModeCurvature::at(family, &inner, specs, options)?;
+    // gam#2748: from here on `family` and `mode` have the curvature the criterion reads.
+    let criterion_family = family.criterion_curvature_family();
+    let (stationarity, mode) = match criterion_family.as_ref() {
+        Some(criterion) => {
+            let (remainder, mode) = StationarityRemainder::between(
+                family,
+                criterion,
+                &solved,
+                specs,
+                &hyper_layout,
+                options,
+            )?;
+            (Some(remainder), mode)
+        }
+        None => (None, solved),
+    };
+    let family = criterion_family.as_ref().unwrap_or(family);
     let jeffreys = match inner.jeffreys.take() {
         Some(term) => Some(OuterJeffreys::new(family, &inner.block_states, specs, term)?),
         // The mode was priced before, and that evaluation took the term.
@@ -207,7 +224,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
     } else {
         None
     };
-    let drifts = mode.drifts(family, specs);
+    let drifts = JointDerivProvider { stationarity, ..mode.drifts(family, specs) };
     let mut result = joint_outer_evaluate(
         &inner,
         &per_block,

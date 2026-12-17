@@ -197,7 +197,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         specs: &[ParameterBlockSpec],
         states: &[ParameterBlockState],
         log_likelihood: f64,
-        penalty_value: f64,
+        block_penalties: Option<&[f64]>,
         s_lambdas: &[Array2<f64>],
     ) -> Result<Option<CoefficientModeRefusal>, String> {
         let geometry = FrozenTimeGeometry::new(self)?;
@@ -208,26 +208,12 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             states,
             s_lambdas,
             log_likelihood,
-            penalty_value,
+            block_penalties,
         )?;
         log::debug!("[survival-marginal-slope] frozen-time certificate {verdict:?}");
         Ok(verdict
             .refusal_reason()
             .map(|reason| CoefficientModeRefusal::NotIdentified { reason }))
-    }
-
-    fn persistent_warm_start_fingerprint(
-        &self,
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Option<String> {
-        if !parameter_block_specs_match_rows(specs, self.n)
-            || !options.inner_tol.is_finite()
-            || options.inner_tol <= 0.0
-        {
-            return None;
-        }
-        self.likelihood_fingerprint().ok()
     }
 
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {

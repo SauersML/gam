@@ -1,50 +1,61 @@
 //! Select a topology by fitting every candidate and ranking their evidence (#2899 P10).
 //!
-//! Each candidate fills the formula's `s(..., bs=auto)` term. The column of that term may be a
-//! latent coordinate, which then lives where the candidate's smooth does.
+//! Each candidate fills the formula's `s(..., bs=auto)` term.
 //!
-//! The candidate loop, the per-candidate formula and request, the fits, the evidence each
-//! fitted model publishes and the ranking all happen here.
+//! Candidates rank on the comparable score that each fitted model's summary publishes.
 
 use gam_data::EncodedDataset;
 use gam_models::fit_orchestration::{FitConfig, WorkflowError, fit_required_columns};
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::inference::saved_summary::saved_model_summary;
-use gam_solve::{
-    TopologyCandidateEvidence, TopologyCandidateFailure, TopologyCandidateFailureStage,
-    TopologyCandidateOutcome, TopologyCandidateSelectionResult, TopologySelectionScoreKind,
-    TopologySelectionScoreScale, select_topology_candidate_lifecycle,
-};
+use gam_terms::inference::formula_dsl::{column_reference, formula_text, parse_formula};
 use gam_terms::topology::{AutoSmooth, Topology, TopologyCandidate};
 
-/// What a selection fits.
-pub struct TopologySelectionRequest<'a> {
-    /// The formula; its `s(..., bs=auto)` term is each candidate's to fill. A
-    /// response column name alone stands for `response ~ s(<columns>, bs=auto)` over
-    /// every column that the fit does not already use.
-    pub formula: &'a str,
-    /// The candidates by name. `None` is every named topology that takes the number of
-    /// columns of the `bs=auto` term.
-    pub candidates: Option<Vec<(String, TopologyCandidate)>>,
-    pub score_kind: TopologySelectionScoreKind,
-    pub score_scale: TopologySelectionScoreScale,
-    /// The scalar fit request document every candidate is fitted with.
-    pub config_json: Option<&'a str>,
+/// A fitted candidate and its evidence in nats; the lowest score wins.
+pub struct RankedTopology {
+    pub name: String,
+    /// The model's criterion, normalized over its penalty null space.
+    pub score: f64,
+    pub model: FittedModel,
 }
 
-/// A completed topology selection.
+/// Where a candidate dropped out of the ranking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopologyCandidateFailureStage {
+    Assembly,
+    Fit,
+    Evidence,
+}
+
+impl TopologyCandidateFailureStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Assembly => "assembly",
+            Self::Fit => "fit",
+            Self::Evidence => "evidence",
+        }
+    }
+}
+
+/// A candidate that could not be ranked, and why.
+pub struct FailedTopology {
+    pub name: String,
+    pub stage: TopologyCandidateFailureStage,
+    pub message: String,
+    /// The typed error of a failed fit, with the resume evidence it carries.
+    pub error: Option<WorkflowError>,
+}
+
+/// A completed topology selection, best first.
 pub struct TopologySelection {
-    pub result: TopologyCandidateSelectionResult,
-    /// The fitted model of every candidate that ranks, by name.
-    pub fits: Vec<(String, FittedModel)>,
-    /// The typed error of every candidate whose fit failed, by name, so a front door can
-    /// surface the resume evidence it carries.
-    pub fit_errors: Vec<(String, WorkflowError)>,
+    pub ranked: Vec<RankedTopology>,
+    pub failures: Vec<FailedTopology>,
 }
 
 /// `response ~ s(<columns>, bs=auto)` over the columns of `dataset` that neither the
-/// response nor `config` (weights, offset, ...) reads.
+/// response nor `config` (weights, offset, ...) reads, by the rule the automatic `.` term
+/// follows ([`fit_required_columns`]).
 pub(crate) fn auto_topology_formula(
     dataset: &EncodedDataset,
     response: &str,
@@ -54,88 +65,63 @@ pub(crate) fn auto_topology_formula(
     if !dataset.headers.iter().any(|name| name == response) {
         return Err(format!("response column {response:?} not found in data"));
     }
-    let parsed = gam_terms::inference::formula_dsl::parse_formula(&format!("{response} ~ 1"))
-        .map_err(|error| error.to_string())?;
+    let parsed =
+        parse_formula(&formula_text(response, "1")?).map_err(|error| error.to_string())?;
     let used = fit_required_columns(&parsed, &config.clone().resolve()?)
         .map_err(|error| error.to_string())?;
-    let features: Vec<&str> = dataset
+    let features = dataset
         .headers
         .iter()
         .filter(|name| !used.contains(*name))
-        .map(String::as_str)
-        .collect();
+        .map(|name| column_reference(name))
+        .collect::<Result<Vec<_>, _>>()?;
     if features.is_empty() {
         return Err("topology selection needs at least one column to smooth".to_string());
     }
-    Ok(format!("{response} ~ s({}, bs=auto)", features.join(", ")))
+    formula_text(response, &format!("s({}, bs=auto)", features.join(", ")))
 }
 
-fn failure(
-    name: &str,
-    stage: TopologyCandidateFailureStage,
-    message: String,
-    evidence_at_failure: Option<f64>,
-) -> TopologyCandidateOutcome {
-    TopologyCandidateOutcome::Failed(TopologyCandidateFailure {
-        name: name.to_string(),
-        stage,
-        message,
-        evidence_at_failure,
-    })
-}
-
-/// The evidence a candidate's fitted model publishes, read under the one field each is
-/// published as; the error carries the criterion when the model published one.
-fn candidate_evidence(
-    name: &str,
-    model: &FittedModel,
-    n_obs: usize,
-) -> Result<TopologyCandidateEvidence, (String, Option<f64>)> {
-    let summary = saved_model_summary(model).map_err(|error| (error.to_string(), None))?;
-    let raw_reml = summary.raw_reml_score.ok_or_else(|| {
-        (
-            format!(
-                "the candidate publishes no criterion: {}",
-                summary.reml_score_unavailable.unwrap_or("no reason recorded")
-            ),
-            None,
-        )
-    })?;
-    let effective_dim = summary
-        .edf_total
-        .ok_or_else(|| ("the candidate summary publishes no edf_total".to_string(), Some(raw_reml)))?;
-    Ok(TopologyCandidateEvidence {
-        name: name.to_string(),
-        raw_reml,
-        laml: None,
-        null_dim: summary.null_dim,
-        null_space_logdet: summary.null_space_logdet,
-        effective_dim,
-        basis_size: summary.coefficients.len(),
-        n_obs,
+/// The candidates share the formula's constraints, so their scores rank them even where the
+/// summary publishes none for the comparison with other models.
+pub(crate) fn comparable_score(model: &FittedModel) -> Result<f64, String> {
+    if let Some(fit) = model.unified()
+        && let Some(score) = fit.normalized_reml_score()?
+    {
+        return Ok(score);
+    }
+    let summary = saved_model_summary(model).map_err(|error| error.to_string())?;
+    summary.reml_score.ok_or_else(|| {
+        let reason = summary.reml_score_unavailable.unwrap_or("no reason recorded");
+        format!("the fit has no score to compare: {reason}")
     })
 }
 
 /// Fit every candidate and rank their evidence.
 ///
+/// `formula` has the `s(..., bs=auto)` term that each candidate fills. A response column name
+/// alone stands for `response ~ s(<columns>, bs=auto)` over every column that the fit does not
+/// already use. Without `candidates`, every named topology that takes the term's number of columns
+/// is one. `config_json` is the fit request document of every candidate.
+///
 /// One complete converged fit per candidate: no screening pass and no survivor
 /// truncation can change the winner. A candidate that cannot be assembled, whose fit
-/// fails, or whose evidence is unusable is a failed outcome beside the others. Candidate
-/// order is kept end to end; the lifecycle breaks exact ties by it.
+/// fails, or whose model has no comparable score is a failure beside the others. Exact ties
+/// keep the order of the candidates.
 pub fn select_topology(
     dataset: &EncodedDataset,
-    request: TopologySelectionRequest<'_>,
+    formula: &str,
+    candidates: Option<Vec<(String, TopologyCandidate)>>,
+    config_json: Option<&str>,
 ) -> Result<TopologySelection, String> {
-    let config = gam_models::fit_request::parse_fit_config_json(request.config_json)?;
-    let formula = if request.formula.contains('~') {
-        request.formula.to_string()
+    let config = gam_models::fit_request::parse_fit_config_json(config_json)?;
+    let formula = if formula.contains('~') {
+        formula.to_string()
     } else {
-        auto_topology_formula(dataset, request.formula, &config)?
+        auto_topology_formula(dataset, formula, &config)?
     };
-    let n_obs = dataset.values.nrows();
     let auto = AutoSmooth::find(&formula)?
         .ok_or_else(|| "a topology race needs an s(..., bs=auto) term in the formula".to_string())?;
-    let candidates = request.candidates.unwrap_or_else(|| {
+    let candidates = candidates.unwrap_or_else(|| {
         Topology::ALL
             .into_iter()
             .filter(|topology| topology.takes(auto.columns()))
@@ -154,57 +140,31 @@ pub fn select_topology(
             candidates.len()
         ));
     }
-    let mut outcomes = Vec::with_capacity(candidates.len());
-    let mut fits = Vec::with_capacity(candidates.len());
-    let mut fit_errors = Vec::new();
+    let mut ranked = Vec::with_capacity(candidates.len());
+    let mut failures = Vec::new();
     for (name, candidate) in candidates {
+        let mut fail = |name, stage, message, error| {
+            failures.push(FailedTopology { name, stage, message, error });
+        };
         let formula = match auto.fill(&candidate) {
             Ok(formula) => formula,
             Err(message) => {
-                outcomes.push(failure(
-                    &name,
-                    TopologyCandidateFailureStage::Assembly,
-                    message,
-                    None,
-                ));
+                fail(name, TopologyCandidateFailureStage::Assembly, message, None);
                 continue;
             }
         };
-        match fit_formula_to_payload(formula, dataset, &config) {
-            Ok(payload) => {
-                let model = FittedModel::from_payload(payload);
-                match candidate_evidence(&name, &model, n_obs) {
-                    Ok(evidence) => {
-                        outcomes.push(TopologyCandidateOutcome::Fitted(evidence));
-                        fits.push((name, model));
-                    }
-                    Err((message, evidence_at_failure)) => outcomes.push(failure(
-                        &name,
-                        TopologyCandidateFailureStage::Evidence,
-                        message,
-                        evidence_at_failure,
-                    )),
-                }
-            }
+        let model = match fit_formula_to_payload(formula, dataset, &config) {
+            Ok(payload) => FittedModel::from_payload(payload),
             Err(error) => {
-                outcomes.push(failure(
-                    &name,
-                    TopologyCandidateFailureStage::Fit,
-                    error.to_string(),
-                    None,
-                ));
-                fit_errors.push((name, error));
+                fail(name, TopologyCandidateFailureStage::Fit, error.to_string(), Some(error));
+                continue;
             }
+        };
+        match comparable_score(&model) {
+            Ok(score) => ranked.push(RankedTopology { name, score, model }),
+            Err(message) => fail(name, TopologyCandidateFailureStage::Evidence, message, None),
         }
     }
-    let result = select_topology_candidate_lifecycle(
-        outcomes,
-        request.score_kind,
-        request.score_scale,
-    )?;
-    Ok(TopologySelection {
-        result,
-        fits,
-        fit_errors,
-    })
+    ranked.sort_by(|first, second| first.score.total_cmp(&second.score));
+    Ok(TopologySelection { ranked, failures })
 }

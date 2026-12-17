@@ -1,18 +1,26 @@
 #![cfg(test)]
-//! The design-motion terms of a family with likelihood rows against Richardson
-//! differences of the quantity one order below, starting from the log-likelihood;
-//! a row subsample against reweighted rows; an implicit design against its dense
-//! matrix; and the outer Hessian they enter against differences of its gradient.
+//! The design-motion terms of every family with likelihood rows against
+//! Richardson differences of the quantity one order below, starting from the
+//! log-likelihood; a row subsample against reweighted rows; an implicit design
+//! against its dense matrix; and the outer Hessian they enter against
+//! differences of its gradient.
+
 use super::*;
 use crate::custom_family::{CustomFamilyHyperLayout, EmbeddedImplicitPsiDerivativeOperator};
 use gam_problem::EvalMode;
+use crate::survival::location_scale::{
+    ResidualDistribution, SurvivalLocationScaleFamily, residual_distribution_inverse_link,
+};
 use gam_terms::basis::{ImplicitDesignPsiDerivative, initializewiggle_knots_from_seed};
 
 const N: usize = 12;
 const PT: usize = 3;
+const PLS: usize = 2;
+/// Large enough that σ = b + exp(η) is far from exp(η).
+const SIGMA_FLOOR: f64 = 0.2;
 
-fn design(columns: usize, phase: f64) -> Array2<f64> {
-    Array2::from_shape_fn((N, columns), |(i, j)| {
+fn design(rows: usize, columns: usize, phase: f64) -> Array2<f64> {
+    Array2::from_shape_fn((rows, columns), |(i, j)| {
         0.5 * (phase + 0.37 * i as f64 + 1.3 * j as f64).sin()
     })
 }
@@ -26,17 +34,17 @@ struct MovingBlock {
 
 impl MovingBlock {
     fn new(columns: usize, axes: usize, phase: f64) -> Self {
+        Self::stacked(1, columns, axes, phase)
+    }
+
+    /// A design of `copies` copies of the rows.
+    fn stacked(copies: usize, columns: usize, axes: usize, phase: f64) -> Self {
+        let design = |shift: f64| design(copies * N, columns, phase + shift);
         Self {
-            base: design(columns, phase),
-            first: (0..axes)
-                .map(|a| design(columns, phase + 2.1 + a as f64))
-                .collect(),
+            base: design(0.0),
+            first: (0..axes).map(|a| design(2.1 + a as f64)).collect(),
             second: (0..axes)
-                .map(|a| {
-                    (0..axes)
-                        .map(|b| design(columns, phase + 5.3 + (a + b) as f64))
-                        .collect()
-                })
+                .map(|a| (0..axes).map(|b| design(5.3 + (a + b) as f64)).collect())
                 .collect(),
         }
     }
@@ -111,13 +119,15 @@ fn column(vector: &Array1<f64>) -> Array2<f64> {
     vector.clone().insert_axis(Axis(1))
 }
 
-/// A family as a function of its case weights, with predictor designs that ψ
-/// move. `warp` is the wiggle's basis at the states of the predictor blocks.
+/// A family as a function of its case weights and predictor designs, which ψ
+/// move. `warp` is the wiggle's basis at the states of the predictor blocks, and
+/// `third_direction` says that the family has the terms along every axis.
 struct Case<'a, F> {
-    build: &'a dyn Fn(Array1<f64>) -> F,
+    build: &'a dyn Fn(Array1<f64>, &[Array2<f64>]) -> F,
     predictors: Vec<MovingBlock>,
     warp: Option<&'a dyn Fn(&F, &[ParameterBlockState]) -> Array2<f64>>,
     beta: Array1<f64>,
+    third_direction: bool,
 }
 
 impl<F: CustomFamily> Case<'_, F> {
@@ -193,10 +203,13 @@ impl<F: CustomFamily> Case<'_, F> {
     }
 
     fn check_against_differences(&self) {
-        let family = (self.build)(case_weights());
         let full = BlockwiseFitOptions::default();
+        let family_at = |psi: &[f64]| (self.build)(case_weights(), &self.designs(psi));
+        let workspace_at = |psi: &[f64], beta: &Array1<f64>| {
+            self.workspace(&family_at(psi), psi, beta, &full)
+        };
         let first = |a: usize, psi: &[f64], beta: &Array1<f64>| {
-            self.workspace(&family, psi, beta, &full)
+            workspace_at(psi, beta)
                 .first_order_terms(a)
                 .expect("first order")
                 .expect("the ψ moves a design")
@@ -208,14 +221,20 @@ impl<F: CustomFamily> Case<'_, F> {
         };
         let origin = vec![0.0; self.axes()];
         let beta = &self.beta;
-        let workspace = self.workspace(&family, &origin, beta, &full);
+        let workspace = workspace_at(&origin, beta);
         let direction = self.direction();
+        let along_beta = |j: usize, h: f64| {
+            let mut moved = beta.clone();
+            moved[j] += h;
+            workspace_at(&origin, &moved)
+        };
         for a in 0..self.axes() {
             let terms = first(a, &origin, beta);
             assert_close(
                 &scalar(terms.objective_psi),
                 &richardson(|h| {
-                    let states = self.states(&family, &self.designs(&along(a, h)), beta);
+                    let (family, designs) = (family_at(&along(a, h)), self.designs(&along(a, h)));
+                    let states = self.states(&family, &designs, beta);
                     scalar(-family.log_likelihood_only(&states).expect("log-likelihood"))
                 }),
                 1e-7,
@@ -223,9 +242,8 @@ impl<F: CustomFamily> Case<'_, F> {
             );
             for j in 0..beta.len() {
                 let moved = |h: f64| {
-                    let mut moved = beta.clone();
-                    moved[j] += h;
-                    first(a, &origin, &moved)
+                    let terms = along_beta(j, h).first_order_terms(a).expect("first order");
+                    terms.expect("the ψ moves a design")
                 };
                 assert_close(
                     &scalar(1.0 + terms.score_psi[j]),
@@ -266,6 +284,35 @@ impl<F: CustomFamily> Case<'_, F> {
                     1e-6,
                     &format!("second Hessian along {a}, {b}"),
                 );
+                if !self.third_direction {
+                    continue;
+                }
+                let every_axis = workspace
+                    .second_order_hessian_directional_derivative_all_beta_axes(a, b)
+                    .expect("second Hessian along every axis")
+                    .expect("both ψ move a design");
+                for (j, got) in every_axis.iter().enumerate() {
+                    assert_close(
+                        got,
+                        &richardson(|h| second_order(&*along_beta(j, h), a, b).hessian_psi_psi),
+                        1e-6,
+                        &format!("second Hessian along {a}, {b} and coefficient {j}"),
+                    );
+                }
+            }
+            if self.third_direction {
+                let every_axis = workspace
+                    .hessian_second_directional_derivative_all_beta_axes(a, &direction)
+                    .expect("Hessian drift along every axis")
+                    .expect("the ψ moves a design");
+                for (j, got) in every_axis.iter().enumerate() {
+                    assert_close(
+                        got,
+                        &richardson(|h| drift(&*along_beta(j, h), a, &direction)),
+                        1e-6,
+                        &format!("Hessian drift along {a} and coefficient {j}"),
+                    );
+                }
             }
         }
     }
@@ -297,7 +344,8 @@ impl<F: CustomFamily> Case<'_, F> {
         let origin = vec![0.0; self.axes()];
         let [got, want] = [(case_weights(), sampled), (reweighted, BlockwiseFitOptions::default())]
             .map(|(weights, options)| {
-                self.workspace(&(self.build)(weights), &origin, &self.beta, &options)
+                let family = (self.build)(weights, &self.designs(&origin));
+                self.workspace(&family, &origin, &self.beta, &options)
             });
         let last = self.axes() - 1;
         let terms = |workspace: &dyn ExactNewtonJointPsiWorkspace| {
@@ -337,19 +385,17 @@ fn drift(workspace: &dyn ExactNewtonJointPsiWorkspace, a: usize, u: &Array1<f64>
     }
 }
 
+fn dense(design: Array2<f64>) -> DesignMatrix {
+    DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design))
+}
+
+/// The solver's spec has the first copy of a stacked design.
 fn spec(design: &Array2<f64>) -> ParameterBlockSpec {
     ParameterBlockSpec {
         name: "block".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design.clone())),
+        design: dense(design.slice(s![..N, ..]).to_owned()),
         offset: Array1::zeros(N),
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -366,6 +412,20 @@ fn case_weights() -> Array1<f64> {
 
 fn binary_response() -> Array1<f64> {
     Array1::from_shape_fn(N, |i| if i % 3 == 0 { 0.0 } else { 1.0 })
+}
+
+fn real_response() -> Array1<f64> {
+    Array1::from_shape_fn(N, |i| 0.9 * (0.8 * i as f64).cos())
+}
+
+/// Two ψ move the location design and one moves the log-σ design.
+fn location_scale_predictors() -> Vec<MovingBlock> {
+    vec![MovingBlock::new(PT, 2, 0.4), MovingBlock::new(PLS, 1, 1.9)]
+}
+
+/// The location part puts the warp's index where [`mean_beta`] does.
+fn location_scale_beta() -> Array1<f64> {
+    Array1::from_vec(vec![1.3, 0.9, -0.5, 0.5, -0.3])
 }
 
 fn with_warp(beta: Array1<f64>, width: usize) -> Array1<f64> {
@@ -386,19 +446,107 @@ fn wiggle_width() -> usize {
         .ncols()
 }
 
-fn mean_wiggle(
-    link: StandardLink,
-    weights: Array1<f64>,
-    frozen_warp_design: Option<Arc<Array2<f64>>>,
-) -> BinomialMeanWiggleFamily {
+fn binomial(link: StandardLink, weights: Array1<f64>) -> BinomialLocationScaleFamily {
+    BinomialLocationScaleFamily {
+        y: binary_response(),
+        weights,
+        link_kind: InverseLink::Standard(link),
+        threshold_design: None,
+        log_sigma_design: None,
+        policy: gam_runtime::resource::ResourcePolicy::default_library(),
+        jeffreys_armed: false,
+    }
+}
+
+#[test]
+fn binomial_design_motion_matches_differences_932() {
+    for link in [StandardLink::Probit, StandardLink::CLogLog] {
+        Case {
+            build: &|weights, _| binomial(link, weights),
+            predictors: location_scale_predictors(),
+            warp: None,
+            beta: location_scale_beta(),
+            third_direction: false,
+        }
+        .check();
+    }
+}
+
+#[test]
+fn gaussian_design_motion_matches_differences_932() {
+    Case {
+        build: &|weights, _| GaussianLocationScaleFamily {
+            y: real_response(),
+            weights,
+            mu_design: None,
+            log_sigma_design: None,
+            sigma_floor: SIGMA_FLOOR,
+            policy: gam_runtime::resource::ResourcePolicy::default_library(),
+            cached_row_scalars: std::sync::RwLock::new(None),
+        },
+        predictors: location_scale_predictors(),
+        warp: None,
+        beta: location_scale_beta(),
+        third_direction: false,
+    }
+    .check();
+}
+
+#[test]
+fn binomial_wiggle_design_motion_matches_differences_932() {
+    Case {
+        build: &|weights, _| BinomialLocationScaleWiggleFamily {
+            y: binary_response(),
+            weights,
+            link_kind: InverseLink::Standard(StandardLink::Probit),
+            threshold_design: None,
+            log_sigma_design: None,
+            wiggle_knots: wiggle_knots(),
+            wiggle_degree: 3,
+            policy: gam_runtime::resource::ResourcePolicy::default_library(),
+            jeffreys_armed: false,
+        },
+        predictors: location_scale_predictors(),
+        warp: Some(&|family, states| {
+            let q0 = Array1::from_shape_fn(N, |i| -states[0].eta[i] * (-states[1].eta[i]).exp());
+            family.wiggle_design(q0.view()).expect("basis")
+        }),
+        beta: with_warp(location_scale_beta(), wiggle_width()),
+        third_direction: false,
+    }
+    .check();
+}
+
+#[test]
+fn gaussian_wiggle_design_motion_matches_differences_932() {
+    Case {
+        build: &|weights, _| GaussianLocationScaleWiggleFamily {
+            y: real_response(),
+            weights,
+            mu_design: None,
+            log_sigma_design: None,
+            sigma_floor: SIGMA_FLOOR,
+            wiggle_knots: wiggle_knots(),
+            wiggle_degree: 3,
+            policy: gam_runtime::resource::ResourcePolicy::default_library(),
+            jeffreys_armed: false,
+        },
+        predictors: location_scale_predictors(),
+        warp: Some(&|family, states| family.wiggle_design(states[0].eta.view()).expect("basis")),
+        beta: with_warp(location_scale_beta(), wiggle_width()),
+        third_direction: false,
+    }
+    .check();
+}
+
+fn mean_wiggle(link: StandardLink, weights: Array1<f64>) -> BinomialMeanWiggleFamily {
     BinomialMeanWiggleFamily {
         y: binary_response(),
         weights,
         link_kind: InverseLink::Standard(link),
-        wiggle_knots: wiggle_knots(),
-        wiggle_degree: 3,
+        warp: CentredWarp::new(&wiggle_knots(), 3).expect("warp"),
         policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        frozen_warp_design,
+        straight: false,
     }
 }
 
@@ -410,41 +558,34 @@ fn mean_beta() -> Array1<f64> {
 
 /// The warp basis at the index of [`mean_beta`] on `design`.
 fn warp_basis(design: &Array2<f64>) -> Array2<f64> {
-    mean_wiggle(StandardLink::Probit, case_weights(), None)
+    mean_wiggle(StandardLink::Probit, case_weights())
         .wiggle_design(design.dot(&mean_beta()).view())
         .expect("basis")
 }
 
-/// With the warp design live, and with it frozen at one index.
 #[test]
 fn mean_wiggle_design_motion_matches_differences_932() {
-    let mean = || MovingBlock::new(PT, 2, 0.4);
-    let basis = Arc::new(warp_basis(&mean().base));
-    for (link, frozen) in [
-        (StandardLink::Probit, None),
-        (StandardLink::CLogLog, None),
-        (StandardLink::Probit, Some(basis)),
-    ] {
+    for link in [StandardLink::Probit, StandardLink::CLogLog] {
         Case {
-            build: &|weights| mean_wiggle(link, weights, frozen.clone()),
-            predictors: vec![mean()],
-            warp: Some(&|family, states| match family.frozen_warp_design.as_deref() {
-                Some(frozen) => frozen.clone(),
-                None => family.wiggle_design(states[0].eta.view()).expect("basis"),
-            }),
-            beta: with_warp(mean_beta(), wiggle_width()),
+            build: &|weights, _| mean_wiggle(link, weights),
+            predictors: vec![MovingBlock::new(PT, 2, 0.4)],
+            warp: Some(&|family, states| family.wiggle_design(states[0].eta.view()).expect("basis")),
+            beta: with_warp(mean_beta(), wiggle_width() - 1),
+            third_direction: false,
         }
         .check();
     }
 }
 
 /// The criterion of a fit whose length scales move the mean design, in two
-/// smoothing parameters and two ψ (#3201).
+/// smoothing parameters and two ψ (#3201). Its determinant leaves out the
+/// bending of the warped index, which the response of the mode keeps (#2748).
+/// The looser warp lies on the bound that keeps the link from falling.
 #[test]
-fn the_outer_hessian_matches_differences_of_its_gradient_3201() {
+fn the_outer_derivatives_match_differences_3201() {
     let mean = MovingBlock::new(PT, 2, 0.4);
     let basis = warp_basis(&mean.base);
-    let family = mean_wiggle(StandardLink::Probit, case_weights(), Some(Arc::new(basis.clone())));
+    let family = mean_wiggle(StandardLink::Probit, case_weights());
     let options = BlockwiseFitOptions {
         inner_tol: 1e-11,
         ..BlockwiseFitOptions::default()
@@ -478,25 +619,122 @@ fn the_outer_hessian_matches_differences_of_its_gradient_3201() {
         assert!(point.inner_converged, "the inner mode did not converge at {theta}");
         point
     };
-    let theta = Array1::from_vec(vec![-0.7, -1.2, 0.0, 0.0]);
-    let hessian = evaluate(&theta, EvalMode::ValueGradientHessian)
-        .outer_hessian
-        .materialize_dense()
-        .expect("outer Hessian")
-        .expect("the criterion has an exact Hessian");
-    let differences = |k: usize| {
-        richardson(|h| {
+    let bound = family.warp.never_falling();
+    for (warp_strength, on_the_bound) in [(5.0, false), (-1.2, true)] {
+        let theta = Array1::from_vec(vec![-0.7, warp_strength, 0.0, 0.0]);
+        let point = evaluate(&theta, EvalMode::ValueGradientHessian);
+        let warp = point.warm_start.block_beta_view(1).expect("the warp's coefficients");
+        let room = (bound.a.dot(&warp) - &bound.b).fold(f64::INFINITY, |least, &room| least.min(room));
+        eprintln!("warp strength {warp_strength}: least room {room:.3e}");
+        assert_eq!(room < 1e-6, on_the_bound, "least room {room:.3e} at {theta}");
+        let hessian = point
+            .outer_hessian
+            .materialize_dense()
+            .expect("outer Hessian")
+            .expect("the criterion has an exact Hessian");
+        let along = |k: usize, h: f64, mode: EvalMode| {
             let mut moved = theta.clone();
             moved[k] += h;
-            column(&evaluate(&moved, EvalMode::ValueAndGradient).gradient)
-        })
-    };
-    let mut want = Array2::<f64>::zeros((theta.len(), theta.len()));
-    for k in 0..theta.len() {
-        want.column_mut(k).assign(&differences(k).column(0));
+            evaluate(&moved, mode)
+        };
+        let mut slopes = Array2::<f64>::zeros((theta.len(), 1));
+        let mut curvatures = Array2::<f64>::zeros(hessian.dim());
+        for k in 0..theta.len() {
+            let slope = richardson(|h| scalar(along(k, h, EvalMode::ValueOnly).objective));
+            slopes[[k, 0]] = slope[[0, 0]];
+            let curvature =
+                richardson(|h| column(&along(k, h, EvalMode::ValueAndGradient).gradient));
+            curvatures.column_mut(k).assign(&curvature.column(0));
+        }
+        eprintln!("outer Hessian\n{hessian:.8}\ndifferences of the gradient\n{curvatures:.8}");
+        assert_close(&column(&point.gradient), &slopes, 1e-6, "outer gradient");
+        assert_close(&hessian, &curvatures, 1e-6, "outer Hessian");
     }
-    eprintln!("outer Hessian\n{hessian:.8}\ndifferences of the gradient\n{want:.8}");
-    assert_close(&hessian, &want, 1e-6, "outer Hessian");
+}
+
+/// Two ψ move the location design and one moves the log-σ design. Blocks that
+/// vary with time stack their designs at exit and at entry and their rate.
+fn check_survival(distribution: ResidualDistribution, varying: bool, warped: bool) {
+    const TIME: usize = 2;
+    let copies = if varying { 3 } else { 1 };
+    let mut time = MovingBlock::stacked(3, TIME, 0, 0.7);
+    // The time transform is steep enough for every event to have a rate.
+    time.base.slice_mut(s![2 * N.., 0]).fill(6.0);
+    let warp = |q0: ArrayView1<'_, f64>| {
+        let seed = Array1::linspace(-1.5, 1.5, 40);
+        let knots = initializewiggle_knots_from_seed(seed.view(), 4, 2).expect("knots");
+        let basis = monotone_wiggle_basis_with_derivative_order(q0, &knots, 4, 0);
+        (knots, basis.expect("basis"))
+    };
+    let (knots, at_zero) = warp(Array1::zeros(1).view());
+    let width = at_zero.ncols();
+    let base = Array1::from_iter([1.0, 0.4].into_iter().chain(location_scale_beta()));
+    let at_exit = |_: &SurvivalLocationScaleFamily, states: &[ParameterBlockState]| {
+        let q = Array1::from_shape_fn(N, |i| -states[1].eta[i] * (-states[2].eta[i]).exp());
+        warp(q.view()).1
+    };
+    Case {
+        build: &|weights, designs| {
+            let copy = |block: usize, copy: usize| {
+                designs[block].slice(s![copy * N..(copy + 1) * N, ..]).to_owned()
+            };
+            let moving = |block: usize, at: usize| varying.then(|| dense(copy(block, at)));
+            SurvivalLocationScaleFamily {
+                n: N,
+                y: binary_response(),
+                w: weights,
+                inverse_link: residual_distribution_inverse_link(distribution),
+                derivative_guard: 1e-8,
+                x_time_entry: Arc::new(copy(0, 0)),
+                x_time_exit: Arc::new(copy(0, 1)),
+                x_time_deriv: Arc::new(copy(0, 2)),
+                time_wiggle_knots: None,
+                time_wiggle_degree: None,
+                time_wiggle_ncols: 0,
+                time_linear_constraints: None,
+                x_threshold: dense(copy(1, 0)),
+                x_threshold_entry: moving(1, 1),
+                x_threshold_deriv: moving(1, 2),
+                x_log_sigma: dense(copy(2, 0)),
+                x_log_sigma_entry: moving(2, 1),
+                x_log_sigma_deriv: moving(2, 2),
+                x_link_wiggle: warped.then(|| dense(Array2::zeros((N, width)))),
+                wiggle_knots: warped.then(|| knots.clone()),
+                wiggle_degree: warped.then_some(4),
+                location_log_time: None,
+                entry_active: Arc::from(vec![true; N]),
+                policy: gam_runtime::resource::ResourcePolicy::default_library(),
+                jeffreys_armed: false,
+                baseline_theta_tangents: None,
+            }
+        },
+        predictors: vec![
+            time,
+            MovingBlock::stacked(copies, PT, 2, 0.4),
+            MovingBlock::stacked(copies, PLS, 1, 1.9),
+        ],
+        warp: if warped { Some(&at_exit) } else { None },
+        beta: if warped { with_warp(base, width) } else { base },
+        // The wiggle's row schedule stops at the fourth derivative.
+        third_direction: !warped,
+    }
+    .check();
+}
+
+#[test]
+fn survival_design_motion_matches_differences_3020() {
+    for distribution in [ResidualDistribution::Gaussian, ResidualDistribution::Logistic] {
+        for varying in [false, true] {
+            check_survival(distribution, varying, false);
+        }
+    }
+}
+
+#[test]
+fn survival_wiggle_design_motion_matches_differences_3201() {
+    for varying in [false, true] {
+        check_survival(ResidualDistribution::Gaussian, varying, true);
+    }
 }
 
 #[test]
@@ -522,16 +760,15 @@ fn an_implicit_design_moves_like_its_dense_matrix_932() {
     implicit.implicit_operator = Some(Arc::new(
         EmbeddedImplicitPsiDerivativeOperator::new(base, 0..PT, PT).expect("operator"),
     ));
-    let family = mean_wiggle(StandardLink::Logit, case_weights(), None);
-    let mean = design(PT, 0.4);
-    let warp = warp_basis(&mean);
-    let beta = with_warp(mean_beta(), wiggle_width());
+    let family = binomial(StandardLink::Logit, case_weights());
+    let designs = [design(N, PT, 0.4), design(N, PLS, 1.9)];
+    let beta = location_scale_beta();
     let states = [
-        block(&mean, beta.slice(s![..PT])),
-        block(&warp, beta.slice(s![PT..])),
+        block(&designs[0], beta.slice(s![..PT])),
+        block(&designs[1], beta.slice(s![PT..])),
     ];
-    let specs = [spec(&mean), spec(&warp)];
-    let direction = Array1::from_shape_fn(beta.len(), |j| 0.4 - 0.1 * j as f64);
+    let specs = [spec(&designs[0]), spec(&designs[1])];
+    let direction = Array1::from_shape_fn(PT + PLS, |j| 0.4 - 0.1 * j as f64);
     let [(first, second, moved), (first_dense, second_dense, moved_dense)] =
         [implicit, dense].map(|derivative| {
             let layout = CustomFamilyHyperLayout::new(

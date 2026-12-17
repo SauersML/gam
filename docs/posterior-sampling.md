@@ -17,7 +17,7 @@ model = gamfit.fit(data, "y ~ x", family="binomial")
 posterior = model.sample(data, seed=1)
 print(posterior)                                   # sampler, draws, R-hat, effective size
 
-ratio = np.exp(posterior.to_numpy()[:, 1])         # draws x coefficients; 1 is the slope
+ratio = np.exp(posterior["x"])                     # the draws of one coefficient, by name
 print("odds ratio", ratio.mean(), np.quantile(ratio, [0.025, 0.975]))
 ```
 
@@ -27,6 +27,7 @@ print("odds ratio", ratio.mean(), np.quantile(ratio, [0.025, 0.975]))
 
 ```python
 posterior.samples                                  # draws x coefficients
+posterior.coefficient_names
 posterior.interval(level=0.95)                     # one row per coefficient
 bands = posterior.predict(new, level=0.95)         # bands for the mean at new rows
 draws = posterior.predict_draws(new)
@@ -34,8 +35,8 @@ draws.mean                                         # draws x rows, response scal
 posterior.plot_trace()
 ```
 
-`posterior.predict` works for ordinary models. For survival, marginal-slope and
-learned-link models use `model.predict`.
+`posterior.predict` works for every model but a survival model, whose curves and
+their bands come from `model.predict`.
 
 ## Simulated responses
 
@@ -62,19 +63,22 @@ gamfit picks it; `posterior.method` names it.
 
 | `method` | Used for | Draws from |
 | --- | --- | --- |
-| `"conjugate-gaussian"` | Gaussian models | the exact posterior |
-| `"polya-gamma"`, `"polya-gamma-jeffreys"` | Logistic regression, without and with the Jeffreys prior | the exact posterior |
-| `"nuts"` | Other GLMs and most survival models | the exact posterior |
-| `"laplace"` | Location-scale, binary marginal-slope, transformation-normal and latent survival models | a normal approximation |
-| `"truncated-laplace"` | Shape-constrained smooths | a normal approximation, cut to the constraint |
+| `"hmc"` | Every GLM that is not Gaussian; the default and the Weibull survival models with one event type | the exact posterior |
+| `"laplace"` | Gaussian models | the exact posterior, which is normal |
+| `"laplace"` | Location-scale, marginal-slope, competing-risks and latent survival models; models with a `bounded(...)` term | a normal approximation |
+| `"truncated-laplace"` | Any of these with a shape constraint, a slope kept in a range by `min=` or `max=`, or a `flexible(...)` link; transformation-normal models | a normal distribution, cut to the constraint |
+
+The default survival model stays with `"hmc"` though its time coefficients are
+constrained: every draw has an increasing cumulative hazard.
 
 All of them hold the smoothing parameters at their estimates. For ordinary models
-the draws are then widened to include smoothing uncertainty where the fit has it;
-see `posterior.covariance_source`.
+the draws then also carry the smoothing uncertainty where the fit has it;
+see `posterior.covariance_source`. Whatever else the fit estimated stays fixed too:
+the dispersion or shape of the family, and the parameters of a learned link.
 
 ## Has it converged?
 
+There are two chains of 1000 draws each; `samples=` changes the 1000.
 `posterior.converged` is true when R-hat is below 1.1 and the effective sample size
-is above 100. If not, raise `samples=`, or try another `seed`. For `"laplace"` and
-`"conjugate-gaussian"` the draws are independent, so these numbers carry no
-information.
+is above 100. If not, raise `samples=`, or try another `seed`. For `"laplace"` the
+draws are independent, so these numbers carry no information.

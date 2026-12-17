@@ -44,9 +44,9 @@ pub(crate) fn bind_certified_custom_family_terminal_mode(
 ///
 /// A nonconvex inner objective can hold several modes at one ρ, and then the criterion is a
 /// function of ρ only once a rule picks one (#2366). A family's own homotopy at the caller's
-/// ρ is the strongest rule, the walk from the most smoothed point `rho_anchor` is the next,
-/// and `caller`'s start is what remains. A continuation that cannot certify its choice
-/// declines, and the fit records that its mode came from a seed (#2612).
+/// ρ is the strongest rule, and the walk from the most smoothed point `rho_anchor` is the next.
+/// A continuation that cannot certify its choice declines. The blocks' own start is what
+/// remains then, and the fit records that its mode came from a seed (#2612).
 pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -55,7 +55,6 @@ pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 
     rho_prior: &gam_problem::RhoPrior,
     rho_anchor: &Array1<f64>,
     rho0: &Array1<f64>,
-    caller: Option<ConstrainedWarmStart>,
 ) -> (
     Option<ConstrainedWarmStart>,
     gam_solve::model_types::CoefficientModeSelection,
@@ -72,7 +71,7 @@ pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 
         Err(refusal) => log::debug!("[OUTER] objective homotopy declined: {refusal}"),
     }
     if !inner_objective_may_have_several_modes(family) {
-        return (caller, CoefficientModeSelection::UniqueMode);
+        return (None, CoefficientModeSelection::UniqueMode);
     }
     match anchored_continuation_seed(family, specs, options, layout, rho_prior, rho_anchor, rho0) {
         Ok(seed) => (
@@ -84,12 +83,7 @@ pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 
         ),
         Err(refusal) => {
             log::debug!("[OUTER] anchored continuation declined: {refusal}");
-            (
-                caller,
-                CoefficientModeSelection::SeedSelected {
-                    reason: refusal.to_string(),
-                },
-            )
+            (None, CoefficientModeSelection::SeedSelected { reason: refusal.to_string() })
         }
     }
 }
@@ -141,8 +135,6 @@ pub(crate) struct OuterCriterion<'a> {
     pub(crate) rho_prior: &'a gam_problem::RhoPrior,
     /// Where a cold evaluation starts first: the mode the fit's rule chose (#2349).
     pub(crate) canonical_start: Option<&'a ConstrainedWarmStart>,
-    pub(crate) store:
-        Option<&'a crate::custom_family_persistent_warm_start::PersistentCustomFamilyCache>,
     pub(crate) hessian_declared: bool,
 }
 
@@ -257,7 +249,6 @@ impl OuterCriterion<'_> {
         if mode == EvalMode::ValueOnly {
             return Ok(OuterEval::value_only(eval.objective, rho.len(), inner_beta_hint));
         }
-        store_persistent_custom_family_warm_start(self.store, self.specs, &eval.warm_start);
         outer.record_first_order_mode(eval.warm_start);
         outer.terminal_mode = Some(CustomFamilyTerminalMode {
             gradient: eval.gradient.clone(),
@@ -306,9 +297,6 @@ impl OuterCriterion<'_> {
                 }
                 HessianValue::Dense(hessian) if hessian.iter().any(|value| !value.is_finite()) => {
                     "the outer Hessian is non-finite"
-                }
-                HessianValue::Operator(operator) if requested && operator.dim() != dimension => {
-                    "the outer Hessian does not match the outer dimension"
                 }
                 _ => return None,
             }

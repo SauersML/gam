@@ -1,5 +1,0 @@
-mod geodesic_small_step_matches_exp_to_second_order;
-mod product_retraction_matches_componentwise;
-mod spd_retraction_preserves_positive_definiteness;
-mod stiefel_exp_map_vjp;
-mod torus_wraps_angles_to_principal_interval;

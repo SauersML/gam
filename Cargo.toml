@@ -36,6 +36,30 @@ path = "src/lib.rs"
 members = ["crates/*"]
 resolver = "3"
 
+# Every crate inherits these with `[lints] workspace = true`. The clippy ones are
+# read by the `cargo clippy` of the compile gate; the group is off, so a lint is
+# on because it is listed here. Paths they forbid are in clippy.toml.
+[workspace.lints.rust]
+warnings = "deny"
+
+[workspace.lints.clippy]
+all = { level = "allow", priority = -1 }
+allow_attributes = "deny"
+assertions_on_constants = "deny"
+dbg_macro = "deny"
+disallowed_macros = "deny"
+disallowed_methods = "deny"
+exit = "deny"
+let_underscore_must_use = "deny"
+mem_forget = "deny"
+print_stdout = "deny"
+should_panic_without_expect = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+unused_result_ok = "deny"
+unwrap_used = "deny"
+
 [workspace.dependencies]
 # This exact optimizer revision includes the projected-Wolfe bound-kink
 # repair, exact PSD trust-region subproblem, and true Armijo recovery used by
@@ -50,17 +74,16 @@ resolver = "3"
 # solves the ARC subproblem to its rounding on every spectrum (opt#19). This is
 # opt main; opt carries no other branch. Pinning the source commit makes the
 # line-search semantics reproducible.
-opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "fe6034d91ff8f02f7303da635ed3f133f6943fe9" }
-cudarc = { version = "0.19.8", default-features = false, features = ["std", "driver", "runtime", "nvrtc", "cublas", "cublaslt", "cusparse", "cusolver", "cusolvermg", "curand", "nvtx", "cupti", "fallback-dynamic-loading", "cuda-12000"] }
+opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "18291d208d4b3c98d17b79a366561988db1f300c" }
+cudarc = { version = "0.19.8", default-features = false, features = ["std", "driver", "runtime", "nvrtc", "cublas", "cusolver", "fallback-dynamic-loading", "cuda-12000"] }
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
 
 [dependencies]
 # The exact `=` pin keeps the family in step: a `gam` release only builds against
 # the crates it was compiled with, whose interfaces to each other are unstable.
 gam-data = { path = "crates/gam-data", version = "=0.3.157" }
-gam-math = { path = "crates/gam-math", version = "=0.3.157" }
 gam-problem = { path = "crates/gam-problem", version = "=0.3.157" }
 gam-runtime = { path = "crates/gam-runtime", version = "=0.3.157" }
 gam-linalg = { path = "crates/gam-linalg", version = "=0.3.157" }
@@ -77,10 +100,9 @@ gam-predict = { path = "crates/gam-predict", version = "=0.3.157" }
 gam-test-support = { path = "crates/gam-test-support", version = "=0.3.157" }
 
 [dev-dependencies]
+gam-math = { path = "crates/gam-math", version = "=0.3.157" }
 gam-workspace-hack = { path = "crates/gam-workspace-hack" }
 num-dual = "0.14.1"
-autodiff = "0.7.0"
-ad_trait = "0.3.0"
 criterion = "0.8"
 tempfile = "3.27.0"
 approx = "0.5.1"
@@ -88,7 +110,6 @@ libc = "0.2"
 rayon = "1.12.0"
 rand = "0.10.1"
 ndarray = { version = "0.17.2", features = ["serde", "rayon"] }
-serde = { version = "1.0.228", features = ["derive"] }
 log = "0.4.33"
 csv = "1.4.0"
 faer = "0.24.4"
@@ -96,14 +117,6 @@ serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
 rand_distr = "0.6.0"
 statrs = "0.19.0"
 libm = "0.2.16"
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-cudarc.workspace = true
-
-[[bench]]
-name = "closed_form_criterion"
-path = "bench/cargo_benches/closed_form_criterion.rs"
-harness = false
 
 [[bench]]
 name = "spatial_basis_construction"
@@ -149,14 +162,8 @@ harness = false
 lto = "thin"
 codegen-units = 1
 
-# The root package's source scanners are substantial build-script work.
-# Named package overrides also govern its build script, unlike an inherited
-# profile opt-level. Keep the audit running as optimized code during iteration.
-[profile.dev.package.gam]
-opt-level = 2
-
-# Test profile — strip full DWARF and only keep line tables. With ~300
-# integration test targets under `tests/`, the default `debug = true` profile
+# Test profile — strip full DWARF and only keep line tables. With many
+# integration tests, the default `debug = true` profile
 # emits ~150–500 MB of DWARF per linked test binary; on a vanilla ubuntu-latest
 # runner the link stage exhausts the ~30 GB the workflow frees after wiping
 # preinstalled toolchains, surfacing as `linking with cc failed: exit status:
@@ -179,13 +186,6 @@ codegen-units = 16
 # crate's own tests took 38 s against 19 s, for 20 s less to compile.
 [profile.test.package.gam-linalg]
 codegen-units = 1
-
-# A named package override also reaches its build script, ahead of Cargo's
-# unoptimized build-script default. The root scanner took 104.76s unoptimized
-# versus 55.50s at opt-level 2 on the same source, with identical directive
-# and diagnostic output. The test library already uses opt-level 2 above.
-[profile.test.package.gam]
-opt-level = 2
 
 # Dev/`maturin develop` profile — same rationale as [profile.test]. Cargo's
 # default dev profile emits full DWARF (`debug = 2`), which is what lets

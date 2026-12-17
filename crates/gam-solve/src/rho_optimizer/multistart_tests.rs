@@ -1098,6 +1098,111 @@ fn a_multistart_without_an_observation_count_releases_no_seed_3325() {
     }
 }
 
+/// The criterion of one penalized contrast whose data contradict the penalty,
+/// `V = ½[4/t + ln t]` with `t = 10⁻³ + e^{−ρ}`: level towards the infinite penalty, and
+/// about 2000 lower at its minimum `ρ = −ln(4 − 10⁻³)`.
+fn contradicted_penalty(rho: f64) -> OuterEval {
+    let prior = (-rho).exp();
+    let total = 1.0e-3 + prior;
+    let slope = 0.5 * (1.0 / total - 4.0 / (total * total));
+    let bend = 0.5 * (8.0 / total.powi(3) - 1.0 / (total * total));
+    OuterEval {
+        cost: 0.5 * (4.0 / total + total.ln()),
+        gradient: array![-prior * slope],
+        hessian: HessianValue::Dense(array![[prior * slope + prior * prior * bend]]),
+        inner_beta_hint: None,
+    }
+}
+
+/// Three seeds certify on one level tail, 2000 above the minimum, and two that agree there may
+/// release the third. None of them follows the criterion from its own end: one more run does,
+/// from the winner, and its optimum and payload are published. Where the criterion refuses every
+/// point below `wall`, that run certifies nothing lower, and the winner stands with its own.
+#[test]
+fn a_multistart_follows_the_criterion_once_from_its_winner() {
+    let problem = OuterProblem::new(1)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(DeclaredHessianForm::Dense)
+        .with_problem_size(100_000, 1)
+        .with_initial_rho(array![28.0])
+        .with_bounds(array![-30.0], array![30.0]);
+    let minimum = -(4.0_f64 - 1.0e-3).ln();
+    for (wall, reaches_the_minimum) in [(f64::NEG_INFINITY, true), (2.0, false)] {
+        let ends = std::sync::Mutex::new(Vec::new());
+        let outcome = problem
+            .run_certified_multistart(&[29.0, 27.5], "level tail", 0, 1, |_, seed_problem, _| {
+                let mut obj = seed_problem.build_objective(
+                    (),
+                    |_: &mut (), theta: &Array1<f64>| Ok(contradicted_penalty(theta[0]).cost),
+                    move |_: &mut (), theta: &Array1<f64>| {
+                        Ok(if theta[0] < wall {
+                            OuterEval::infeasible(1)
+                        } else {
+                            contradicted_penalty(theta[0])
+                        })
+                    },
+                    None::<fn(&mut ())>,
+                    None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+                );
+                let outcome = seed_problem.run_certified(&mut obj, "level tail");
+                let end = outcome.as_ref().ok().map(|found| found.rho()[0]);
+                ends.lock().expect("ends").push(end);
+                (outcome, end)
+            })
+            .expect("multistart runs");
+        let ends = ends.into_inner().expect("ends");
+        assert_eq!(ends.len(), 4, "three seeds and one run from the winner: {ends:?}");
+        assert!(
+            ends[..3].iter().flatten().all(|&end| end > 27.0),
+            "a seed left the tail it certified on: {ends:?}"
+        );
+        let winner = outcome.winner.expect("a seed certifies");
+        let published = outcome.outcomes[winner].as_ref().expect("the winner certified").rho()[0];
+        assert_eq!(outcome.payload, Some(published), "the payload is the published run's");
+        if reaches_the_minimum {
+            assert!((published - minimum).abs() < 1.0e-2, "published rho={published}");
+        } else {
+            assert!(published > 27.0 && ends[3].is_none(), "published rho={published}, {ends:?}");
+        }
+    }
+}
+
+/// The run from the winner can fail before it walks. The winner is certified without it, and is
+/// published as its own search left it.
+#[test]
+fn a_winner_stands_when_the_run_from_it_fails() {
+    let (problem, levels) = problem_with_starts(0.0, &[4.0]);
+    let runs = AtomicUsize::new(0);
+    let outcome = problem
+        .run_certified_multistart(&levels, "no walk", 0, 1, |_, seed_problem, _| {
+            if runs.fetch_add(1, Ordering::SeqCst) == 2 {
+                let error = "planted: the run from the winner".to_string();
+                return (Err(EstimationError::RemlOptimizationFailed(error)), Vec::new());
+            }
+            run_fixture_seed(&seed_problem, 1.0, 6.0, std::time::Duration::ZERO)
+        })
+        .expect("multistart runs");
+    assert_eq!(runs.into_inner(), 3, "two seeds and one run from the winner");
+    let winner = outcome.winner.expect("a seed certifies");
+    let published = outcome.outcomes[winner].as_ref().expect("the winner certified");
+    assert!((published.rho()[0] - 6.0).abs() < 0.1, "published rho={}", published.rho()[0]);
+    assert!(!outcome.payload.is_empty(), "the payload is the winner's own");
+}
+
+/// A winner that shows a minimum in every coordinate costs no further run.
+#[test]
+fn a_winner_without_a_level_coordinate_is_not_followed() {
+    let runs = AtomicUsize::new(0);
+    let outcome = convex_well_problem(0.0, Some(200))
+        .run_certified_multistart(&[1.0, 5.0], "one well", 0, 1, |_, seed_problem, _| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            run_convex_well_seed(&seed_problem, false)
+        })
+        .expect("multistart runs");
+    assert!(outcome.winner.is_some(), "a seed certifies");
+    assert_eq!(runs.into_inner(), outcome.seeds.len());
+}
+
 /// Whether a seed guarded by a quorum whose floor is `floor` (`None`: no quorum
 /// yet) is admitted to its next evaluation after evaluating `script` in order.
 fn admitted_after(floor: Option<f64>, script: Vec<OuterEval>) -> bool {
@@ -1296,6 +1401,73 @@ fn every_multistart_lane_runs_on_a_pool_worker_3466() {
             "seed {index} ran its search off every rayon pool, so the parallel work it \
              issues is injected and served only after the workers exhaust their own and \
              each other's: that is #3466's starvation"
+        );
+    }
+}
+
+/// Two wells on `[−8, 8]`, `V = −exp(−(ρ − 3)²/2) − 2·exp(−(ρ + 5)²/2)`, with the exact
+/// curvature, so a search that ends in the upper one certifies a true local minimum.
+fn two_wells(rho: f64) -> OuterEval {
+    let (mut cost, mut slope, mut bend) = (0.0, 0.0, 0.0);
+    for (depth, centre) in [(1.0, 3.0), (2.0, -5.0)] {
+        let at: f64 = rho - centre;
+        let well = depth * (-at * at / 2.0).exp();
+        cost -= well;
+        slope += at * well;
+        bend += (1.0 - at * at) * well;
+    }
+    OuterEval {
+        cost,
+        gradient: array![slope],
+        hessian: HessianValue::Dense(array![[bend]]),
+        inner_beta_hint: None,
+    }
+}
+
+fn search_two_wells(start: f64) -> Result<OuterResult, EstimationError> {
+    let problem = OuterProblem::new(1)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(DeclaredHessianForm::Dense)
+        .with_problem_size(300, 1)
+        .with_initial_rho(array![start])
+        .with_bounds(array![-8.0], array![8.0]);
+    let mut obj = problem.build_objective(
+        (),
+        |_: &mut (), theta: &Array1<f64>| Ok(two_wells(theta[0]).cost),
+        |_: &mut (), theta: &Array1<f64>| Ok(two_wells(theta[0])),
+        None::<fn(&mut ())>,
+        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+    );
+    problem.run(&mut obj, "two wells")
+}
+
+/// A face below a certified minimum proves a lower basin, and the optimum of the search
+/// from there is published. A face above it starts no search (#1561).
+#[test]
+fn a_face_below_a_certified_minimum_publishes_the_basin_it_leads_to_1561() {
+    use crate::model_types::FaceSearch;
+    for (face, optimum, searched) in [(-6.0, -5.0, true), (0.0, 3.0, false)] {
+        let first = search_two_wells(2.5).expect("the first search");
+        assert!((first.rho[0] - 3.0).abs() < 0.01, "the first search ends at {}", first.rho[0]);
+        let (published, probe) = probe_face_for_a_lower_basin(
+            &mut (),
+            first,
+            array![face],
+            |_, rho| Ok(two_wells(rho[0]).cost),
+            |_, start| search_two_wells(start[0]),
+        )
+        .expect("the probe");
+        let second = probe.expect("a certified search is probed").second_search;
+        assert_eq!(
+            matches!(second, FaceSearch::Certified { published: true, .. }),
+            searched,
+            "from the face {face}: {second:?}"
+        );
+        assert_eq!(second == FaceSearch::NotRun, !searched, "from the face {face}: {second:?}");
+        assert!(
+            (published.rho[0] - optimum).abs() < 0.01,
+            "from the face {face}: published {}",
+            published.rho[0]
         );
     }
 }

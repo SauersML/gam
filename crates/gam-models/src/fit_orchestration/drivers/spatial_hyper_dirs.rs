@@ -9,9 +9,7 @@ fn try_build_spatial_term_log_kappa_derivative(
         usize,
         Array2<f64>,
         Array2<f64>,
-        Array2<f64>,
-        Array2<f64>,
-        Vec<Array2<f64>>,
+        Vec<gam_terms::basis::PenaltyPsiDerivative>,
         Vec<Array2<f64>>,
         Option<std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>>,
     )>,
@@ -70,7 +68,7 @@ fn try_build_spatial_term_log_kappa_derivative(
         // (`try_build_spatial_term_log_kappa_aniso_derivativeinfos`):
         // `spatial_term_uses_per_axis_psi` is true for every enrolled
         // measure-jet term, so this isotropic path only sees unenrolled
-        // terms (`measure_jet_enrolls_psi` = false), which expose no ψ bundle.
+        // terms (`measure_jet_psi_dim` = 0), which expose no ψ bundle.
         SmoothBasisSpec::MeasureJet { .. } => return Ok(None),
         SmoothBasisSpec::Matern {
             feature_cols,
@@ -93,20 +91,6 @@ fn try_build_spatial_term_log_kappa_derivative(
                         .standardized_value(),
                 );
             }
-            // The realized Matérn DESIGN penalty is ALWAYS the operator-collocation
-            // {mass, tension, stiffness} triplet — the term-collection assembler
-            // overrides whatever `double_penalty` produced at the basis level with
-            // `matern_operator_penalty_triplet_from_metadata` (see
-            // `gam_terms::smooth::term_specs`, "The Matérn design ALWAYS uses the
-            // operator-collocation … triplet"; #1074/#1270). The ψ=log κ outer
-            // gradient must differentiate the SAME penalty the REML cost is built
-            // on, so the derivative is forced onto the operator-triplet path here.
-            // Honoring `double_penalty: true` instead returned the kernel-Gram
-            // double-penalty ψ-derivatives — a penalty the design does NOT carry —
-            // which desynced the analytic iso-κ gradient from the cost's FD and
-            // stalled the κ-optimizer at its iteration cap with a large residual
-            // gradient (#1122). `double_penalty: false` reproduces the operator
-            // triplet exactly (verified: the 2-D iso-κ FD matches to ~1e-9).
             // The jet is built in the FITTED coefficient chart. The incremental
             // realizer hands this builder a spec whose identifiability the freeze
             // wrote in the TERM-LOCAL chart `z_local` (gam#2760, #3001) so that a design
@@ -130,7 +114,6 @@ fn try_build_spatial_term_log_kappa_derivative(
                     transform: transform.clone(),
                 };
             }
-            spec_local.double_penalty = false;
             build_matern_basis_log_kappa_derivatives(x.view(), &spec_local)
                 .map_err(EstimationError::from)?
         }
@@ -186,8 +169,6 @@ fn try_build_spatial_term_log_kappa_derivative(
         SmoothBasisSpec::BSpline1D { .. }
         | SmoothBasisSpec::TensorBSpline { .. }
         | SmoothBasisSpec::ByVariable { .. }
-        | SmoothBasisSpec::FactorSumToZero { .. }
-        | SmoothBasisSpec::BySmooth { .. }
         | SmoothBasisSpec::FactorSmooth { .. }
         | SmoothBasisSpec::Pca { .. } => {
             return Ok(None);
@@ -196,52 +177,16 @@ fn try_build_spatial_term_log_kappa_derivative(
     let mut implicit_operator = derivative_bundle.implicit_operator;
     let BasisPsiDerivativeResult {
         design_derivative: mut local_x_psi,
-        penalties_derivative: mut local_s_psi,
+        penalties_derivative: local_s_psi,
         implicit_operator: local_implicit_first_unused,
     } = derivative_bundle.first;
     let BasisPsiSecondDerivativeResult {
         designsecond_derivative: mut local_x_psi_psi,
-        penaltiessecond_derivative: mut local_s_psi_psi,
+        penaltiessecond_derivative: local_s_psi_psi,
         implicit_operator: local_implicit_second_unused,
     } = derivative_bundle.second;
     assert!(local_implicit_first_unused.is_none());
     assert!(local_implicit_second_unused.is_none());
-
-    if let Some(rotation) = smooth_term.joint_null_rotation.as_ref() {
-        let q = &rotation.rotation;
-        if let Some(op) = implicit_operator.take() {
-            implicit_operator = Some(op.append_full_transform(q).map_err(EstimationError::from)?);
-        } else {
-            if local_x_psi.ncols() != q.nrows() || local_x_psi_psi.ncols() != q.nrows() {
-                return Ok(None);
-            }
-            local_x_psi = fast_ab(&local_x_psi, q);
-            local_x_psi_psi = fast_ab(&local_x_psi_psi, q);
-        }
-        let rotate_penalty = |s_local: Array2<f64>| -> Option<Array2<f64>> {
-            if s_local.nrows() != q.nrows() || s_local.ncols() != q.nrows() {
-                return None;
-            }
-            let qt_s = gam_linalg::faer_ndarray::fast_atb(q, &s_local);
-            Some(gam_linalg::faer_ndarray::fast_ab(&qt_s, q))
-        };
-        let Some(rotated_s_psi) = local_s_psi
-            .into_iter()
-            .map(|s| rotate_penalty(s))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(None);
-        };
-        local_s_psi = rotated_s_psi;
-        let Some(rotated_s_psi_psi) = local_s_psi_psi
-            .into_iter()
-            .map(|s| rotate_penalty(s))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(None);
-        };
-        local_s_psi_psi = rotated_s_psi_psi;
-    }
 
     // gam#2760: the collection owns a FIXED row-space constraint `C`, while
     // its per-realization coefficient whitening is only a coordinate chart.
@@ -257,28 +202,20 @@ fn try_build_spatial_term_log_kappa_derivative(
             gauge.constraint_block.view(),
         )
         .map_err(EstimationError::from)?;
-        // The scalar builders return dense jets beside the implicit operator, so
-        // the dense jets take the same projection whether or not an operator is
-        // present. Leaving them unprojected beside a projected operator carried a
-        // second, wrong design derivative: on the gam#2895 Matérn fixture it
-        // differed from central differences of the realized design by rel 6.67,
-        // against 5.6e-7 once projected (MSI job 434079).
-        if local_x_psi.nrows() > 0 {
-            projector
-                .project_matrix_in_place(&mut local_x_psi)
-                .map_err(EstimationError::from)?;
-        }
-        if local_x_psi_psi.nrows() > 0 {
-            projector
-                .project_matrix_in_place(&mut local_x_psi_psi)
-                .map_err(EstimationError::from)?;
-        }
-        if let Some(op) = implicit_operator.take() {
-            implicit_operator = Some(
+        implicit_operator = match implicit_operator.take() {
+            Some(op) => Some(
                 op.with_fixed_row_space_projection(projector)
                     .map_err(EstimationError::from)?,
-            );
-        }
+            ),
+            None => {
+                for dense in [&mut local_x_psi, &mut local_x_psi_psi] {
+                    projector
+                        .project_matrix_in_place(dense)
+                        .map_err(EstimationError::from)?;
+                }
+                None
+            }
+        };
     }
     let implicit_operator = implicit_operator.map(std::sync::Arc::new);
 
@@ -294,17 +231,16 @@ fn try_build_spatial_term_log_kappa_derivative(
             return Ok(None);
         }
     }
-    if local_s_psi.is_empty() || local_s_psi.len() != local_s_psi_psi.len() {
-        return Ok(None);
-    }
-    if local_s_psi.iter().any(|s| {
-        s.nrows() != smooth_term.coeff_range.len() || s.ncols() != smooth_term.coeff_range.len()
-    }) {
-        return Ok(None);
-    }
-    if local_s_psi_psi.iter().any(|s| {
-        s.nrows() != smooth_term.coeff_range.len() || s.ncols() != smooth_term.coeff_range.len()
-    }) {
+    let width = smooth_term.coeff_range.len();
+    if width == 0
+        || local_s_psi.is_empty()
+        || local_s_psi.len() != local_s_psi_psi.len()
+        || local_s_psi
+            .iter()
+            .map(|penalty| &penalty.matrix)
+            .chain(&local_s_psi_psi)
+            .any(|penalty| penalty.dim() != (width, width))
+    {
         return Ok(None);
     }
 
@@ -317,15 +253,7 @@ fn try_build_spatial_term_log_kappa_derivative(
         global_range,
         p_total,
         local_x_psi,
-        local_s_psi.iter().fold(
-            Array2::<f64>::zeros((smooth_term.coeff_range.len(), smooth_term.coeff_range.len())),
-            |acc, m| acc + m,
-        ),
         local_x_psi_psi,
-        local_s_psi_psi.iter().fold(
-            Array2::<f64>::zeros((smooth_term.coeff_range.len(), smooth_term.coeff_range.len())),
-            |acc, m| acc + m,
-        ),
         local_s_psi,
         local_s_psi_psi,
         implicit_operator,
@@ -350,533 +278,6 @@ fn try_build_spatial_log_kappa_hyper_dirs(
         return Ok(None);
     };
     Ok(Some(spatial_log_kappa_hyper_dirs_frominfo_list(info_list)?))
-}
-
-/// The outer coordinates of a fit on latent points: every coordinate of every point, which only
-/// moves the design of smooth `term`, and after these the ones that leave the design alone.
-pub(crate) fn latent_coord_hyper_dirs(
-    latent: &gam_terms::latent::LatentCoordValues,
-    resolvedspec: &TermCollectionSpec,
-    design: &TermCollectionDesign,
-    term: gam_problem::types::SmoothTermIdx,
-    analytic_rho_count: usize,
-) -> Result<Vec<DirectionalHyperParam>, EstimationError> {
-    let (Some(smooth_term), Some(termspec)) = (
-        design.smooth.terms.get(term.get()),
-        resolvedspec.smooth_terms.get(term.get()),
-    ) else {
-        crate::bail_invalid_estim!("the model has no smooth {term} to take latent coordinates");
-    };
-    let p_total = design.design.ncols();
-    let smooth_start = p_total.saturating_sub(design.smooth.total_smooth_cols());
-    let global_range = (smooth_start + smooth_term.coeff_range.start)
-        ..(smooth_start + smooth_term.coeff_range.end);
-
-    let derivative = gam_terms::smooth::DesignPointDerivative::of_smooth(
-        &termspec.basis,
-        &smooth_term.metadata,
-        latent.as_matrix().view(),
-    )?;
-    if derivative.columns() != global_range.len() {
-        crate::bail_invalid_estim!(
-            "the derivative of smooth '{}' in its latent coordinates has {} columns, the smooth {}",
-            smooth_term.name,
-            derivative.columns(),
-            global_range.len()
-        );
-    }
-    let derivative = std::sync::Arc::new(derivative);
-    let mut hyper_dirs = Vec::with_capacity(derivative.coordinates());
-    for coordinate in 0..derivative.coordinates() {
-        let dir = DirectionalHyperParam::new_compact(
-            gam_solve::estimate::reml::HyperDesignDerivative::from_latent_coord(
-                derivative.clone(),
-                coordinate,
-                global_range.clone(),
-                p_total,
-            ),
-            Vec::new(),
-            None,
-            None,
-        )?
-        .not_penalty_like();
-        hyper_dirs.push(dir);
-    }
-    let direct_dim = latent_coord_direct_hyper_count(latent.id_mode(), latent.latent_dim());
-    if analytic_rho_count + direct_dim > 0 {
-        let zero_x = gam_solve::estimate::reml::HyperDesignDerivative::from(Array2::<f64>::zeros(
-            (design.design.nrows(), p_total),
-        ));
-        for _ in 0..analytic_rho_count + direct_dim {
-            hyper_dirs.push(
-                DirectionalHyperParam::new_compact(zero_x.clone(), Vec::new(), None, None)?
-                    .not_penalty_like(),
-            );
-        }
-    }
-    Ok(hyper_dirs)
-}
-
-/// What one direct latent hyper slot parameterizes (#4266). The slot order is
-/// the order [`latent_coord_initial_direct_hypers`] seeds them in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LatentDirectHyperSlot {
-    /// A log-precision: the REML-selected `ln μ` of an `AuxPrior` /
-    /// `IsometryToReference` anchor, or one per-axis ARD `ln α_j`.
-    LogPrecision,
-    /// A behavioral-head regression coefficient (an intercept or a loading on
-    /// one latent axis). It is a coefficient, not a log-strength.
-    HeadCoefficient,
-}
-
-fn latent_coord_direct_hyper_slots(
-    id_mode: &gam_terms::latent::LatentIdMode,
-    latent_dim: usize,
-) -> Vec<LatentDirectHyperSlot> {
-    use gam_terms::latent::{AuxPriorStrength, LatentIdMode};
-    let anchor_log_mu = |strength: &AuxPriorStrength| match strength {
-        AuxPriorStrength::Auto => 1,
-        AuxPriorStrength::Fixed(_) => 0,
-    };
-    let (log_mu, head_coeffs, ard) = match id_mode {
-        LatentIdMode::AuxPrior { strength, .. } => (anchor_log_mu(strength), 0, 0),
-        LatentIdMode::AuxPriorDimSelection { strength, .. } => {
-            (anchor_log_mu(strength), 0, latent_dim)
-        }
-        LatentIdMode::DimSelection { .. } => (0, 0, latent_dim),
-        // A fixed-reference anchor carries at most the REML-selectable log-`μ`
-        // (one direct hyper when `Auto`, none when `Fixed`), like `AuxPrior`.
-        LatentIdMode::IsometryToReference { strength, .. } => (anchor_log_mu(strength), 0, 0),
-        // The behavioral head appends one (1 + d) coefficient block per
-        // η-channel, plus the composed per-axis ARD log-precisions.
-        LatentIdMode::AuxOutcome { head, .. } => (0, head.n_coeffs(latent_dim), latent_dim),
-        LatentIdMode::None => (0, 0, 0),
-    };
-    let mut slots = Vec::with_capacity(log_mu + head_coeffs + ard);
-    slots.extend(std::iter::repeat_n(LatentDirectHyperSlot::LogPrecision, log_mu));
-    slots.extend(std::iter::repeat_n(
-        LatentDirectHyperSlot::HeadCoefficient,
-        head_coeffs,
-    ));
-    slots.extend(std::iter::repeat_n(LatentDirectHyperSlot::LogPrecision, ard));
-    slots
-}
-
-fn latent_coord_direct_hyper_count(
-    id_mode: &gam_terms::latent::LatentIdMode,
-    latent_dim: usize,
-) -> usize {
-    latent_coord_direct_hyper_slots(id_mode, latent_dim).len()
-}
-
-fn latent_coord_initial_direct_hypers(
-    id_mode: &gam_terms::latent::LatentIdMode,
-    latent_dim: usize,
-) -> Result<Array1<f64>, EstimationError> {
-    use gam_terms::latent::{AuxPriorStrength, LatentIdMode};
-    let mut values = Vec::with_capacity(latent_coord_direct_hyper_count(id_mode, latent_dim));
-    match id_mode {
-        LatentIdMode::AuxPrior { strength, .. } => {
-            if matches!(strength, AuxPriorStrength::Auto) {
-                values.push(0.0);
-            }
-        }
-        LatentIdMode::AuxPriorDimSelection {
-            strength,
-            init_log_precision,
-            ..
-        } => {
-            if matches!(strength, AuxPriorStrength::Auto) {
-                values.push(0.0);
-            }
-            append_latent_ard_seed(&mut values, init_log_precision.as_ref(), latent_dim)?;
-        }
-        LatentIdMode::DimSelection { init_log_precision } => {
-            append_latent_ard_seed(&mut values, init_log_precision.as_ref(), latent_dim)?;
-        }
-        LatentIdMode::IsometryToReference { strength, .. } => {
-            if matches!(strength, AuxPriorStrength::Auto) {
-                values.push(0.0);
-            }
-        }
-        LatentIdMode::AuxOutcome {
-            head,
-            init_log_precision,
-        } => {
-            // Head coefficients seed at zero: intercept 0 ⇒ baseline rate, all
-            // loadings 0 ⇒ no behavioral anchoring at start (REML/Newton move
-            // them). One (1 + d) block per η-channel.
-            values.extend(std::iter::repeat_n(0.0, head.n_coeffs(latent_dim)));
-            append_latent_ard_seed(&mut values, init_log_precision.as_ref(), latent_dim)?;
-        }
-        LatentIdMode::None => {}
-    }
-    Ok(Array1::from_vec(values))
-}
-
-fn append_latent_ard_seed(
-    values: &mut Vec<f64>,
-    init: Option<&Array1<f64>>,
-    latent_dim: usize,
-) -> Result<(), EstimationError> {
-    if let Some(init) = init {
-        if init.len() != latent_dim {
-            crate::bail_invalid_estim!(
-                "latent dim_selection init_log_precision length mismatch: got {}, expected {}",
-                init.len(),
-                latent_dim
-            );
-        }
-        values.extend(init.iter().copied());
-    } else {
-        values.extend(std::iter::repeat_n(0.0, latent_dim));
-    }
-    Ok(())
-}
-
-struct LatentIdObjectiveContribution {
-    cost: f64,
-    gradient: Array1<f64>,
-}
-
-fn latent_id_objective_contribution(
-    theta: &Array1<f64>,
-    rho_dim: usize,
-    analytic_rho_count: usize,
-    latent: &gam_terms::latent::LatentCoordValues,
-) -> Result<LatentIdObjectiveContribution, EstimationError> {
-    use gam_terms::latent::{AuxPriorStrength, LatentIdMode, aux_prior_targets};
-    let n_obs = latent.n_obs();
-    let latent_dim = latent.latent_dim();
-    let flat_len = latent.len();
-    let mut gradient = Array1::<f64>::zeros(theta.len());
-    let t_start = rho_dim;
-    let direct_start = t_start + flat_len + analytic_rho_count;
-    if theta.len() < direct_start {
-        crate::bail_invalid_estim!(
-            "latent-coordinate theta too short for id objective: got {}, need at least {}",
-            theta.len(),
-            direct_start
-        );
-    }
-    let t = latent.as_matrix();
-    let mut cost = 0.0;
-    let mut cursor = direct_start;
-
-    match latent.id_mode() {
-        LatentIdMode::AuxPrior {
-            u,
-            family,
-            strength,
-        }
-        | LatentIdMode::AuxPriorDimSelection {
-            u,
-            family,
-            strength,
-            ..
-        } => {
-            let (log_mu, mu) = match strength {
-                AuxPriorStrength::Fixed(mu) => (
-                    gam_problem::checked_log_strength(*mu).map_err(|error| {
-                        EstimationError::InvalidInput(format!(
-                            "fixed latent auxiliary-prior precision is outside the canonical physical-strength domain: {error}"
-                        ))
-                    })?,
-                    *mu,
-                ),
-                AuxPriorStrength::Auto => {
-                    let log_mu = *theta.get(cursor).ok_or_else(|| {
-                        EstimationError::InvalidInput(format!(
-                            "latent auxiliary-prior precision coordinate {cursor} is missing from theta length {}",
-                            theta.len(),
-                        ))
-                    })?;
-                    cursor += 1;
-                    let mu = gam_problem::checked_exp_log_strength(log_mu).map_err(|error| {
-                        EstimationError::InvalidInput(format!(
-                            "latent auxiliary-prior log precision is outside the canonical log-strength domain: {error}"
-                        ))
-                    })?;
-                    (log_mu, mu)
-                }
-            };
-            let targets = aux_prior_targets(t.view(), u.view(), *family)
-                .map_err(EstimationError::InvalidInput)?;
-            let residual = &t - &targets;
-            let q = residual.iter().map(|v| v * v).sum::<f64>();
-            // The single shared precision `mu` governs every one of the
-            // `n_obs · latent_dim` scalar latent coordinates, so the prior
-            // log-determinant normalizer `−0.5·log det₊(mu · I_K)` counts
-            // `K = n_obs · latent_dim`. (The per-axis ARD path below emits
-            // `−0.5·n_obs·ln(α)` for each of `latent_dim` axes; one shared `mu`
-            // must equal that sum.)
-            let k = (n_obs * latent_dim) as f64;
-            cost += 0.5 * mu * q - 0.5 * k * log_mu;
-
-            let projected_residual = aux_prior_targets(residual.view(), u.view(), *family)
-                .map_err(EstimationError::InvalidInput)?;
-            let grad_base = residual - projected_residual;
-            for n in 0..n_obs {
-                for axis in 0..latent_dim {
-                    gradient[t_start + n * latent_dim + axis] += mu * grad_base[[n, axis]];
-                }
-            }
-            if matches!(strength, AuxPriorStrength::Auto) {
-                gradient[direct_start] += 0.5 * mu * q - 0.5 * k;
-            }
-        }
-        LatentIdMode::IsometryToReference {
-            reference,
-            strength,
-        } => {
-            // Fixed-reference anchor `½ μ ‖t − reference‖²` with REML-selectable
-            // `μ`. Identical structure to `AuxPrior` except the target is a
-            // constant configuration (independent of `t`), so the latent
-            // gradient is the plain `μ · (t − reference)` with no projection
-            // term (`AuxPrior` subtracts the projected residual only because its
-            // target `ĥ(u)` depends on `t` through the internal ridge fit).
-            if reference.dim() != (n_obs, latent_dim) {
-                crate::bail_invalid_estim!(
-                    "IsometryToReference reference shape {:?} must equal (n_obs, latent_dim) = ({}, {})",
-                    reference.dim(),
-                    n_obs,
-                    latent_dim
-                );
-            }
-            let mu_slot = cursor;
-            let (log_mu, mu) = match strength {
-                AuxPriorStrength::Fixed(mu) => (
-                    gam_problem::checked_log_strength(*mu).map_err(|error| {
-                        EstimationError::InvalidInput(format!(
-                            "fixed latent isometry precision is outside the canonical physical-strength domain: {error}"
-                        ))
-                    })?,
-                    *mu,
-                ),
-                AuxPriorStrength::Auto => {
-                    let log_mu = *theta.get(cursor).ok_or_else(|| {
-                        EstimationError::InvalidInput(format!(
-                            "latent isometry precision coordinate {cursor} is missing from theta length {}",
-                            theta.len(),
-                        ))
-                    })?;
-                    cursor += 1;
-                    let mu = gam_problem::checked_exp_log_strength(log_mu).map_err(|error| {
-                        EstimationError::InvalidInput(format!(
-                            "latent isometry log precision is outside the canonical log-strength domain: {error}"
-                        ))
-                    })?;
-                    (log_mu, mu)
-                }
-            };
-            let residual = &t - reference;
-            let q = residual.iter().map(|v| v * v).sum::<f64>();
-            // Shared precision `mu` over all `K = n_obs · latent_dim` scalar
-            // coordinates: the normalizer `−0.5·log det₊(mu · I_K)` counts `K`,
-            // matching the AuxPrior arm and the ARD path's per-axis sum.
-            let k = (n_obs * latent_dim) as f64;
-            cost += 0.5 * mu * q - 0.5 * k * log_mu;
-            for n in 0..n_obs {
-                for axis in 0..latent_dim {
-                    gradient[t_start + n * latent_dim + axis] += mu * residual[[n, axis]];
-                }
-            }
-            if matches!(strength, AuxPriorStrength::Auto) {
-                gradient[mu_slot] += 0.5 * mu * q - 0.5 * k;
-            }
-        }
-        LatentIdMode::AuxOutcome { head, .. } => {
-            // Behavioral head likelihood channel: the head's design columns are
-            // the live latent codes, so its NLL enters the SAME joint objective
-            // as the reconstruction term and REML balances the two channels.
-            // The head coefficients occupy `head.n_coeffs(d)` direct-hyper slots
-            // starting at `cursor`; their gradient drives the β-tier update and
-            // the head's latent-code gradient flows into the `t` block.
-            let n_coeffs = head.n_coeffs(latent_dim);
-            if cursor + n_coeffs > theta.len() {
-                crate::bail_invalid_estim!(
-                    "latent auxiliary-outcome coefficient block overruns theta: start={cursor}, width={n_coeffs}, theta_len={}",
-                    theta.len(),
-                );
-            }
-            let coeffs = theta
-                .slice(ndarray::s![cursor..cursor + n_coeffs])
-                .to_owned();
-            let (head_nll, grad_coeffs, grad_t) = head
-                .neg_loglik_and_grad(t.view(), coeffs.view())
-                .map_err(EstimationError::InvalidInput)?;
-            cost += head_nll;
-            for (offset, &g) in grad_coeffs.iter().enumerate() {
-                gradient[cursor + offset] += g;
-            }
-            for n in 0..n_obs {
-                for axis in 0..latent_dim {
-                    gradient[t_start + n * latent_dim + axis] += grad_t[[n, axis]];
-                }
-            }
-            cursor += n_coeffs;
-        }
-        LatentIdMode::DimSelection { .. } | LatentIdMode::None => {}
-    }
-
-    match latent.id_mode() {
-        LatentIdMode::AuxPriorDimSelection { .. }
-        | LatentIdMode::DimSelection { .. }
-        | LatentIdMode::AuxOutcome { .. } => {
-            if cursor + latent_dim > theta.len() {
-                crate::bail_invalid_estim!(
-                    "latent dimension-selection precision block overruns theta: start={cursor}, width={latent_dim}, theta_len={}",
-                    theta.len(),
-                );
-            }
-            let alphas = gam_problem::checked_exp_log_strengths(
-                theta.slice(s![cursor..cursor + latent_dim]).iter().copied(),
-            )
-            .map_err(|error| {
-                EstimationError::InvalidInput(format!(
-                    "latent dimension-selection log precision is outside the canonical log-strength domain: {error}"
-                ))
-            })?;
-            for axis in 0..latent_dim {
-                let log_alpha = theta[cursor + axis];
-                let alpha = alphas[axis];
-                let mut q_axis = 0.0;
-                for n in 0..n_obs {
-                    let flat_idx = n * latent_dim + axis;
-                    let value = latent.as_flat()[flat_idx];
-                    q_axis += value * value;
-                    gradient[t_start + flat_idx] += alpha * value;
-                }
-                cost += 0.5 * alpha * q_axis - 0.5 * n_obs as f64 * log_alpha;
-                gradient[cursor + axis] += 0.5 * alpha * q_axis - 0.5 * n_obs as f64;
-            }
-            cursor += latent_dim;
-        }
-        LatentIdMode::AuxPrior { .. }
-        | LatentIdMode::IsometryToReference { .. }
-        | LatentIdMode::None => {}
-    }
-
-    if cursor != theta.len() {
-        crate::bail_invalid_estim!(
-            "latent-coordinate direct hyperparameter length mismatch: consumed {}, theta len {}",
-            cursor,
-            theta.len()
-        );
-    }
-    Ok(LatentIdObjectiveContribution { cost, gradient })
-}
-
-fn add_latent_id_objective_to_eval(
-    theta: &Array1<f64>,
-    rho_dim: usize,
-    analytic_rho_count: usize,
-    latent: &gam_terms::latent::LatentCoordValues,
-    eval: &mut (f64, Array1<f64>, gam_problem::HessianValue),
-) -> Result<(), EstimationError> {
-    let contribution =
-        latent_id_objective_contribution(theta, rho_dim, analytic_rho_count, latent)?;
-    eval.0 += contribution.cost;
-    if eval.1.len() != contribution.gradient.len() {
-        crate::bail_invalid_estim!(
-            "latent-coordinate REML gradient length mismatch: base={}, id={}",
-            eval.1.len(),
-            contribution.gradient.len()
-        );
-    }
-    eval.1 += &contribution.gradient;
-    if eval.2.is_analytic() {
-        eval.2 = gam_problem::HessianValue::Unavailable;
-    }
-    Ok(())
-}
-
-fn analytic_penalty_objective_contribution(
-    theta: &Array1<f64>,
-    rho_dim: usize,
-    latent: &gam_terms::latent::LatentCoordValues,
-    registry: &gam_terms::AnalyticPenaltyRegistry,
-) -> Result<LatentIdObjectiveContribution, EstimationError> {
-    let flat_len = latent.len();
-    let t_start = rho_dim;
-    let t_end = t_start + flat_len;
-    let rho_start = t_end;
-    let rho_end = rho_start + registry.total_rho_count();
-    if theta.len() < rho_end {
-        crate::bail_invalid_estim!(
-            "latent-coordinate theta too short for analytic penalties: got {}, need at least {}",
-            theta.len(),
-            rho_end
-        );
-    }
-    let target_t = theta.slice(s![t_start..t_end]);
-    let rho = theta.slice(s![rho_start..rho_end]);
-    registry
-        .validate_rho(rho)
-        .map_err(EstimationError::InvalidInput)?;
-    let mut cost = 0.0_f64;
-    let mut gradient = Array1::<f64>::zeros(theta.len());
-    for (penalty, (rho_slice, tier, name)) in registry.penalties.iter().zip(registry.rho_layout()) {
-        let rho_local = rho.slice(s![rho_slice.clone()]);
-        match tier {
-            gam_terms::PenaltyTier::Psi => {
-                cost += penalty.value(target_t.view(), rho_local);
-                let grad = penalty.grad_target(target_t.view(), rho_local);
-                if grad.len() != flat_len {
-                    crate::bail_invalid_estim!(
-                        "analytic penalty {name:?} gradient length mismatch: got {}, expected {}",
-                        grad.len(),
-                        flat_len
-                    );
-                }
-                for i in 0..flat_len {
-                    gradient[t_start + i] += grad[i];
-                }
-                let grad_rho_local = penalty.grad_rho(target_t.view(), rho_local);
-                if grad_rho_local.len() != rho_slice.len() {
-                    crate::bail_invalid_estim!(
-                        "analytic penalty {name:?} rho-gradient length mismatch: got {}, expected {}",
-                        grad_rho_local.len(),
-                        rho_slice.len()
-                    );
-                }
-                for local_idx in 0..grad_rho_local.len() {
-                    gradient[rho_start + rho_slice.start + local_idx] += grad_rho_local[local_idx];
-                }
-            }
-            gam_terms::PenaltyTier::Beta => {}
-            gam_terms::PenaltyTier::Rho => {}
-        }
-    }
-    Ok(LatentIdObjectiveContribution { cost, gradient })
-}
-
-fn add_analytic_penalty_objective_to_eval(
-    theta: &Array1<f64>,
-    rho_dim: usize,
-    latent: &gam_terms::latent::LatentCoordValues,
-    registry: &gam_terms::AnalyticPenaltyRegistry,
-    eval: &mut (f64, Array1<f64>, gam_problem::HessianValue),
-) -> Result<(), EstimationError> {
-    let contribution = analytic_penalty_objective_contribution(theta, rho_dim, latent, registry)?;
-    eval.0 += contribution.cost;
-    if eval.1.len() != contribution.gradient.len() {
-        crate::bail_invalid_estim!(
-            "latent-coordinate REML gradient length mismatch: base={}, analytic_penalty={}",
-            eval.1.len(),
-            contribution.gradient.len()
-        );
-    }
-    eval.1 += &contribution.gradient;
-    // The penalty's second derivative is not assembled here: `hessian_diag` is
-    // the exact diagonal even for penalties whose Hessian is dense, and the
-    // t-rho / rho-rho blocks of learnable penalty rho have no trait API. The
-    // latent joint problem is declared gradient-only, so an analytic Hessian
-    // from the REML core no longer describes this objective.
-    if eval.2.is_analytic() {
-        eval.2 = gam_problem::HessianValue::Unavailable;
-    }
-    Ok(())
 }
 
 fn spatial_log_kappa_hyper_dirs_frominfo_list(

@@ -151,11 +151,15 @@ pub fn apply(terms: &[ParsedTerm], smooths: &[SmoothOverride]) -> Result<Vec<Par
 }
 
 /// Refuses a smooth whose columns are not those of any smooth in `terms`.
-pub fn check_columns(smooths: &[SmoothOverride], terms: &[&[ParsedTerm]]) -> Result<(), String> {
-    let mut smoothed = Vec::new();
-    for terms in terms {
-        smoothed_columns(terms, &mut smoothed);
-    }
+pub fn check_columns<'a>(
+    smooths: &[SmoothOverride],
+    terms: &[&'a [ParsedTerm]],
+) -> Result<(), String> {
+    let columns = |term: &'a ParsedTerm| match term {
+        ParsedTerm::Smooth { vars, .. } => Some(vars.as_slice()),
+        _ => None,
+    };
+    let smoothed: Vec<&[String]> = terms.iter().copied().flatten().filter_map(columns).collect();
     for (index, SmoothOverride { columns, .. }) in smooths.iter().enumerate() {
         let name = columns.join(", ");
         if smooths[..index].iter().any(|other| other.columns == *columns) {
@@ -179,16 +183,6 @@ pub fn check_columns(smooths: &[SmoothOverride], terms: &[&[ParsedTerm]]) -> Res
         ));
     }
     Ok(())
-}
-
-fn smoothed_columns<'a>(terms: &'a [ParsedTerm], out: &mut Vec<&'a [String]>) {
-    for term in terms {
-        if let ParsedTerm::Smooth { vars, .. } = term {
-            out.push(vars);
-        } else if let ParsedTerm::SlopeSurface { terms, .. } = term {
-            smoothed_columns(terms, out);
-        }
-    }
 }
 
 /// The options of a formula term, as their text.
@@ -234,24 +228,20 @@ impl SmoothDescriptor {
         kind: SmoothKind,
         options: &mut BTreeMap<String, String>,
     ) -> Result<(), String> {
-        let (types, own) = self.options()?;
-        let tensor_term = !matches!(kind, SmoothKind::S);
-        if tensor_term != matches!(self, Self::TensorBSpline(_)) {
+        let (basis, own) = self.options()?;
+        if matches!(kind, SmoothKind::S) != basis.is_some() {
             return Err(format!(
                 "a {} does not fit this term; TensorBSpline is the smooth of te(), ti() and t2() \
                  terms, and of no others",
                 self.name()
             ));
         }
-        if !tensor_term {
-            let given = options
-                .entry("bs".to_string())
-                .or_insert_with(|| types[0].to_string());
-            if !types.iter().any(|name| given.eq_ignore_ascii_case(name)) {
+        if let Some(basis) = basis {
+            let given = options.entry("bs".to_string()).or_insert_with(|| basis.to_string());
+            if !given.eq_ignore_ascii_case(basis) {
                 return Err(format!(
-                    "a {} has bs={}, but the formula asks for bs={given}",
-                    self.name(),
-                    types[0]
+                    "a {} has bs={basis}, but the formula asks for bs={given}",
+                    self.name()
                 ));
             }
         }
@@ -279,10 +269,10 @@ impl SmoothDescriptor {
         }
     }
 
-    /// The names that `bs=` can have for this smooth, its own first, and the other options.
-    fn options(&self) -> Result<(&'static [&'static str], Options), String> {
+    /// The `bs=` of this smooth, unless each margin has its own, and the other options.
+    fn options(&self) -> Result<(Option<&'static str>, Options), String> {
         let options = Options::default();
-        let written: (&'static [&'static str], Options) = match self {
+        Ok(match self {
             Self::BSpline(spline) => {
                 let options = options
                     .set("degree", spline.degree)
@@ -295,13 +285,15 @@ impl SmoothDescriptor {
                         let options = options
                             .set("knots", Some(numbers(interior)))
                             .set("domain", Some(numbers(&ends)));
-                        (&["ps", "bspline"], options)
+                        (Some("ps"), options)
                     }
                     (None | Some(Knots::Count(_)), None) => {
                         let count = spline.count("a spline")?;
-                        (&["ps", "bspline"], options.set("knots", count))
+                        (Some("ps"), options.set("knots", count))
                     }
-                    (_, Some(_)) => (&["cyclic"], options.set("k", spline.count("a closed spline")?)),
+                    (_, Some(_)) => {
+                        (Some("cyclic"), options.set("k", spline.count("a closed spline")?))
+                    }
                 }
             }
             Self::TensorBSpline(TensorBSpline { marginals }) => {
@@ -327,7 +319,7 @@ impl SmoothDescriptor {
                     )
                     .set("period", per_axis(marginals.iter().map(|axis| axis.period)))
                     .set("origin", per_axis(marginals.iter().map(|axis| axis.origin)));
-                (&[], options)
+                (None, options)
             }
             Self::Duchon(duchon) => {
                 let order = match duchon.m {
@@ -340,14 +332,14 @@ impl SmoothDescriptor {
                     .set("length_scale", duchon.length_scale)
                     .set("power", duchon.power)
                     .set("period", per_axis(duchon.periods.iter().flatten().copied()));
-                (&["duchon", "ds"], options)
+                (Some("duchon"), options)
             }
             Self::Matern(matern) => {
                 let options = options
                     .set("centers", matern.centers.as_ref())
                     .set("nu", matern.nu)
                     .set("length_scale", matern.length_scale);
-                (&["matern"], options)
+                (Some("matern"), options)
             }
             Self::MeasureJet(jet) => {
                 let options = options
@@ -357,25 +349,24 @@ impl SmoothDescriptor {
                     .set("scales", jet.scales)
                     .set("length_scale", jet.length_scale)
                     .set("learn_length_scale", jet.learn_length_scale);
-                (&["mjs"], options)
+                (Some("mjs"), options)
             }
             Self::Pca(pca) => {
                 let options = options
                     .set("basis", Some(rows(&pca.basis)))
                     .set("centered", pca.centered);
-                (&["pca"], options)
+                (Some("pca"), options)
             }
             Self::Sphere(sphere) => {
                 sphere.check()?;
                 let options = options
                     .set("centers", sphere.centers.as_ref())
-                    .set("degree", sphere.degree)
+                    .set("max_degree", sphere.degree)
                     .set("penalty_order", sphere.penalty_order)
                     .set("radians", sphere.radians);
-                (&["sphere", "s2", "sos"], options)
+                (Some("sphere"), options)
             }
-        };
-        Ok(written)
+        })
     }
 
     /// The basis outside a fit, where there are no data to place knots or centers on.
@@ -554,7 +545,7 @@ mod tests {
     use crate::inference::formula_dsl::parse_formula;
     use crate::smooth::SmoothBasisSpec;
     use crate::term_builder::build_termspec;
-    use gam_data::{ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn};
+    use gam_data::{ColumnKindTag, EncodedDataset, SchemaColumn};
     use serde_json::{Value, json};
 
     fn smooth(columns: &[&str], smooth: Value) -> SmoothOverride {
@@ -634,7 +625,7 @@ mod tests {
             (
                 "sphere(x, z)",
                 json!({"Sphere": {"degree": 4, "radians": true}}),
-                "sphere(x, z, degree=4, radians=true)",
+                "sphere(x, z, max_degree=4, radians=true)",
             ),
         ];
         for (term, settings, written) in cases {
@@ -690,21 +681,15 @@ mod tests {
     }
 
     fn table() -> EncodedDataset {
-        let headers = ["y", "x", "z"].map(String::from).to_vec();
         let values = Array2::from_shape_fn((60, 3), |(i, j)| {
             ((i * (j + 1)) as f64 * 0.7).sin() * 0.5 + 0.5 + j as f64
         });
-        let columns = headers.iter().map(|name| SchemaColumn {
-            name: name.clone(),
+        let columns = ["y", "x", "z"].map(|name| SchemaColumn {
+            name: name.to_string(),
             kind: ColumnKindTag::Continuous,
             levels: vec![],
         });
-        EncodedDataset {
-            schema: DataSchema { columns: columns.collect() },
-            column_kinds: vec![ColumnKindTag::Continuous; headers.len()],
-            headers,
-            values,
-        }
+        EncodedDataset::new(columns.to_vec(), values)
     }
 
     fn built(term: &str, settings: Value) -> Result<SmoothBasisSpec, String> {
@@ -751,10 +736,8 @@ mod tests {
     #[test]
     fn a_projection_needs_one_row_for_each_column() {
         let basis = built("pca(x, z)", json!({"Pca": {"basis": [[1, 0, 2], [0, 1, 3]]}}));
-        let SmoothBasisSpec::Pca { basis_matrix, pca_basis_path: None, .. } =
-            basis.expect("a projection")
-        else {
-            panic!("a projection in memory");
+        let SmoothBasisSpec::Pca { basis_matrix, .. } = basis.expect("a projection") else {
+            panic!("a pca() smooth");
         };
         assert_eq!(basis_matrix, ndarray::array![[1.0, 0.0, 2.0], [0.0, 1.0, 3.0]]);
         assert!(built("pca(x, z)", json!({"Pca": {"basis": [[1, 0]]}})).is_err());

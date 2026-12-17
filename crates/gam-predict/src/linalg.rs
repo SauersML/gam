@@ -1,13 +1,27 @@
 use gam_linalg::matrix::{DesignMatrix, FactorizedSystem, SymmetricMatrix};
-use gam_runtime::resource::prediction_chunk_rows;
+use gam_models::survival::location_scale::factorize_psd_covariance;
+use gam_problem::EstimationError;
+use gam_runtime::resource::{RayonSafeOnce, prediction_chunk_rows};
 use gam_solve::constrained_posterior::ConstrainedPosteriorCorrection;
-use ndarray::{Array1, Array2, ArrayView2, s};
+use ndarray::{Array1, Array2, Axis, Zip, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use std::array::from_fn;
 use std::borrow::Cow;
 use std::ops::Range;
 
-pub enum PredictionCovarianceBackend<'a> {
-    Dense(ArrayView2<'a, f64>),
+/// The posterior covariance `V` of a fit's coefficients.
+pub struct PredictionCovarianceBackend<'a> {
+    operator: Operator<'a>,
+    /// `R` with `R·Rᵀ = V`, built at the first row that needs it and kept, because it costs `p³`.
+    /// The eigendecomposition behind it runs on the threads that predict the rows.
+    root: RayonSafeOnce<Result<Array2<f64>, String>>,
+}
+
+enum Operator<'a> {
+    Dense(&'a Array2<f64>),
+    /// `R` with `R·Rᵀ` the covariance. A row's variance is then the sum of squares `|Rᵀx|²`, also
+    /// where nearly collinear columns make it a small difference of the covariance's entries.
+    Root(&'a Array2<f64>),
     Factorized {
         factor: Box<dyn FactorizedSystem>,
         dim: usize,
@@ -34,13 +48,30 @@ pub enum PredictionCovarianceBackend<'a> {
         /// saved coefficients. The backend then applies `T·Cov(θ)·Tᵀ`, the
         /// covariance of the saved coefficients; the affine shift moves no
         /// covariance.
-        gauge_lift: Option<ArrayView2<'a, f64>>,
+        gauge_lift: Option<&'a Array2<f64>>,
     },
 }
 
 impl<'a> PredictionCovarianceBackend<'a> {
-    pub fn from_dense(covariance: ArrayView2<'a, f64>) -> Self {
-        Self::Dense(covariance)
+    fn of(operator: Operator<'a>) -> Self {
+        Self {
+            operator,
+            root: RayonSafeOnce::new(),
+        }
+    }
+
+    pub fn from_dense(covariance: &'a Array2<f64>) -> Self {
+        Self::of(Operator::Dense(covariance))
+    }
+
+    /// Of the covariance `root·rootᵀ`.
+    pub(crate) fn from_root(root: &'a Array2<f64>) -> Self {
+        Self::of(Operator::Root(root))
+    }
+
+    /// Of a covariance that a fit published, by its `root` where the fit has one.
+    pub(crate) fn published(covariance: &'a Array2<f64>, root: Option<&'a Array2<f64>>) -> Self {
+        root.map_or_else(|| Self::from_dense(covariance), Self::from_root)
     }
 
     /// Factorize the penalized Hessian and multiply the resulting `H^{-1} rhs`
@@ -95,35 +126,35 @@ impl<'a> PredictionCovarianceBackend<'a> {
             0, dim,
         ))?;
         let phi_scale = phi;
-        Ok(Self::Factorized {
+        Ok(Self::of(Operator::Factorized {
             factor,
             dim,
             phi_scale,
             constrained_correction: constrained_correction.map(Cow::Borrowed),
             smoothing_factor: None,
             gauge_lift: None,
-        })
+        }))
     }
 
     /// Carry a conditional factorized backend (built with no truncation) to
     /// the smoothing-corrected law `Vp = Vb + B·Bᵀ` of a fit whose inference
     /// stayed factorized (#3283). `smoothing_factor` is `B` on the backend's
     /// active coordinates. `truncation` builds a constrained fit's truncation from
-    /// this wider ambient law, which it reads through [`Self::apply_ambient_active`]:
+    /// this wider ambient law, which it reads through [`Self::apply_columns`]:
     /// the corrected law is truncated once, at `Vp`, as the fit publishes it.
     pub fn with_smoothing_correction(
         self,
         smoothing_factor: Array2<f64>,
         truncation: impl FnOnce(&Self) -> Result<Option<ConstrainedPosteriorCorrection>, String>,
     ) -> Result<Self, String> {
-        let Self::Factorized {
+        let Operator::Factorized {
             factor,
             dim,
             phi_scale,
             constrained_correction,
             smoothing_factor: previous,
             gauge_lift,
-        } = self
+        } = self.operator
         else {
             return Err(
                 "a dense prediction covariance already carries its smoothing correction; only a \
@@ -145,72 +176,35 @@ impl<'a> PredictionCovarianceBackend<'a> {
                 smoothing_factor.nrows()
             ));
         }
-        let mut corrected = Self::Factorized {
+        let mut corrected = Self::of(Operator::Factorized {
             factor,
             dim,
             phi_scale,
             constrained_correction: None,
             smoothing_factor: Some(smoothing_factor),
             gauge_lift: None,
-        };
+        });
         let marginal_correction = truncation(&corrected)?;
-        if let Self::Factorized {
+        if let Operator::Factorized {
             constrained_correction,
             ..
-        } = &mut corrected
+        } = &mut corrected.operator
         {
             *constrained_correction = marginal_correction.map(Cow::Owned);
         }
         Ok(corrected)
     }
 
-    /// The untruncated ambient covariance this backend's law is built from,
-    /// applied on its ACTIVE coordinates: `φ·H⁻¹·rhs`, plus `B·(Bᵀ·rhs)` on a
-    /// smoothing-corrected backend. No truncation and no gauge lift: this is
-    /// the block `Σ·Aᵀ` a truncation's lift is derived from.
-    pub fn apply_ambient_active(&self, rhs: &Array2<f64>) -> Result<Array2<f64>, String> {
-        match self {
-            Self::Dense(covariance) => Err(format!(
-                "a dense {}x{} prediction covariance has no separate ambient law",
-                covariance.nrows(),
-                covariance.ncols()
-            )),
-            Self::Factorized {
-                factor,
-                dim,
-                phi_scale,
-                smoothing_factor,
-                ..
-            } => {
-                if rhs.nrows() != *dim {
-                    return Err(format!(
-                        "ambient covariance application has {} rows, expected {dim}",
-                        rhs.nrows()
-                    ));
-                }
-                let mut solved = factor.solvemulti(rhs)?;
-                if (*phi_scale - 1.0).abs() > 0.0 {
-                    solved.mapv_inplace(|v| v * *phi_scale);
-                }
-                if let Some(smoothing) = smoothing_factor {
-                    solved += &smoothing.dot(&smoothing.t().dot(rhs));
-                }
-                Ok(solved)
-            }
-        }
-    }
-
     /// Carry a factorized active-coordinate precision to the saved coefficient
     /// frame through the coefficient gauge section `T` (#1561).
-    pub fn with_gauge_lift(self, lift: ArrayView2<'a, f64>) -> Result<Self, String> {
-        match self {
-            Self::Dense(covariance) => Err(format!(
-                "a dense {}x{} prediction covariance is already on the saved coefficients; \
+    pub fn with_gauge_lift(self, lift: &'a Array2<f64>) -> Result<Self, String> {
+        match self.operator {
+            Operator::Dense(covariance) | Operator::Root(covariance) => Err(format!(
+                "a prediction covariance of {} coefficients is already on the saved coefficients; \
                  only a factorized active-coordinate precision takes a gauge lift",
-                covariance.nrows(),
-                covariance.ncols()
+                covariance.nrows()
             )),
-            Self::Factorized {
+            Operator::Factorized {
                 factor,
                 dim,
                 phi_scale,
@@ -225,31 +219,25 @@ impl<'a> PredictionCovarianceBackend<'a> {
                         lift.ncols()
                     ));
                 }
-                Ok(Self::Factorized {
+                Ok(Self::of(Operator::Factorized {
                     factor,
                     dim,
                     phi_scale,
                     constrained_correction,
                     smoothing_factor,
                     gauge_lift: Some(lift),
-                })
+                }))
             }
         }
     }
 
-    pub fn parameter_dim(&self) -> usize {
-        match self {
-            Self::Dense(covariance) => covariance.nrows(),
-            Self::Factorized {
+    /// The number of coefficients it is the covariance of.
+    pub fn nrows(&self) -> usize {
+        match &self.operator {
+            Operator::Dense(matrix) | Operator::Root(matrix) => matrix.nrows(),
+            Operator::Factorized {
                 dim, gauge_lift, ..
             } => gauge_lift.as_ref().map_or(*dim, |lift| lift.nrows()),
-        }
-    }
-
-    pub fn nrows(&self) -> usize {
-        match self {
-            Self::Dense(covariance) => covariance.nrows(),
-            Self::Factorized { .. } => self.parameter_dim(),
         }
     }
 
@@ -261,9 +249,10 @@ impl<'a> PredictionCovarianceBackend<'a> {
                 self.nrows()
             ));
         }
-        match self {
-            Self::Dense(covariance) => Ok(covariance.dot(rhs)),
-            Self::Factorized {
+        match &self.operator {
+            Operator::Dense(covariance) => Ok(covariance.dot(rhs)),
+            Operator::Root(root) => Ok(root.dot(&root.t().dot(rhs))),
+            Operator::Factorized {
                 factor,
                 phi_scale,
                 constrained_correction,
@@ -296,197 +285,154 @@ impl<'a> PredictionCovarianceBackend<'a> {
             }
         }
     }
+
+    fn root(&self) -> Result<&Array2<f64>, EstimationError> {
+        self.root
+            .get_or_compute(|| {
+                let whole = self.apply_columns(&Array2::eye(self.nrows()))?;
+                factorize_psd_covariance(&whole, "the coefficient covariance")
+            })
+            .as_ref()
+            .map_err(|error| EstimationError::InvalidInput(error.clone()))
+    }
 }
 
-pub(crate) fn design_row_chunk(
+/// Rows of a design as the coefficient gradient of its linear predictor, when the design's columns
+/// are the coefficients from `start` on out of `width`.
+pub(crate) fn block_gradient(
     design: &DesignMatrix,
     rows: Range<usize>,
-) -> Result<Array2<f64>, String> {
-    if rows.end > design.nrows() || rows.start > rows.end {
-        return Err(format!(
-            "design_row_chunk row range {}..{} is out of bounds for {} rows",
-            rows.start,
-            rows.end,
-            design.nrows()
-        ));
-    }
-    design.try_row_chunk(rows).map_err(|e| e.to_string())
-}
-
-struct LocalCovarianceChunk {
     start: usize,
-    end: usize,
-    values: Vec<Vec<Array1<f64>>>,
+    width: usize,
+) -> Result<Array2<f64>, EstimationError> {
+    let block = design
+        .try_row_chunk(rows)
+        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+    if block.ncols() == width {
+        return Ok(block);
+    }
+    let mut gradient = Array2::zeros((block.nrows(), width));
+    gradient
+        .slice_mut(s![.., start..start + block.ncols()])
+        .assign(&block);
+    Ok(gradient)
 }
 
-fn compute_local_covariance_chunk(
-    backend: &PredictionCovarianceBackend<'_>,
-    rows: Range<usize>,
-    local_dim: usize,
-    gradients: Vec<Array2<f64>>,
-) -> Result<LocalCovarianceChunk, String> {
-    if gradients.len() != local_dim {
-        return Err(format!(
-            "rowwise_local_covariances chunk builder returned {} local components, expected {}",
-            gradients.len(),
-            local_dim
-        ));
-    }
-    let parameter_dim = backend.nrows();
-    let start = rows.start;
-    let end = rows.end;
-    let rows_in_chunk = end - start;
-
-    // Pack all local-gradient blocks as a single multi-RHS solve:
-    // rhs[:, component*R .. (component+1)*R] = gradients[component].t().
-    // This amortizes dense matrix multiplies / factorized solves across the
-    // whole chunk and avoids per-row RHS allocations.
-    let mut rhs = Array2::<f64>::zeros((parameter_dim, rows_in_chunk * local_dim));
-    for (component, grad) in gradients.iter().enumerate() {
-        if grad.nrows() != rows_in_chunk || grad.ncols() != parameter_dim {
-            return Err(format!(
-                "rowwise_local_covariances component {component} has shape {}x{}, expected {}x{}",
-                grad.nrows(),
-                grad.ncols(),
-                rows_in_chunk,
-                parameter_dim
-            ));
-        }
-        let col_start = component * rows_in_chunk;
-        let col_end = col_start + rows_in_chunk;
-        rhs.slice_mut(s![.., col_start..col_end]).assign(&grad.t());
-    }
-
-    let solved = backend.apply_columns(&rhs)?;
-    if solved.nrows() != parameter_dim || solved.ncols() != rows_in_chunk * local_dim {
-        return Err(format!(
-            "rowwise_local_covariances backend returned {}x{}, expected {}x{}",
-            solved.nrows(),
-            solved.ncols(),
-            parameter_dim,
-            rows_in_chunk * local_dim
-        ));
-    }
-
-    let mut values: Vec<Vec<Array1<f64>>> = (0..local_dim)
-        .map(|_| {
-            (0..local_dim)
-                .map(|_| Array1::<f64>::zeros(rows_in_chunk))
-                .collect::<Vec<_>>()
+/// `G_a·V·G_bᵀ` at every row, for each covariance `V` of `covariances` and the `D` coefficient
+/// gradients `gradients(rows)` returns, one row per prediction row.
+///
+/// Every variance is finite and non-negative. Where `V` is singular along a row its quadratic form
+/// rounds to either side of zero, so a row with a negative one is read from a factor of `V`. That
+/// refuses a `V` which is negative beyond its rounding: reading such a variance as zero would turn a
+/// posterior mean into the plug-in.
+pub fn rowwise_covariances<const D: usize>(
+    covariances: &[&PredictionCovarianceBackend<'_>],
+    n_rows: usize,
+    gradients: impl Fn(Range<usize>) -> Result<[Array2<f64>; D], EstimationError> + Sync,
+) -> Result<Vec<[[Array1<f64>; D]; D]>, EstimationError> {
+    let Some(width) = covariances.first().map(|covariance| covariance.nrows()) else {
+        return Ok(Vec::new());
+    };
+    let chunk = prediction_chunk_rows(width, D, n_rows);
+    let parts = (0..n_rows.div_ceil(chunk))
+        .into_par_iter()
+        .map(|part| {
+            let rows = part * chunk..((part + 1) * chunk).min(n_rows);
+            let blocks = gradients(rows.clone())?;
+            let count = rows.len();
+            let of = |block: usize| s![.., block * count..(block + 1) * count];
+            let mut columns = Array2::zeros((width, D * count));
+            for (index, block) in blocks.iter().enumerate() {
+                if block.dim() != (count, width) {
+                    return Err(EstimationError::InvalidInput(format!(
+                        "a prediction gradient is {:?} for {count} rows of {width} coefficients",
+                        block.dim()
+                    )));
+                }
+                columns.slice_mut(of(index)).assign(&block.t());
+            }
+            covariances
+                .iter()
+                .map(|covariance| {
+                    if let Operator::Root(root) = &covariance.operator {
+                        let seen = blocks.each_ref().map(|block| block.dot(*root));
+                        return Ok(from_fn(|a| {
+                            from_fn(|b| (&seen[a] * &seen[b]).sum_axis(Axis(1)))
+                        }));
+                    }
+                    let applied = covariance
+                        .apply_columns(&columns)
+                        .map_err(EstimationError::InvalidInput)?;
+                    let product = |a: usize, b: usize| {
+                        let mut sums = Array1::<f64>::zeros(count);
+                        for (left, right) in columns
+                            .slice(of(a))
+                            .outer_iter()
+                            .zip(applied.slice(of(b)).outer_iter())
+                        {
+                            Zip::from(&mut sums)
+                                .and(left)
+                                .and(right)
+                                .for_each(|sum, &left, &right| *sum += left * right);
+                        }
+                        sums
+                    };
+                    let mut entries: [[Array1<f64>; D]; D] = from_fn(|a| {
+                        from_fn(|b| {
+                            if a == b {
+                                product(a, a)
+                            } else {
+                                0.5 * (product(a, b) + product(b, a))
+                            }
+                        })
+                    });
+                    let negative: Vec<usize> = (0..count)
+                        .filter(|&row| (0..D).any(|a| entries[a][a][row] < 0.0))
+                        .collect();
+                    if negative.is_empty() {
+                        return Ok(entries);
+                    }
+                    let root = covariance.root()?;
+                    let roots = blocks.each_ref().map(|block| block.dot(root));
+                    for row in negative {
+                        for (a, left) in roots.iter().enumerate() {
+                            for (b, right) in roots.iter().enumerate() {
+                                entries[a][b][row] = left.row(row).dot(&right.row(row));
+                            }
+                        }
+                    }
+                    Ok(entries)
+                })
+                .collect::<Result<Vec<[[Array1<f64>; D]; D]>, EstimationError>>()
+        })
+        .collect::<Result<Vec<_>, EstimationError>>()?;
+    let whole: Vec<[[Array1<f64>; D]; D]> = (0..covariances.len())
+        .map(|index| {
+            from_fn(|a| {
+                from_fn(|b| {
+                    parts
+                        .iter()
+                        .flat_map(|part| part[index][a][b].iter().copied())
+                        .collect()
+                })
+            })
         })
         .collect();
-
-    // Build the per-row local covariance entries. For each (a, b), row r is
-    // gradients[a][r, :] · solved[:, b*R + r]. Off-diagonal entries are
-    // symmetrized to preserve the previous factorized-backend round-off behavior.
-    for a in 0..local_dim {
-        let g_a = gradients[a].view();
-        for b in a..local_dim {
-            let s_b = solved.slice(s![.., b * rows_in_chunk..(b + 1) * rows_in_chunk]);
-            if a == b {
-                for local_row in 0..rows_in_chunk {
-                    values[a][b][local_row] = g_a.row(local_row).dot(&s_b.column(local_row));
-                }
-            } else {
-                let g_b = gradients[b].view();
-                let s_a = solved.slice(s![.., a * rows_in_chunk..(a + 1) * rows_in_chunk]);
-                for local_row in 0..rows_in_chunk {
-                    let v_ab = g_a.row(local_row).dot(&s_b.column(local_row));
-                    let v_ba = g_b.row(local_row).dot(&s_a.column(local_row));
-                    let value = 0.5 * (v_ab + v_ba);
-                    values[a][b][local_row] = value;
-                    values[b][a][local_row] = value;
-                }
-            }
+    for (a, b, values) in whole
+        .iter()
+        .flat_map(|entries| (0..D * D).map(move |at| (at / D, at % D, &entries[at / D][at % D])))
+    {
+        if let Some((row, value)) = values
+            .iter()
+            .enumerate()
+            .find(|(_, value)| !value.is_finite())
+        {
+            return Err(EstimationError::InvalidInput(format!(
+                "the projected prediction covariance[{a},{b}] at row {row} is {value}"
+            )));
         }
     }
-
-    Ok(LocalCovarianceChunk { start, end, values })
-}
-
-fn empty_local_covariance_output(n_rows: usize, local_dim: usize) -> Vec<Vec<Array1<f64>>> {
-    (0..local_dim)
-        .map(|_| {
-            (0..local_dim)
-                .map(|_| Array1::<f64>::zeros(n_rows))
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-fn assemble_local_covariance_chunks(
-    n_rows: usize,
-    local_dim: usize,
-    chunks: Vec<LocalCovarianceChunk>,
-) -> Vec<Vec<Array1<f64>>> {
-    let mut out = empty_local_covariance_output(n_rows, local_dim);
-    for chunk in chunks {
-        for a in 0..local_dim {
-            for b in 0..local_dim {
-                out[a][b]
-                    .slice_mut(s![chunk.start..chunk.end])
-                    .assign(&chunk.values[a][b]);
-            }
-        }
-    }
-    out
-}
-
-pub fn rowwise_local_covariances<F>(
-    backend: &PredictionCovarianceBackend<'_>,
-    n_rows: usize,
-    local_dim: usize,
-    mut build_chunk: F,
-) -> Result<Vec<Vec<Array1<f64>>>, String>
-where
-    F: FnMut(Range<usize>) -> Result<Vec<Array2<f64>>, String>,
-{
-    if local_dim == 0 {
-        return Err("rowwise_local_covariances requires local_dim > 0".to_string());
-    }
-    let parameter_dim = backend.nrows();
-    let chunk_rows = prediction_chunk_rows(parameter_dim, local_dim, n_rows);
-    let mut chunks = Vec::new();
-    let mut start = 0usize;
-    while start < n_rows {
-        let end = (start + chunk_rows).min(n_rows);
-        let rows = start..end;
-        let gradients = build_chunk(rows.clone())?;
-        chunks.push(compute_local_covariance_chunk(
-            backend, rows, local_dim, gradients,
-        )?);
-        start = end;
-    }
-    Ok(assemble_local_covariance_chunks(n_rows, local_dim, chunks))
-}
-
-pub(crate) fn rowwise_local_covariances_parallel<F>(
-    backend: &PredictionCovarianceBackend<'_>,
-    n_rows: usize,
-    local_dim: usize,
-    build_chunk: F,
-) -> Result<Vec<Vec<Array1<f64>>>, String>
-where
-    F: Fn(Range<usize>) -> Result<Vec<Array2<f64>>, String> + Sync,
-{
-    if local_dim == 0 {
-        return Err("rowwise_local_covariances requires local_dim > 0".to_string());
-    }
-    let parameter_dim = backend.nrows();
-    let chunk_rows = prediction_chunk_rows(parameter_dim, local_dim, n_rows);
-    let n_chunks = n_rows.div_ceil(chunk_rows);
-    let mut chunks = (0..n_chunks)
-        .into_par_iter()
-        .map(|chunk_idx| {
-            let start = chunk_idx * chunk_rows;
-            let end = (start + chunk_rows).min(n_rows);
-            let rows = start..end;
-            let gradients = build_chunk(rows.clone())?;
-            compute_local_covariance_chunk(backend, rows, local_dim, gradients)
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    chunks.sort_by_key(|chunk| chunk.start);
-    Ok(assemble_local_covariance_chunks(n_rows, local_dim, chunks))
+    Ok(whole)
 }
 
 #[cfg(test)]
@@ -510,30 +456,76 @@ mod tests {
         DesignMatrix::Sparse(gam_linalg::matrix::SparseDesignMatrix::new(sparse))
     }
 
+    /// Two gradients under two covariances over many chunks, against the quadratic forms written out.
     #[test]
-    fn rowwise_local_covariances_match_dense_direct_formula() {
-        let covariance = array![[2.0, 0.3, 0.1], [0.3, 1.5, -0.2], [0.1, -0.2, 1.1]];
-        let backend = PredictionCovarianceBackend::from_dense(covariance.view());
-        let grads0 = array![[1.0, 0.0, 2.0], [0.5, -1.0, 0.0], [0.0, 1.0, 1.0]];
-        let grads1 = array![[0.0, 1.0, 1.0], [1.0, 0.5, -0.5], [2.0, 0.0, 0.5]];
-        let out = rowwise_local_covariances(&backend, 3, 2, |rows| {
-            Ok(vec![
-                grads0.slice(s![rows.clone(), ..]).to_owned(),
-                grads1.slice(s![rows, ..]).to_owned(),
-            ])
+    fn rowwise_covariances_match_the_direct_formula_for_many_chunks() {
+        let (p, n) = (96usize, 1537usize);
+        let near = Array2::from_shape_fn((p, p), |(i, j)| {
+            if i == j {
+                1.0 + (i as f64) * 0.001
+            } else {
+                0.0005 / (1.0 + i.abs_diff(j) as f64)
+            }
+        });
+        let wide = near.mapv(|value| 3.0 * value);
+        let first = Array2::from_shape_fn((n, p), |(i, j)| {
+            ((i % 17) as f64 - 8.0) * 0.01 + ((j % 11) as f64) * 0.002
+        });
+        let second = Array2::from_shape_fn((n, p), |(i, j)| {
+            ((i % 13) as f64) * 0.003 - ((j % 7) as f64) * 0.004
+        });
+        let backends = [&near, &wide].map(PredictionCovarianceBackend::from_dense);
+        let found = rowwise_covariances(&[&backends[0], &backends[1]], n, |rows| {
+            Ok([&first, &second].map(|g| g.slice(s![rows.clone(), ..]).to_owned()))
         })
-        .expect("chunked local covariances");
-
-        for i in 0..3 {
-            let g0 = grads0.row(i).to_owned();
-            let g1 = grads1.row(i).to_owned();
-            let expected00 = g0.dot(&covariance.dot(&g0));
-            let expected01 = g0.dot(&covariance.dot(&g1));
-            let expected11 = g1.dot(&covariance.dot(&g1));
-            assert!((out[0][0][i] - expected00).abs() <= 1e-12);
-            assert!((out[0][1][i] - expected01).abs() <= 1e-12);
-            assert!((out[1][1][i] - expected11).abs() <= 1e-12);
+        .expect("projected covariances");
+        for (covariance, entries) in [&near, &wide].into_iter().zip(&found) {
+            let forms = [&first, &second].map(|g| g.dot(covariance));
+            for row in 0..n {
+                for a in 0..2 {
+                    for (b, right) in [&first, &second].into_iter().enumerate() {
+                        let expected = forms[a].row(row).dot(&right.row(row));
+                        assert!((entries[a][b][row] - expected).abs() <= 1e-12);
+                    }
+                }
+            }
         }
+    }
+
+    /// Two columns that differ by 1e-9 have a covariance of 1e18 along their difference. A row beside
+    /// them has a variance of one, which the entries of the covariance no longer hold.
+    #[test]
+    fn nearly_collinear_columns_keep_the_variance_of_a_row() {
+        let half = 0.5_f64.sqrt();
+        let root = array![[half, half * 1e9], [half, -half * 1e9]];
+        let covariance = root.dot(&root.t());
+        let row = array![[half, half]];
+        let backend = PredictionCovarianceBackend::published(&covariance, Some(&root));
+        let found = rowwise_covariances(&[&backend], 1, |_| Ok([row.clone()])).expect("a variance");
+        assert!((found[0][0][0][0] - 1.0).abs() <= 1e-12, "{}", found[0][0][0][0]);
+        assert!((row.dot(&covariance).dot(&row.t())[[0, 0]] - 1.0).abs() > 1e-3);
+    }
+
+    #[test]
+    fn a_covariance_negative_along_a_row_is_refused() {
+        let indefinite = array![[1.0, 0.0], [0.0, -1.0]];
+        let backend = PredictionCovarianceBackend::from_dense(&indefinite);
+        let refused = rowwise_covariances(&[&backend], 1, |_| Ok([array![[0.0, 1.0]]]));
+        assert!(refused.is_err());
+    }
+
+    /// Along a row in the null space of a covariance the variance is zero, also where an entry
+    /// rounded down makes the quadratic form negative.
+    #[test]
+    fn a_row_in_the_null_space_of_a_covariance_has_no_variance() {
+        let covariance = array![[1.0, 1.0], [1.0, 1.0 - 0.5 * f64::EPSILON]];
+        let null = array![[1.0, -1.0]];
+        // Every product and sum is exact, in any order.
+        assert_eq!(null.dot(&covariance).dot(&null.t())[[0, 0]], -0.5 * f64::EPSILON);
+        let backend = PredictionCovarianceBackend::from_dense(&covariance);
+        let found = rowwise_covariances(&[&backend], 1, |_| Ok([null.clone()]))
+            .expect("a singular covariance is a covariance");
+        assert!((0.0..=1e-14).contains(&found[0][0][0][0]), "{}", found[0][0][0][0]);
     }
 
     #[test]
@@ -593,7 +585,7 @@ mod tests {
             removed_normal_variance: array![[0.8, 0.1], [0.1, 0.5]],
             normal_mean_shift: array![0.2, 0.1],
             rows: vec![0, 1],
-            normal_upper_limits: vec![f64::INFINITY, f64::INFINITY],
+            walls: gam_problem::LinearInequalityConstraints { a: Array2::zeros((0, 2)), b: Array1::zeros(0) },
         };
         correction.apply_to_covariance_in_place(&mut dense);
         let backend = PredictionCovarianceBackend::from_factorized_hessian_scaled_with_correction(
@@ -629,7 +621,7 @@ mod tests {
             removed_normal_variance: array![[0.8, 0.1], [0.1, 0.5]],
             normal_mean_shift: array![0.2, 0.1],
             rows: vec![0, 1],
-            normal_upper_limits: vec![f64::INFINITY, f64::INFINITY],
+            walls: gam_problem::LinearInequalityConstraints { a: Array2::zeros((0, 2)), b: Array1::zeros(0) },
         };
         let factor = SymmetricMatrix::Dense(precision.clone())
             .factorize(gam_linalg::roundoff::SymmetricAssembly::Mirrored)
@@ -647,9 +639,8 @@ mod tests {
             Some(&correction),
         )
         .expect("factorized constrained covariance")
-        .with_gauge_lift(lift.view())
+        .with_gauge_lift(&lift)
         .expect("a 5x3 section lifts a 3x3 precision");
-        assert_eq!(backend.parameter_dim(), 5);
         assert_eq!(backend.nrows(), 5);
         let rhs = array![[1.0, -0.5], [0.2, 2.0], [-0.7, 0.3], [0.4, 0.0], [-1.1, 0.6]];
         let actual = backend.apply_columns(&rhs).expect("saved covariance columns");
@@ -668,71 +659,26 @@ mod tests {
             phi,
         )
         .expect("factorized covariance")
-        .with_gauge_lift(narrow.view());
+        .with_gauge_lift(&narrow);
         assert!(
             refusal.is_err(),
             "a 5x2 section must not lift a 3x3 precision"
         );
-        let dense = PredictionCovarianceBackend::from_dense(saved_covariance.view());
+        let dense = PredictionCovarianceBackend::from_dense(&saved_covariance);
         assert!(
-            dense.with_gauge_lift(lift.view()).is_err(),
+            dense.with_gauge_lift(&lift).is_err(),
             "a dense saved covariance takes no gauge lift"
         );
     }
 
     #[test]
-    fn parallel_rowwise_local_covariances_match_serial_for_many_chunks() {
-        let p = 96usize;
-        let n = 1537usize;
-        let covariance = Array2::from_shape_fn((p, p), |(i, j)| {
-            if i == j {
-                1.0 + (i as f64) * 0.001
-            } else {
-                0.0005 / (1.0 + i.abs_diff(j) as f64)
-            }
-        });
-        let backend = PredictionCovarianceBackend::from_dense(covariance.view());
-        let grads0 = Array2::from_shape_fn((n, p), |(i, j)| {
-            ((i % 17) as f64 - 8.0) * 0.01 + ((j % 11) as f64) * 0.002
-        });
-        let grads1 = Array2::from_shape_fn((n, p), |(i, j)| {
-            ((i % 13) as f64) * 0.003 - ((j % 7) as f64) * 0.004
-        });
-
-        let serial = rowwise_local_covariances(&backend, n, 2, |rows| {
-            Ok(vec![
-                grads0.slice(s![rows.clone(), ..]).to_owned(),
-                grads1.slice(s![rows, ..]).to_owned(),
-            ])
-        })
-        .expect("serial local covariances");
-        let parallel = rowwise_local_covariances_parallel(&backend, n, 2, |rows| {
-            Ok(vec![
-                grads0.slice(s![rows.clone(), ..]).to_owned(),
-                grads1.slice(s![rows, ..]).to_owned(),
-            ])
-        })
-        .expect("parallel local covariances");
-
-        for a in 0..2 {
-            for b in 0..2 {
-                for i in 0..n {
-                    assert!(
-                        (serial[a][b][i] - parallel[a][b][i]).abs() <= 1e-12,
-                        "entry ({a},{b}) row {i}: serial={} parallel={}",
-                        serial[a][b][i],
-                        parallel[a][b][i]
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn design_row_chunk_preserves_sparse_rows() {
+    fn block_gradient_places_sparse_rows_in_their_block() {
         let dense = array![[1.0, 0.0, 2.0], [0.0, 3.0, 0.0], [4.0, 0.0, 5.0]];
         let sparse = sparse_design_from_dense(&dense);
-        let chunk = design_row_chunk(&sparse, 1..3).expect("sparse row chunk");
-        assert_eq!(chunk, dense.slice(s![1..3, ..]).to_owned());
+        let rows = dense.slice(s![1..3, ..]);
+        assert_eq!(block_gradient(&sparse, 1..3, 0, 3).expect("rows"), rows);
+        let padded = block_gradient(&sparse, 1..3, 1, 5).expect("padded rows");
+        assert_eq!(padded.slice(s![.., 1..4]), rows);
+        assert_eq!(padded.sum(), rows.sum());
     }
 }

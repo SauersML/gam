@@ -4,16 +4,18 @@
 
 use csv::StringRecord;
 use gam::data::EncodedDataset;
+use gam::families::inference::saved_summary::saved_model_summary;
+use gam::families::inference::summary_text::render_summary_text;
 use gam::families::multinomial::{
-    MultinomialFitRequest, MultinomialModelEnvelope, fit_penalized_multinomial_formula,
+    MultinomialFitRequest, MultinomialSavedModel, fit_penalized_multinomial_formula,
     predict_multinomial_formula,
 };
 use gam::families::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
 use gam::families::survival::predict::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
+    SurvivalPredictEstimand, SurvivalPredictRequest, InferenceCovarianceMode,
     predict_competing_risks_survival, predict_latent_window_survival, predict_survival,
 };
-use gam::inference::model::{FittedFamily, FittedModel, PredictModelClass};
+use gam::inference::model::{FittedModel, PredictModelClass};
 use gam::inference::model_payload_builders::{
     assemble_residual_cascade_payload, fit_formula_to_payload,
 };
@@ -111,7 +113,7 @@ fn prediction(model: &FittedModel, data: &EncodedDataset) -> Vec<f64> {
         let result = predict_latent_window_survival(request).expect("prediction");
         return result.window_survival.iter().chain(&result.grid_survival.expect("grid")).copied().collect();
     }
-    let mode = SurvivalPredictionCovarianceMode::Conditional;
+    let mode = InferenceCovarianceMode::Conditional;
     if model.survival_cause_count.is_some_and(|causes| causes > 1) {
         let result = predict_competing_risks_survival(request, mode).expect("prediction");
         return result.cif.iter().flatten().copied().collect();
@@ -191,7 +193,7 @@ fn transformation_normal() {
     round_trips(
         "y ~ s(x, k=5)",
         PredictModelClass::TransformationNormal,
-        FitConfig { transformation_normal: true, ..FitConfig::default() },
+        FitConfig { family: Some("transformation-normal".to_string()), ..FitConfig::default() },
     );
 }
 
@@ -221,10 +223,8 @@ fn survival_marginal_slope() {
     round_trips("Surv(entry, exit, event) ~ x", PredictModelClass::Survival, config);
 }
 
-/// A latent-binary model is saved with the layout of a latent survival model under another family,
-/// so both documents are read back from one latent survival fit. The fit is slow in its rows.
-#[test]
-fn latent_survival_and_latent_binary() {
+/// The fits are slow in their rows.
+fn latent_round_trips(likelihood: &str) {
     let data = table_of(40);
     let config = FitConfig {
         baseline_target: "weibull".to_string(),
@@ -233,18 +233,25 @@ fn latent_survival_and_latent_binary() {
             scale: FrailtyScale::Fixed { sigma: 0.5 },
             loading: HazardLoading::Full,
         },
-        ..survival("latent")
+        ..survival(likelihood)
     };
-    let latent = fit_formula_to_payload("Surv(entry, exit, event) ~ x".to_string(), &data, &config)
+    let payload = fit_formula_to_payload("Surv(entry, exit, event) ~ x".to_string(), &data, &config)
         .expect("fit");
-    let mut binary = latent.clone();
-    binary.family_state = FittedFamily::LatentBinary { frailty: config.frailty.clone() };
-    binary.family = "latent-binary".to_string();
-    for (payload, likelihood) in [(latent, "latent"), (binary, "latent-binary")] {
-        let model = FittedModel::from_payload(payload);
-        assert_eq!(model.survival_likelihood(), Some(likelihood));
-        model_round_trips(model, PredictModelClass::Survival, &data);
-    }
+    let model = FittedModel::from_payload(payload);
+    assert_eq!(model.survival_likelihood(), Some(likelihood));
+    model_round_trips(model, PredictModelClass::Survival, &data);
+}
+
+#[test]
+fn latent_survival() {
+    latent_round_trips("latent");
+}
+
+/// The events do not depend on the exit time, so the criterion falls with the Weibull shape down to
+/// the end of its range. The search has to stop there instead of asking for a scale below every `f64`.
+#[test]
+fn latent_binary() {
+    latent_round_trips("latent-binary");
 }
 
 /// A formula reaches this estimator only past the size a dense design fits in. It refines a
@@ -278,7 +285,16 @@ fn residual_cascade() {
         data.feature_ranges(),
     );
     payload.weight_column = Some("w".to_string());
-    model_round_trips(FittedModel::from_payload(payload), PredictModelClass::Standard, &data);
+    let model = FittedModel::from_payload(payload);
+    let summary = saved_model_summary(&model).expect("summary");
+    let squares: f64 = (0..y.len())
+        .map(|i| w[i] * (y[i] - fit.predict(&[x[i], z[i]]).expect("prediction").0).powi(2))
+        .sum();
+    assert!((summary.deviance / squares - 1.0).abs() < 1e-9, "{} {squares}", summary.deviance);
+    assert_eq!(summary.n_obs, 800);
+    let text = render_summary_text(&summary);
+    assert!(text.contains("Estimator: multiresolution residual cascade"), "{text}");
+    model_round_trips(model, PredictModelClass::Standard, &data);
 }
 
 #[test]
@@ -286,17 +302,15 @@ fn multinomial() {
     let data = table();
     let config = FitConfig { weight_column: Some("w".to_string()), ..FitConfig::default() };
     let request = MultinomialFitRequest::new(&data, "kind ~ s(x, k=5) + z", &config);
-    let model = fit_penalized_multinomial_formula(&request)
-        .and_then(MultinomialModelEnvelope::new)
-        .expect("fit");
-    let saved = model.to_json_bytes().expect("save");
-    let loaded = MultinomialModelEnvelope::from_json_bytes(&saved).expect("load");
+    let model = fit_penalized_multinomial_formula(&request).expect("fit");
+    let saved = model.to_saved_bytes().expect("save");
+    let loaded = MultinomialSavedModel::from_saved_bytes(&saved).expect("load");
     assert!(
-        loaded.to_json_bytes().expect("save the loaded model") == saved,
+        loaded.to_saved_bytes().expect("save the loaded model") == saved,
         "saving the loaded model must write the same document"
     );
     let probabilities =
-        |model: &MultinomialModelEnvelope| predict_multinomial_formula(&model.saved, &data);
+        |model: &MultinomialSavedModel| predict_multinomial_formula(model, &data);
     assert_eq!(
         probabilities(&loaded).expect("prediction"),
         probabilities(&model).expect("prediction")

@@ -250,13 +250,17 @@ impl SurvivalJointLatentLaw {
             .iter()
             .flat_map(|row| row.iter().copied())
             .collect();
-        let factors = materialize_joint_factors(
-            k,
-            pooled,
-            self.conditional.as_ref(),
-            conditioning,
-            n_rows,
-        )?;
+        let factors = match self.conditional.as_ref() {
+            None => JointFactors::Pooled(pooled),
+            model => {
+                let mut stack = Vec::with_capacity(n_rows * k * k);
+                for_each_joint_factor(k, &pooled, model, conditioning, n_rows, |_, factor| {
+                    stack.extend_from_slice(factor);
+                    Ok(())
+                })?;
+                JointFactors::PerRow(Arc::new(stack))
+            }
+        };
         let weights = self.weights.clone();
         let log_weights = weights.iter().map(|weight| weight.ln()).collect();
         Ok(JointLatentLawRuntime {
@@ -284,15 +288,18 @@ enum JointFactors {
     PerRow(Arc<Vec<f64>>),
 }
 
-fn materialize_joint_factors(
+/// Hand `each` every row's transport factor in turn, `K × K` and row-major: the
+/// conditional model's at the row, or `pooled`.
+fn for_each_joint_factor(
     k: usize,
-    pooled: Vec<f64>,
+    pooled: &[f64],
     conditional: Option<&ConditionalScoreCovariance>,
     conditioning: Option<ArrayView2<'_, f64>>,
     n_rows: usize,
-) -> Result<JointFactors, String> {
+    mut each: impl FnMut(usize, &[f64]) -> Result<(), String>,
+) -> Result<(), String> {
     let Some(model) = conditional else {
-        return Ok(JointFactors::Pooled(pooled));
+        return (0..n_rows).try_for_each(|row| each(row, pooled));
     };
     let a_block = conditioning.ok_or_else(|| {
         "survival marginal-slope joint latent law carries a conditional covariance and needs the \
@@ -305,16 +312,14 @@ fn materialize_joint_factors(
             a_block.nrows()
         ));
     }
-    let mut stack = vec![0.0; n_rows * k * k];
     let mut factor = Array2::<f64>::zeros((k, k));
+    let mut flat = vec![0.0; k * k];
     for row in 0..n_rows {
         model.factor_into(a_block.row(row), &mut factor)?;
-        let target = &mut stack[row * k * k..(row + 1) * k * k];
-        for (slot, value) in target.iter_mut().zip(factor.iter()) {
-            *slot = *value;
-        }
+        flat.iter_mut().zip(&factor).for_each(|(slot, value)| *slot = *value);
+        each(row, &flat)?;
     }
-    Ok(JointFactors::PerRow(Arc::new(stack)))
+    Ok(())
 }
 
 /// A joint law ready for the row program: flattened nodes, log-weights, and the
@@ -331,35 +336,6 @@ pub(crate) struct JointLatentLawRuntime {
 }
 
 impl JointLatentLawRuntime {
-    /// Absorb the runtime into a persistent warm-start key (#3697).
-    pub(crate) fn fingerprint_into(&self, hasher: &mut gam_runtime::warm_start::Fingerprinter) {
-        let Self {
-            score_dim,
-            node_count,
-            residual_nodes,
-            weights,
-            log_weights,
-            score_mean,
-            factors,
-        } = self;
-        hasher.write_usize(*score_dim);
-        hasher.write_usize(*node_count);
-        hasher.write_f64_slice(residual_nodes);
-        hasher.write_f64_slice(weights);
-        hasher.write_f64_slice(log_weights);
-        hasher.write_f64_slice(score_mean);
-        match factors {
-            JointFactors::Pooled(factor) => {
-                hasher.write_str("pooled");
-                hasher.write_f64_slice(factor);
-            }
-            JointFactors::PerRow(stack) => {
-                hasher.write_str("per-row");
-                hasher.write_f64_slice(stack);
-            }
-        }
-    }
-
     #[inline]
     pub(crate) fn score_dim(&self) -> usize {
         self.score_dim
@@ -784,23 +760,24 @@ fn compress_joint_sample(
     Ok((nodes, node_weights))
 }
 
-/// Build the joint law of the score vector the fit consumes and its runtime.
+/// Build the joint law of the score vector the fit consumes.
 ///
-/// `scores` are the calibrated scores the row program sees; `covariance` is the
-/// field [`resolve_score_covariance_field`] resolved on them, whose conditional
-/// model — when present — supplies the transport; `conditioning` is the span it
-/// was fitted on. `score_units[j]` is the map that took score `j` from the
+/// `scores` are the calibrated scores the row program sees; `covariance` is their
+/// pooled covariance and `model` the conditional one, which supplies the transport
+/// where [`fit_score_covariance`] found one; `conditioning` is the span it was
+/// fitted on. `score_units[j]` is the map that took score `j` from the
 /// units it was recorded in onto the axis `scores` hold it on (gam#4331); the
 /// persisted law records it so prediction reads a new score on the same axis.
 pub(crate) fn build_joint_latent_law(
     scores: ArrayView2<'_, f64>,
     weights: ArrayView1<'_, f64>,
-    covariance: &ScoreCovarianceField,
+    covariance: &MarginalSlopeCovariance,
+    model: Option<&ConditionalScoreCovariance>,
     conditioning: Option<ArrayView2<'_, f64>>,
     score_units: &[LatentZNormalization],
     score_calibrations: &[crate::bms::LatentMeasureCalibration],
     node_count: usize,
-) -> Result<(SurvivalJointLatentLaw, JointLatentLawRuntime), String> {
+) -> Result<SurvivalJointLatentLaw, String> {
     let (n, k) = scores.dim();
     if k < 2 {
         return Err(format!(
@@ -832,7 +809,6 @@ pub(crate) fn build_joint_latent_law(
             covariance.dim()
         ));
     }
-    let model = covariance.model();
     let score_mean: Vec<f64> = match model {
         Some(model) => model.score_mean.clone(),
         None => {
@@ -841,20 +817,9 @@ pub(crate) fn build_joint_latent_law(
             weighted_moments(&points, &positive, k).0
         }
     };
-    let pooled = lower_cholesky_with_floor(covariance.pooled_covariance().to_dense().view())?;
-    let factors = materialize_joint_factors(k, pooled.clone(), model, conditioning, n)?;
-    let runtime_shell = JointLatentLawRuntime {
-        score_dim: k,
-        node_count: 0,
-        residual_nodes: Vec::new(),
-        weights: Vec::new(),
-        log_weights: Vec::new(),
-        score_mean: score_mean.clone(),
-        factors,
-    };
+    let pooled = lower_cholesky_with_floor(covariance.to_dense().view())?;
     let mut residuals = vec![0.0; n * k];
-    for row in 0..n {
-        let factor = runtime_shell.factor(row)?;
+    for_each_joint_factor(k, &pooled, model, conditioning, n, |row, factor| {
         let target = &mut residuals[row * k..(row + 1) * k];
         for j in 0..k {
             target[j] = scores[[row, j]] - score_mean[j];
@@ -865,13 +830,14 @@ pub(crate) fn build_joint_latent_law(
                 "survival marginal-slope joint latent law: whitened residual at row {row} is not finite"
             ));
         }
-    }
+        Ok(())
+    })?;
     let positive_weights: Vec<f64> = weights.iter().map(|&weight| weight.max(0.0)).collect();
     let (nodes, node_weights) = compress_joint_sample(&residuals, &positive_weights, k, node_count)?;
     let persisted = SurvivalJointLatentLaw {
         score_dim: k,
         residual_nodes: nodes.chunks(k).map(<[f64]>::to_vec).collect(),
-        weights: node_weights.clone(),
+        weights: node_weights,
         score_mean,
         pooled_factor: pooled.chunks(k).map(<[f64]>::to_vec).collect(),
         conditional: model.cloned(),
@@ -900,25 +866,17 @@ pub(crate) fn build_joint_latent_law(
         },
     };
     persisted.validate("survival marginal-slope joint latent law")?;
-    let log_weights = node_weights.iter().map(|weight| weight.ln()).collect();
-    let runtime = JointLatentLawRuntime {
-        node_count: node_weights.len(),
-        residual_nodes: nodes,
-        weights: node_weights,
-        log_weights,
-        ..runtime_shell
-    };
     log::debug!(
         "[survival-marginal-slope latent-z] the row index is anchored on the joint law of K={k} \
          scores: {} nodes, {} transport (gam#2929)",
-        runtime.node_count,
+        persisted.weights.len(),
         if model.is_some() {
             "conditional Σ(a)"
         } else {
             "pooled Σ̄"
         },
     );
-    Ok((persisted, runtime))
+    Ok(persisted)
 }
 
 /// The arithmetic the joint anchor's implicit derivatives and the anchored
@@ -3233,39 +3191,27 @@ mod joint_latent_law_tests {
         )
         .expect("conditional fit")
         .expect("a moving correlation must escalate");
-        let field =
-            ScoreCovarianceField::conditional(pooled, model, design.view()).expect("field");
-        let (persisted, runtime) = build_joint_latent_law(
+        let persisted = build_joint_latent_law(
             scores.view(),
             weights.view(),
-            &field,
+            &pooled,
+            Some(&model),
             Some(design.view()),
             &[LatentZNormalization { mean: 0.0, sd: 1.0 }; 2],
             &vec![crate::bms::LatentMeasureCalibration::None; 2],
             DEFAULT_JOINT_LATENT_NODES,
         )
         .expect("joint law");
+        let runtime = persisted.runtime(Some(design.view()), n).expect("runtime");
         assert_eq!(runtime.node_count(), DEFAULT_JOINT_LATENT_NODES);
 
         // Exact residual moments.
-        let factors = materialize_joint_factors(
-            2,
-            persisted.pooled_factor.iter().flatten().copied().collect(),
-            persisted.conditional.as_ref(),
-            Some(design.view()),
-            n,
-        )
-        .expect("factors");
-        let shell = JointLatentLawRuntime {
-            factors,
-            ..runtime.clone()
-        };
         let mut residuals = vec![0.0; 2 * n];
         for row in 0..n {
             for j in 0..2 {
                 residuals[2 * row + j] = scores[[row, j]] - persisted.score_mean[j];
             }
-            forward_substitute(shell.factor(row).expect("factor"), 2, &mut residuals[2 * row..2 * row + 2]);
+            forward_substitute(runtime.factor(row).expect("factor"), 2, &mut residuals[2 * row..2 * row + 2]);
         }
         let (sample_mean, sample_covariance) =
             weighted_moments(&residuals, &vec![1.0; n], 2);
@@ -3360,18 +3306,19 @@ mod joint_latent_law_tests {
             .expect("per-score slope layout");
         let pooled =
             marginal_slope_covariance_from_scores(z.view(), &weights).expect("pooled covariance");
-        let field = ScoreCovarianceField::pooled(pooled);
         let latent_law = anchored.then(|| {
             let identity = vec![LatentZNormalization { mean: 0.0, sd: 1.0 }; k];
-            let (_, runtime) = build_joint_latent_law(
+            let runtime = build_joint_latent_law(
                 z.view(),
                 weights.view(),
-                &field,
+                &pooled,
+                None,
                 None,
                 &identity,
                 &vec![crate::bms::LatentMeasureCalibration::None; k],
                 3 * n / 4,
             )
+            .and_then(|law| law.runtime(None, n))
             .expect("joint law");
             Arc::new(SurvivalLatentLaw::from_joint(
                 crate::bms::LatentMeasureKind::StandardNormal,
@@ -3386,7 +3333,7 @@ mod joint_latent_law_tests {
             event: Arc::new(event),
             weights: Arc::new(weights),
             z: Arc::new(z),
-            score_covariance: field,
+            score_covariance: ScoreCovarianceField::pooled(pooled),
             gaussian_frailty_sd: None,
             family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
             derivative_guard: 1e-6,
@@ -3400,13 +3347,12 @@ mod joint_latent_law_tests {
             slope_layout,
             score_warp: None,
             link_dev: None,
-            influence_absorber: None,
             time_linear_constraints: None,
             time_wiggle_knots: None,
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: None,
-            flex_jet_arenas: new_flex_jet_arena_pool(),
+            taylor_layout: SharedTaylorLayout::default(),
         };
         let mut beta = Array1::<f64>::zeros(3 + 2 * k);
         beta[0] = 0.15;

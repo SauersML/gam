@@ -37,7 +37,7 @@
 //! # Rounding
 //!
 //! The bound is first order in `u`, the parent module's model: the cited `libm::exp` contract (libm 0.2.16,
-//! `src/math/exp.rs:58-60`, pinned by `the_cited_libm_is_the_locked_one`), [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and
+//! `src/math/exp.rs:58-60`, pinned by `libm_version_matches_the_cited_error_analysis`), [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and
 //! [`NORMAL_CDF_RELATIVE_ERROR`] for `R` and `Φ`, and the certified rule's node and weight errors. A count of `k`
 //! rounded operations is carried as Wilkinson's `γ_k`. Only a straddling interval `P(lo ≤ Z ≤ hi)` with `lo < 0 < hi`
 //! calls `erf`, charged one ulp, a measurement of the platform library.

@@ -23,12 +23,9 @@
 //! `difference_ladder_stays_in_the_box_and_recovers_known_derivatives_2952` runs the same
 //! ladder on closed-form functions through a sampler that refuses any point outside the box.
 //!
-//! A coordinate exactly on its upper face publishes the KKT projection of its derivative. The
-//! unified evaluator reports a negative entry there, the infeasible upper-bound multiplier, as 0
-//! (`reml_laml_evaluate`, #197 corrected by #2615), which is the rule the optimizer's
-//! `project_gradient_vector` applies. Such a coordinate is graded against the same projection of
-//! its one-sided difference, so a railed optimum's outward pull is neither graded as a defect nor
-//! hidden from the grade lines. Lower faces are not projected (#2514).
+//! A coordinate on a face of the box publishes the criterion's own derivative there, like any
+//! other coordinate; which faces hold a descent direction back is the optimizer's verdict
+//! (#2514). So a railed optimum's outward pull is graded too.
 
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
@@ -129,8 +126,6 @@ struct CoordinateGrade {
     analytic: f64,
     difference: f64,
     stencil: Stencil,
-    /// `θ_j` sits on the probe box's upper face, where the published entry is the KKT projection.
-    on_upper_face: bool,
     step: f64,
     /// `|D(h) − D(h/2)|` at the accepted rung: the ladder's own disagreement.
     settle: f64,
@@ -243,17 +238,6 @@ fn probe_difference(
     Ok((difference, stencil, step, settle))
 }
 
-/// The entry a coordinate publishes for `derivative`: 0 for a negative entry on the upper face,
-/// the infeasible upper-bound multiplier `reml_laml_evaluate` projects out (#197, #2615), and the
-/// derivative itself everywhere else.
-fn published_derivative(on_upper_face: bool, derivative: f64) -> f64 {
-    if on_upper_face && derivative < 0.0 {
-        0.0
-    } else {
-        derivative
-    }
-}
-
 fn grade_point(
     probe: &mut dyn OuterSeedProbe,
     point: &'static str,
@@ -281,7 +265,6 @@ fn grade_point(
             analytic: gradient[j],
             difference: difference[0],
             stencil,
-            on_upper_face: theta[j] >= probe.layout().upper[j],
             step,
             settle,
         });
@@ -379,21 +362,6 @@ fn difference_ladder_stays_in_the_box_and_recovers_known_derivatives_2952() {
         stencil_along(1.0, 1.0, 1.0).is_err(),
         "a collapsed box admits no stencil"
     );
-    assert_eq!(
-        published_derivative(true, -3.0),
-        0.0,
-        "a negative entry on the upper face is the infeasible multiplier, published as 0"
-    );
-    assert_eq!(
-        published_derivative(true, 2.0),
-        2.0,
-        "a feasible descent entry on the upper face is published unchanged"
-    );
-    assert_eq!(
-        published_derivative(false, -3.0),
-        -3.0,
-        "an entry off the upper face is not projected"
-    );
 }
 
 #[test]
@@ -472,18 +440,15 @@ fn survival_marginal_slope_face_criterion_derivatives_match_central_differences_
     let mut graded_per_point = std::collections::BTreeMap::<&'static str, usize>::new();
     let mut failures = Vec::new();
     for grade in &grades {
-        let expected = published_derivative(grade.on_upper_face, grade.difference);
         let scale = grade.analytic.abs().max(1.0);
         let settled = grade.settle <= 1.0e-4 * scale;
         eprintln!(
-            "[2894-FD] point={} coordinate={} analytic={:.9e} difference={:.9e} expected={:.9e} \
-             on_upper_face={} stencil={:?} step={:e} settle={:e} graded={settled}",
+            "[2894-FD] point={} coordinate={} analytic={:.9e} difference={:.9e} \
+             stencil={:?} step={:e} settle={:e} graded={settled}",
             grade.point,
             grade.coordinate,
             grade.analytic,
             grade.difference,
-            expected,
-            grade.on_upper_face,
             grade.stencil,
             grade.step,
             grade.settle,
@@ -492,15 +457,14 @@ fn survival_marginal_slope_face_criterion_derivatives_match_central_differences_
             continue;
         }
         *graded_per_point.entry(grade.point).or_default() += 1;
-        if (grade.analytic - expected).abs() > 1.0e-4 * scale + 10.0 * grade.settle {
+        if (grade.analytic - grade.difference).abs() > 1.0e-4 * scale + 10.0 * grade.settle {
             failures.push(format!(
-                "{} coordinate {}: analytic {:e} vs {:?} difference {:e}, published as {:e}",
+                "{} coordinate {}: analytic {:e} vs {:?} difference {:e}",
                 grade.point,
                 grade.coordinate,
                 grade.analytic,
                 grade.stencil,
-                grade.difference,
-                expected
+                grade.difference
             ));
         }
     }

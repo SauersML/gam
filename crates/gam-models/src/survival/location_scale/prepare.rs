@@ -89,17 +89,12 @@ pub(crate) fn survival_constant_scale(spec: &SurvivalLocationScaleSpec) -> bool 
     }
 }
 
-pub(crate) fn survival_blockwise_fit_options(
-    spec: &SurvivalLocationScaleSpec,
-) -> BlockwiseFitOptions {
+pub(crate) fn survival_blockwise_fit_options() -> BlockwiseFitOptions {
     BlockwiseFitOptions {
         // The inner mode is where survival LAML is evaluated, so the solve must meet
         // the survival family's projected-KKT stationarity contract.
         inner_tol: crate::survival::SURVIVAL_LAML_STATIONARITY_RELATIVE_TOL,
         compute_covariance: true,
-        cache_session: spec.cache_session.clone(),
-        persistent_warm_start_store: spec.persistent_warm_start_store.clone(),
-        cache_mirror_sessions: spec.cache_mirror_sessions.clone(),
         ..BlockwiseFitOptions::default()
     }
 }
@@ -340,6 +335,7 @@ pub(crate) fn prepare_survival_location_scale_model(
         jacobian_callback: None,
         stacked_design: Some(time_solver_design),
         stacked_offset: Some(time_stacked_offset),
+        ..ParameterBlockSpec::defaults()
     };
 
     let threshold_prep = prepare_cov_block_kind(&spec.threshold_block)?;
@@ -601,6 +597,7 @@ pub(crate) fn prepare_survival_location_scale_model(
         jacobian_callback: None,
         stacked_design: threshold_stacked_design,
         stacked_offset: threshold_stacked_offset,
+        ..ParameterBlockSpec::defaults()
     };
 
     // Same canonical-vs-stacked split as the threshold block: time-varying
@@ -641,6 +638,7 @@ pub(crate) fn prepare_survival_location_scale_model(
         jacobian_callback: None,
         stacked_design: log_sigma_stacked_design,
         stacked_offset: log_sigma_stacked_offset,
+        ..ParameterBlockSpec::defaults()
     };
     let wigglespec = if let Some(w) = spec.linkwiggle_block.as_ref() {
         Some(ParameterBlockSpec {
@@ -668,8 +666,7 @@ pub(crate) fn prepare_survival_location_scale_model(
             initial_beta: w.initial_beta.clone(),
             gauge_priority: 80,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         })
     } else {
         None
@@ -883,19 +880,18 @@ pub(crate) fn finalize_survival_location_scale_fit(
         .as_ref()
         .map(|cov_reduced| lift_conditional_covariance(cov_reduced, &finalization_gauge))
         .transpose()?;
-    let smoothing_correction = fit
-        .inference
-        .as_ref()
+    let lift =
+        |correction: &Array2<f64>| lift_conditional_covariance(correction, &finalization_gauge);
+    let inference = fit.inference.as_ref();
+    let smoothing_correction = inference
         .and_then(|inference| {
-            inference
-                .smoothing_correction
-                .as_ref()
-                .zip(inference.smoothing_correction_method)
+            inference.smoothing_correction.as_ref().zip(inference.smoothing_correction_method)
         })
-        .map(|(correction, method)| {
-            lift_conditional_covariance(correction, &finalization_gauge)
-                .map(|lifted| (lifted, method))
-        })
+        .map(|(correction, method)| Ok::<_, String>((lift(correction)?, method)))
+        .transpose()?;
+    let smoothing_correction_first_order = inference
+        .and_then(|inference| inference.smoothing_correction_first_order.as_ref())
+        .map(lift)
         .transpose()?;
     let geometry = fit
         .geometry
@@ -940,7 +936,6 @@ pub(crate) fn finalize_survival_location_scale_fit(
         reml_score: fit.reml_score(),
         stable_penalty_term: fit.stable_penalty_term,
         penalized_objective: fit.penalized_objective(),
-        used_device: false,
         outer_iterations: fit.convergence_evidence().outer_iterations(),
         outer_gradient_norm: fit.outer_gradient_norm,
         criterion_certificate: fit
@@ -955,6 +950,7 @@ pub(crate) fn finalize_survival_location_scale_fit(
         covariance_conditional,
         covariance_corrected,
         smoothing_correction,
+        smoothing_correction_first_order,
         smoothing_correction_absence: fit.smoothing_correction_absence().cloned(),
         geometry,
         // Per-penalty trace / effective-d.f. from the inner blockwise fit,

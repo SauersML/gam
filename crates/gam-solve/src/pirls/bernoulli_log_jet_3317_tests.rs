@@ -8,6 +8,9 @@
 //! probability never appears in a denominator.
 
 use super::*;
+use crate::mixture_link::{
+    BernoulliSide, bernoulli_log_jet6_for_inverse_link, bernoulli_log_jet6_from_inverse_link_jet,
+};
 use gam_problem::{InverseLink, StandardLink};
 
 /// `(link, η, ∂^{1..6} log μ, ∂^{1..6} log(1−μ))` from mpmath at 400 decimal
@@ -48,11 +51,10 @@ const REFERENCE: [(StandardLink, f64, [f64; 6], [f64; 6]); 32] = [
     (StandardLink::Cauchit, 1000.0, [3.1841092118452029e-7, -6.3692259106256461e-10, 1.9110694464058054e-12, -7.6454821863032887e-15, 3.8233421470248636e-17, -2.2943652324367733e-19], [-9.9999933333391111e-4, 9.9999800000288889e-7, -1.9999920000173333e-9, 5.9999600001213331e-12, -2.3999760000970664e-14, 1.1999832000873598e-16]),
 ];
 
-/// Whether a side's log-probability is a closed form in `η` (so its jet is
-/// exact to rounding whatever that side's probability): logit's two sides are
-/// both `−log(1+e^{∓η})`, cloglog's complement is `−e^η` and loglog's mean is
+/// Whether a side's jet is accurate to rounding whatever that side's probability. Logit's two
+/// sides are both `−log(1+e^{∓η})`, cloglog's complement is `−e^η` and loglog's mean is
 /// `−e^{−η}`.
-fn side_is_closed_form(link: StandardLink, mean_side: bool) -> bool {
+fn side_keeps_relative_accuracy(link: StandardLink, mean_side: bool) -> bool {
     match link {
         StandardLink::Logit => true,
         StandardLink::CLogLog => !mean_side,
@@ -66,28 +68,26 @@ fn bernoulli_log_jets_match_a_400_digit_reference_3317() {
     let mut failures = Vec::new();
     for &(link, eta, log_mu, log_complement) in REFERENCE.iter() {
         let inverse_link = InverseLink::Standard(link);
-        let jet = crate::mixture_link::bernoulli_log_jet6_for_inverse_link(&inverse_link, eta)
-            .expect("the standard-link log jets are defined at every finite eta");
+        let jet = |side| {
+            bernoulli_log_jet6_for_inverse_link(&inverse_link, eta, side)
+                .expect("the standard-link log jets are defined at every finite eta")
+        };
         let mu = crate::mixture_link::inverse_link_jet_for_inverse_link(&inverse_link, eta)
             .expect("the standard-link inverse-link jet is defined at every finite eta")
             .mu;
         let complement =
             crate::mixture_link::inverse_link_complement_for_inverse_link(&inverse_link, eta, mu);
         for (mean_side, got, want, probability) in [
-            (true, jet.log_mu, log_mu, mu),
-            (false, jet.log_complement, log_complement, complement),
+            (true, jet(BernoulliSide::Success), log_mu, mu),
+            (false, jet(BernoulliSide::Failure), log_complement, complement),
         ] {
-            // Where a side's own probability is small and it has no closed
-            // form, its derivatives are built from density ratios of size
-            // `ρ = 1 + |∂ log P|` and order `m` sums terms of size `ρ^m` to a
-            // result of size `~ρ²`: the loss is absolute, `~ε·ρ^m` (the
-            // module docs of `BernoulliLogJet`). Measured worst case
-            // `4.8e-8` at probit `log Φ(−30)` order 5 against the `64ε·31^5
-            // = 4.1e-7` allowance. Everywhere else the construction is
-            // relative to rounding: measured worst `7e-14` (cloglog η = 5.26,
-            // the mean side, `u·ε` conditioning of `1 − e^{−u}`).
+            // Where a side's own probability is small and it has no closed form, its
+            // derivatives are built from density ratios of size `ρ = 1 + |∂ log P|`, and
+            // order `m` sums terms of size `ρ^m` to a result of size `~ρ²`: the loss is
+            // absolute, `~ε·ρ^m`. Everywhere else it is relative to rounding: measured worst
+            // `7e-14` (cloglog η = 5.26, the mean side, `u·ε` conditioning of `1 − e^{−u}`).
             let rho = 1.0 + want[0].abs();
-            let own_tail = probability < 0.5 && !side_is_closed_form(link, mean_side);
+            let own_tail = probability < 0.5 && !side_keeps_relative_accuracy(link, mean_side);
             for order in 0..6 {
                 let cancellation = if own_tail {
                     64.0 * f64::EPSILON * rho.powi(order as i32 + 1)
@@ -178,16 +178,13 @@ fn closed_form_log_jets_agree_with_the_generic_construction_3317() {
     for link in links {
         let inverse_link = InverseLink::Standard(link);
         for eta in etas {
-            let special =
-                crate::mixture_link::bernoulli_log_jet6_for_inverse_link(&inverse_link, eta)
+            for (name, side) in
+                [("log mu", BernoulliSide::Success), ("log(1-mu)", BernoulliSide::Failure)]
+            {
+                let a = bernoulli_log_jet6_for_inverse_link(&inverse_link, eta, side)
                     .expect("standard-link log jets are defined");
-            let generic =
-                crate::mixture_link::bernoulli_log_jet6_from_inverse_link_jet(&inverse_link, eta)
+                let b = bernoulli_log_jet6_from_inverse_link_jet(&inverse_link, eta, side)
                     .expect("standard-link log jets are defined");
-            for (side, a, b) in [
-                ("log mu", special.log_mu, generic.log_mu),
-                ("log(1-mu)", special.log_complement, generic.log_complement),
-            ] {
                 // The generic route divides the inverse-link derivatives by
                 // the side's probability, so its terms are `~ρ^m` with
                 // `ρ = 1 + |∂ log P|` and it loses `~ε·ρ^m` absolutely where
@@ -201,7 +198,7 @@ fn closed_form_log_jets_agree_with_the_generic_construction_3317() {
                     let ratio = (a[order] - b[order]).abs() / model;
                     if !(ratio <= 64.0) {
                         failures.push(format!(
-                            "{link:?} eta={eta} {side} order {}: {:e} against {:e} \
+                            "{link:?} eta={eta} {name} order {}: {:e} against {:e} \
                              ({ratio:.1} units of the error model)",
                             order + 1,
                             a[order],
@@ -285,10 +282,13 @@ fn observed_information_matches_the_ratio_tower_3317() {
                 // `1 − y` and scaled by `prior_weight/φ`; the log-jet route is
                 // the accurate one wherever the two differ. Measured worst over
                 // this grid: 6.1 units (loglog `η = −2.5`, `μ = 5e-6`).
-                let exact = crate::mixture_link::bernoulli_log_jet6_for_inverse_link(link, eta)
-                    .expect("the log jets are defined");
-                let rho_mu = 1.0 + exact.log_mu[0].abs();
-                let rho_complement = 1.0 + exact.log_complement[0].abs();
+                let rho = |side| {
+                    let jet = bernoulli_log_jet6_for_inverse_link(link, eta, side)
+                        .expect("the log jets are defined");
+                    1.0 + jet[0].abs()
+                };
+                let (rho_mu, rho_complement) =
+                    (rho(BernoulliSide::Success), rho(BernoulliSide::Failure));
                 for k in 0..4 {
                     let order = k as i32 + 2;
                     let model = f64::EPSILON
@@ -309,6 +309,52 @@ fn observed_information_matches_the_ratio_tower_3317() {
         }
     }
     assert!(failures.is_empty(), "#3317:\n  {}", failures.join("\n  "));
+}
+
+/// Far out in a tail the flexible links' own probability underflows, and a
+/// quotient by it is `0/0`, while the derivatives of its logarithm stay of
+/// ordinary size. The beta-logistic side behaves as `C·e^{−b·x}`, so its log has
+/// slope `−b·s`; the SAS side is `Φ(−z)`, `z = sinh(δ·asinh(η) + ε)`, whose log has
+/// slope `−z′·(z + 1/z − 2/z³ + …)`.
+#[test]
+fn flexible_links_have_information_where_their_tail_underflows() {
+    use gam_problem::SasLinkState;
+
+    let state = |epsilon: f64, log_delta: f64| SasLinkState { epsilon, log_delta, delta: log_delta.exp() };
+    let relative = |got: f64, want: f64| (got / want - 1.0).abs();
+    let log_jet = |link: &InverseLink, eta: f64, side: BernoulliSide| {
+        bernoulli_log_jet6_for_inverse_link(link, eta, side).expect("log jets")
+    };
+
+    let (epsilon, log_shape) = (0.35_f64, 0.6_f64);
+    let (a, b) = ((log_shape - epsilon).exp(), (log_shape + epsilon).exp());
+    let trigamma = gam_math::special::trigamma;
+    let scale = ((trigamma(a) + trigamma(b)) / (2.0 * trigamma(1.0))).sqrt();
+    let beta_logistic = InverseLink::BetaLogistic(state(epsilon, log_shape));
+    let upper = log_jet(&beta_logistic, 763.9829375030872, BernoulliSide::Failure);
+    let lower = log_jet(&beta_logistic, -763.9829375030872, BernoulliSide::Success);
+    assert!(relative(upper[0], -b * scale) < 1e-11, "upper slope {}", upper[0]);
+    assert!(relative(lower[0], a * scale) < 1e-11, "lower slope {}", lower[0]);
+    for bend in upper[1..].iter().chain(&lower[1..]) {
+        assert!(bend.abs() < 1e-9, "a linear log-probability has no bend, got {bend}");
+    }
+
+    let sas = InverseLink::Sas(state(0.2, 0.3));
+    let eta = 60.0_f64;
+    let latent = 0.3_f64.exp() * eta.asinh() + 0.2;
+    let z = latent.sinh();
+    let slope = latent.cosh() * 0.3_f64.exp() / eta.hypot(1.0);
+    let complement = log_jet(&sas, eta, BernoulliSide::Failure);
+    assert_eq!(gam_math::probability::normal_cdf(-z), 0.0, "z = {z} is past the underflow");
+    let mills = z + 1.0 / z - 2.0 / z.powi(3);
+    assert!(relative(complement[0], -slope * mills) < 1e-9, "SAS slope {}", complement[0]);
+
+    for (link, eta) in [(&beta_logistic, 763.9829375030872), (&sas, eta)] {
+        for y in [0.0, 0.4, 1.0] {
+            let information = bernoulli_observed_information_jet(link, eta, y, 1.0, 2.0).expect("information");
+            assert!(information.iter().all(|value| value.is_finite()), "y={y}: {information:?}");
+        }
+    }
 }
 
 #[test]
@@ -354,5 +400,36 @@ fn latent_cloglog_binomial_takes_the_observed_information_3802() {
             "#3802 eta={eta}: the observed information does not depend on y \
              (w(0) = {w0:e}, w(1) = {w1:e}), so the link would be canonical"
         );
+    }
+}
+
+/// Each derivative of the observed information is the difference quotient of the one
+/// below it, also where the row is far on the wrong side of its link. Terms of size `|z|^m`
+/// cancel there down to a derivative that goes to zero.
+#[test]
+fn the_derivatives_of_the_information_hold_on_the_wrong_side() {
+    let probit = InverseLink::Standard(StandardLink::Probit);
+    let sas = InverseLink::Sas(gam_problem::SasLinkState {
+        epsilon: 0.3,
+        log_delta: 0.25,
+        delta: 0.25_f64.exp(),
+    });
+    for (link, eta) in [(&probit, 15.0), (&probit, 38.0), (&sas, 200.0), (&sas, 764.0)] {
+        for (y, eta) in [(0.0, eta), (1.0, -eta)] {
+            let information = |at: f64| {
+                bernoulli_observed_information_jet(link, at, y, 1.0, 1.0).expect("a jet")
+            };
+            let h = 1e-5 * f64::abs(eta);
+            let (here, after, before) =
+                (information(eta), information(eta + h), information(eta - h));
+            for k in 1..5 {
+                let quotient = (after[k - 1] - before[k - 1]) / (2.0 * h);
+                assert!(
+                    (here[k] - quotient).abs() <= 1e-5 * quotient.abs(),
+                    "{link:?} y={y} eta={eta} order {k}: {:e} against {quotient:e}",
+                    here[k]
+                );
+            }
+        }
     }
 }

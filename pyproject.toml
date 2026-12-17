@@ -16,8 +16,9 @@ readme = { file = "README_PYPI.md", content-type = "text/markdown" }
 # The floor and every classifier version below are installed from the built
 # wheels by scripts/wheel_smoke.py (pypi-wheels.yml, wheel-nightly.yml), which
 # derives its Python matrix from these classifiers and refuses a floor that
-# disagrees with this line. The extension is abi3-py310 (crates/gam-pyffi); the
-# stable ABI does not cover free-threaded builds, so those get one wheel each.
+# disagrees with this line. The extension is abi3-py310 (crates/gam-pyffi).
+# Free-threaded builds have no stable ABI and would each need a wheel of their own,
+# which doubles what a release takes up on PyPI: they build from the sdist.
 requires-python = ">=3.10"
 # SPDX expression (PEP 639). License :: classifiers are deliberately absent:
 # PEP 639 forbids combining them with a license expression.
@@ -51,10 +52,6 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
-  # The extension declares `gil_used = false`, and every advertised version
-  # PyO3 builds free-threaded (3.14t on; scripts/wheel_smoke.py) gets its own
-  # wheel and smoke lane.
-  "Programming Language :: Python :: Free Threading :: 2 - Beta",
   "Programming Language :: Python :: Implementation :: CPython",
   "Programming Language :: Rust",
   "Topic :: Scientific/Engineering",
@@ -109,6 +106,17 @@ test = [
   "matplotlib>=3.8",
   "scikit-learn>=1.6",
 ]
+# The comparison suite (tests/quality); its R side is install_reference.R there.
+quality = [
+  "pytest>=8",
+  "pytest-timeout>=2",
+  "pytest-xdist>=3",
+  "pandas>=2.0",
+  "scipy>=1.13",
+  "scikit-learn>=1.6",
+  "pygam>=0.10",
+  "interpret-core>=0.6",
+]
 type = [
   "mypy>=2.3",
   "pandas>=2.0",
@@ -129,11 +137,11 @@ type = [
 
 # The release line. A `release:` commit sets it, and the commit that sets it
 # builds as exactly this version; every other commit builds as a development
-# version naming its commit (scripts/gamfit_version.py). build.rs holds
+# version naming its commit (scripts/gamfit_version.py), whose tests hold
 # crates/gam-pyffi/Cargo.toml's version, which maturin reads, and uv.lock's
 # gamfit version to this first `version = ` line of the file.
 [tool.gamfit]
-version = "0.1.276"
+version = "0.1.277"
 
 [tool.maturin]
 manifest-path = "crates/gam-pyffi/Cargo.toml"
@@ -199,7 +207,7 @@ markers = [
 python_version = "3.10"
 strict = true
 files = ["gamfit", "tests", "scripts", "bench"]
-mypy_path = ["bench", "tests/bench_tools"]
+mypy_path = ["bench", "tests/bench_tools", "tests/quality"]
 explicit_package_bases = true
 exclude = [
   "^bench/\\.venv/",

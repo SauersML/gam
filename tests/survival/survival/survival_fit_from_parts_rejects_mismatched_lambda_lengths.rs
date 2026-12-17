@@ -29,9 +29,9 @@ fn survival_fit_from_parts_rejects_mismatched_lambda_lengths() {
         covariance_conditional: Some(Array2::eye(5)),
         covariance_corrected: None,
         smoothing_correction: None,
+        smoothing_correction_first_order: None,
         smoothing_correction_absence: None,
         geometry: None,
-        used_device: false,
         penalty_block_trace: Vec::new(),
         edf_by_block: Vec::new(),
         edf_rank_bound: Vec::new(),
@@ -39,9 +39,6 @@ fn survival_fit_from_parts_rejects_mismatched_lambda_lengths() {
         weighted_gram: None,
     };
 
-    let result = survival_fit_from_parts(parts);
-    assert!(
-        result.is_err(),
-        "survival_fit_from_parts should reject inconsistent lambda lengths for parameter blocks instead of silently accepting them"
-    );
+    let error = survival_fit_from_parts(parts).expect_err("3 penalties for 2 coefficients");
+    assert!(error.contains("lambdas_threshold has 3 entries"), "{error}");
 }

@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug, thiserror::Error)]
 pub enum SavedModelError {
     /// The document names another kind of model, or none.
-    #[error("the saved model is of kind {found:?}; this reader expects {expected:?}")]
+    #[error("the saved model {}; this reader expects {expected:?}", kind_text(.found))]
     Kind {
         /// The kind the document names.
         found: Option<String>,
@@ -38,7 +38,8 @@ pub enum SavedModelError {
     /// payload of another version lacks what this build needs to rebuild its
     /// model, so the remedy is to refit.
     #[error(
-        "the saved {kind} model has version {found:?}; this build reads only version {expected}, so refit the model with this build"
+        "the saved {kind} model {}; this build reads only version {expected}, so refit the model with this build",
+        version_text(.found)
     )]
     Version {
         /// The kind of model.
@@ -49,7 +50,7 @@ pub enum SavedModelError {
         expected: u64,
     },
     /// The text is not a model document of the expected shape.
-    #[error("the saved model is not a model document: {reason}")]
+    #[error("the saved model is not a model document; use a file that gam saved ({reason})")]
     Malformed {
         /// What the parser refused.
         reason: String,
@@ -70,6 +71,20 @@ pub enum SavedModelError {
         /// The operating system's refusal.
         source: std::io::Error,
     },
+}
+
+fn kind_text(found: &Option<String>) -> String {
+    match found {
+        Some(kind) => format!("is of kind {kind:?}"),
+        None => "names no kind".to_string(),
+    }
+}
+
+fn version_text(found: &Option<u64>) -> String {
+    match found {
+        Some(version) => format!("has version {version}"),
+        None => "names no version".to_string(),
+    }
 }
 
 impl SavedModelError {

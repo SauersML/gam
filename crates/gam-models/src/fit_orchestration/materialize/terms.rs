@@ -2,7 +2,7 @@ use super::*;
 
 /// The standard workflow's per-term adaptive resolution plan and the
 /// observations each row carries, which size the pilot a missing entry starts
-/// at ([`gam_terms::smooth::smooth_identification_rows`]).
+/// at ([`gam_terms::smooth::starting_resolution`]).
 #[derive(Clone, Copy)]
 pub(crate) struct AdaptivePlan<'a> {
     pub(crate) resolutions: &'a [Option<gam_terms::smooth::AdaptiveResolution>],
@@ -105,12 +105,9 @@ fn linear_term_training_column(
     data: &Dataset,
     term: &LinearTermSpec,
 ) -> Result<Array1<f64>, WorkflowError> {
-    // Single shared realizer: numeric product gated by any categorical-level
-    // indicators (factor-aware `:` interaction). Same column the design
-    // assembly emits, so the marginal-slope rank check sees the realized cell
-    // columns rather than the raw categorical codes.
+    // The column of the design, so that the rank check judges what the fit will see.
     term.realized_design_column(data.values.view())
-        .map_err(|reason| WorkflowError::SchemaMismatch { reason })
+        .map_err(|error| WorkflowError::SchemaMismatch { reason: error.to_string() })
 }
 
 fn residualize_against_orthonormal_basis(
@@ -214,18 +211,11 @@ pub(crate) fn prune_unidentified_linear_terms_for_marginal_slope(
     }
 
     if !dropped.is_empty() {
+        let names = dropped.iter().map(|removed| removed.term.as_str()).collect::<Vec<_>>();
         inference_notes.advise(format!(
-            "{label}: removed {} scalar term(s) that add no identifiable \
-             direction beyond the implicit intercept and earlier scalar terms: {}",
-            dropped.len(),
-            dropped
-                .iter()
-                .map(|removed| format!(
-                    "{} (residual_norm={:.3e}, tol={:.3e})",
-                    removed.term, removed.residual_norm, removed.tolerance
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
+            "{label}: dropped {}, because the intercept or an earlier term already covers the same \
+             direction in these data",
+            names.join(", ")
         ));
         spec.linear_terms = kept;
     }
@@ -241,9 +231,7 @@ mod scalar_rank_scale_invariance_tests {
     fn linear(name: &str, column: usize) -> LinearTermSpec {
         LinearTermSpec {
             name: name.to_string(),
-            feature_col: column,
             feature_cols: vec![column],
-            categorical_levels: vec![],
             double_penalty: true,
             coefficient_geometry: gam_terms::smooth::LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,

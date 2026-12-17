@@ -12,7 +12,10 @@
 
 use crate::IntervalReference;
 use gam_data::EncodedDataset;
-use gam_inference::effects::{EffectBands, effect_bands};
+use gam_inference::difference_smooth::{
+    DifferenceSmoothInputs, DifferenceSmoothRequest, DifferenceSmoothRow, difference_smooth_report,
+};
+use gam_inference::effects::{EffectBands, effect_bands, select_published_covariance};
 pub use gam_inference::partial_dependence::PartialDependenceGrid;
 use gam_inference::partial_dependence::{
     HeldValue, PARTIAL_DEPENDENCE_SCALE, PartialDependenceInputs, PartialDependenceTable,
@@ -103,6 +106,35 @@ pub fn standard_mean_design(
         dense,
     )
     .map_err(|err| err.to_string())
+}
+
+/// The difference of the fitted curve between the two levels of each pair of `request`, with bands
+/// from the covariance and the reference law that the fit publishes.
+pub fn difference_smooth(
+    model: &FittedModel,
+    request: DifferenceSmoothRequest,
+) -> Result<Vec<DifferenceSmoothRow>, String> {
+    let fit = saved_fit_result(model)?;
+    let covariance = select_published_covariance(fit).map_err(|error| error.to_string())?;
+    let schema = model.require_data_schema().map_err(|error| error.to_string())?;
+    let inputs = DifferenceSmoothInputs {
+        schema,
+        training_feature_ranges: model
+            .training_feature_ranges
+            .as_deref()
+            .ok_or("difference_smooth needs the training ranges, which this model lacks")?,
+        termspec: model
+            .resolved_termspec
+            .as_ref()
+            .ok_or("difference_smooth needs a model with additive terms")?,
+        beta: fit.beta.view(),
+        covariance: covariance.matrix,
+        covariance_source: covariance.source,
+        reference: IntervalReference::of_fit(fit).map_err(|error| error.to_string())?,
+    };
+    difference_smooth_report(inputs, request, |values| {
+        standard_mean_design(model, EncodedDataset::new(schema.columns.clone(), values))
+    })
 }
 
 /// One term's partial effect on a grid, on the linear-predictor scale.

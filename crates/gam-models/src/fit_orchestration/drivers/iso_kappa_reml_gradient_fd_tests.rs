@@ -1,33 +1,9 @@
-// End-to-end finite-difference oracles for the isotropic-κ (log-κ) joint REML
-// outer gradient on real Duchon / Matérn spatial smooths — the #901 gate.
-//
-// These tests are the headline reproduction #901 was filed against: they
-// differentiate the *production* joint REML cost (`evaluate_cost_only`) by
-// central finite differences in ρ=log λ and ψ=log κ, and compare it against
-// the analytic outer gradient the κ-optimizer actually follows
-// (`evaluate_joint_reml_outer_eval_at_theta`). The bug class #901 tracks — the
-// range(Sλ)-projected logdet dropping both the penalty-null Schur curvature
-// (ρ sign flips) and the moving-subspace dU_S/dψ term (~1e5 ψ blow-ups) — is a
-// REML-criterion gradient error that ONLY surfaces on a non-Gaussian GLM
-// spatial smooth with a genuinely rank-deficient penalty subspace, which the
-// synthetic-matrix unit tests in `gam-custom-family` cannot exercise.
-//
-// The fixture set was authored in the pre-#1521 monolith under
-// `tests/src_modules/smooths/smooth_design_assembly_constraint_tests.rs`. The
-// #1521 crate carve moved its private dependencies
-// (`SingleBlockExactJointDesignCache`, `try_build_spatial_log_kappa_hyper_dirs`,
-// `evaluate_joint_reml_outer_eval_at_theta`, `external_opts_for_design`,
-// `spatial_dims_per_term`, `spatial_length_scale_term_indices`,
-// `try_build_spatial_term_log_kappa_derivative`) DOWN into the gam-models
-// `fit_orchestration::drivers` module, but #1601 commented the test `include!`
-// out of `gam_terms::smooth::tests` "for relocation" and the relocation never
-// happened — so the #901 gate compiled into NO binary. It is re-homed here,
-// where every private driver symbol is in scope via `use super::*` (the
-// `design_construction.rs` + `spatial_optimization.rs` files are `include!`d
-// flat into one module namespace), and the only cross-crate paths
-// (`crate::estimate::ExternalJointHyperEvaluator`,
-// `crate::solver::rho_optimizer::OuterEvalOrder`) are rewritten to their carved
-// homes `gam_solve::estimate` / `gam_solve::rho_optimizer`.
+// Finite-difference checks of the joint REML outer gradient in ρ = log λ and
+// ψ = log κ on real Duchon and Matérn smooths: central differences of the
+// criterion the search minimizes (`evaluate_cost_only`) against the analytic
+// gradient it follows (`evaluate_joint_reml_outer_eval_at_theta`). Penalties whose
+// range is rank-deficient and moves with ψ, under a non-Gaussian likelihood, are
+// what the synthetic-matrix tests in `gam-custom-family` cannot build (#901).
 #[cfg(test)]
 mod iso_kappa_reml_gradient_fd_tests {
     use super::*;
@@ -36,8 +12,11 @@ mod iso_kappa_reml_gradient_fd_tests {
         DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec, MaternBasisSpec, MaternNu,
         OneDimensionalBoundary, SpatialIdentifiability,
     };
+    use gam_linalg_test_support::numeric_derivative::{
+        FdDerivative, FdVerdict, RiddersConfig, StencilErrorPowers, ridders_derivative, ridders_from_stencil,
+    };
+    use gam_solve::rho_optimizer::OuterEvalOrder;
     use gam_test_support::FdDerivativeJudgement;
-    use gam_linalg_test_support::numeric_derivative::{RiddersConfig, StencilErrorPowers, ridders_from_stencil};
     use ndarray::{Array1, Array2, s};
 
 /// gam#2735 — the PER-AXIS ψ gate, and the reason it lives beside the
@@ -58,19 +37,7 @@ mod iso_kappa_reml_gradient_fd_tests {
 /// any gradient is compared.
 #[test]
 fn aniso_psi_duchon_gaussian_joint_gradient_matches_finite_difference_2735() {
-    let IsoKappaFdReport { pass, worst_psi_rel: worst, violations, .. } = iso_kappa_fd_variant_driver(
-        "duchon_gaussian_aniso_2d",
-        80,
-        LikelihoodSpec::gaussian_identity(),
-        false,
-        false,
-        &[],
-    );
-    assert!(
-        pass,
-        "anisotropic Duchon Gaussian n=80 per-axis ψ FD failed; worst_psi_rel={worst:.3e}\n  {}",
-        violations.join("\n  ")
-    );
+    assert_iso_kappa_gradient("duchon_gaussian_aniso_2d", 80, LikelihoodSpec::gaussian_identity());
 }
 
 /// gam#979 — the benchmark's marginal-slope arms enrol PER-AXIS ψ on the
@@ -83,19 +50,7 @@ fn aniso_psi_duchon_gaussian_joint_gradient_matches_finite_difference_2735() {
 /// shape.
 #[test]
 fn aniso_psi_duchon_order0_power9_16d_gaussian_identity_fd() {
-    let IsoKappaFdReport { pass, worst_psi_rel: worst, violations, .. } = iso_kappa_fd_variant_driver(
-        "duchon_gaussian_aniso_order0_power9_16d_centers24",
-        1700,
-        LikelihoodSpec::gaussian_identity(),
-        false,
-        false,
-        &[],
-    );
-    assert!(
-        pass,
-        "anisotropic 16-D order-0 power-9 Duchon Gaussian per-axis ψ FD failed; worst_psi_rel={worst:.3e}\n  {}",
-        violations.join("\n  ")
-    );
+    assert_iso_kappa_gradient("duchon_gaussian_aniso_order0_power9_16d_centers24", 1700, LikelihoodSpec::gaussian_identity());
 }
 
 /// gam#979 — the production configuration of the benchmark's term, exactly:
@@ -104,19 +59,7 @@ fn aniso_psi_duchon_order0_power9_16d_gaussian_identity_fd() {
 /// preprocessor's arm).
 #[test]
 fn iso_kappa_duchon_order0_power9_16d_noops_gaussian_identity_fd() {
-    let IsoKappaFdReport { pass, worst_psi_rel: worst, violations, .. } = iso_kappa_fd_variant_driver(
-        "duchon_gaussian_order0_power9_16d_centers24_noops",
-        1700,
-        LikelihoodSpec::gaussian_identity(),
-        false,
-        false,
-        &[],
-    );
-    assert!(
-        pass,
-        "16-D order-0 power-9 Primary-only iso-κ FD failed; worst_psi_rel={worst:.3e}\n  {}",
-        violations.join("\n  ")
-    );
+    assert_iso_kappa_gradient("duchon_gaussian_order0_power9_16d_centers24_noops", 1700, LikelihoodSpec::gaussian_identity());
 }
 
 /// gam#979 — the marginal-slope arms' configuration: the same term with the
@@ -125,145 +68,356 @@ fn iso_kappa_duchon_order0_power9_16d_noops_gaussian_identity_fd() {
 /// BFGS stalled at `|g| ≈ 2.6` with every strong-Wolfe step accepted).
 #[test]
 fn aniso_psi_duchon_order0_power9_16d_noops_scaledims_gaussian_identity_fd() {
-    let IsoKappaFdReport { pass, worst_psi_rel: worst, violations, .. } = iso_kappa_fd_variant_driver(
-        "duchon_gaussian_scaledims_order0_power9_16d_centers24_noops",
-        1700,
-        LikelihoodSpec::gaussian_identity(),
-        false,
-        false,
-        &[],
-    );
-    assert!(
-        pass,
-        "16-D order-0 power-9 Primary-only per-axis ψ FD failed; worst_psi_rel={worst:.3e}\n  {}",
-        violations.join("\n  ")
-    );
+    assert_iso_kappa_gradient("duchon_gaussian_scaledims_order0_power9_16d_centers24_noops", 1700, LikelihoodSpec::gaussian_identity());
 }
 
 #[test]
 fn iso_kappa_duchon_binomial_probit_joint_gradient_matches_finite_difference() {
-    let IsoKappaFdReport { pass, worst_psi_rel: worst, violations, .. } = iso_kappa_fd_variant_driver(
-        "duchon_probit_n80",
-        80,
-        LikelihoodSpec::binomial_probit(),
-        false,
-        false,
-        &[],
-    );
-    assert!(
-        pass,
-        "Duchon BinomialProbit n=80 FD failed; worst_psi_rel={worst:.3e}\n  {}",
-        violations.join("\n  ")
-    );
+    assert_iso_kappa_gradient("duchon_probit_n80", 80, LikelihoodSpec::binomial_probit());
 }
 
-/// Shared driver for iso-κ joint REML gradient FD variants. Returns the
-/// worst psi rel_err across the four theta probes (zero / psi_only / base /
-/// alt) and panics with full violations only if `assert_pass` is true.
-/// Knobs let one-at-a-time variants of the original BinomialProbit Duchon
-/// failure isolate which dimension triggers the analytic-vs-FD blow-up.
-///
-/// `well_conditioned` selects a label set that keeps the inner probit fit well
-/// inside the smooth IRLS regime (μ near ½, max|η| small). This matters at
-/// small n: the analytic ψ=log κ outer gradient is mathematically exact (the
-/// #901 intrinsic-pseudo-logdet kernel), but its GLM cubic-curvature trace term
-/// `tr(H_pen⁺ · Xᵀdiag(c⊙X_ψβ̂)X)` is the near-cancellation of two O(10³) halves,
-/// so it amplifies the inner PIRLS stationarity floor (‖g‖≈2e-6, the LM-ridge
-/// noise floor on near-separable binary data) by ~1.5e3 ≈ 3e-3. Under genuine
-/// near-separation (max|η|≈8.8 at n=20 with the original boundary-split labels)
-/// BOTH the analytic gradient and the FD oracle inherit that floor on the
-/// converged β̂, and their independent ~2e-6 errors blow up to ~1e-2 in the
-/// amplified cubic — the FD comparison is then ill-posed, not the gradient.
-/// A balanced label set keeps the cancellation halves O(1) so the oracle
-/// verifies the *gradient formula* rather than the *conditioning floor*. Proof:
-/// the same n=20 Duchon-probit config matches FD to 6e-7 under balanced labels
-/// vs 8e-3 under the separated labels (and ρ matches to 1e-5 in both).
-///
-/// `extra_rho_probes` appends probes at large ρ in addition to the historical
-/// near-origin probes. Every historical probe sits at ‖ρ‖ ≤ 1, but the
-/// asymptote-rail certificate (#2348) that decides whether a railed joint fit
-/// may be minted reads the gradient AT the rail — so the analytic gradient in
-/// the only region the certificate consults had never been FD-checked by any
-/// gate. Pass `&[]` for the historical probe set. `#2425`.
-/// What one run of the iso-κ FD probe grid concluded.
-///
-/// A struct rather than a tuple because the fourth thing a caller needs is
-/// `unresolved` — the components the oracle declined to judge — and a gate that
-/// asserts only `violations.is_empty()` cannot tell "everything agreed" from
-/// "nothing could be measured". Both are named here so neither can be read as
-/// the other.
+/// What the differences said about the analytic gradient over a set of probes.
 struct IsoKappaFdReport {
+    /// No component disagrees, and at least one was judged at all.
     pass: bool,
     worst_psi_rel: f64,
     violations: Vec<String>,
+    /// The components the differences could not judge. A gate that reads only
+    /// `violations` cannot tell "everything agreed" from "nothing was measured".
     unresolved: Vec<String>,
-    /// How many components the oracle resolved AND judged. `pass` already
-    /// folds `judged > 0` in, but folded it cannot be read back: a gate that
-    /// prints `violations` on a false `pass` prints an empty list when the
-    /// truth is that nothing was measured. Named here so a gate can assert
-    /// non-vacuity in its own sentence.
     judged: usize,
-    /// Each probe's analytic outer gradient, by probe name, for gates that
-    /// read the gradient itself rather than its agreement (#2450).
-    analytic_by_probe: Vec<(String, Array1<f64>)>,
 }
 
-fn iso_kappa_fd_variant_driver(
+impl IsoKappaFdReport {
+    fn assert_passes(&self, what: &str) {
+        assert!(
+            self.pass,
+            "{what}: the outer gradient has to match differences of its criterion; judged={} \
+             worst_psi_rel={:.3e}\n  {}\n  unresolved: {}",
+            self.judged,
+            self.worst_psi_rel,
+            self.violations.join("\n  "),
+            self.unresolved.join("; ")
+        );
+    }
+}
+
+/// The gradient check of one named fixture at the base probes and at
+/// `extra_rho_probes` (see [`IsoKappaFixture::probes`]).
+fn iso_kappa_fd_report(
     label: &str,
     n: usize,
     family: LikelihoodSpec,
-    skip_psi: bool,
-    well_conditioned: bool,
     extra_rho_probes: &[f64],
 ) -> IsoKappaFdReport {
-    let fixture = build_iso_kappa_fixture(label, n, family, well_conditioned);
-    let report =
-        iso_kappa_fd_variant_driver_on(&fixture, label, skip_psi, extra_rho_probes, &[]);
-    // Every component the oracle declined to judge is printed by name, so a
-    // green verdict can be read together with what it did NOT measure.
-    for row in &report.unresolved {
-        eprintln!("[{label} UNRESOLVED] {row}");
-    }
-    report
+    let fixture = build_iso_kappa_fixture(label, n, family);
+    fixture.judge_gradient(&fixture.probes(extra_rho_probes))
 }
 
-/// The realized fixture behind [`iso_kappa_fd_variant_driver`], split out so a
-/// targeted diagnostic can probe ONE θ with its own finite-difference stencil
-/// instead of re-running the driver's whole probe grid at the driver's single
-/// hard-wired step. Everything here is a pure function of
-/// `(label, n, family, well_conditioned)`.
+fn assert_iso_kappa_gradient(label: &str, n: usize, family: LikelihoodSpec) {
+    iso_kappa_fd_report(label, n, family, &[]).assert_passes(label);
+}
+
+/// One smooth, its frozen design, and the options its criterion is evaluated under.
 struct IsoKappaFixture {
     data: Array2<f64>,
     y: Array1<f64>,
     weights: Array1<f64>,
     offset: Array1<f64>,
-    family: LikelihoodSpec,
     frozen: TermCollectionSpec,
     frozen_design: TermCollectionDesign,
+    external_opts: ExternalOptimOptions,
     spatial_terms: Vec<usize>,
     dims_per_term: Vec<usize>,
     rho_dim: usize,
     psi_dim: usize,
 }
 
+impl IsoKappaFixture {
+    fn new(
+        data: Array2<f64>,
+        y: Array1<f64>,
+        spec: &TermCollectionSpec,
+        family: LikelihoodSpec,
+    ) -> Self {
+        let design = build_term_collection_design(data.view(), spec)
+            .unwrap_or_else(|e| panic!("design failed: {e:?}"));
+        let frozen = freeze_term_collection_from_design(spec, &design)
+            .unwrap_or_else(|e| panic!("freeze failed: {e:?}"));
+        let frozen_design = build_term_collection_design(data.view(), &frozen)
+            .unwrap_or_else(|e| panic!("frozen design failed: {e:?}"));
+        // The inner tolerance is far below any gradient gap the differences resolve.
+        let options = FitOptions {
+            compute_inference: false,
+            max_iter: 200,
+            tol: 1e-12,
+            ..FitOptions::default()
+        };
+        let spatial_terms = spatial_length_scale_term_indices(&frozen);
+        let dims_per_term = spatial_dims_per_term(&frozen, &spatial_terms);
+        Self {
+            weights: Array1::ones(y.len()),
+            offset: Array1::zeros(y.len()),
+            external_opts: external_opts_for_design(&family, &frozen_design, &options),
+            rho_dim: frozen_design.penalties.len(),
+            psi_dim: dims_per_term.iter().sum(),
+            data,
+            y,
+            frozen,
+            frozen_design,
+            spatial_terms,
+            dims_per_term,
+        }
+    }
+
+    fn cache(&self) -> SingleBlockExactJointDesignCache<'_> {
+        SingleBlockExactJointDesignCache::new(
+            self.data.view(),
+            self.frozen.clone(),
+            self.frozen_design.clone(),
+            self.spatial_terms.clone(),
+            self.rho_dim,
+            self.dims_per_term.clone(),
+        )
+        .unwrap_or_else(|e| panic!("single-block cache failed: {e:?}"))
+    }
+
+    fn criterion(&self) -> IsoKappaCriterion<'_> {
+        IsoKappaCriterion {
+            fixture: self,
+            cache: self.cache(),
+            evaluator: gam_solve::estimate::ExternalJointHyperEvaluator::new(
+                self.y.view(),
+                self.weights.view(),
+                &self.frozen_design.design,
+                self.offset.view(),
+                &self.frozen_design.penalties,
+                &self.external_opts,
+                "iso-κ gradient check",
+            )
+            .unwrap_or_else(|e| panic!("evaluator failed: {e:?}")),
+        }
+    }
+
+    /// θ with `rho(j)` in every ρ coordinate and `psi` in every ψ coordinate.
+    fn theta(&self, rho: impl Fn(usize) -> f64, psi: f64) -> Array1<f64> {
+        Array1::from_shape_fn(self.rho_dim + self.psi_dim, |j| {
+            if j < self.rho_dim { rho(j) } else { psi }
+        })
+    }
+
+    /// Five probes with ‖ρ‖ ≤ 1 per coordinate, and for every value in
+    /// `rho_values` one probe per ρ coordinate held there and one with all of
+    /// them there. The asymptote-rail certificate (#2348) reads the gradient at
+    /// such large ρ (#2425).
+    fn probes(&self, rho_values: &[f64]) -> Vec<(String, Array1<f64>)> {
+        let base = |j: usize| 0.2 - 0.1 * j as f64;
+        let mut probes = vec![
+            ("zero".to_string(), self.theta(|_| 0.0, 0.0)),
+            ("psi_only".to_string(), self.theta(|_| 0.0, 0.4)),
+            ("base".to_string(), self.theta(base, 0.0)),
+            ("alt".to_string(), self.theta(|j| 1.0 + 0.05 * j as f64, 0.4)),
+            // A LONGER kernel than the seed (gam#979): there the analytic
+            // ψ-gradient of a 16-D `Linear` fit once read −998 against a clean
+            // difference of −0.2.
+            ("long".to_string(), self.theta(base, -0.3)),
+        ];
+        for &value in rho_values {
+            for held in 0..self.rho_dim {
+                let theta = self.theta(|j| if j == held { value } else { base(j) }, 0.0);
+                probes.push((format!("rho{held}@{value}"), theta));
+            }
+            probes.push((format!("rhoALL@{value}"), self.theta(|_| value, 0.0)));
+        }
+        probes
+    }
+
+    /// Judge every gradient component at every probe.
+    ///
+    /// The differences choose their own step (#2461). A central difference is off by
+    /// `ν/h + h²·S'''/6`, and both the evaluator's noise ν and the third
+    /// derivative move by many orders across these probes, so no single step serves
+    /// them all. `ridders_derivative` extrapolates along a ladder of steps and
+    /// estimates its own error, which counts for neither side: a component the
+    /// ladder cannot resolve is reported as unresolved, not as a violation.
+    fn judge_gradient(&self, probes: &[(String, Array1<f64>)]) -> IsoKappaFdReport {
+        const REL_TOL: f64 = 5e-3;
+        // Below this the relative band would be tighter than the criterion's own
+        // evaluation noise.
+        const ABS_FLOOR: f64 = 1e-3;
+        let mut criterion = self.criterion();
+        let mut violations = Vec::new();
+        let mut unresolved = Vec::new();
+        let mut worst_psi_rel = 0.0_f64;
+        let mut judged = 0usize;
+        for (probe, theta) in probes {
+            let (cost, gradient) = criterion.evaluate(theta, OuterEvalOrder::ValueAndGradient);
+            assert!(cost.is_finite(), "{probe}: the criterion is not finite");
+            assert_eq!(gradient.len(), theta.len(), "{probe}: one slope per coordinate");
+            for (j, &analytic) in gradient.iter().enumerate() {
+                let is_psi = j >= self.rho_dim;
+                let measured = criterion.derivative(theta, j);
+                let fd = measured.value;
+                let rel = (analytic - fd).abs() / fd.abs().max(analytic.abs()).max(ABS_FLOOR);
+                let verdict = measured.judge(analytic, REL_TOL, ABS_FLOOR);
+                let row = format!(
+                    "{probe} {} j={j}: analytic={analytic:+.6e} fd={fd:+.6e} rel={rel:.3e} \
+                     ladder {}",
+                    if is_psi { "psi" } else { "rho" },
+                    measured.ladder_report()
+                );
+                if verdict == FdVerdict::Unresolved {
+                    unresolved.push(row);
+                    continue;
+                }
+                judged += 1;
+                if verdict == FdVerdict::Disagree {
+                    violations.push(row);
+                }
+                if is_psi {
+                    worst_psi_rel = worst_psi_rel.max(rel);
+                }
+            }
+        }
+        IsoKappaFdReport {
+            pass: violations.is_empty() && judged > 0,
+            worst_psi_rel,
+            violations,
+            unresolved,
+            judged,
+        }
+    }
+}
+
+/// A fixture's criterion, its analytic gradient, and differences of the former.
+struct IsoKappaCriterion<'a> {
+    fixture: &'a IsoKappaFixture,
+    cache: SingleBlockExactJointDesignCache<'a>,
+    evaluator: gam_solve::estimate::ExternalJointHyperEvaluator<'a>,
+}
+
+impl IsoKappaCriterion<'_> {
+    /// The value alone, by the path that forms no derivative.
+    fn value(&mut self, theta: &Array1<f64>) -> f64 {
+        self.cache
+            .ensure_theta(theta)
+            .unwrap_or_else(|e| panic!("design at {theta} failed: {e:?}"));
+        let design = self.cache.design();
+        self.evaluator
+            .evaluate_cost_only(
+                &design.design,
+                &design.penalties,
+                &design.nullspace_dims,
+                design.linear_constraints.as_ref(),
+                theta,
+                self.fixture.rho_dim,
+                None,
+                "iso-κ gradient check: value",
+                None,
+            )
+            .unwrap_or_else(|e| panic!("value at {theta} failed: {e:?}"))
+    }
+
+    /// The value and gradient the outer search is given.
+    fn evaluate(&mut self, theta: &Array1<f64>, order: OuterEvalOrder) -> (f64, Array1<f64>) {
+        self.cache
+            .ensure_theta(theta)
+            .unwrap_or_else(|e| panic!("design at {theta} failed: {e:?}"));
+        let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
+            self.fixture.data.view(),
+            self.cache.spec(),
+            self.cache.design(),
+            &self.cache.spatial_terms,
+        )
+        .unwrap_or_else(|e| panic!("hyper directions at {theta} failed: {e:?}"))
+        .expect("the fixture has a spatial term");
+        let (cost, gradient, _) = evaluate_joint_reml_outer_eval_at_theta(
+            &mut self.evaluator,
+            self.cache.design(),
+            theta,
+            self.fixture.rho_dim,
+            hyper_dirs,
+            None,
+            order,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("evaluation at {theta} failed: {e:?}"));
+        (cost, gradient)
+    }
+
+    fn derivative(&mut self, theta: &Array1<f64>, coordinate: usize) -> FdDerivative {
+        ridders_derivative(
+            |t| {
+                let mut probe = theta.clone();
+                probe[coordinate] += t;
+                self.value(&probe)
+            },
+            RiddersConfig::default(),
+        )
+    }
+}
+
+fn single_smooth_spec(basis: SmoothBasisSpec) -> TermCollectionSpec {
+    TermCollectionSpec {
+        linear_terms: vec![],
+        random_effect_terms: vec![],
+        smooth_terms: vec![SmoothTermSpec {
+            frozen_parametric_residualization: None,
+            name: "smooth".to_string(),
+            basis,
+            shape: ShapeConstraint::None.into(),
+        }],
+        level: Default::default(),
+    }
+}
+
+/// `matern(x1, ..)`, ν = 5/2, over the first `dims` columns with farthest-point centers.
+fn matern_spec(
+    dims: usize,
+    num_centers: usize,
+    length_scale: f64,
+) -> TermCollectionSpec {
+    single_smooth_spec(SmoothBasisSpec::Matern {
+        feature_cols: (0..dims).collect(),
+        spec: MaternBasisSpec {
+            center_strategy: CenterStrategy::FarthestPoint { num_centers },
+            periodic: None,
+            length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
+            nu: MaternNu::FiveHalves,
+            include_intercept: false,
+            identifiability: MaternIdentifiability::CenterSumToZero,
+            aniso_log_scales: None,
+        },
+        input_scale: None,
+    })
+}
+
+/// The data of `spatial_length_scale_optimization_monotone_improves_or_keeps_score_for_matern`.
+fn monotone_matern_data() -> (Array2<f64>, Array1<f64>) {
+    let n = 60usize;
+    let mut data = Array2::<f64>::zeros((n, 2));
+    let mut y = Array1::<f64>::zeros(n);
+    for i in 0..n {
+        let x0 = i as f64 / (n as f64 - 1.0);
+        let x1 = (i as f64 * 0.17).sin();
+        data[[i, 0]] = x0;
+        data[[i, 1]] = x1;
+        y[i] = (3.0 * x0).cos() + 0.35 * x1;
+    }
+    (data, y)
+}
+
 fn build_iso_kappa_fixture(
     label: &str,
     n: usize,
     family: LikelihoodSpec,
-    well_conditioned: bool,
 ) -> IsoKappaFixture {
     // A `"*_2d"` label builds an ordinary 2-D feature cloud (the production
     // `matern(x1, x2)` regime: operator triplet {mass, tension, stiffness}, with
     // the per-axis tension and mixed-curvature stiffness blocks that only carry
-    // cross-axis structure when d ≥ 2). This is the fast unit-level reproduction
-    // of the #1122 stall, whose end-to-end pin is
-    // `matern_2d_iso_kappa_outer_gradient_matches_fd`.
+    // cross-axis structure when d ≥ 2, #1122).
     let d = duchon_dims_from_label(label);
     let two_d = d >= 2;
-    // gam#2735: the anisotropic arm enrols `d` per-axis ψ coordinates instead
-    // of one isotropic log-κ, so the same oracle differentiates every one of
-    // them. Only meaningful for `d ≥ 2`.
-    let aniso = (label.contains("_aniso") || label.contains("_scaledims")) && two_d;
     let mut data = Array2::<f64>::zeros((n, d));
     let mut y = Array1::<f64>::zeros(n);
     for i in 0..n {
@@ -298,52 +452,44 @@ fn build_iso_kappa_fixture(
         let raw = eta + 0.7 * (3.7 * (i as f64) + 1.0).sin();
         y[i] = if family.is_gaussian_identity() {
             raw
-        } else if well_conditioned {
-            // Smooth, non-separating Bernoulli labels: a deterministic
-            // logistic-probability threshold against a fixed phase grid keeps
-            // the fitted μ away from {0,1} so the inner Newton system — and the
-            // cubic-curvature ψ-trace built from it — stays well-conditioned.
-            let p = 1.0 / (1.0 + (-0.6 * (2.0 * std::f64::consts::PI * t).sin()).exp());
-            let u = 0.5 * ((5.0 * (i as f64) + 0.5).sin() + 1.0);
-            if u < p { 1.0 } else { 0.0 }
         } else if raw > 0.0 {
             1.0
         } else {
             0.0
         };
     }
-    let weights = Array1::ones(n);
-    let offset = Array1::zeros(n);
+    let fixture = IsoKappaFixture::new(data, y, &iso_kappa_spec(label), family);
+    // Isotropic κ: one log-κ axis regardless of feature dimension `d` (the 2-D
+    // cloud still enrolls a single isotropic κ, not a per-axis η) — UNLESS the
+    // term carries explicit per-axis contrasts, in which case gam#2735 enrols
+    // one raw ψ_a per axis. This assertion is itself the enrollment gate: a
+    // regression that re-froze Duchon anisotropy would report `[1]` here.
+    let expected_dims = if per_axis_psi(label) { vec![d] } else { vec![1] };
+    assert_eq!(
+        fixture.dims_per_term, expected_dims,
+        "{label}: expect {expected_dims:?} spatial ψ axes"
+    );
+    fixture
+}
+
+/// gam#2735: the anisotropic arm enrols one ψ coordinate per axis instead of one
+/// isotropic log-κ. Only meaningful for two axes or more.
+fn per_axis_psi(label: &str) -> bool {
+    (label.contains("_aniso") || label.contains("_scaledims")) && duchon_dims_from_label(label) >= 2
+}
+
+fn iso_kappa_spec(label: &str) -> TermCollectionSpec {
+    let d = duchon_dims_from_label(label);
     // Duchon is the historical iso-κ FD probe basis; a `"matern_*"` label
     // routes the Matérn ν=5/2 kernel instead so the same gold-standard
     // analytic-vs-FD outer-gradient check covers the Matérn iso-κ REML
     // gradient assembly (which has no other end-to-end FD pin). Thin-plate
     // is deliberately excluded from κ-axis enrollment (see
     // `spatial_term_supports_hyper_optimization`).
-    let basis = if label.starts_with("matern") {
-        SmoothBasisSpec::Matern {
-            feature_cols: (0..d).collect(),
-            spec: MaternBasisSpec {
-                center_strategy: CenterStrategy::FarthestPoint { num_centers: 8 },
-                periodic: None,
-                length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
-                nu: MaternNu::FiveHalves,
-                include_intercept: false,
-                // The realized Matérn design ALWAYS carries the operator triplet
-                // ({mass, tension, stiffness}, see
-                // `matern_operator_penalty_triplet_at_length_scale`); the
-                // `double_penalty` flag selects the COLD-build value-path penalty
-                // but the κ-optimizer re-keys onto the operator triplet either
-                // way. A `"*_dp"` label keeps the production default
-                // `double_penalty: true` to mirror `matern(x1, x2)` exactly.
-                double_penalty: label.contains("_dp"),
-                identifiability: MaternIdentifiability::CenterSumToZero,
-                aniso_log_scales: None,
-            },
-            input_scale: None,
-        }
+    if label.starts_with("matern") {
+        matern_spec(d, 8, 1.0)
     } else {
-        SmoothBasisSpec::Duchon {
+        single_smooth_spec(SmoothBasisSpec::Duchon {
             feature_cols: (0..d).collect(),
             spec: DuchonBasisSpec {
                 radial_reparam: None,
@@ -375,7 +521,7 @@ fn build_iso_kappa_fixture(
                     // isotropic start), exactly what the large-scale
                     // marginal-slope arms ship (32 per-axis ψ on two 16-D terms).
                     Some(vec![0.0; d])
-                } else if aniso {
+                } else if per_axis_psi(label) {
                     Some((0..d).map(|a| 0.25 - 0.5 * a as f64).collect())
                 } else {
                     None
@@ -388,66 +534,21 @@ fn build_iso_kappa_fixture(
                 // the operator-penalty jets observable.
                 operator_penalties: if label.contains("_noops") {
                     DuchonOperatorPenaltySpec::all_disabled()
+                } else if label.contains("_stiffness") {
+                    DuchonOperatorPenaltySpec {
+                        stiffness: OperatorPenaltySpec::Active {
+                            initial_log_lambda: 0.0,
+                            prior: None,
+                        },
+                        ..DuchonOperatorPenaltySpec::default()
+                    }
                 } else {
                     DuchonOperatorPenaltySpec::default()
                 },
                 boundary: OneDimensionalBoundary::Open,
             },
             input_scale: None,
-        }
-    };
-    let spec = TermCollectionSpec {
-        linear_terms: vec![],
-        random_effect_terms: vec![],
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "variant_1d".to_string(),
-            basis,
-            shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
-        }],
-        level: Default::default(),
-    };
-    let design = build_term_collection_design(data.view(), &spec).unwrap_or_else(|e| panic!("{} failed: {:?}", "design", e));
-    let frozen = freeze_term_collection_from_design(&spec, &design).unwrap_or_else(|e| panic!("{} failed: {:?}", "freeze", e));
-    let frozen_design = build_term_collection_design(data.view(), &frozen).unwrap_or_else(|e| panic!("{} failed: {:?}", "frozen design", e));
-    let spatial_terms = spatial_length_scale_term_indices(&frozen);
-    let dims_per_term = spatial_dims_per_term(&frozen, &spatial_terms);
-    // Isotropic κ: one log-κ axis regardless of feature dimension `d` (the 2-D
-    // cloud still enrolls a single isotropic κ, not a per-axis η) — UNLESS the
-    // term carries explicit per-axis contrasts, in which case gam#2735 enrols
-    // one raw ψ_a per axis. This assertion is itself the enrollment gate: a
-    // regression that re-froze Duchon anisotropy would report `[1]` here.
-    let expected_dims = if aniso { vec![d] } else { vec![1] };
-    assert_eq!(
-        dims_per_term, expected_dims,
-        "{label}: expect {expected_dims:?} spatial ψ axes"
-    );
-    let rho_dim = frozen_design.penalties.len();
-    let psi_dim: usize = dims_per_term.iter().sum();
-    assert!(psi_dim >= 1);
-    eprintln!(
-        "[{label} TOPOLOGY] d={d} rho_dim={rho_dim} psi_dim={psi_dim} \
-         penalty_sources={:?}",
-        frozen_design
-            .penalties
-            .iter()
-            .map(|p| p.col_range.clone())
-            .collect::<Vec<_>>()
-    );
-
-    IsoKappaFixture {
-        data,
-        y,
-        weights,
-        offset,
-        family,
-        frozen,
-        frozen_design,
-        spatial_terms,
-        dims_per_term,
-        rho_dim,
-        psi_dim,
+        })
     }
 }
 
@@ -499,359 +600,6 @@ fn duchon_centers_from_label(label: &str) -> usize {
     if label.contains("_centers24") { 24 } else { 8 }
 }
 
-/// The `FitOptions` every iso-κ FD probe evaluates the production criterion
-/// under: inference off, inner tolerance far below any gradient gap the oracle
-/// resolves, and no shrinkage floor (so the criterion is the criterion, not a
-/// regularized surrogate).
-fn iso_kappa_fd_fit_options() -> FitOptions {
-    FitOptions {
-        compute_inference: false,
-        max_iter: 200,
-        tol: 1e-12,
-        ..FitOptions::default()
-    }
-}
-
-impl IsoKappaFixture {
-    fn cache(&self) -> SingleBlockExactJointDesignCache<'_> {
-        SingleBlockExactJointDesignCache::new(
-            self.data.view(),
-            self.frozen.clone(),
-            self.frozen_design.clone(),
-            self.spatial_terms.clone(),
-            self.rho_dim,
-            self.dims_per_term.clone(),
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "single-block cache", e))
-    }
-
-    fn evaluator<'a>(
-        &'a self,
-        external_opts: &'a ExternalOptimOptions,
-    ) -> gam_solve::estimate::ExternalJointHyperEvaluator<'a> {
-        gam_solve::estimate::ExternalJointHyperEvaluator::new(
-            self.y.view(),
-            self.weights.view(),
-            &self.frozen_design.design,
-            self.offset.view(),
-            &self.frozen_design.penalties,
-            external_opts,
-            "iso-κ variant FD evaluator",
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "evaluator", e))
-    }
-
-    fn external_opts(&self) -> ExternalOptimOptions {
-        external_opts_for_design(&self.family, &self.frozen_design, &iso_kappa_fd_fit_options())
-    }
-}
-
-fn iso_kappa_fd_variant_driver_on(
-    fixture: &IsoKappaFixture,
-    label: &str,
-    skip_psi: bool,
-    extra_rho_probes: &[f64],
-    only_probes: &[&str],
-) -> IsoKappaFdReport {
-    let IsoKappaFixture {
-        data,
-        rho_dim,
-        psi_dim,
-        ..
-    } = fixture;
-    let (rho_dim, psi_dim) = (*rho_dim, *psi_dim);
-    let external_opts = fixture.external_opts();
-    let mut cache = fixture.cache();
-    let mut evaluator = fixture.evaluator(&external_opts);
-
-    let cost_at = |theta: &Array1<f64>,
-                   cache: &mut SingleBlockExactJointDesignCache<'_>,
-                   evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>|
-     -> f64 {
-        cache.ensure_theta(theta).unwrap_or_else(|e| panic!("{} failed: {:?}", "ensure_theta", e));
-        let design = cache.design();
-        evaluator
-            .evaluate_cost_only(
-                &design.design,
-                &design.penalties,
-                &design.nullspace_dims,
-                design.linear_constraints.clone(),
-                theta,
-                rho_dim,
-                None,
-                "iso-κ variant FD cost-only",
-                None,
-            )
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "cost-only eval", e))
-    };
-
-    let analytic_at = |theta: &Array1<f64>,
-                       cache: &mut SingleBlockExactJointDesignCache<'_>,
-                       evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>|
-     -> (f64, Array1<f64>) {
-        cache.ensure_theta(theta).expect("ensure_theta");
-        let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
-            data.view(),
-            cache.spec(),
-            cache.design(),
-            &cache.spatial_terms,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "hyper dirs build", e))
-        .expect("hyper dirs present");
-        let (cost, grad, _hess) = evaluate_joint_reml_outer_eval_at_theta(
-            evaluator,
-            cache.design(),
-            theta,
-            rho_dim,
-            hyper_dirs,
-            None,
-            gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient,
-            None,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "outer eval", e));
-        (cost, grad)
-    };
-
-    let theta_dim = rho_dim + psi_dim;
-    let theta_zero = Array1::<f64>::zeros(theta_dim);
-    let mut theta_base = Array1::<f64>::zeros(theta_dim);
-    for j in 0..rho_dim {
-        theta_base[j] = 0.2 - 0.1 * j as f64;
-    }
-    let mut theta_psi_only = Array1::<f64>::zeros(theta_dim);
-    for k in 0..psi_dim {
-        theta_psi_only[rho_dim + k] = 0.4;
-    }
-    let mut theta_alt = theta_base.clone();
-    for j in 0..rho_dim {
-        theta_alt[j] = 1.0 + 0.05 * j as f64;
-    }
-    for k in 0..psi_dim {
-        theta_alt[rho_dim + k] = 0.4;
-    }
-    // A LONGER kernel than the seed (gam#979): the CTN gate's `long_kernel`
-    // probe at ψ = −0.3 is where its analytic ψ-gradient blew up (−998 against
-    // a clean central difference of −0.2 at 16-D `Linear`); every probe above
-    // shortens the kernel or leaves it alone.
-    let mut theta_long = theta_base.clone();
-    for k in 0..psi_dim {
-        theta_long[rho_dim + k] = -0.3;
-    }
-
-    // Rail / ladder probes (#2425). For each requested ρ value the driver emits
-    // one probe per ρ coordinate holding that coordinate at the value, plus an
-    // all-ρ probe. `&[11.5]` sat a half e-fold inside the `±12` box the joint
-    // route used to hand its optimizer (the domain is derived now, #2812); a
-    // longer ladder deliberately walks PAST it, because the evaluator is defined on all of θ and the question
-    // "does V saturate at a λ=∞ face" is only answerable outside 12.
-    let mut rail_probes: Vec<(String, Array1<f64>)> = Vec::new();
-    for &value in extra_rho_probes {
-        for j in 0..rho_dim {
-            let mut theta_rail = theta_base.clone();
-            theta_rail[j] = value;
-            rail_probes.push((format!("rho{j}@{value}"), theta_rail));
-        }
-        let mut theta_all_rail = theta_base.clone();
-        for j in 0..rho_dim {
-            theta_all_rail[j] = value;
-        }
-        rail_probes.push((format!("rhoALL@{value}"), theta_all_rail));
-    }
-
-    // The oracle is SELF-CERTIFYING; there is no step to pick (#2461).
-    //
-    // Every earlier revision of this driver differentiated the criterion at one
-    // hard-wired step and reported the answer as fact. Both attempts to derive
-    // that step (`1e-5`, then `3e-4`) fixed it from a noise measurement taken at
-    // ONE probe — `psi_only`, `‖ρ‖ ≤ 1` — under the explicit assumption
-    // `S''' = O(1)`. A central difference's error is
-    //
-    //     ν/h  +  h²·S'''/6            (evaluator noise)  +  (truncation)
-    //
-    // and BOTH coefficients move by many orders across the probe grid this
-    // driver now walks. At `duchon_gaussian rho1@15` the ψ-direction third
-    // derivative is `≈ −9.0e7`, not `O(1)`: the criterion's ψ-profile there has
-    // characteristic scale `s = √(S'/S''') = 1.66e-3`, so a step of `3e-4` costs
-    // the sinc defect `(h/s)²/6 = 5.4e-3` — larger than `rel_tol`, constant in
-    // ρ (because the criterion saturates, so `S'` and `S'''` saturate together),
-    // and therefore indistinguishable from a formula error. That artifact was
-    // filed as #2461. At the other end, ρ ≈ 30, the evaluator's noise floor is
-    // nowhere near the `ν ≈ 1.5e-11` measured near the origin, and the same
-    // fixed step reports a confident `-1.9e-1` against a true gradient of
-    // `+1.3e-7`.
-    //
-    // A gate cannot pick one step for a grid like that, so it must not try.
-    // `ridders_derivative` runs a shrinking geometric ladder of central
-    // differences, Neville-extrapolates across it, and returns the extrapolant
-    // together with an estimate of ITS OWN error. Three consequences, all of
-    // which this driver relies on:
-    //
-    //   * agreement is judged against `rel_tol·denom + oracle uncertainty`, so
-    //     the oracle's error is never charged to the analytic gradient;
-    //   * a component the ladder cannot resolve is reported UNRESOLVED and is
-    //     not a violation — an unresolvable component is a fact about the
-    //     objective at that θ, not about the gradient formula;
-    //   * `worst_psi_rel` is measured against the extrapolant, so it is a
-    //     property of the gradient rather than of the step.
-    let ridders = gam_linalg_test_support::fd_checker::RiddersConfig::default();
-    let rel_tol = 5e-3_f64;
-    // Below this the `rel_tol` band would be tighter than the criterion's own
-    // evaluation noise, which no oracle can see through; it is the historical
-    // `denom` floor, kept because it plays the same role.
-    let abs_floor = 1e-3_f64;
-    let mut violations: Vec<String> = Vec::new();
-    let mut worst_psi_rel = 0.0_f64;
-    let mut unresolved: Vec<String> = Vec::new();
-    let mut analytic_by_probe: Vec<(String, Array1<f64>)> = Vec::new();
-    // Components the oracle resolved and judged (agree or disagree): the gate
-    // is vacuous unless at least one component was actually measured.
-    let mut judged = 0usize;
-    let base_probes: [(&str, &Array1<f64>); 5] = [
-        ("zero", &theta_zero),
-        ("psi_only", &theta_psi_only),
-        ("base", &theta_base),
-        ("alt", &theta_alt),
-        ("long", &theta_long),
-    ];
-    let every_probe: Vec<(&str, &Array1<f64>)> = base_probes
-        .into_iter()
-        .chain(rail_probes.iter().map(|(n, t)| (n.as_str(), t)))
-        .collect();
-    // An empty `only_probes` means the whole grid, which is what every caller
-    // but the origin-probe gate passes. A named subset exists for ONE reason:
-    // when a later probe REFUSES, this driver panics before rendering any
-    // verdict, and the probes that already evaluated are never judged by
-    // anything. Restricting the grid lets those be asserted while the refusal
-    // is still open. It is not a way to drop a probe that disagrees: a name
-    // matching no probe is a hard error here, so a subset cannot quietly
-    // become empty, and no existing gate's grid is narrowed by its presence.
-    for name in only_probes {
-        assert!(
-            every_probe.iter().any(|(probe, _)| probe == name),
-            "{label}: requested probe {name:?} is not in this grid"
-        );
-    }
-    let all_probes: Vec<(&str, &Array1<f64>)> = every_probe
-        .into_iter()
-        .filter(|(probe, _)| only_probes.is_empty() || only_probes.contains(probe))
-        .collect();
-    for (probe, theta) in all_probes {
-        let (cost_an, grad_an) = analytic_at(theta, &mut cache, &mut evaluator);
-        assert!(cost_an.is_finite(), "{label} {probe}: cost not finite");
-        analytic_by_probe.push((probe.to_string(), grad_an.clone()));
-        // Objective↔gradient desync probe: the analytic gradient path
-        // (evaluate_joint_reml_outer_eval_at_theta) and the cost-only FD
-        // path (evaluate_cost_only) must agree on the COST itself at the
-        // unperturbed θ. If they disagree, FD differences a different
-        // function than the gradient differentiates and no gradient fix
-        // can make them match. eprintln for the diagnostic build only.
-        let cost_via_fd_path = cost_at(theta, &mut cache, &mut evaluator);
-        eprintln!(
-            "[{label} {probe}] COST an={:+.10e} fd_path={:+.10e} diff={:.3e}",
-            cost_an,
-            cost_via_fd_path,
-            (cost_an - cost_via_fd_path).abs()
-        );
-        // ψ-profile scan (gam#979 diagnostic): the criterion on a uniform
-        // ladder around this probe's ψ, with its forward differences, so a
-        // jump or kink in V(ψ) is read off directly instead of inferred from
-        // an erratic Ridders ladder. Printed always; asserted nowhere.
-        if fixture.psi_dim == 1 {
-            let j = fixture.rho_dim;
-            let h = 5.0e-4_f64;
-            let mut previous: Option<f64> = None;
-            let mut line = String::new();
-            for k in -8..=8_i32 {
-                let mut probe_theta = theta.clone();
-                probe_theta[j] += f64::from(k) * h;
-                let v = cost_at(&probe_theta, &mut cache, &mut evaluator);
-                let slope = previous.map(|p| (v - p) / h);
-                line.push_str(&format!(
-                    " k={k:+}:dV={:+.3e}{}",
-                    v - cost_via_fd_path,
-                    slope.map(|s| format!("(D={s:+.4e})")).unwrap_or_default()
-                ));
-                previous = Some(v);
-            }
-            eprintln!("[{label} {probe}] PSI-SCAN h={h:.1e}{line}");
-        }
-        for j in 0..theta_dim {
-            let is_psi = j >= rho_dim;
-            if skip_psi && is_psi {
-                continue;
-            }
-            let measured = gam_linalg_test_support::fd_checker::ridders_derivative(
-                |t| {
-                    let mut probe_theta = theta.clone();
-                    probe_theta[j] += t;
-                    cost_at(&probe_theta, &mut cache, &mut evaluator)
-                },
-                ridders,
-            );
-            let fd = measured.value;
-            let analytic = grad_an[j];
-            let denom = fd.abs().max(analytic.abs()).max(abs_floor);
-            let gap = (analytic - fd).abs();
-            let rel = gap / denom;
-            let verdict = measured.judge(analytic, rel_tol, abs_floor);
-            let kind = if is_psi { "psi" } else { "rho" };
-            eprintln!(
-                "[{label} {probe}] {kind} j={j} an={analytic:+.4e} fd={fd:+.4e} rel={rel:.3e} \
-                 unc={:.3e} step={:.1e} order={} {verdict:?}",
-                measured.uncertainty, measured.step, measured.order,
-            );
-            if verdict != gam_linalg_test_support::fd_checker::FdVerdict::Agree {
-                // The ladder is the evidence for whichever way the verdict
-                // went; printing it here is what let #2461 be settled from a
-                // log instead of a re-run.
-                eprintln!(
-                    "[{label} {probe}] {kind} j={j} LADDER {}",
-                    measured.ladder_report()
-                );
-            }
-            match verdict {
-                gam_linalg_test_support::fd_checker::FdVerdict::Unresolved => {
-                    unresolved.push(format!(
-                        "{probe} {kind} j={j}: analytic={analytic:+.6e} fd={fd:+.6e} \
-                         unc={:.3e} at h={:.1e} (order {})",
-                        measured.uncertainty, measured.step, measured.order
-                    ));
-                    continue;
-                }
-                gam_linalg_test_support::fd_checker::FdVerdict::Disagree => {
-                    judged += 1;
-                    violations.push(format!(
-                        "{probe} {kind} j={j}: analytic={analytic:+.6e} fd={fd:+.6e} \
-                         rel={rel:.3e} (oracle unc={:.3e} at h={:.1e}, order {})",
-                        measured.uncertainty, measured.step, measured.order
-                    ));
-                }
-                gam_linalg_test_support::fd_checker::FdVerdict::Agree => {
-                    judged += 1;
-                }
-            }
-            if is_psi && rel > worst_psi_rel {
-                worst_psi_rel = rel;
-            }
-        }
-    }
-    let pass = violations.is_empty() && judged > 0;
-    eprintln!(
-        "[{label} SUMMARY] pass={pass} worst_psi_rel={worst_psi_rel:.3e} \
-             judged={judged} violations={} unresolved={}",
-        violations.len(),
-        unresolved.len()
-    );
-    IsoKappaFdReport {
-        pass,
-        worst_psi_rel,
-        violations,
-        unresolved,
-        judged,
-        analytic_by_probe,
-    }
-}
-
 /// gam#979 — the shipped large-scale CTN preprocessor chart, on the standard
 /// Gaussian REML evaluator: hybrid Duchon–Matérn with the constant-only null
 /// space (`order=0` ⇒ `p = 1`) and spectral power `s = 9`. Every other Duchon
@@ -861,20 +609,7 @@ fn iso_kappa_fd_variant_driver_on(
 /// the `Linear` fixtures.
 #[test]
 fn iso_kappa_duchon_order0_power9_gaussian_identity_fd() {
-    let IsoKappaFdReport { pass, worst_psi_rel: worst, violations, .. } = iso_kappa_fd_variant_driver(
-        "duchon_gaussian_order0_power9",
-        80,
-        LikelihoodSpec::gaussian_identity(),
-        false,
-        false,
-        &[],
-    );
-    assert!(
-        pass,
-        "hybrid Duchon (order=0, power=9) Gaussian iso-κ outer-gradient FD failed; \
-         worst_psi_rel={worst:.3e}\n  {}",
-        violations.join("\n  ")
-    );
+    assert_iso_kappa_gradient("duchon_gaussian_order0_power9", 80, LikelihoodSpec::gaussian_identity());
 }
 
 /// The 2-D twin of `iso_kappa_duchon_order0_power9_gaussian_identity_fd`: the
@@ -883,82 +618,31 @@ fn iso_kappa_duchon_order0_power9_gaussian_identity_fd() {
 /// than `Linear` does, so the two dimensions probe different column layouts.
 #[test]
 fn iso_kappa_duchon_order0_power9_2d_gaussian_identity_fd() {
-    let IsoKappaFdReport { pass, worst_psi_rel: worst, violations, .. } = iso_kappa_fd_variant_driver(
-        "duchon_gaussian_order0_power9_2d",
-        120,
-        LikelihoodSpec::gaussian_identity(),
-        false,
-        false,
-        &[],
-    );
-    assert!(
-        pass,
-        "hybrid Duchon (order=0, power=9) 2-D Gaussian iso-κ outer-gradient FD failed; \
-         worst_psi_rel={worst:.3e}\n  {}",
-        violations.join("\n  ")
-    );
+    assert_iso_kappa_gradient("duchon_gaussian_order0_power9_2d", 120, LikelihoodSpec::gaussian_identity());
 }
 
 /// gam#979 — the benchmark's own shape: sixteen standardized-PC axes, 24
 /// farthest-point centers, and enough rows that every row-center sweep runs
 /// through the certified radial profile rather than pairwise exact kernel
 /// evaluation (`RADIAL_PROFILE_MIN_PAIRS`). The 1-D and 2-D order-0 gates pass;
-/// the shipped `gam fit --transformation-normal` and the standard Gaussian
+/// a transformation-normal `gam fit` and the standard Gaussian
 /// joint search both fail their strong-Wolfe searches at THIS shape, so this is
 /// the gate that has to fail before any repair is believed.
 #[test]
 fn iso_kappa_duchon_order0_power9_16d_gaussian_identity_fd() {
-    let IsoKappaFdReport { pass, worst_psi_rel: worst, violations, .. } = iso_kappa_fd_variant_driver(
-        "duchon_gaussian_order0_power9_16d_centers24",
-        1700,
-        LikelihoodSpec::gaussian_identity(),
-        false,
-        false,
-        &[],
-    );
-    assert!(
-        pass,
-        "hybrid Duchon (order=0, power=9) 16-D Gaussian iso-κ outer-gradient FD failed; \
-         worst_psi_rel={worst:.3e}\n  {}",
-        violations.join("\n  ")
-    );
+    assert_iso_kappa_gradient("duchon_gaussian_order0_power9_16d_centers24", 1700, LikelihoodSpec::gaussian_identity());
 }
 
 /// The `Linear` null-space control at the benchmark shape: the same rows,
 /// centers, and power, with the polynomial tail the other Duchon gates pin.
 #[test]
 fn iso_kappa_duchon_linear_power9_16d_gaussian_identity_fd() {
-    let IsoKappaFdReport { pass, worst_psi_rel: worst, violations, .. } = iso_kappa_fd_variant_driver(
-        "duchon_gaussian_linear_power9_16d_centers24",
-        1700,
-        LikelihoodSpec::gaussian_identity(),
-        false,
-        false,
-        &[],
-    );
-    assert!(
-        pass,
-        "hybrid Duchon (order=1, power=9) 16-D Gaussian iso-κ outer-gradient FD failed; \
-         worst_psi_rel={worst:.3e}\n  {}",
-        violations.join("\n  ")
-    );
+    assert_iso_kappa_gradient("duchon_gaussian_linear_power9_16d_centers24", 1700, LikelihoodSpec::gaussian_identity());
 }
 
 #[test]
 fn iso_kappa_duchon_gaussian_identity_fd() {
-    let IsoKappaFdReport { pass, worst_psi_rel: worst, violations, .. } = iso_kappa_fd_variant_driver(
-        "duchon_gaussian",
-        80,
-        LikelihoodSpec::gaussian_identity(),
-        false,
-        false,
-        &[],
-    );
-    assert!(
-        pass,
-        "Gaussian Identity FD failed; worst_psi_rel={worst:.3e}\n  {}",
-        violations.join("\n  ")
-    );
+    assert_iso_kappa_gradient("duchon_gaussian", 80, LikelihoodSpec::gaussian_identity());
 }
 
 /// The Matérn ν=5/2 analogue of `iso_kappa_duchon_gaussian_identity_fd`.
@@ -973,28 +657,8 @@ fn iso_kappa_duchon_gaussian_identity_fd() {
 /// wrong, the optimizer's stall is explained and this fails loudly.
 #[test]
 fn iso_kappa_matern_gaussian_identity_fd() {
-    let IsoKappaFdReport { pass, worst_psi_rel: worst, violations, .. } = iso_kappa_fd_variant_driver(
-        "matern_gaussian",
-        80,
-        LikelihoodSpec::gaussian_identity(),
-        false,
-        false,
-        &[],
-    );
-    assert!(
-        pass,
-        "Matérn iso-κ Gaussian-identity outer-gradient FD failed; \
-             worst_psi_rel={worst:.3e}\n  {}",
-        violations.join("\n  ")
-    );
+    assert_iso_kappa_gradient("matern_gaussian", 80, LikelihoodSpec::gaussian_identity());
 }
-/// Fast unit-level reproduction of the #1122 stall: an ordinary 2-D
-/// `matern(x1, x2)` Gaussian fit whose isotropic-κ outer REML gradient must
-/// match a central finite difference of the production REML cost. This is the
-/// d=2 analogue of `iso_kappa_matern_gaussian_identity_fd`: the 1-D Matérn
-/// already matched FD, so the desync that stalled the κ-optimizer at its
-/// iteration cap (analytic ≠ FD on `psi_kappa`, #1122) lives in the cross-axis
-/// tension / mixed-curvature stiffness operator blocks that only carry
 /// #1561 / #2959: judge the Matérn iso-κ outer gradient at the ORIGIN probe,
 /// which no gate in this file can reach today.
 ///
@@ -1027,8 +691,8 @@ fn iso_kappa_matern_gaussian_identity_fd() {
 /// at too low a rank drops modes from the trace and can only UNDERSTATE it; it
 /// cannot overstate it. This fixture's printed topology is
 /// `rho_dim=4 psi_dim=1 penalty_sources=[1..8, 1..8, 1..8, 1..8]` — four
-/// penalty blocks over ONE column span (the Matérn operator-penalty family;
-/// the `_dp` double penalty is off for this label) — so the weighted sum's
+/// penalty blocks over ONE column span (the Matérn operator-penalty family)
+/// — so the weighted sum's
 /// rank is not the sum of the block ranks, and the frozen structural rank is
 /// what decides it. That is the same quantity `6e89ef39e9` re-read from the
 /// energy factor instead of from its squared Gram, one symptom further along:
@@ -1036,427 +700,60 @@ fn iso_kappa_matern_gaussian_identity_fd() {
 /// mis-differentiates when it is realizable but too low.
 #[test]
 fn matern_iso_kappa_outer_gradient_matches_fd_at_the_origin_probe_1561() {
-    // Exactly the arguments `iso_kappa_matern_gaussian_identity_fd` and the
-    // #2450 rail gate both pass — `("matern_gaussian", 80, gaussian_identity,
-    // well_conditioned=false)`. The quoted rows above are this fixture's, and
-    // they stay comparable only while the invocation is identical.
-    let fixture = build_iso_kappa_fixture(
-        "matern_gaussian",
-        80,
-        LikelihoodSpec::gaussian_identity(),
-        false,
-    );
-    let IsoKappaFdReport {
-        pass,
-        violations,
-        unresolved,
-        judged,
-        ..
-    } = iso_kappa_fd_variant_driver_on(&fixture, "matern_gaussian_origin", false, &[], &["zero"]);
-    // `pass` folds `judged > 0` in, so a false `pass` with an empty violation
-    // list would read as a disagreement when it is really a dead measurement.
-    assert!(
-        judged > 0,
-        "nothing was judged, so this gate measured nothing; unresolved: {}",
-        unresolved.join("; ")
-    );
-    assert!(
-        pass,
-        "Matérn iso-κ outer gradient disagrees with FD at θ=0 (judged={judged}):\n  {}",
-        violations.join("\n  ")
-    );
+    // The fixture `iso_kappa_matern_gaussian_identity_fd` and the #2450 rail gate
+    // use; the quoted rows above are comparable only while it stays the same.
+    let fixture = build_iso_kappa_fixture("matern_gaussian", 80, LikelihoodSpec::gaussian_identity());
+    let origin = fixture.theta(|_| 0.0, 0.0);
+    fixture
+        .judge_gradient(&[("zero".to_string(), origin)])
+        .assert_passes("matern_gaussian at the origin");
 }
 
+/// Fast unit-level reproduction of the #1122 stall: an ordinary 2-D
+/// `matern(x1, x2)` Gaussian fit whose isotropic-κ outer REML gradient must
+/// match a central finite difference of the production REML cost. This is the
+/// d=2 analogue of `iso_kappa_matern_gaussian_identity_fd`: the 1-D Matérn
+/// already matched FD, so the desync that stalled the κ-optimizer at its
+/// iteration cap (analytic ≠ FD on `psi_kappa`, #1122) lives in the cross-axis
+/// tension / mixed-curvature stiffness operator blocks that only carry
 /// off-diagonal structure when d ≥ 2.
 #[test]
 fn iso_kappa_matern_2d_gaussian_identity_fd() {
-    let IsoKappaFdReport { pass, worst_psi_rel: worst, violations, .. } = iso_kappa_fd_variant_driver(
-        "matern_gaussian_2d",
-        120,
-        LikelihoodSpec::gaussian_identity(),
-        false,
-        false,
-        &[],
-    );
-    assert!(
-        pass,
-        "Matérn 2-D iso-κ Gaussian-identity outer-gradient FD failed (the #1122 \
-             cross-axis operator-penalty ψ-derivative desync); worst_psi_rel={worst:.3e}\n  {}",
-        violations.join("\n  ")
-    );
+    assert_iso_kappa_gradient("matern_gaussian_2d", 120, LikelihoodSpec::gaussian_identity());
 }
 
-/// DIAGNOSTIC (#1122): is the residual ~1.6e-3 relative gap in the production
-/// end-to-end audit (`matern_2d_iso_kappa_outer_gradient_matches_fd`,
-/// analytic=16.11 vs fd=16.08 at the small auto-init length scale) a genuine
-/// missing derivative term, or a finite-difference truncation artifact of the
-/// steep κ^{2m} operator penalty at the production-init `log κ ≈ 2.5`?
-///
-/// This sweeps the central-FD step `h` on the ψ=log κ axis at a high-κ θ that
-/// mirrors the production init (the operator triplet scales like κ^{2m} with
-/// m = ν + d/2 = 3.5, so V(ψ) has a large third derivative and the central-FD
-/// truncation error ∝ h²·V''' dominates). A TRUNCATION artifact shrinks ≈ 100×
-/// per 10× shrink in `h` (until the roundoff floor); a REAL derivative bug
-/// leaves an `h`-independent floor. The analytic gradient is computed once;
-/// only `h` changes. This is a diagnostic oracle (FD is sanctioned in tests).
-///
-/// ANSWERED (#2461): truncation. The question this sweep poses by hand is the
-/// same one `ridders_derivative` now answers automatically for every component
-/// — the production audit this diagnostic shadows extrapolates across the
-/// ladder and reports its own uncertainty, so the ~1.6e-3 residual it was
-/// written to explain is no longer in the comparison and the end-to-end gate's
-/// tolerance came down from `5e-2` to `5e-3`. Kept because a printed sweep at
-/// the production init is still the cheapest way to SEE the law, and because
-/// its `V(ψ)` scaling argument (`κ^{2m}`, `m = ν + d/2 = 3.5`) is the reason
-/// this fixture has a large third derivative in the first place.
+/// The gradient at the operating point of a default `matern(x1, x2)` fit (#1122): 150
+/// random rows, 37 centers, the length scale its design was frozen at, and weak
+/// smoothing. The operator penalties scale like κ^{2m} with m = ν + d/2 = 3.5, so the
+/// criterion's third derivative in ψ is large here, and a difference at one fixed
+/// step once looked like a gradient error of 1.6e-3.
 #[test]
-fn iso_kappa_matern_2d_psi_fd_step_sweep_diagnostic() {
-    use ndarray::Array2 as NdArray2;
-    let n = 150usize;
-    let d = 2usize;
-    // EXACT mirror of the end-to-end gate's dataset
-    // (`matern_2d_iso_kappa_outer_gradient_matches_fd`): uniform-random 2-D
-    // cloud via splitmix64 (seed 0x9A7E_7212_0001), truth sin(2πa)·sin(2πb) +
-    // N(0, 0.05²). Reproducing the same X(ψ) is the only way the fast harness
-    // sees the SAME analytic ψ-gradient (≈ +16.11) and the SAME h-flat gap.
-    let mut st: u64 = 0x9A7E_7212_0001;
+fn iso_kappa_matern_2d_gradient_matches_fd_at_a_default_fit_1122() {
     use gam_linalg::utils::splitmix64;
-    fn next_unit(s: &mut u64) -> f64 {
-        (splitmix64(s) >> 11) as f64 / (1u64 << 53) as f64
+    fn next_unit(state: &mut u64) -> f64 {
+        (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
     }
-    fn next_gauss(s: &mut u64) -> f64 {
-        let u1 = next_unit(s).max(1.0e-12);
-        let u2 = next_unit(s);
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-    let mut data = NdArray2::<f64>::zeros((n, d));
+    const RHO: [f64; 3] = [-3.632_687_635_594_657, -5.970_607_752_248_795, -4.804_720_434_766_625];
+    const PSI: f64 = 1.249_464_308_750_002_1;
+    let n = 150usize;
+    let mut state: u64 = 0x9A7E_7212_0001;
+    let mut data = Array2::<f64>::zeros((n, 2));
     let mut y = Array1::<f64>::zeros(n);
-    let sigma = 0.05;
     for i in 0..n {
-        let a = next_unit(&mut st);
-        let b = next_unit(&mut st);
+        let a = next_unit(&mut state);
+        let b = next_unit(&mut state);
+        let radius = (-2.0 * next_unit(&mut state).max(1.0e-12).ln()).sqrt();
+        let noise = radius * (std::f64::consts::TAU * next_unit(&mut state)).cos();
         data[[i, 0]] = a;
         data[[i, 1]] = b;
-        y[i] = (2.0 * std::f64::consts::PI * a).sin() * (2.0 * std::f64::consts::PI * b).sin()
-            + sigma * next_gauss(&mut st);
+        y[i] = (std::f64::consts::TAU * a).sin() * (std::f64::consts::TAU * b).sin() + 0.05 * noise;
     }
-    let weights = Array1::ones(n);
-    let offset = Array1::zeros(n);
-    // CRITICAL (#1122): the FrozenTransform `Z` and the nullspace-shrinkage
-    // decision are computed ONCE at the BASE length scale the design is frozen
-    // at, then held fixed across the κ-sweep. Production does a pilot ρ-fit /
-    // data re-seed BEFORE freezing, so its frozen base ls is 0.28665832
-    // (ψ_base = −ln(ls) = 1.2494 = the audit θ₀ ψ), NOT the raw
-    // `auto_initial_length_scale` (0.0812 → ψ=2.51). Freezing the harness at the
-    // auto-init ls gave a DIFFERENT `Z` (and a different objective: V≈16.31 vs
-    // production ≈16.11), which is why the fast harness was internally
-    // consistent yet never reproduced the production audit gap. Freeze at the
-    // production base ls so the harness `Z` matches production byte-for-byte and
-    // the probe ψ = 1.2494 lands AT the freeze point.
-    let length_scale = 0.286_658_32_f64;
-    eprintln!("[PSI-SWEEP] length_scale={length_scale:.6} log_kappa={:.4}", -length_scale.ln());
-    // The production default center count for n=150, d=2 is 37 (see
-    // `default_matern_center_count`/`default_num_centers`).
-    let spec = TermCollectionSpec {
-        linear_terms: vec![],
-        random_effect_terms: vec![],
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "matern_2d".to_string(),
-            basis: SmoothBasisSpec::Matern {
-                feature_cols: (0..d).collect(),
-                spec: MaternBasisSpec {
-                    center_strategy: CenterStrategy::FarthestPoint { num_centers: 37 },
-                    periodic: None,
-                    length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
-                    nu: MaternNu::FiveHalves,
-                    include_intercept: false,
-                    double_penalty: true,
-                    identifiability: MaternIdentifiability::CenterSumToZero,
-                    aniso_log_scales: None,
-                },
-                input_scale: None,
-            },
-            shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
-        }],
-        level: Default::default(),
-    };
-    let fit_opts = FitOptions {
-        compute_inference: false,
-        max_iter: 200,
-        tol: 1e-12,
-        ..FitOptions::default()
-    };
-    let design = build_term_collection_design(data.view(), &spec).unwrap();
-    let frozen = freeze_term_collection_from_design(&spec, &design).unwrap();
-    let frozen_design = build_term_collection_design(data.view(), &frozen).unwrap();
-    let spatial_terms = spatial_length_scale_term_indices(&frozen);
-    let dims_per_term = spatial_dims_per_term(&frozen, &spatial_terms);
-    let rho_dim = frozen_design.penalties.len();
-    let psi_dim: usize = dims_per_term.iter().sum();
-    let theta_dim = rho_dim + psi_dim;
-    let family = LikelihoodSpec::gaussian_identity();
-    let external_opts = external_opts_for_design(&family, &frozen_design, &fit_opts);
-    let mut cache = SingleBlockExactJointDesignCache::new(
-        data.view(),
-        frozen.clone(),
-        frozen_design.clone(),
-        spatial_terms.clone(),
-        rho_dim,
-        dims_per_term.clone(),
-    )
-    .unwrap();
-    let mut evaluator = gam_solve::estimate::ExternalJointHyperEvaluator::new(
-        y.view(),
-        weights.view(),
-        &frozen_design.design,
-        offset.view(),
-        &frozen_design.penalties,
-        &external_opts,
-        "psi-sweep FD evaluator",
-    )
-    .unwrap();
-
-    // TEMP #1122 diagnostic: HARNESS DESIGN FINGERPRINT, to diff against the
-    // production `/tmp/gam_prod_fingerprint.txt`. The harness is internally
-    // consistent (analytic≈FD to 4.5e-9) but evaluates V≈16.31 while production
-    // evaluates V≈16.11 — so the mirror is structurally imperfect. This dumps
-    // the SAME fields the production FINGERPRINT block dumps. Removed before
-    // merge.
-    {
-        eprintln!("[FINGERPRINT] HARNESS design.design dims = ({}, {})", frozen_design.design.nrows(), frozen_design.design.ncols());
-        eprintln!("[FINGERPRINT] HARNESS n_penalties = {}", frozen_design.penalties.len());
-        for (pi, p) in frozen_design.penalties.iter().enumerate() {
-            let fro: f64 = p.local.iter().map(|v| v * v).sum::<f64>().sqrt();
-            eprintln!(
-                "[FINGERPRINT] HARNESS penalty[{pi}] col_range={:?} local_dims={:?} hint={:?} fro={fro:.10e}",
-                p.col_range, p.local.dim(), p.structure_hint
-            );
-        }
-        eprintln!("[FINGERPRINT] HARNESS nullspace_dims = {:?}", frozen_design.nullspace_dims);
-        for &ti in spatial_terms.iter() {
-            if let Some(t) = frozen.smooth_terms.get(ti) {
-                let s = match &t.basis {
-                    SmoothBasisSpec::Matern { spec, .. } => format!(
-                        "Matern{{nu={:?}, ls={:.8}, dp={}, ident={}, aniso={:?}, centers_kind={}}}",
-                        spec.nu,
-                        spec.length_scale.resolved().unwrap(),
-                        spec.double_penalty,
-                        match &spec.identifiability {
-                            MaternIdentifiability::FrozenTransform { transform } =>
-                                format!("FrozenTransform{{z_dims={:?}}}", transform.dim()),
-                            other => format!("{other:?}"),
-                        },
-                        spec.aniso_log_scales,
-                        match &spec.center_strategy {
-                            CenterStrategy::UserProvided(c) => format!("UserProvided(n={})", c.nrows()),
-                            other => format!("{other:?}"),
-                        },
-                    ),
-                    other => format!("{other:?}"),
-                };
-                eprintln!("[FINGERPRINT] HARNESS term[{ti}] basis_kind={s}");
-            }
-            if let Some(t) = frozen_design.smooth.terms.get(ti) {
-                if let gam_terms::basis::BasisMetadata::Matern {
-                    centers, input_scale, length_scale, ..
-                } = &t.metadata
-                {
-                    let csum: f64 = centers.iter().map(|v| v.abs()).sum();
-                    let c00 = centers.get((0, 0)).copied().unwrap_or(f64::NAN);
-                    let c01 = centers.get((0, 1)).copied().unwrap_or(f64::NAN);
-                    eprintln!(
-                        "[FINGERPRINT] HARNESS meta.Matern length_scale={length_scale:.10} input_scale={input_scale:?} centers_abs_sum={csum:.10e} c[0,0]={c00:.10} c[0,1]={c01:.10}"
-                    );
-                }
-            }
-        }
-    }
-
-    let cost_at = |theta: &Array1<f64>,
-                   cache: &mut SingleBlockExactJointDesignCache<'_>,
-                   evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>|
-     -> f64 {
-        cache.ensure_theta(theta).unwrap();
-        let design = cache.design();
-        evaluator
-            .evaluate_cost_only(
-                &design.design,
-                &design.penalties,
-                &design.nullspace_dims,
-                design.linear_constraints.clone(),
-                theta,
-                rho_dim,
-                None,
-                "psi-sweep cost-only",
-                None,
-            )
-            .unwrap()
-    };
-    let analytic_at = |theta: &Array1<f64>,
-                       cache: &mut SingleBlockExactJointDesignCache<'_>,
-                       evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>|
-     -> Array1<f64> {
-        cache.ensure_theta(theta).unwrap();
-        let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
-            data.view(),
-            cache.spec(),
-            cache.design(),
-            &cache.spatial_terms,
-        )
-        .unwrap()
-        .expect("hyper dirs present");
-        let (_c, grad, _h) = evaluate_joint_reml_outer_eval_at_theta(
-            evaluator,
-            cache.design(),
-            theta,
-            rho_dim,
-            hyper_dirs,
-            None,
-            gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient,
-            None,
-        )
-        .unwrap();
-        grad
-    };
-
-    // θ mirroring the production audit θ₀ captured from the end-to-end gate
-    // (`matern_2d_iso_kappa_outer_gradient_matches_fd`): the warm-started ρ is
-    // strongly negative (λ ≈ e^{-4..-6}, the penalty is nearly OFF, so the
-    // criterion is data-fit + ½log|H+Sλ| dominated) and ψ = log κ ≈ 1.25. This
-    // is the regime that exposed the residual ~1.6e-3 gap; the earlier (ρ=0,
-    // ψ=2.5) probe did not. rho_dim is 3 in both (operator triplet), so the ρ
-    // slots line up; if rho_dim differs we pad with the last value.
-    let prod_rho = [-3.632_687_635_594_657, -5.970_607_752_248_795, -4.804_720_434_766_625];
-    let prod_psi = 1.249_464_308_750_002_1;
-    let mut theta = Array1::<f64>::zeros(theta_dim);
-    for j in 0..rho_dim {
-        theta[j] = prod_rho.get(j).copied().unwrap_or(*prod_rho.last().unwrap());
-    }
-    for k in 0..psi_dim {
-        theta[rho_dim + k] = prod_psi;
-    }
-    eprintln!("[PSI-SWEEP] rho_dim={rho_dim} probing theta={:?}", theta.to_vec());
-    let grad = analytic_at(&theta, &mut cache, &mut evaluator);
-    let psi_idx = rho_dim;
-    let analytic = grad[psi_idx];
-    eprintln!("[PSI-SWEEP] analytic ∂V/∂ψ (ValueAndGradient) = {analytic:+.8e}");
-    {
-        // TEMP #1122: value + data checksums at θ₀, to diff vs production. The
-        // designs now fingerprint-match, but the harness ∂V/∂ψ (≈41) ≠ production
-        // (≈16). Same X/penalty/θ → the COST itself differs: isolate whether it
-        // is the data (y/weights/offset) or the evaluator options.
-        let v0 = cost_at(&theta, &mut cache, &mut evaluator);
-        let y_abs_sum: f64 = y.iter().map(|v| v.abs()).sum();
-        let y0 = y.get(0).copied().unwrap_or(f64::NAN);
-        let xd = cache.design().design.to_dense();
-        let x_abs_sum: f64 = xd.iter().map(|v| v.abs()).sum();
-        let x00 = xd.get((0, 0)).copied().unwrap_or(f64::NAN);
-        let x01 = xd.get((0, 1)).copied().unwrap_or(f64::NAN);
-        let x_row0_sum: f64 = xd.row(0).iter().map(|v| v.abs()).sum();
-        eprintln!(
-            "[FINGERPRINT] HARNESS V(theta0)={v0:.10e} y_abs_sum={y_abs_sum:.10e} y[0]={y0:.10} X_abs_sum={x_abs_sum:.10e} X[0,0]={x00:.10} X[0,1]={x01:.10} X_row0_abs={x_row0_sum:.10e} dims=({},{}) n={n}",
-            xd.nrows(), xd.ncols()
-        );
-    }
-    // The PRODUCTION audit takes its analytic gradient from a
-    // ValueGradientHessian eval, NOT ValueAndGradient. If the ψ-gradient
-    // returned by the two orders differs, the audit differences the value path
-    // against a gradient computed in a different lane → an objective↔gradient
-    // desync that no FD step can close. Probe both at the SAME θ₀.
-    {
-        cache.ensure_theta(&theta).unwrap();
-        let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
-            data.view(),
-            cache.spec(),
-            cache.design(),
-            &cache.spatial_terms,
-        )
-        .unwrap()
-        .expect("hyper dirs present");
-        let (_c, grad_vgh, _h) = evaluate_joint_reml_outer_eval_at_theta(
-            &mut evaluator,
-            cache.design(),
-            &theta,
-            rho_dim,
-            hyper_dirs,
-            None,
-            gam_solve::rho_optimizer::OuterEvalOrder::ValueGradientHessian,
-            None,
-        )
-        .unwrap();
-        eprintln!(
-            "[PSI-SWEEP] analytic ∂V/∂ψ (ValueGradientHessian) = {:+.8e} (delta vs V&G = {:.3e})",
-            grad_vgh[psi_idx],
-            (grad_vgh[psi_idx] - analytic).abs()
-        );
-    }
-    // VALUE oracle #2: the production audit differences `eval_full(Value)` →
-    // `evaluate_joint_reml_outer_eval_at_theta(.., Value)`, NOT
-    // `evaluate_cost_only`. If THIS value path disagrees with the gradient while
-    // `evaluate_cost_only` agrees, the desync is between the two value lanes.
-    let value_via_outer_eval = |theta: &Array1<f64>,
-                                cache: &mut SingleBlockExactJointDesignCache<'_>,
-                                evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>|
-     -> f64 {
-        cache.ensure_theta(theta).unwrap();
-        let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
-            data.view(),
-            cache.spec(),
-            cache.design(),
-            &cache.spatial_terms,
-        )
-        .unwrap()
-        .expect("hyper dirs present");
-        let (c, _g, _h) = evaluate_joint_reml_outer_eval_at_theta(
-            evaluator,
-            cache.design(),
-            theta,
-            rho_dim,
-            hyper_dirs,
-            None,
-            gam_solve::rho_optimizer::OuterEvalOrder::Value,
-            None,
-        )
-        .unwrap();
-        c
-    };
-
-    let mut prev_gap: Option<f64> = None;
-    let mut min_gap = f64::INFINITY;
-    for &h in &[1e-2_f64, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7] {
-        let mut plus = theta.clone();
-        plus[psi_idx] += h;
-        let mut minus = theta.clone();
-        minus[psi_idx] -= h;
-        let cp = cost_at(&plus, &mut cache, &mut evaluator);
-        let cm = cost_at(&minus, &mut cache, &mut evaluator);
-        let fd = (cp - cm) / (2.0 * h);
-        let gap = (analytic - fd).abs();
-        // Second FD using the outer-eval Value lane (the production audit's lane).
-        let cp2 = value_via_outer_eval(&plus, &mut cache, &mut evaluator);
-        let cm2 = value_via_outer_eval(&minus, &mut cache, &mut evaluator);
-        let fd2 = (cp2 - cm2) / (2.0 * h);
-        let gap2 = (analytic - fd2).abs();
-        min_gap = min_gap.min(gap);
-        let shrink = prev_gap.map(|p| p / gap).unwrap_or(f64::NAN);
-        eprintln!(
-            "[PSI-SWEEP] h={h:.0e} fd_costonly={fd:+.8e} gap={gap:.3e} | fd_outereval={fd2:+.8e} gap2={gap2:.3e} shrink={shrink:.2}"
-        );
-        prev_gap = Some(gap);
-    }
-    eprintln!("[PSI-SWEEP] min_gap_over_sweep={min_gap:.3e} analytic={analytic:.8e} (truncation→shrinks ~100×/decade; real bug→h-flat floor)");
-    // The gradient is correct iff some step drives the gap well below the
-    // audit's 1e-3·|fd| DESYNC band — i.e. the residual is FD truncation, not a
-    // missing derivative term. A real derivative bug would floor the gap
-    // regardless of `h`.
-    assert!(
-        min_gap < 5e-3 * analytic.abs().max(1.0),
-        "ψ=log κ outer gradient never matches FD across the h-sweep \
-         (min_gap={min_gap:.3e}, analytic={analytic:.6e}): this is a REAL \
-         derivative bug, not FD truncation"
-    );
+    let spec = matern_spec(2, 37, 0.286_658_32);
+    let fixture = IsoKappaFixture::new(data, y, &spec, LikelihoodSpec::gaussian_identity());
+    let fitted = fixture.theta(|j| RHO[j.min(RHO.len() - 1)], PSI);
+    fixture
+        .judge_gradient(&[("fitted".to_string(), fitted)])
+        .assert_passes("a default matern(x1, x2) fit");
 }
 
 // No `iso_kappa_thinplate_*_fd` companion to the Duchon FD tests above:
@@ -1465,108 +762,11 @@ fn iso_kappa_matern_2d_psi_fd_step_sweep_diagnostic() {
 // the flat ρ/κ valleys tracked in #718 / #721 / #731 / #732), so there
 // is no analytic κ-gradient on which an FD comparison could land.
 
-/// Owned 1-D Duchon BinomialProbit setup shared verbatim across the
-/// `duchon_probit_*` mechanism pins. Holds only non-self-referential
-/// owners; each test constructs its own `external_opts` / cache /
-/// evaluator inline (the borrow-entangled, per-test-labelled parts).
-struct DuchonProbitSetup {
-    data: Array2<f64>,
-    y: Array1<f64>,
-    weights: Array1<f64>,
-    offset: Array1<f64>,
-    frozen: TermCollectionSpec,
-    frozen_design: TermCollectionDesign,
-    spatial_terms: Vec<usize>,
-    dims_per_term: Vec<usize>,
-    rho_dim: usize,
-    psi_dim: usize,
-}
-
-/// Builds the verbatim 1-D Duchon BinomialProbit data + frozen design used
-/// by the ψ-trace / per-row / PIRLS-determinism mechanism pins.
-fn build_duchon_probit_setup() -> DuchonProbitSetup {
-    let n = 80usize;
-    let mut data = Array2::<f64>::zeros((n, 1));
-    let mut y = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        let t = i as f64 / (n as f64 - 1.0);
-        data[[i, 0]] = t;
-        let eta = 1.4 * (2.0 * std::f64::consts::PI * t).sin() + 0.5 * (t - 0.5);
-        y[i] = if eta + 0.7 * (3.7 * (i as f64) + 1.0).sin() > 0.0 {
-            1.0
-        } else {
-            0.0
-        };
-    }
-    let weights = Array1::ones(n);
-    let offset = Array1::zeros(n);
-    let spec = TermCollectionSpec {
-        linear_terms: vec![],
-        random_effect_terms: vec![],
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "duchon_1d".to_string(),
-            basis: SmoothBasisSpec::Duchon {
-                feature_cols: vec![0],
-                spec: DuchonBasisSpec {
-                    radial_reparam: None,
-                    periodic: None,
-                    center_strategy: CenterStrategy::FarthestPoint { num_centers: 8 },
-                    length_scale: Some(gam_terms::basis::MaternLengthScale::auto_resolved(1.0)),
-                    power: 1.0,
-                    nullspace_order: DuchonNullspaceOrder::Linear,
-                    identifiability: SpatialIdentifiability::default(),
-                    aniso_log_scales: None,
-                    operator_penalties: DuchonOperatorPenaltySpec {
-                        mass: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                        tension: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                        stiffness: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                    },
-                    boundary: OneDimensionalBoundary::Open,
-                },
-                input_scale: None,
-            },
-            shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
-        }],
-        level: Default::default(),
-    };
-    let design = build_term_collection_design(data.view(), &spec).unwrap_or_else(|e| panic!("{} failed: {:?}", "design", e));
-    let frozen = freeze_term_collection_from_design(&spec, &design).unwrap_or_else(|e| panic!("{} failed: {:?}", "freeze", e));
-    let frozen_design = build_term_collection_design(data.view(), &frozen).unwrap_or_else(|e| panic!("{} failed: {:?}", "frozen design", e));
-    let spatial_terms = spatial_length_scale_term_indices(&frozen);
-    let dims_per_term = spatial_dims_per_term(&frozen, &spatial_terms);
-    let rho_dim = frozen_design.penalties.len();
-    let psi_dim: usize = dims_per_term.iter().sum();
-    DuchonProbitSetup {
-        data,
-        y,
-        weights,
-        offset,
-        frozen,
-        frozen_design,
-        spatial_terms,
-        dims_per_term,
-        rho_dim,
-        psi_dim,
-    }
-}
-
 /// Value probes must preserve the exact objective without doing derivative work.
 #[test]
 fn spatial_value_trials_do_not_compute_or_cache_a_gradient_2735() {
-    use gam_solve::rho_optimizer::OuterEvalOrder;
-
-    let setup = build_duchon_probit_setup();
+    let setup =
+        build_iso_kappa_fixture("duchon_probit_stiffness", 80, LikelihoodSpec::binomial_probit());
     let options = external_opts_for_design(
         &LikelihoodSpec::binomial_probit(),
         &setup.frozen_design,
@@ -1585,15 +785,13 @@ fn spatial_value_trials_do_not_compute_or_cache_a_gradient_2735() {
             setup.offset.view(), &setup.frozen_design.penalties, &options,
             "spatial value-only acceptance #2735",
         ).expect("joint evaluator"),
-        value_realization_failures: 0,
-        value_evaluation_failures: 0,
     };
     let mut theta = Array1::zeros(setup.rho_dim + setup.psi_dim);
     theta[setup.rho_dim] = 0.4;
     let value = context.eval_full(&theta, OuterEvalOrder::Value, false)
         .expect("value-only trial").0;
     assert!(value.is_finite());
-    assert!(context.cache.memoized_eval(&theta).is_none(),
+    assert!(context.cache.memo.eval(&theta, OuterEvalOrder::ValueAndGradient).is_none(),
         "a value trial must not populate the derivative cache");
     let full = context.eval_full(&theta, OuterEvalOrder::ValueAndGradient, false)
         .expect("accepted-point gradient");
@@ -1611,7 +809,7 @@ fn spatial_value_trials_do_not_compute_or_cache_a_gradient_2735() {
         .expect("positive value probe").0;
     let vm = context.eval_full(&minus, OuterEvalOrder::Value, false)
         .expect("negative value probe").0;
-    assert!(context.cache.memoized_eval(&minus).is_none());
+    assert!(context.cache.memo.eval(&minus, OuterEvalOrder::ValueAndGradient).is_none());
     let fd = (vp - vm) / (2.0 * h);
     let analytic = full.1[setup.rho_dim];
     assert!((fd - analytic).abs() < 1e-4 * (1.0 + analytic.abs()),
@@ -1622,390 +820,21 @@ fn spatial_value_trials_do_not_compute_or_cache_a_gradient_2735() {
     assert!((&repeated.1 - &full.1).iter().all(|gap| gap.abs() < 1e-6));
 }
 
-/// #2425 MEASUREMENT (reports, never fails): is the marginal `psi_only` ρ₁
-/// analytic-vs-FD gap central-difference TRUNCATION or a noise floor?
-#[test]
-fn zz_measure_psi_only_rho1_fd_step_law_2425() {
-    // The one component that fails `iso_kappa_duchon_n_smaller_fd`, and it is
-    // near-zero and marginal in EVERY config, not just at n=20:
-    //
-    //   duchon_probit_n20      an=-1.9454e-5 fd=-1.4377e-5  rel=5.077e-3  FAIL
-    //   duchon_probit_rho_only an=-1.9108e-5 fd=-1.5746e-5  rel=3.362e-3  pass
-    //   duchon_logit           an=+9.1413e-6 fd=+6.5455e-6  rel=2.596e-3  pass
-    //   duchon_gaussian        an=+1.7330e-5 fd=+1.6750e-5  rel=5.799e-4  pass
-    //
-    // The driver's `denom = max(|fd|, |an|, 1e-3)` floors the denominator at
-    // 1e-3, so on a component of size ~1.5e-5 the 5e-3 relative gate is really
-    // an ABSOLUTE 5e-6 gate, and every config sits within a factor of two of it.
-    // Before anyone moves that number, the h-law decides which side is wrong:
-    //
-    //   gap ∝ h²   → central-difference TRUNCATION. The analytic gradient is
-    //                right and the ORACLE's fixed h=1e-5 is too coarse for a
-    //                component with large third derivative; Richardson (or a
-    //                smaller h) fixes it and no tolerance needs to move.
-    //   gap flat, or growing as h shrinks → a noise floor (the inner PIRLS
-    //                stationarity residual propagating into both sides). Then
-    //                the absolute floor must be DERIVED from that residual
-    //                rather than left at a magic 1e-3 denominator.
-    //
-    // Reports only. `ratio` is gap/h²: constant ⇒ truncation.
-    //
-    // The general form of this question — "which of the three laws is the gap
-    // following, here, at this θ?" — is no longer asked by hand: the driver
-    // measures every component with `ridders_derivative`, which walks the ladder
-    // and reports its own uncertainty, so a component whose law is `ν/h` comes
-    // back Unresolved rather than as a gradient violation (#2461). This
-    // measurement survives because it PINS the noise floor `ν ≈ 1.5e-11` at a
-    // known θ, which is a property of the evaluator worth keeping visible; the
-    // conclusion it drew about which side to fix is now drawn automatically.
-    let DuchonProbitSetup {
-        data,
-        y,
-        weights,
-        offset,
-        frozen,
-        frozen_design,
-        spatial_terms,
-        dims_per_term,
-        rho_dim,
-        psi_dim,
-    } = build_duchon_probit_setup();
-    let fit_opts = FitOptions {
-        compute_inference: false,
-        max_iter: 200,
-        tol: 1e-12,
-        ..FitOptions::default()
-    };
-    let external_opts = external_opts_for_design(
-        &LikelihoodSpec::binomial_probit(),
-        &frozen_design,
-        &fit_opts,
-    );
-    let mut cache = SingleBlockExactJointDesignCache::new(
-        data.view(),
-        frozen.clone(),
-        frozen_design.clone(),
-        spatial_terms.clone(),
-        rho_dim,
-        dims_per_term.clone(),
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "cache", e));
-    let mut evaluator = gam_solve::estimate::ExternalJointHyperEvaluator::new(
-        y.view(),
-        weights.view(),
-        &frozen_design.design,
-        offset.view(),
-        &frozen_design.penalties,
-        &external_opts,
-        "psi_only rho1 FD step law",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "evaluator", e));
-
-    // The driver's `psi_only` probe: every ρ at 0, ψ at 0.4.
-    let theta_dim = rho_dim + psi_dim;
-    let mut theta = Array1::<f64>::zeros(theta_dim);
-    for k in 0..psi_dim {
-        theta[rho_dim + k] = 0.4;
-    }
-    const COORD: usize = 1;
-
-    let eval_at = |theta: &Array1<f64>,
-                   order: gam_solve::rho_optimizer::OuterEvalOrder,
-                   cache: &mut SingleBlockExactJointDesignCache<'_>,
-                   evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>| {
-        cache.ensure_theta(theta).unwrap_or_else(|e| panic!("{} failed: {:?}", "ensure_theta", e));
-        let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
-            data.view(),
-            cache.spec(),
-            cache.design(),
-            &cache.spatial_terms,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "hyper dirs build", e))
-        .expect("hyper dirs present");
-        evaluate_joint_reml_outer_eval_at_theta(
-            evaluator,
-            cache.design(),
-            theta,
-            rho_dim,
-            hyper_dirs,
-            None,
-            order,
-            None,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "outer eval", e))
-    };
-
-    let (cost, grad, _h) = eval_at(
-        &theta,
-        gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient,
-        &mut cache,
-        &mut evaluator,
-    );
-    let analytic = grad[COORD];
-    eprintln!(
-        "[zz-steplaw-2425] cost={cost:.12e} analytic_rho{COORD}={analytic:+.10e}"
-    );
-    let mut previous: Option<(f64, f64)> = None;
-    for h in [
-        1.0e-3, 3.0e-4, 1.0e-4, 3.0e-5, 1.0e-5, 3.0e-6, 1.0e-6, 3.0e-7, 1.0e-7,
-    ] {
-        let mut plus = theta.clone();
-        plus[COORD] += h;
-        let mut minus = theta.clone();
-        minus[COORD] -= h;
-        let (cp, _, _) = eval_at(
-            &plus,
-            gam_solve::rho_optimizer::OuterEvalOrder::Value,
-            &mut cache,
-            &mut evaluator,
-        );
-        let (cm, _, _) = eval_at(
-            &minus,
-            gam_solve::rho_optimizer::OuterEvalOrder::Value,
-            &mut cache,
-            &mut evaluator,
-        );
-        let fd = (cp - cm) / (2.0 * h);
-        let gap = analytic - fd;
-        // Richardson against the previous (3x coarser) rung: for a clean
-        // O(h²) stencil this cancels the leading truncation term.
-        let richardson = previous.map(|(hc, fdc)| {
-            let ratio = (hc / h).powi(2);
-            (ratio * fd - fdc) / (ratio - 1.0)
-        });
-        eprintln!(
-            "[zz-steplaw-2425] h={h:.1e} fd={fd:+.10e} gap={gap:+.4e} \
-             gap/h2={:.4e} richardson={}",
-            gap / (h * h),
-            richardson
-                .map(|r| format!("{r:+.10e} (gap {:+.4e})", analytic - r))
-                .unwrap_or_else(|| "-".to_string())
-        );
-        previous = Some((h, fd));
-    }
-}
-
-/// #2461 — the step-law discriminator the issue asks for, on the row that
-/// actually fails: `duchon_gaussian`, ψ (`j = rho_dim`), at the `rho1@R` rung
-/// of the #2425 saturation ladder.
-///
-/// The reported defect is a *constant* 0.54% analytic-vs-FD relative gap on a
-/// ψ-gradient of magnitude ~249, stable to four digits over twelve e-folds of
-/// ρ₁. The ladder measures it at ONE step (`h = 3e-4`), which cannot separate
-/// the three candidate laws. This sweeps `h` at a fixed rung and reports both
-/// `gap/h²` (constant ⇒ central-difference truncation, analytic side right)
-/// and `gap·h` (constant ⇒ evaluator noise), plus a Richardson extrapolation
-/// against the 3× coarser rung, which kills the leading `h²` term and so
-/// converges to the true derivative if truncation is the story.
-///
-/// Reporting only — it is the measurement that decides which side to fix.
-#[test]
-fn zz_measure_duchon_psi_fd_step_law_at_rho1_2461() {
-    const RUNG: f64 = 15.0;
-    let fixture = build_iso_kappa_fixture(
-        "duchon_gaussian",
-        80,
-        LikelihoodSpec::gaussian_identity(),
-        false,
-    );
-    let rho_dim = fixture.rho_dim;
-    let psi_dim = fixture.psi_dim;
-    let external_opts = fixture.external_opts();
-    let mut cache = fixture.cache();
-    let mut evaluator = fixture.evaluator(&external_opts);
-    let data = fixture.data.view();
-
-    // The ladder's `rho1@RUNG` probe: `theta_base` with ρ₁ raised to the rung.
-    let mut theta = Array1::<f64>::zeros(rho_dim + psi_dim);
-    for j in 0..rho_dim {
-        theta[j] = 0.2 - 0.1 * j as f64;
-    }
-    theta[1] = RUNG;
-    let coord = rho_dim;
-
-    let eval_at = |theta: &Array1<f64>,
-                   order: gam_solve::rho_optimizer::OuterEvalOrder,
-                       cache: &mut SingleBlockExactJointDesignCache<'_>,
-                       evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>|
-     -> (f64, Array1<f64>) {
-        cache
-            .ensure_theta(theta)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "ensure_theta", e));
-        let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
-            data,
-            cache.spec(),
-            cache.design(),
-            &cache.spatial_terms,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "hyper dirs build", e))
-        .expect("hyper dirs present");
-        let (cost, grad, _) = evaluate_joint_reml_outer_eval_at_theta(
-            evaluator,
-            cache.design(),
-            theta,
-            rho_dim,
-            hyper_dirs,
-            None,
-            order,
-            None,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "outer eval", e));
-        (cost, grad)
-    };
-
-    let (cost, grad) = eval_at(
-        &theta,
-        gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient,
-        &mut cache,
-        &mut evaluator,
-    );
-    let analytic = grad[coord];
-    eprintln!(
-        "[zz-2461-steplaw] rung=rho1@{RUNG} cost={cost:.12e} analytic_psi={analytic:+.10e}"
-    );
-    let mut previous: Option<(f64, f64)> = None;
-    for h in [
-        3.0e-2, 1.0e-2, 3.0e-3, 1.0e-3, 3.0e-4, 1.0e-4, 3.0e-5, 1.0e-5, 3.0e-6, 1.0e-6,
-    ] {
-        let mut plus = theta.clone();
-        plus[coord] += h;
-        let mut minus = theta.clone();
-        minus[coord] -= h;
-        let (cp, _) = eval_at(
-            &plus,
-            gam_solve::rho_optimizer::OuterEvalOrder::Value,
-            &mut cache,
-            &mut evaluator,
-        );
-        let (cm, _) = eval_at(
-            &minus,
-            gam_solve::rho_optimizer::OuterEvalOrder::Value,
-            &mut cache,
-            &mut evaluator,
-        );
-        let fd = (cp - cm) / (2.0 * h);
-        let gap = analytic - fd;
-        let richardson = previous.map(|(hc, fdc): (f64, f64)| {
-            let ratio = (hc / h).powi(2);
-            (ratio * fd - fdc) / (ratio - 1.0)
-        });
-        eprintln!(
-            "[zz-2461-steplaw] h={h:.1e} fd={fd:+.10e} gap={gap:+.6e} \
-             gap/h2={:+.4e} gap*h={:+.4e} richardson={}",
-            gap / (h * h),
-            gap * h,
-            richardson
-                .map(|r| format!("{r:+.10e} (gap {:+.6e})", analytic - r))
-                .unwrap_or_else(|| "-".to_string())
-        );
-        previous = Some((h, fd));
-    }
-}
-
 /// Behavioral pin for the iso-κ Duchon ψ-axis under BinomialProbit: the
 /// analytic outer gradient must agree with a centered finite difference of the
 /// production objective.
 #[test]
 fn iso_kappa_duchon_outer_gradient_matches_centered_fd() {
-    let DuchonProbitSetup {
-        data,
-        y,
-        weights,
-        offset,
-        frozen,
-        frozen_design,
-        spatial_terms,
-        dims_per_term,
-        rho_dim,
-        psi_dim,
-    } = build_duchon_probit_setup();
-    let fit_opts = FitOptions {
-        compute_inference: false,
-        max_iter: 200,
-        tol: 1e-12,
-        ..FitOptions::default()
-    };
-
-    let external_opts = external_opts_for_design(
-        &LikelihoodSpec::binomial_probit(),
-        &frozen_design,
-        &fit_opts,
-    );
-    let mut cache = SingleBlockExactJointDesignCache::new(
-        data.view(),
-        frozen.clone(),
-        frozen_design.clone(),
-        spatial_terms.clone(),
-        rho_dim,
-        dims_per_term.clone(),
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "cache", e));
-    let mut evaluator = gam_solve::estimate::ExternalJointHyperEvaluator::new(
-        y.view(),
-        weights.view(),
-        &frozen_design.design,
-        offset.view(),
-        &frozen_design.penalties,
-        &external_opts,
-        "iso-kappa Duchon gradient FD pin",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "evaluator", e));
-
-    let theta_dim = rho_dim + psi_dim;
-    let theta_zero = Array1::<f64>::zeros(theta_dim);
-
-    let eval_at =
-        |theta: &Array1<f64>,
-         order: gam_solve::rho_optimizer::OuterEvalOrder,
-         cache: &mut SingleBlockExactJointDesignCache<'_>,
-         evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>| {
-            cache.ensure_theta(theta).unwrap_or_else(|e| panic!("{} failed: {:?}", "ensure_theta", e));
-            let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
-                data.view(),
-                cache.spec(),
-                cache.design(),
-                &cache.spatial_terms,
-            )
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "hyper dirs build", e))
-            .expect("hyper dirs present");
-            evaluate_joint_reml_outer_eval_at_theta(
-                evaluator,
-                cache.design(),
-                theta,
-                rho_dim,
-                hyper_dirs,
-                None,
-                order,
-                None,
-            )
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "outer eval", e))
-        };
-
-    let (cost_at_zero, grad_at_zero, _hess) = eval_at(
-        &theta_zero,
-        gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient,
-        &mut cache,
-        &mut evaluator,
-    );
+    let fixture =
+        build_iso_kappa_fixture("duchon_probit_stiffness", 80, LikelihoodSpec::binomial_probit());
+    let mut criterion = fixture.criterion();
+    let (cost_at_zero, grad_at_zero) =
+        criterion.evaluate(&fixture.theta(|_| 0.0, 0.0), OuterEvalOrder::ValueAndGradient);
 
     let h = 1e-5_f64;
-    let psi_idx = rho_dim;
-    let mut theta_p = theta_zero.clone();
-    theta_p[psi_idx] += h;
-    let mut theta_m = theta_zero.clone();
-    theta_m[psi_idx] -= h;
-    let (cost_p, _, _) = eval_at(
-        &theta_p,
-        gam_solve::rho_optimizer::OuterEvalOrder::Value,
-        &mut cache,
-        &mut evaluator,
-    );
-    let (cost_m, _, _) = eval_at(
-        &theta_m,
-        gam_solve::rho_optimizer::OuterEvalOrder::Value,
-        &mut cache,
-        &mut evaluator,
-    );
+    let psi_idx = fixture.rho_dim;
+    let cost_p = criterion.evaluate(&fixture.theta(|_| 0.0, h), OuterEvalOrder::Value).0;
+    let cost_m = criterion.evaluate(&fixture.theta(|_| 0.0, -h), OuterEvalOrder::Value).0;
     let fd_psi_gradient = (cost_p - cost_m) / (2.0 * h);
     let analytic_psi_gradient = grad_at_zero[psi_idx];
     let scale = 1.0 + analytic_psi_gradient.abs().max(fd_psi_gradient.abs());
@@ -2033,39 +862,11 @@ fn iso_kappa_duchon_dx_dpsi_matches_fd() {
     // current coefficient chart and apply the fixed row projector P_C to both
     // the analytic jet and the FD value path (gam#2760).
     let n = 80usize;
-    let mut data = Array2::<f64>::zeros((n, 1));
-    for i in 0..n {
-        data[[i, 0]] = i as f64 / (n as f64 - 1.0);
-    }
-    let spec_orig = TermCollectionSpec {
-        linear_terms: vec![],
-        random_effect_terms: vec![],
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "duchon_1d".to_string(),
-            basis: SmoothBasisSpec::Duchon {
-                feature_cols: vec![0],
-                spec: DuchonBasisSpec {
-                    radial_reparam: None,
-                    periodic: None,
-                    center_strategy: CenterStrategy::FarthestPoint { num_centers: 8 },
-                    length_scale: Some(gam_terms::basis::MaternLengthScale::auto_resolved(1.0)),
-                    power: 1.0,
-                    nullspace_order: DuchonNullspaceOrder::Linear,
-                    identifiability: SpatialIdentifiability::default(),
-                    aniso_log_scales: None,
-                    operator_penalties: DuchonOperatorPenaltySpec::default(),
-                    boundary: OneDimensionalBoundary::Open,
-                },
-                input_scale: None,
-            },
-            shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
-        }],
-        level: Default::default(),
-    };
-    let design = build_term_collection_design(data.view(), &spec_orig).unwrap_or_else(|e| panic!("{} failed: {:?}", "design", e));
-    let frozen = freeze_term_collection_from_design(&spec_orig, &design).unwrap_or_else(|e| panic!("{} failed: {:?}", "freeze", e));
+    let fixture = build_iso_kappa_fixture("duchon_gaussian", n, LikelihoodSpec::gaussian_identity());
+    let (data, frozen) = (&fixture.data, &fixture.frozen);
+    // The design as first built: a frozen one has its gauge folded into the chart.
+    let design = build_term_collection_design(data.view(), &iso_kappa_spec("duchon_gaussian"))
+        .unwrap_or_else(|e| panic!("design failed: {e:?}"));
 
     let build_design_at = |psi: f64| -> Array2<f64> {
         // Rebuild design at psi via direct kernel build using frozen spec.
@@ -2085,12 +886,12 @@ fn iso_kappa_duchon_dx_dpsi_matches_fd() {
     // Build derivative at psi=0.
     let psi_eval = 0.0_f64;
     let derivative_bundle =
-        try_build_spatial_term_log_kappa_derivative(data.view(), &frozen, &design, 0)
+        try_build_spatial_term_log_kappa_derivative(data.view(), frozen, &design, 0)
             .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula Duchon derivative should build", e))
             .expect("Duchon derivative should be available");
     let global_range = derivative_bundle.0;
     let p_total = derivative_bundle.1;
-    let implicit_operator = derivative_bundle.8;
+    let implicit_operator = derivative_bundle.6;
     let op = implicit_operator.unwrap_or_else(|| panic!("{} failed", "Duchon derivative should expose implicit operator"));
     let p = op.p_out();
     assert_eq!(p_total, design.design.ncols());
@@ -2121,25 +922,7 @@ fn iso_kappa_duchon_dx_dpsi_matches_fd() {
     let h = 1e-4_f64;
     let x_plus = project_frozen_chart(build_design_at(psi_eval + h));
     let x_minus = project_frozen_chart(build_design_at(psi_eval - h));
-    eprintln!(
-        "[DXDPSI_FD] X(+h)[0,0..3]={:?} X(-h)[0,0..3]={:?}",
-        x_plus.row(0).iter().take(3).copied().collect::<Vec<_>>(),
-        x_minus.row(0).iter().take(3).copied().collect::<Vec<_>>(),
-    );
-    eprintln!(
-        "[DXDPSI_FD] X(+h) shape={:?} X(-h) shape={:?} p_out={}",
-        x_plus.shape(),
-        x_minus.shape(),
-        p,
-    );
-    // Also build at psi_eval to compare cols.
     let x_at = project_frozen_chart(build_design_at(psi_eval));
-    let orig_design = build_term_collection_design(data.view(), &spec_orig).unwrap_or_else(|e| panic!("{} failed: {:?}", "rebuild orig", e));
-    eprintln!(
-        "[DXDPSI_FD] X(psi_eval) shape={:?} orig_design.ncols={}",
-        x_at.shape(),
-        orig_design.design.ncols(),
-    );
 
     // Multiply analytic operator by unit basis vectors.
     let mut analytic = Array2::<f64>::zeros((n, p));
@@ -2193,18 +976,7 @@ fn iso_kappa_duchon_dx_dpsi_matches_fd() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f64, f64::max);
     let max_tv_abs = analytic_tv.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
-    eprintln!(
-        "[DXDPSI_TV] max|analytic_tv - fd_tv|={:.3e}  max|analytic_tv|={:.3e}",
-        max_tv_diff, max_tv_abs
-    );
-    eprintln!(
-        "[DXDPSI_TV] analytic_tv={:?}",
-        analytic_tv.iter().take(p).copied().collect::<Vec<_>>()
-    );
-    eprintln!(
-        "[DXDPSI_TV] fd_tv_smooth={:?}",
-        fd_tv_smooth.iter().take(p).copied().collect::<Vec<_>>()
-    );
+    assert!(max_tv_diff < 5e-3 * max_tv_abs.max(1e-3), "(dX/dψ)ᵀv mismatch: {max_tv_diff:.3e}");
     let fd_full = (&x_plus - &x_minus) / (2.0 * h);
     let fd = fd_full
         .slice(s![.., smooth_start..(smooth_start + p)])
@@ -2226,19 +998,10 @@ fn iso_kappa_duchon_dx_dpsi_matches_fd() {
             }
         }
     }
-    eprintln!(
-        "[DXDPSI_FD] max|analytic - fd|={:.3e}  max|analytic|={:.3e}",
-        max_diff, max_abs
+    assert!(
+        max_diff < 5e-3 * max_abs.max(1e-3),
+        "dX/dψ mismatch: max_diff={max_diff:.3e}, scale={max_abs:.3e}"
     );
-    eprintln!(
-        "[DXDPSI_FD] analytic[0,..]={:?}",
-        analytic.row(0).iter().take(p).copied().collect::<Vec<_>>(),
-    );
-    eprintln!(
-        "[DXDPSI_FD] fd[0,..]={:?}",
-        fd.row(0).iter().take(p).copied().collect::<Vec<_>>(),
-    );
-    assert!(max_diff < 5e-3 * max_abs.max(1e-3), "dX/dψ mismatch");
     let max_second_diff = analytic_second
         .iter()
         .zip(fd_second.iter())
@@ -2254,22 +1017,6 @@ fn iso_kappa_duchon_dx_dpsi_matches_fd() {
     );
 }
 
-/// #2454 MEASUREMENT (reports, never fails): put the MONOTONE fixture's own spec
-/// through an evaluator whose gradient can be finite-difference-checked.
-///
-/// Everything claiming `∂V/∂ρ = −c·λ` on #2454 came from the standard-REML
-/// certificate's printed probe gradients, which have never been FD-verified.
-/// Every ladder that HAS been FD-verified runs the joint iso-κ evaluator and
-/// saturates correctly. The two disagree, so the discriminator is to run the
-/// SAME fixture — `length_scale = 12.0`, 12 centers, n=60, d=2,
-/// `double_penalty: true`, `CenterSumToZero` — through the checkable evaluator.
-///
-///   `|g|` decaying, FD agreeing ⇒ the criterion is bounded for this fixture and
-///        the standard-REML path's printed gradient is the defect;
-///   `|g| ∝ e^ρ` reproduced AND FD-confirmed ⇒ the criterion really is unbounded
-///        and both of my mechanism hypotheses were wrong.
-///
-/// `ĉ = −e^ρ·∂V/∂ρ` is reported alongside so the tail law is directly readable.
 /// The ψ = log κ a frozen single-Matérn fixture was built at, `−ln ℓ` for its frozen
 /// length scale ℓ (#2901). Its penalty blocks are rooted at the structural ranks
 /// frozen there (578b781e71). The #2454 fixture's Matérn Grams keep all eleven
@@ -2287,198 +1034,6 @@ fn frozen_matern_log_kappa(frozen: &TermCollectionSpec) -> f64 {
     }
 }
 
-#[test]
-fn zz_measure_monotone_fixture_through_checkable_evaluator_2454() {
-    let n = 60usize;
-    let d = 2usize;
-    let mut data = Array2::<f64>::zeros((n, d));
-    let mut y = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        let x0 = i as f64 / (n as f64 - 1.0);
-        let x1 = (i as f64 * 0.17).sin();
-        data[[i, 0]] = x0;
-        data[[i, 1]] = x1;
-        y[i] = (3.0 * x0).cos() + 0.35 * x1;
-    }
-    let weights = Array1::ones(n);
-    let offset = Array1::zeros(n);
-    let spec = TermCollectionSpec {
-        linear_terms: vec![],
-        random_effect_terms: vec![],
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "matern".to_string(),
-            basis: SmoothBasisSpec::Matern {
-                feature_cols: vec![0, 1],
-                spec: MaternBasisSpec {
-                    periodic: None,
-                    center_strategy: CenterStrategy::FarthestPoint { num_centers: 12 },
-                    length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(12.0),
-                    nu: MaternNu::FiveHalves,
-                    include_intercept: false,
-                    double_penalty: true,
-                    identifiability: MaternIdentifiability::CenterSumToZero,
-                    aniso_log_scales: None,
-                },
-                input_scale: None,
-            },
-            shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
-        }],
-        level: Default::default(),
-    };
-    let fit_opts = FitOptions {
-        compute_inference: false,
-        max_iter: 200,
-        tol: 1e-12,
-        ..FitOptions::default()
-    };
-    let family = LikelihoodSpec::gaussian_identity();
-
-    let design = build_term_collection_design(data.view(), &spec)
-        .unwrap_or_else(|e| panic!("design failed: {e:?}"));
-    let frozen = freeze_term_collection_from_design(&spec, &design)
-        .unwrap_or_else(|e| panic!("freeze failed: {e:?}"));
-    let frozen_design = build_term_collection_design(data.view(), &frozen)
-        .unwrap_or_else(|e| panic!("frozen design failed: {e:?}"));
-    let spatial_terms = spatial_length_scale_term_indices(&frozen);
-    let dims_per_term = spatial_dims_per_term(&frozen, &spatial_terms);
-    let rho_dim = frozen_design.penalties.len();
-    let psi_dim: usize = dims_per_term.iter().sum();
-    eprintln!("[zz-mono-2454] rho_dim={rho_dim} psi_dim={psi_dim} p={}", frozen_design.design.ncols());
-
-    let external_opts = external_opts_for_design(&family, &frozen_design, &fit_opts);
-    let mut cache = SingleBlockExactJointDesignCache::new(
-        data.view(),
-        frozen.clone(),
-        frozen_design.clone(),
-        spatial_terms.clone(),
-        rho_dim,
-        dims_per_term.clone(),
-    )
-    .unwrap_or_else(|e| panic!("cache failed: {e:?}"));
-    let mut evaluator = gam_solve::estimate::ExternalJointHyperEvaluator::new(
-        y.view(),
-        weights.view(),
-        &frozen_design.design,
-        offset.view(),
-        &frozen_design.penalties,
-        &external_opts,
-        "#2454 monotone fixture evaluator",
-    )
-    .unwrap_or_else(|e| panic!("evaluator failed: {e:?}"));
-
-    let cost_at = |theta: &Array1<f64>,
-                   cache: &mut SingleBlockExactJointDesignCache<'_>,
-                   evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>|
-     -> f64 {
-        cache.ensure_theta(theta).unwrap_or_else(|e| panic!("ensure_theta: {e:?}"));
-        let design = cache.design();
-        evaluator
-            .evaluate_cost_only(
-                &design.design,
-                &design.penalties,
-                &design.nullspace_dims,
-                design.linear_constraints.clone(),
-                theta,
-                rho_dim,
-                None,
-                "#2454 cost-only",
-                None,
-            )
-            .unwrap_or_else(|e| panic!("cost-only: {e:?}"))
-    };
-    let analytic_at = |theta: &Array1<f64>,
-                       cache: &mut SingleBlockExactJointDesignCache<'_>,
-                       evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>|
-     -> (f64, Array1<f64>) {
-        cache.ensure_theta(theta).expect("ensure_theta");
-        let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
-            data.view(),
-            cache.spec(),
-            cache.design(),
-            &cache.spatial_terms,
-        )
-        .unwrap_or_else(|e| panic!("hyper dirs: {e:?}"))
-        .expect("hyper dirs present");
-        let (cost, grad, _h) = evaluate_joint_reml_outer_eval_at_theta(
-            evaluator,
-            cache.design(),
-            theta,
-            rho_dim,
-            hyper_dirs,
-            None,
-            gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient,
-            None,
-        )
-        .unwrap_or_else(|e| panic!("outer eval: {e:?}"));
-        (cost, grad)
-    };
-
-    // #2454 STEP-LAW at the sign-disagreement point. At rho=15 the analytic and
-    // FD gradients disagree by 166% AND on the SIGN (an=+6.499e-2, fd=-9.835e-2,
-    // gap 0.163). A cost-noise floor of nu~1e-11 gives nu/h ~ 3e-8 at h=3e-4,
-    // seven orders too small, so either the inner solve's noise explodes here or
-    // truncation needs a third derivative of order 1e7. Sweeping h separates
-    // them WITHOUT needing a higher-precision reference:
-    //     gap proportional to 1/h  => NOISE (inner PIRLS not resolving at rho=15)
-    //     gap proportional to h^2  => TRUNCATION (FD wrong; analytic stands)
-    //     gap flat in h            => the ANALYTIC gradient is wrong
-    {
-        let value = 15.0_f64;
-        let mut theta = Array1::<f64>::zeros(rho_dim + psi_dim);
-        for j in 0..rho_dim {
-            theta[j] = value;
-        }
-        theta.slice_mut(s![rho_dim..]).fill(frozen_matern_log_kappa(&frozen));
-        let (cost, grad) = analytic_at(&theta, &mut cache, &mut evaluator);
-        let an = grad[0];
-        eprintln!("[zz-steplaw15-2454] rho=15 COST={cost:+.12e} analytic_rho0={an:+.8e}");
-        for hh in [1e-2_f64, 3e-3, 1e-3, 3e-4, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6] {
-            let mut plus = theta.clone();
-            plus[0] += hh;
-            let mut minus = theta.clone();
-            minus[0] -= hh;
-            let cp = cost_at(&plus, &mut cache, &mut evaluator);
-            let cm = cost_at(&minus, &mut cache, &mut evaluator);
-            let fd = (cp - cm) / (2.0 * hh);
-            let gap = an - fd;
-            eprintln!(
-                "[zz-steplaw15-2454] h={hh:.1e} fd={fd:+.8e} gap={gap:+.4e} \
-                 gap_times_h={:.4e} gap_over_h2={:.4e}",
-                gap * hh,
-                gap / (hh * hh)
-            );
-        }
-    }
-    let h = 3e-4_f64;
-    for value in [6.0_f64, 9.0, 12.0, 15.0, 18.0, 21.0] {
-        let mut theta = Array1::<f64>::zeros(rho_dim + psi_dim);
-        for j in 0..rho_dim {
-            theta[j] = value;
-        }
-        theta.slice_mut(s![rho_dim..]).fill(frozen_matern_log_kappa(&frozen));
-        let (cost, grad) = analytic_at(&theta, &mut cache, &mut evaluator);
-        for j in 0..rho_dim {
-            let mut plus = theta.clone();
-            plus[j] += h;
-            let mut minus = theta.clone();
-            minus[j] -= h;
-            let cp = cost_at(&plus, &mut cache, &mut evaluator);
-            let cm = cost_at(&minus, &mut cache, &mut evaluator);
-            let fd = (cp - cm) / (2.0 * h);
-            let an = grad[j];
-            let denom = fd.abs().max(an.abs()).max(1e-12);
-            eprintln!(
-                "[zz-mono-2454] rho={value:5.1} j={j} COST={cost:+.10e} an={an:+.6e} \
-                 fd={fd:+.6e} rel={:.3e} chat_an={:+.6e}",
-                (an - fd).abs() / denom,
-                -value.exp() * an
-            );
-        }
-    }
-}
-
 /// One rung of the #2454 ladder: the analytic outer gradient, the central
 /// finite difference of the same criterion, and the two penalty-energy
 /// spellings behind the `fixed_beta` channel, at one ρ and one ρ-coordinate.
@@ -2492,13 +1047,6 @@ struct RhoGradientLadderRow2454 {
     finite_difference_total: f64,
     analytic_fixed_beta: f64,
     finite_difference_fixed_beta: f64,
-    analytic_logdet_h: f64,
-    finite_difference_logdet_h: f64,
-    analytic_logdet_s: f64,
-    finite_difference_logdet_s: f64,
-    analytic_kkt: f64,
-    finite_difference_kkt: f64,
-    block_quadratic: f64,
     penalty_energy_criterion: f64,
     penalty_energy_blocks: f64,
     penalized_rank: usize,
@@ -2513,260 +1061,60 @@ struct RhoGradientLadderRow2454 {
 
 /// Run the #2454 ladder on the fixture the issue was opened against: the
 /// monotone spatial-length-scale spec (`matern` ν=5/2, `length_scale = 12.0`,
-/// 12 `FarthestPoint` centers, n=60, d=2, `double_penalty: true`,
+/// 12 `FarthestPoint` centers, n=60, d=2,
 /// `CenterSumToZero`), put through the joint iso-κ evaluator so its gradient is
 /// finite-difference-checkable.
 ///
 /// Every ρ coordinate is held at the same `value` and each is differenced in
-/// turn. The typed ρ-block audit (`enable_rho_outer_audit`) supplies both the
-/// criterion VALUE split and the matching per-ρ analytic gradient split, so each
-/// component can be graded against the gradient part that owns it instead of
-/// only their sum.
+/// turn. The typed ρ-block audit (`enable_rho_outer_audit`) supplies the
+/// penalty-energy part of the criterion's value beside its gradient part, so a
+/// failure can be read against the part that owns it and not only the sum.
 fn rho_gradient_part_ladder_2454(
     rho_values: &[f64],
     step: f64,
 ) -> Vec<RhoGradientLadderRow2454> {
-    rho_gradient_part_ladder_family_2454(rho_values, step, LikelihoodSpec::gaussian_identity())
-}
+    use gam_solve::estimate::outer_eval_capture::{enable_rho_outer_audit, take_rho_outer_audit};
 
-/// The #2454 ladder over an arbitrary family.
-///
-/// #2623/#2644 DISCRIMINATOR. The Gaussian-identity ladder above can only grade
-/// three of the four criterion channels: a Gaussian fit is dispersion-profiled
-/// (`DispersionHandling::ProfiledGaussian`), and the inner-KKT envelope
-/// correction `−½rᵀH⁻¹r` is gated on `DispersionHandling::Fixed` — so the `kkt`
-/// column is identically zero on every Gaussian rung and its analytic-vs-FD
-/// comparison is vacuous. Every non-Gaussian family takes the `Fixed` branch,
-/// which is where the correction, and its ρ-derivative
-/// `−a_kᵀq + ½qᵀA_kq`, actually run.
-///
-/// Threading the family through the SAME ladder (one fixture, one audit, one FD
-/// stencil) is what makes the two arms comparable: a channel that is clean on
-/// the Gaussian arm and dirty on the binomial arm is the KKT channel by
-/// elimination, with no second code path to have drifted.
-fn rho_gradient_part_ladder_family_2454(
-    rho_values: &[f64],
-    step: f64,
-    family: LikelihoodSpec,
-) -> Vec<RhoGradientLadderRow2454> {
-    use gam_solve::estimate::outer_eval_capture::{
-        enable_rho_outer_audit, take_rho_outer_audit, PenaltyEnergyAudit, RhoOuterAudit,
-    };
-
-    let n = 60usize;
-    let d = 2usize;
-    let mut data = Array2::<f64>::zeros((n, d));
-    let mut y = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        let x0 = i as f64 / (n as f64 - 1.0);
-        let x1 = (i as f64 * 0.17).sin();
-        data[[i, 0]] = x0;
-        data[[i, 1]] = x1;
-        let eta = (3.0 * x0).cos() + 0.35 * x1;
-        y[i] = if family.is_gaussian_identity() {
-            eta
-        } else {
-            // Smooth, non-separating Bernoulli labels (the `well_conditioned`
-            // recipe from `build_iso_kappa_fixture`): a deterministic logistic
-            // threshold against a fixed phase grid keeps fitted μ away from
-            // {0,1}, so `H` stays well conditioned and the FD oracle grades the
-            // KKT channel rather than the conditioning of the inner solve.
-            let p = 1.0 / (1.0 + (-0.6 * eta).exp());
-            let u = 0.5 * ((5.0 * (i as f64) + 0.5).sin() + 1.0);
-            if u < p {
-                1.0
-            } else {
-                0.0
-            }
-        };
-    }
-    let weights = Array1::ones(n);
-    let offset = Array1::zeros(n);
-    let spec = TermCollectionSpec {
-        linear_terms: vec![],
-        random_effect_terms: vec![],
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "matern".to_string(),
-            basis: SmoothBasisSpec::Matern {
-                feature_cols: vec![0, 1],
-                spec: MaternBasisSpec {
-                    periodic: None,
-                    center_strategy: CenterStrategy::FarthestPoint { num_centers: 12 },
-                    length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(12.0),
-                    nu: MaternNu::FiveHalves,
-                    include_intercept: false,
-                    double_penalty: true,
-                    identifiability: MaternIdentifiability::CenterSumToZero,
-                    aniso_log_scales: None,
-                },
-                input_scale: None,
-            },
-            shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
-        }],
-        level: Default::default(),
-    };
-    let fit_opts = FitOptions {
-        compute_inference: false,
-        max_iter: 200,
-        tol: 1e-12,
-        ..FitOptions::default()
-    };
-    let design = build_term_collection_design(data.view(), &spec)
-        .unwrap_or_else(|e| panic!("design failed: {e:?}"));
-    let frozen = freeze_term_collection_from_design(&spec, &design)
-        .unwrap_or_else(|e| panic!("freeze failed: {e:?}"));
-    let frozen_design = build_term_collection_design(data.view(), &frozen)
-        .unwrap_or_else(|e| panic!("frozen design failed: {e:?}"));
-    let spatial_terms = spatial_length_scale_term_indices(&frozen);
-    let dims_per_term = spatial_dims_per_term(&frozen, &spatial_terms);
-    let rho_dim = frozen_design.penalties.len();
-    let psi_dim: usize = dims_per_term.iter().sum();
-
-    let external_opts = external_opts_for_design(&family, &frozen_design, &fit_opts);
-    let mut cache = SingleBlockExactJointDesignCache::new(
-        data.view(),
-        frozen.clone(),
-        frozen_design.clone(),
-        spatial_terms.clone(),
-        rho_dim,
-        dims_per_term.clone(),
-    )
-    .unwrap_or_else(|e| panic!("cache failed: {e:?}"));
-    let mut evaluator = gam_solve::estimate::ExternalJointHyperEvaluator::new(
-        y.view(),
-        weights.view(),
-        &frozen_design.design,
-        offset.view(),
-        &frozen_design.penalties,
-        &external_opts,
-        "#2454 part decomposition",
-    )
-    .unwrap_or_else(|e| panic!("evaluator failed: {e:?}"));
-
-    // Cost-only evaluation that ALSO returns the criterion component split and
-    // the two penalty-energy spellings.
-    let cost_parts_at = |theta: &Array1<f64>,
-                         cache: &mut SingleBlockExactJointDesignCache<'_>,
-                         evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>|
-     -> (f64, [f64; 4], PenaltyEnergyAudit) {
-        cache
-            .ensure_theta(theta)
-            .unwrap_or_else(|e| panic!("ensure_theta: {e:?}"));
+    let (data, y) = monotone_matern_data();
+    let spec = matern_spec(2, 12, 12.0);
+    let fixture = IsoKappaFixture::new(data, y, &spec, LikelihoodSpec::gaussian_identity());
+    let mut criterion = fixture.criterion();
+    // The criterion's value and the `fixed_beta` part of it.
+    let value_and_energy = |criterion: &mut IsoKappaCriterion<'_>, theta: &Array1<f64>| {
         enable_rho_outer_audit();
-        let design = cache.design();
-        {
-            // TEMPORARY 2454 diagnostic: what the criterion and the frame each see.
-            let p = design.design.ncols();
-            for (k, cp) in design.penalties.iter().enumerate() {
-                let frob = cp.local.iter().map(|v| v * v).sum::<f64>().sqrt();
-                let local_rank = gam_terms::construction::balanced_penalty_structural_rank(
-                    std::iter::once((cp.local.view(), 0..cp.local.nrows())),
-                    cp.local.nrows(),
-                )
-                .expect("single-penalty balanced rank");
-                println!(
-                    "[2454-DIAG] k={k} col_range={:?} local={}x{} local_frob={frob:.3e} local_rank={local_rank} hint={:?} op={}",
-                    cp.col_range,
-                    cp.local.nrows(),
-                    cp.local.ncols(),
-                    cp.structure_hint,
-                    cp.op.is_some()
-                );
-            }
-            let balanced = gam_terms::construction::balanced_penalty_structural_rank(
-                design
-                    .penalties
-                    .iter()
-                    .map(|cp| (cp.local.view(), cp.col_range.clone())),
-                p,
-            );
-            println!(
-                "[2454-DIAG] p={p} nullspace_dims={:?} balanced_structural_rank={:?}",
-                design.nullspace_dims, balanced
-            );
-        }
-        let cost = evaluator
-            .evaluate_cost_only(
-                &design.design,
-                &design.penalties,
-                &design.nullspace_dims,
-                design.linear_constraints.clone(),
-                theta,
-                rho_dim,
-                None,
-                "#2454 cost-only parts",
-                None,
-            )
-            .unwrap_or_else(|e| panic!("cost-only: {e:?}"));
-        let audit: RhoOuterAudit = take_rho_outer_audit().expect("rho audit armed");
-        let (audit_cost, components) = audit
+        let cost = criterion.value(theta);
+        let (audited, parts) = take_rho_outer_audit()
+            .expect("rho audit armed")
             .criterion
             .expect("criterion components recorded for every eval");
         assert!(
-            (audit_cost - cost).abs() <= 1e-9 * cost.abs().max(1.0),
-            "audit cost {audit_cost:+.12e} disagrees with returned cost {cost:+.12e}"
+            (audited - cost).abs() <= 1e-9 * cost.abs().max(1.0),
+            "audit cost {audited:+.12e} disagrees with returned cost {cost:+.12e}"
         );
-        (
-            cost,
-            components,
-            audit.penalty_energy.expect("penalty energy recorded"),
-        )
-    };
-
-    let analytic_at = |theta: &Array1<f64>,
-                       cache: &mut SingleBlockExactJointDesignCache<'_>,
-                       evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>|
-     -> (f64, RhoOuterAudit) {
-        cache.ensure_theta(theta).expect("ensure_theta");
-        let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
-            data.view(),
-            cache.spec(),
-            cache.design(),
-            &cache.spatial_terms,
-        )
-        .unwrap_or_else(|e| panic!("hyper dirs: {e:?}"))
-        .expect("hyper dirs present");
-        enable_rho_outer_audit();
-        let (cost, _grad, _h) = evaluate_joint_reml_outer_eval_at_theta(
-            evaluator,
-            cache.design(),
-            theta,
-            rho_dim,
-            hyper_dirs,
-            None,
-            gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient,
-            None,
-        )
-        .unwrap_or_else(|e| panic!("outer eval: {e:?}"));
-        (cost, take_rho_outer_audit().expect("rho audit armed"))
+        (cost, parts[0])
     };
 
     let mut rows = Vec::new();
     for &value in rho_values {
-        let mut theta = Array1::<f64>::zeros(rho_dim + psi_dim);
-        for j in 0..rho_dim {
-            theta[j] = value;
-        }
-        theta.slice_mut(s![rho_dim..]).fill(frozen_matern_log_kappa(&frozen));
-        let (cost, audit) = analytic_at(&theta, &mut cache, &mut evaluator);
+        let theta = fixture.theta(|_| value, frozen_matern_log_kappa(&fixture.frozen));
+        enable_rho_outer_audit();
+        let cost = criterion.evaluate(&theta, OuterEvalOrder::ValueAndGradient).0;
+        let audit = take_rho_outer_audit().expect("rho audit armed");
         let energy = audit.penalty_energy.expect("penalty energy recorded");
         let frame = audit.penalty_frame.as_ref();
-        for j in 0..rho_dim {
+        for j in 0..fixture.rho_dim {
             let mut plus = theta.clone();
             plus[j] += step;
             let mut minus = theta.clone();
             minus[j] -= step;
-            let (cost_plus, comp_plus, _) = cost_parts_at(&plus, &mut cache, &mut evaluator);
-            let (cost_minus, comp_minus, _) = cost_parts_at(&minus, &mut cache, &mut evaluator);
+            let (cost_plus, energy_plus) = value_and_energy(&mut criterion, &plus);
+            let (cost_minus, energy_minus) = value_and_energy(&mut criterion, &minus);
             let part = audit
                 .parts
                 .iter()
                 .find(|part| part.index == j)
                 .copied()
                 .expect("rho gradient part recorded");
-            let fd = |idx: usize| (comp_plus[idx] - comp_minus[idx]) / (2.0 * step);
             rows.push(RhoGradientLadderRow2454 {
                 rho: value,
                 coordinate: j,
@@ -2775,15 +1123,7 @@ fn rho_gradient_part_ladder_family_2454(
                 analytic_total: part.total,
                 finite_difference_total: (cost_plus - cost_minus) / (2.0 * step),
                 analytic_fixed_beta: part.fixed_beta,
-                finite_difference_fixed_beta: fd(0),
-                analytic_logdet_h: part.logdet_h,
-                finite_difference_logdet_h: fd(1),
-                analytic_logdet_s: part.logdet_s,
-                finite_difference_logdet_s: fd(2),
-                analytic_kkt: part.total
-                    - (part.fixed_beta + part.logdet_h + part.logdet_s),
-                finite_difference_kkt: fd(3),
-                block_quadratic: part.block_quadratic,
+                finite_difference_fixed_beta: (energy_plus - energy_minus) / (2.0 * step),
                 penalty_energy_criterion: energy.stable,
                 penalty_energy_blocks: energy.block_sum,
                 penalized_rank: frame.map_or(0, |f| f.e_rows),
@@ -3008,75 +1348,6 @@ fn penalty_logdet_ranks_the_same_subspace_the_hessian_carries_2454() {
     }
 }
 
-/// #2454 MEASUREMENT (reports, never fails): the full part decomposition.
-///
-/// Prints, per ρ and per ρ-coordinate, each criterion component's analytic
-/// gradient part beside the central difference of the component it owns. This is
-/// how the defect was localised to `fixed_beta` (its gap equalled the total's to
-/// every digit, while `kkt` was exactly zero on both sides), and it is kept so a
-/// future desync can be attributed to a channel in one run rather than graded
-/// only as a sum.
-#[test]
-fn zz_measure_rho_gradient_part_decomposition_2454() {
-    let rows = rho_gradient_part_ladder_2454(
-        &[6.0, 9.0, 12.0, 15.0, 18.0, 21.0, 24.0, 27.0, 30.0],
-        3e-4,
-    );
-    for row in &rows {
-        if row.coordinate == 0 {
-            eprintln!(
-                "[zz-parts-2454] rho={:5.1} COST={:+.12e} penalized_rank={} null_dim={} \
-                 logdet_rank={} logdet_S={:+.6e} \
-                 beta_null_energy={:.4e} energy criterion={:+.12e} blocks={:+.12e} \
-                 ratio={:.10}",
-                row.rho,
-                row.cost,
-                row.penalized_rank,
-                row.declared_null_dim,
-                row.logdet_rank,
-                row.logdet_value,
-                row.beta_null_energy,
-                row.penalty_energy_criterion,
-                row.penalty_energy_blocks,
-                row.penalty_energy_criterion / row.penalty_energy_blocks,
-            );
-        }
-        eprintln!(
-            "[zz-parts-2454]  j={} lambda={:.6e} q_k={:+.10e} lambda_q={:+.10e}",
-            row.coordinate,
-            row.lambda,
-            row.block_quadratic,
-            row.lambda * row.block_quadratic,
-        );
-        for (name, analytic, fd) in [
-            ("total     ", row.analytic_total, row.finite_difference_total),
-            (
-                "fixed_beta",
-                row.analytic_fixed_beta,
-                row.finite_difference_fixed_beta,
-            ),
-            (
-                "logdet_h  ",
-                row.analytic_logdet_h,
-                row.finite_difference_logdet_h,
-            ),
-            (
-                "logdet_s  ",
-                row.analytic_logdet_s,
-                row.finite_difference_logdet_s,
-            ),
-            ("kkt       ", row.analytic_kkt, row.finite_difference_kkt),
-        ] {
-            eprintln!(
-                "[zz-parts-2454]    {name} an={analytic:+.10e} fd={fd:+.10e} \
-                 gap={:+.6e} gap_over_lambda={:+.6e}",
-                analytic - fd,
-                (analytic - fd) / row.lambda,
-            );
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // gam#979 — component attribution: the Duchon ψ-derivative OBJECTS, differenced
 // one at a time against the rebuilt forward objects.
@@ -3106,7 +1377,7 @@ fn frobenius(m: &Array2<f64>) -> f64 {
 }
 
 fn duchon_psi_component_report(label: &str, n: usize, axis: usize) -> DuchonPsiComponentReport {
-    let fixture = build_iso_kappa_fixture(label, n, LikelihoodSpec::gaussian_identity(), false);
+    let fixture = build_iso_kappa_fixture(label, n, LikelihoodSpec::gaussian_identity());
     assert!(axis < fixture.psi_dim, "{label}: requested ψ axis exists");
     let mut cache = fixture.cache();
     let theta_dim = fixture.rho_dim + fixture.psi_dim;
@@ -3376,12 +1647,7 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
     }
     let spec = TermCollectionSpec {
         linear_terms: vec![],
-        random_effect_terms: vec![RandomEffectTermSpec {
-            name: "grp".to_string(),
-            feature_col: 1,
-            frozen_levels: None,
-            lenient_unseen: true,
-        }],
+        random_effect_terms: vec![RandomEffectTermSpec::of_factor("grp", 1, true)],
         smooth_terms: vec![SmoothTermSpec {
             frozen_parametric_residualization: None,
             name: "ps".to_string(),
@@ -3401,7 +1667,6 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3440,7 +1705,7 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
                 &frozen_design.design,
                 &frozen_design.penalties,
                 &frozen_design.nullspace_dims,
-                frozen_design.linear_constraints.clone(),
+                frozen_design.linear_constraints.as_ref(),
                 &theta,
                 rho_dim,
                 Vec::new(),
@@ -3484,16 +1749,7 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
 /// the differences resolve the slope, so that is asserted first.
 #[test]
 fn production_kappa_route_psi_gradient_matches_its_value_2895() {
-    let n = 60usize;
-    let mut data = Array2::<f64>::zeros((n, 2));
-    let mut y = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        let x0 = i as f64 / (n as f64 - 1.0);
-        let x1 = (i as f64 * 0.17).sin();
-        data[[i, 0]] = x0;
-        data[[i, 1]] = x1;
-        y[i] = (3.0 * x0).cos() + 0.35 * x1;
-    }
+    let (data, y) = monotone_matern_data();
     assert_production_kappa_route_psi_gradient_matches_its_value(
         "#2895",
         &data,
@@ -3549,31 +1805,7 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
     let offset = Array1::<f64>::zeros(n);
     // The spec, fit options and κ options of
     // `spatial_length_scale_optimization_monotone_improves_or_keeps_score_for_matern`.
-    let spec = TermCollectionSpec {
-        linear_terms: vec![],
-        random_effect_terms: vec![],
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "matern".to_string(),
-            basis: SmoothBasisSpec::Matern {
-                feature_cols: vec![0, 1],
-                spec: MaternBasisSpec {
-                    periodic: None,
-                    center_strategy: CenterStrategy::FarthestPoint { num_centers: 12 },
-                    length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(12.0),
-                    nu: MaternNu::FiveHalves,
-                    include_intercept: false,
-                    double_penalty: true,
-                    identifiability: MaternIdentifiability::CenterSumToZero,
-                    aniso_log_scales: None,
-                },
-                input_scale: None,
-            },
-            shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
-        }],
-        level: Default::default(),
-    };
+    let spec = matern_spec(2, 12, 12.0);
     let fit_opts = FitOptions {
         max_iter: 40,
         ..FitOptions::default()
@@ -3587,7 +1819,6 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
         resolvedspec,
         best,
         spatial_terms,
-        ..
     } = spatial_kappa_incumbent(
         data.view(),
         y.view(),
@@ -3607,6 +1838,7 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
         data.view(),
         &resolvedspec,
         &best,
+        family,
         &spatial_terms,
     )
     .unwrap_or_else(|e| panic!("seed failed: {e:?}"));
@@ -3621,7 +1853,7 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
         weights.view(),
         offset.view(),
         &best.design,
-        family,
+        &seed.family,
         &fit_opts,
     )
     .unwrap_or_else(|e| panic!("{label}: route inputs failed: {e:?}"));
@@ -3634,7 +1866,6 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
         &inputs.external_opts,
         &resolvedspec,
         &best.design,
-        family,
         &fit_opts,
         &spatial_terms,
         &seed.dims_per_term,
@@ -3725,7 +1956,7 @@ fn iso_kappa_rail_gradient_matches_fd_at_both_faces_2444() {
         ),
     ] {
         let IsoKappaFdReport { pass, worst_psi_rel: worst, violations, .. } =
-            iso_kappa_fd_variant_driver(label, n, family, false, false, &[11.5, -11.5]);
+            iso_kappa_fd_report(label, n, family, &[11.5, -11.5]);
         summary.push(format!(
             "{label}: pass={pass} worst_psi_rel={worst:.3e} violations={}",
             violations.len()
@@ -3778,9 +2009,8 @@ fn iso_kappa_gradient_is_certified_six_e_folds_past_the_box_2461() {
         ("matern_gaussian", 80usize, LikelihoodSpec::gaussian_identity()),
         ("duchon_gaussian", 80, LikelihoodSpec::gaussian_identity()),
         ("matern_gaussian_2d", 120, LikelihoodSpec::gaussian_identity()),
-        ("matern_gaussian_2d_dp", 120, LikelihoodSpec::gaussian_identity()),
     ] {
-        let report = iso_kappa_fd_variant_driver(label, n, family, false, false, &CERTIFIABLE);
+        let report = iso_kappa_fd_report(label, n, family, &CERTIFIABLE);
         summary.push(format!(
             "{label}: worst_psi_rel={:.3e} violations={} unresolved={}",
             report.worst_psi_rel,
@@ -3818,15 +2048,13 @@ fn iso_kappa_gradient_is_certified_six_e_folds_past_the_box_2461() {
 /// stopped including it — `RhoPrior::default()` is now `Flat` — so the gate is
 /// turned around to pin the property that replaced it, rather than deleted.
 ///
-/// Why this direction is the one worth pinning. Every rail path in
+/// Why this direction is the one worth pinning. The measured rail certificate in
 /// `rho_optimizer::run` decides by asking whether `ĉ = −e^ρ·∂V/∂ρ` is CONSTANT
-/// over a probe run (`try_certify_asymptote_rail` #2348 Inc 1,
-/// `detect_wrong_rail_pullback` #2392). That law is a
+/// over a probe run (`try_certify_asymptote_rail` #2348 Inc 1). That law is a
 /// statement about a REML/LAML criterion, whose λ=∞ face gives
 /// `∂V/∂ρ = O(e^{−ρ})`. A ρ-prior whose gradient survives into the tail makes
 /// `ĉ` divergent and no coordinate can ever be certified at an asymptote — one
-/// `Default` disabled the face certificate AND the pullback that repairs a
-/// coordinate stuck on the wrong bound.
+/// `Default` disabled the face certificate.
 ///
 /// Measured under the fixed default (same fixture, same ladder, A10):
 ///
@@ -3884,8 +2112,8 @@ fn outer_gradient_at_large_rho_has_a_lambda_infinity_face_2450() {
     const SATURATED: [f64; 4] = [21.0, 24.0, 27.0, 30.0];
 
     for (label, family) in [("matern_gaussian", LikelihoodSpec::gaussian_identity())] {
-        let IsoKappaFdReport { analytic_by_probe: grads, .. } =
-            iso_kappa_fd_variant_driver(label, 80, family, false, false, &SATURATED);
+        let fixture = build_iso_kappa_fixture(label, 80, family);
+        let mut criterion = fixture.criterion();
         let mut checked = 0usize;
         let mut worst_fraction = 0.0f64;
         // `(rho, max|g_rho|, c = max|g_rho|*e^rho)` per probe: the ρ tail, judged
@@ -3898,10 +2126,8 @@ fn outer_gradient_at_large_rho_has_a_lambda_infinity_face_2450() {
         // number the face claim needs.
         for value in SATURATED {
             let probe = format!("rhoALL@{value}");
-            let grad = &grads
-                .iter()
-                .find(|(name, _)| *name == probe)
-                .unwrap_or_else(|| panic!("{label}: probe {probe} missing"))
+            let grad = criterion
+                .evaluate(&fixture.theta(|_| value, 0.0), OuterEvalOrder::ValueAndGradient)
                 .1;
             let retired = value / (RETIRED_PRIOR_SD * RETIRED_PRIOR_SD);
             let mut rho_max = 0.0f64;
@@ -4031,108 +2257,19 @@ fn outer_gradient_at_large_rho_has_a_lambda_infinity_face_2450() {
 ///     2026-09-25, the ψ derivative is −42.3848 at every rung from 5 to 25,
 ///     and the fixed step agrees to 2e-7 (to 2e-5 even at `h = 3e-3`), also at
 ///     c32344c461 and its parent; no rung restores the sharpness the old
-///     control needed. The fixed-step value is still printed beside the
-///     certified one.
+///     control needed.
 #[test]
 fn iso_kappa_duchon_psi_gradient_is_certified_at_a_saturated_rho_2461() {
-    use gam_linalg_test_support::fd_checker::{FdVerdict, RiddersConfig, ridders_derivative};
-
     const RUNG: f64 = 15.0;
     const REL_TOL: f64 = 5e-3;
     const ABS_FLOOR: f64 = 1e-3;
-    // The step the driver used to hard-wire, measured beside the certified
-    // derivative for the record.
-    const RETIRED_FIXED_STEP: f64 = 3e-4;
 
-    let fixture = build_iso_kappa_fixture(
-        "duchon_gaussian",
-        80,
-        LikelihoodSpec::gaussian_identity(),
-        false,
-    );
-    let rho_dim = fixture.rho_dim;
-    let external_opts = fixture.external_opts();
-    let mut cache = fixture.cache();
-    let mut evaluator = fixture.evaluator(&external_opts);
-    let data = fixture.data.view();
-
-    let mut theta = Array1::<f64>::zeros(rho_dim + fixture.psi_dim);
-    for j in 0..rho_dim {
-        theta[j] = 0.2 - 0.1 * j as f64;
-    }
-    theta[1] = RUNG;
-    let coord = rho_dim;
-
-    let mut cost_at = |theta: &Array1<f64>,
-                       cache: &mut SingleBlockExactJointDesignCache<'_>,
-                       evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>|
-     -> f64 {
-        cache
-            .ensure_theta(theta)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "ensure_theta", e));
-        let design = cache.design();
-        evaluator
-            .evaluate_cost_only(
-                &design.design,
-                &design.penalties,
-                &design.nullspace_dims,
-                design.linear_constraints.clone(),
-                theta,
-                rho_dim,
-                None,
-                "#2461 certified psi gate",
-                None,
-            )
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "cost-only eval", e))
-    };
-
-    let analytic = {
-        cache.ensure_theta(&theta).expect("ensure_theta");
-        let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
-            data,
-            cache.spec(),
-            cache.design(),
-            &cache.spatial_terms,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "hyper dirs build", e))
-        .expect("hyper dirs present");
-        let (_, grad, _) = evaluate_joint_reml_outer_eval_at_theta(
-            &mut evaluator,
-            cache.design(),
-            &theta,
-            rho_dim,
-            hyper_dirs,
-            None,
-            gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient,
-            None,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "outer eval", e));
-        grad[coord]
-    };
-
-    let probe_at = |t: f64,
-                    cache: &mut SingleBlockExactJointDesignCache<'_>,
-                    evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>,
-                    cost_at: &mut dyn FnMut(
-        &Array1<f64>,
-        &mut SingleBlockExactJointDesignCache<'_>,
-        &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>,
-    ) -> f64|
-     -> f64 {
-        let mut probe = theta.clone();
-        probe[coord] += t;
-        cost_at(&probe, cache, evaluator)
-    };
-
-    let measured = ridders_derivative(
-        |t| probe_at(t, &mut cache, &mut evaluator, &mut cost_at),
-        RiddersConfig::default(),
-    );
-    eprintln!(
-        "[#2461-gate] rho1@{RUNG} psi: analytic={analytic:+.10e} certified={:+.10e} \
-         unc={:.3e} step={:.1e} order={}",
-        measured.value, measured.uncertainty, measured.step, measured.order
-    );
+    let fixture = build_iso_kappa_fixture("duchon_gaussian", 80, LikelihoodSpec::gaussian_identity());
+    let theta = fixture.theta(|j| if j == 1 { RUNG } else { 0.2 - 0.1 * j as f64 }, 0.0);
+    let coord = fixture.rho_dim;
+    let mut criterion = fixture.criterion();
+    let analytic = criterion.evaluate(&theta, OuterEvalOrder::ValueAndGradient).1[coord];
+    let measured = criterion.derivative(&theta, coord);
     assert_eq!(
         measured.judge(analytic, REL_TOL, ABS_FLOOR),
         FdVerdict::Agree,
@@ -4143,19 +2280,6 @@ fn iso_kappa_duchon_psi_gradient_is_certified_at_a_saturated_rho_2461() {
         measured.ladder_report()
     );
 
-    let fixed = (probe_at(
-        RETIRED_FIXED_STEP,
-        &mut cache,
-        &mut evaluator,
-        &mut cost_at,
-    ) - probe_at(
-        -RETIRED_FIXED_STEP,
-        &mut cache,
-        &mut evaluator,
-        &mut cost_at,
-    )) / (2.0 * RETIRED_FIXED_STEP);
-    let fixed_rel = (analytic - fixed).abs() / analytic.abs().max(fixed.abs()).max(ABS_FLOOR);
-    eprintln!("[#2461-gate] fixed h={RETIRED_FIXED_STEP:.1e} fd={fixed:+.6e} rel={fixed_rel:.3e}");
     // Twice the band away: a gradient this wrong must not pass.
     let displaced = analytic * (1.0 + 2.0 * REL_TOL);
     assert_ne!(

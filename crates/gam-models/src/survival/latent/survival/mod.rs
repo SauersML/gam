@@ -21,35 +21,36 @@ use crate::custom_family::{
     BlockWorkingSet, BlockwiseFitOptions, ConstraintSet, CustomFamily,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, fit_custom_family_arming_on_evidence,
-    fit_custom_family_fixed_log_lambdas,
+    fit_custom_family_fixed_log_lambda_warm_start,
 };
 use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
 use crate::fit_orchestration::FitFailure;
-use crate::gamlss::{FamilyMetadata, ParameterLink};
 use crate::model_types::UnifiedFitResult;
 use crate::probability::{
-    exact_binary64_sum_sign, log1mexp_positive, signed_log_sum_exp,
+    exact_binary64_sum_sign, log1mexp_positive, positive_log_sum_exp, signed_log_sum_exp,
 };
-use crate::quadrature::{IntegratedExpectationMode, QuadratureContext};
+use crate::quadrature::QuadratureContext;
 use crate::sigma_link::{exp_sigma_eta_for_sigma_scalar, exp_sigma_from_eta_scalar};
+use crate::survival::base::ENTRY_AT_ORIGIN_THRESHOLD;
 use crate::survival::construction::SurvivalBaselineConfig;
 use crate::survival::latent::interval::{
     LatentFrailtyResolution, LatentIntervalModel, LatentIntervalRowView,
     validate_latent_interval_inputs,
 };
 use crate::survival::location_scale::{
-    TimeBlockInput, project_onto_linear_constraints, time_derivative_guard_constraints,
+    TimeBlockInput, project_onto_linear_constraints, time_derivative_guard_rows,
 };
+use crate::survival::time_constraints::TimeDerivativeGuardRows;
 use crate::survival::lognormal_kernel::{
     FrailtyScale, FrailtySpec, HazardLoading, LatentSurvivalEventType, LatentSurvivalRow,
-    LatentSurvivalRowJet, LogLognormalKernelBundle, log_kernel_bundle,
+    KERNEL_MAX_RUNG, KernelStore, LogLognormalKernelBundle, RowKernels,
 };
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, LinearOperator, SymmetricMatrix};
 use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
 // `value`/`compose_unary`/… now live on the shared `JetField` base (JetScalar: JetField);
 // the concrete `row_jet.base.value()` reads below need it in scope.
 use gam_math::nested_dual::JetField;
-use gam_solve::pirls::LinearInequalityConstraints;
+use gam_solve::inference::alo::AloRowGeometry;
 use gam_terms::smooth::{TermCollectionDesign, TermCollectionSpec, build_term_collection_design};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use smallvec::SmallVec;
@@ -79,10 +80,6 @@ pub enum LatentSurvivalError {
     /// A derivative could not be certified as the unique binary64 rounding of
     /// the exact cumulant over its rounded finite moment inputs.
     DerivativeAccuracyUnresolved { reason: String },
-    /// The requested combination of time-block structure or event type is
-    /// not implemented (non-structural monotonicity, interval-censored rows
-    /// on the dynamic-derivative path).
-    UnsupportedConfiguration { reason: String },
 }
 
 gam_linalg::impl_reason_error_boilerplate! {
@@ -92,7 +89,6 @@ gam_linalg::impl_reason_error_boilerplate! {
         BlockMismatch,
         NumericalFailure,
         DerivativeAccuracyUnresolved,
-        UnsupportedConfiguration,
     }
 }
 
@@ -103,9 +99,7 @@ impl LatentSurvivalError {
     pub fn failure_category(&self) -> gam_problem::FailureCategory {
         use gam_problem::FailureCategory;
         match self {
-            Self::InvalidFrailty { .. }
-            | Self::InvalidDataset { .. }
-            | Self::UnsupportedConfiguration { .. } => FailureCategory::Input,
+            Self::InvalidFrailty { .. } | Self::InvalidDataset { .. } => FailureCategory::Input,
             // The fit's own block states and etas disagreeing in length.
             Self::BlockMismatch { .. } => FailureCategory::Invariant,
             Self::NumericalFailure { .. } | Self::DerivativeAccuracyUnresolved { .. } => {
@@ -355,7 +349,9 @@ struct PreparedLatentTimeBlock {
     /// `q_right` channel is always well-defined (and unused for non-interval
     /// rows).
     design_right: Array2<f64>,
-    linear_constraints: Option<LinearInequalityConstraints>,
+    /// [`guarded_by_time`] of the time designs.
+    guard_design: DesignMatrix,
+    derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     penalties: Vec<Array2<f64>>,
     initial_beta: Option<Array1<f64>>,
 }
@@ -366,6 +362,9 @@ pub struct LatentSurvivalFamily {
     pub weights: Array1<f64>,
     pub latent_sd_fixed: Option<f64>,
     pub hazard_loading: HazardLoading,
+    /// Rows entering at `age ≤ ENTRY_AT_ORIGIN_THRESHOLD`. Nothing precedes their entry, so
+    /// their likelihood is not conditioned on it.
+    pub entry_at_origin: Array1<bool>,
     pub unloaded_mass_entry: Array1<f64>,
     pub unloaded_mass_exit: Array1<f64>,
     pub unloaded_hazard_exit: Array1<f64>,
@@ -384,8 +383,8 @@ pub struct LatentSurvivalFamily {
     /// (length `n`). Ignored for non-interval rows.
     pub unloaded_mass_right: Array1<f64>,
     pub x_mean: DesignMatrix,
-    pub time_linear_constraints: Option<LinearInequalityConstraints>,
-    pub quadctx: Arc<QuadratureContext>,
+    pub time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
+    pub(crate) kernels: Arc<KernelStore>,
     /// The baseline chart point this family's time offsets were realized at, with
     /// their per-row θ partials: the family-owned hyper axes it serves. `None`
     /// when the baseline carries no outer coordinates (#2714).
@@ -403,13 +402,16 @@ pub(crate) struct LatentBinaryFamily {
     pub weights: Array1<f64>,
     pub latent_sd: f64,
     pub hazard_loading: HazardLoading,
+    /// Rows entering at `age ≤ ENTRY_AT_ORIGIN_THRESHOLD`. Nothing precedes their entry, so
+    /// their likelihood is not conditioned on it.
+    pub entry_at_origin: Array1<bool>,
     pub unloaded_mass_entry: Array1<f64>,
     pub unloaded_mass_exit: Array1<f64>,
     pub x_time_entry: Array2<f64>,
     pub x_time_exit: Array2<f64>,
     pub x_mean: DesignMatrix,
-    pub time_linear_constraints: Option<LinearInequalityConstraints>,
-    pub quadctx: Arc<QuadratureContext>,
+    pub time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
+    pub(crate) kernels: Arc<KernelStore>,
     /// The baseline chart point this family's time offsets were realized at (see
     /// [`LatentSurvivalFamily::baseline_theta_rows`]).
     pub(crate) baseline_theta_rows:
@@ -424,22 +426,6 @@ impl LatentSurvivalFamily {
     pub(crate) const BLOCK_TIME: usize = 0;
     pub(crate) const BLOCK_MEAN: usize = 1;
     pub const BLOCK_LOG_SIGMA: usize = 2;
-
-    pub fn parameter_names() -> &'static [&'static str] {
-        &["time_transform", "mean"]
-    }
-
-    pub(crate) fn parameter_links() -> &'static [ParameterLink] {
-        &[ParameterLink::Identity, ParameterLink::Identity]
-    }
-
-    pub fn metadata() -> FamilyMetadata {
-        FamilyMetadata {
-            name: "latent_survival",
-            parameternames: Self::parameter_names(),
-            parameter_links: Self::parameter_links(),
-        }
-    }
 
     fn split_time_eta<'a>(
         &self,
@@ -635,14 +621,6 @@ fn latent_hazard_loading_typed(
     }
 }
 
-#[derive(Clone, Copy)]
-struct LatentSurvivalTimeJet {
-    grad_entry: f64,
-    grad_exit: f64,
-    neg_hess_entry: f64,
-    neg_hess_exit: f64,
-}
-
 pub(crate) fn fit_latent_survival_terms(
     data: ArrayView2<'_, f64>,
     mut spec: LatentSurvivalTermSpec,
@@ -668,12 +646,6 @@ pub(crate) fn fit_latent_survival_terms(
     let mean_offset =
         mean_design.compose_offset(spec.mean_offset.view(), "latent-survival mean block")?;
     let resolvedspec = freeze_term_collection_from_design(&spec.meanspec, &mean_design)?;
-    let time_prepared = prepare_latent_time_block(
-        &spec.time_block,
-        spec.time_design_right.as_ref(),
-        spec.derivative_guard,
-    )?;
-
     let n = spec.event_target.len();
     let time_offset_right = match spec.time_offset_right.as_ref() {
         Some(offset) => {
@@ -687,6 +659,13 @@ pub(crate) fn fit_latent_survival_terms(
         }
         None => Array1::zeros(n),
     };
+    let time_prepared = prepare_latent_time_block(
+        &spec.time_block,
+        spec.time_design_right.as_ref(),
+        &time_offset_right,
+        &spec.event_target,
+        spec.derivative_guard,
+    )?;
     let unloaded_mass_right = if spec.unloaded_mass_right.is_empty() {
         Array1::zeros(n)
     } else {
@@ -704,6 +683,7 @@ pub(crate) fn fit_latent_survival_terms(
         weights: spec.weights.clone(),
         latent_sd_fixed: latent_sd,
         hazard_loading,
+        entry_at_origin: spec.age_entry.mapv(|age| age <= ENTRY_AT_ORIGIN_THRESHOLD),
         unloaded_mass_entry: spec.unloaded_mass_entry.clone(),
         unloaded_mass_exit: spec.unloaded_mass_exit.clone(),
         unloaded_hazard_exit: spec.unloaded_hazard_exit.clone(),
@@ -714,8 +694,8 @@ pub(crate) fn fit_latent_survival_terms(
         time_offset_right,
         unloaded_mass_right,
         x_mean: mean_design.design.clone(),
-        time_linear_constraints: time_prepared.linear_constraints.clone(),
-        quadctx: Arc::new(QuadratureContext::new()),
+        time_derivative_guard_rows: time_prepared.derivative_guard_rows.clone(),
+        kernels: Arc::new(KernelStore::new(spec.event_target.len())),
         baseline_theta_rows: None,
         jeffreys_armed: true,
     };
@@ -797,36 +777,29 @@ pub(crate) fn fit_latent_survival_terms(
         // The surrogate reads interval rows at `L` only, so the (unused)
         // `q_right` channel cannot drift the fit; leaving the right design/mass
         // in place is harmless (no interval row remains to read it).
-        // Fixed-λ surrogate: no outer smoothing loop runs here, and the inner
-        // solve is convergence-gated inside `fit_custom_family_fixed_log_lambdas`,
-        // so the assembled surrogate fit is (vacuously) outer-converged.
-        let warm_fit = fit_custom_family_fixed_log_lambdas(&warm_family, &blocks, options)
-            .map_err(|surrogate_error| {
-                // The surrogate's solver error, carried whole (#2937).
-                FitFailure::from(surrogate_error).context(format!(
-                    "latent interval warm start: the {surrogate_name} surrogate fit failed \
-                     (so the interval fit cannot be safely warm-started; the surrogate has an \
-                     interior optimum and should converge — investigate the surrogate, not the \
-                     interval kernel)"
-                ))
-            })?;
-        let warm_beta_usable = warm_fit
-            .block_states
-            .iter()
-            .any(|s| s.beta.iter().all(|v| v.is_finite()) && s.beta.iter().any(|&v| v != 0.0));
-        if !warm_beta_usable {
+        // A start reads the surrogate's mode at the blocks' own log λ and nothing of its
+        // posterior.
+        let (warm_betas, converged, cycles) =
+            fit_custom_family_fixed_log_lambda_warm_start(&warm_family, &blocks, options).map_err(
+                |surrogate_error| {
+                    // The surrogate's solver error, carried whole (#2937).
+                    FitFailure::from(surrogate_error).context(format!(
+                        "latent interval warm start: the {surrogate_name} surrogate fit failed \
+                         (so the interval fit cannot be safely warm-started; the surrogate has an \
+                         interior optimum and should converge — investigate the surrogate, not the \
+                         interval kernel)"
+                    ))
+                },
+            )?;
+        if !converged || warm_betas.iter().flatten().all(|&v| v == 0.0) {
             return Err(FitFailure::numerical(format!(
-                "latent interval warm start: the {surrogate_name} surrogate returned a \
-                 degenerate (non-finite or all-zero) β across every block; the warm start \
-                 cannot seed the interval fit. This indicates the surrogate's time-block \
-                 design is rank-deficient or the inner solve stalled at the seed — \
-                 investigate the surrogate before retrying the interval fit."
+                "latent interval warm start: the {surrogate_name} surrogate has no usable mode \
+                 after {cycles} cycles (converged: {converged}, otherwise every coefficient is \
+                 zero), so it cannot start the interval fit"
             )));
         }
-        for (block, state) in blocks.iter_mut().zip(warm_fit.block_states.iter()) {
-            if state.beta.iter().all(|v| v.is_finite()) {
-                block.initial_beta = Some(state.beta.clone());
-            }
+        for (block, beta) in blocks.iter_mut().zip(warm_betas) {
+            block.initial_beta = Some(beta);
         }
     }
     // The baseline chart is a set of family-owned outer coordinates selected
@@ -850,7 +823,7 @@ pub(crate) fn fit_latent_survival_terms(
             &family,
             &blocks,
             &spec.meanspec,
-            &spec.time_block,
+            &time_prepared.guard_design,
             spec.derivative_guard,
             &chart,
             options,
@@ -880,8 +853,11 @@ trait LatentBaselineChartFamily: CustomFamily + Clone + Send + Sync + 'static {
     fn at_chart_point(
         &self,
         geometry: Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>,
-        time_linear_constraints: Option<LinearInequalityConstraints>,
+        time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     ) -> Self;
+
+    /// The rows' event codes, which say whose time guard also holds a rise.
+    fn event_codes(&self) -> &Array1<u8>;
 
     /// The chart point this family was realized at.
     fn chart_point(
@@ -895,10 +871,10 @@ impl LatentBaselineChartFamily for LatentSurvivalFamily {
     fn at_chart_point(
         &self,
         geometry: Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>,
-        time_linear_constraints: Option<LinearInequalityConstraints>,
+        time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     ) -> Self {
         let mut family = self.clone();
-        family.time_linear_constraints = time_linear_constraints;
+        family.time_derivative_guard_rows = time_derivative_guard_rows;
         family.time_offset_right = geometry.offset_right.clone();
         if let Some(unloaded) = geometry.unloaded.as_ref() {
             family.unloaded_mass_entry = unloaded.mass_entry.clone();
@@ -908,6 +884,10 @@ impl LatentBaselineChartFamily for LatentSurvivalFamily {
         }
         family.baseline_theta_rows = Some(geometry);
         family
+    }
+
+    fn event_codes(&self) -> &Array1<u8> {
+        &self.event_target
     }
 
     fn chart_point(
@@ -925,10 +905,10 @@ impl LatentBaselineChartFamily for LatentBinaryFamily {
     fn at_chart_point(
         &self,
         geometry: Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>,
-        time_linear_constraints: Option<LinearInequalityConstraints>,
+        time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     ) -> Self {
         let mut family = self.clone();
-        family.time_linear_constraints = time_linear_constraints;
+        family.time_derivative_guard_rows = time_derivative_guard_rows;
         if let Some(unloaded) = geometry.unloaded.as_ref() {
             family.unloaded_mass_entry = unloaded.mass_entry.clone();
             family.unloaded_mass_exit = unloaded.mass_exit.clone();
@@ -937,11 +917,63 @@ impl LatentBaselineChartFamily for LatentBinaryFamily {
         family
     }
 
+    fn event_codes(&self) -> &Array1<u8> {
+        &self.event_target
+    }
+
     fn chart_point(
         &self,
     ) -> Option<&Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>> {
         self.baseline_theta_rows.as_ref()
     }
+}
+
+/// The family and blocks of a latent fit at the outer point `theta = [ρ, θ_chart]`:
+/// the smoothing parameters, the time offsets and the derivative guard's bounds
+/// of that point.
+fn realize_latent_chart_point<F: LatentBaselineChartFamily>(
+    seed_family: &F,
+    seed_blocks: &[ParameterBlockSpec],
+    guard_design: &DesignMatrix,
+    derivative_guard: f64,
+    chart: &crate::survival::construction::LatentSurvivalFrozenOffsetChart,
+    theta: &Array1<f64>,
+) -> Result<(F, Vec<ParameterBlockSpec>), String> {
+    let rho_dim: usize = seed_blocks.iter().map(|block| block.penalties.len()).sum();
+    let axis_count = chart.initial_theta().len();
+    if theta.len() != rho_dim + axis_count {
+        return Err(format!(
+            "latent outer point has {} coordinates, expected {rho_dim} smoothing and {axis_count} baseline",
+            theta.len()
+        ));
+    }
+    let geometry = chart.evaluate(&theta.slice(s![rho_dim..]).to_owned())?;
+    let guard_rows = time_derivative_guard_rows(
+        guard_design,
+        &guarded_by_time(
+            seed_family.event_codes(),
+            geometry.derivative_offset_exit.view(),
+            geometry.offset_exit.view(),
+            geometry.offset_right.view(),
+        ),
+        derivative_guard,
+    )?;
+    let mut blocks = seed_blocks.to_vec();
+    let mut cursor = 0usize;
+    for block in &mut blocks {
+        let next = cursor + block.penalties.len();
+        block.initial_log_lambdas = theta.slice(s![cursor..next]).to_owned();
+        cursor = next;
+    }
+    let time_block = &mut blocks[F::TIME_BLOCK];
+    time_block.offset = geometry.offset_exit.clone();
+    time_block.stacked_offset = Some(gam_linalg::utils::stack_offsets(&[
+        &geometry.offset_entry,
+        &geometry.offset_exit,
+        &geometry.derivative_offset_exit,
+    ]));
+    let family = seed_family.at_chart_point(Arc::new(geometry), guard_rows);
+    Ok((family, blocks))
 }
 
 /// Fit a latent model with its nonlinear baseline chart as family-owned outer
@@ -953,14 +985,15 @@ impl LatentBaselineChartFamily for LatentBinaryFamily {
 /// together on the exact criterion. A θ moves the additive time offsets, the
 /// derivative-guard constraints built from the moved `o_D` and, for a
 /// loaded/unloaded split, the background components; no design, knot or penalty
-/// moves. Working precision is the chart's only domain: a θ whose offsets
-/// leave the likelihood's domain is refused at evaluation.
+/// moves. θ is searched on the baseline's own domain, whose face for a Weibull shape
+/// near 0 lies where the scale is still a normal number, so a criterion that falls
+/// all the way there has its optimum on the face.
 fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family::JeffreysArming>(
     data: ArrayView2<'_, f64>,
     seed_family: &F,
     seed_blocks: &[ParameterBlockSpec],
     meanspec: &TermCollectionSpec,
-    time_block_input: &TimeBlockInput,
+    guard_design: &DesignMatrix,
     derivative_guard: f64,
     chart: &crate::survival::construction::LatentSurvivalFrozenOffsetChart,
     options: &BlockwiseFitOptions,
@@ -969,11 +1002,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
         ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
         optimize_spatial_length_scale_exact_joint_typed,
     };
-    let penalty_counts: Vec<usize> = seed_blocks
-        .iter()
-        .map(|block| block.penalties.len())
-        .collect();
-    let rho_dim: usize = penalty_counts.iter().sum();
+    let rho_dim: usize = seed_blocks.iter().map(|block| block.penalties.len()).sum();
     let rho0 = Array1::from_iter(
         seed_blocks
             .iter()
@@ -981,7 +1010,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
     );
     let theta0 = chart.initial_theta().clone();
     let axis_count = theta0.len();
-    let (precision_lower, precision_upper) = gam_solve::estimate::rho_domain::precision_box();
+    let (theta_lower, theta_upper) = chart.theta_domain().map_err(FitFailure::input)?;
     let no_kappa =
         || gam_terms::smooth::SpatialLogKappaCoords::new_with_dims(Array1::zeros(0), Vec::new());
     // ρ is searched on the #2812 domain `fit_custom_family` gives these same seed
@@ -996,40 +1025,10 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
         no_kappa(),
         no_kappa(),
     )
-    .with_auxiliary(
-            theta0,
-            Array1::from_elem(axis_count, precision_lower),
-            Array1::from_elem(axis_count, precision_upper),
-        );
+    .with_auxiliary(theta0, theta_lower, theta_upper);
 
-    let realize = |theta: &Array1<f64>| -> Result<(F, Vec<ParameterBlockSpec>), String> {
-        if theta.len() != rho_dim + axis_count {
-            return Err(format!(
-                "latent outer point has {} coordinates, expected {rho_dim} smoothing and {axis_count} baseline",
-                theta.len()
-            ));
-        }
-        let geometry = chart.evaluate(&theta.slice(s![rho_dim..]).to_owned())?;
-        let time_linear_constraints = time_derivative_guard_constraints(
-            &time_block_input.design_derivative_exit,
-            &geometry.derivative_offset_exit,
-            derivative_guard,
-        )?;
-        let mut blocks = seed_blocks.to_vec();
-        let mut cursor = 0usize;
-        for (block, &count) in blocks.iter_mut().zip(penalty_counts.iter()) {
-            block.initial_log_lambdas = theta.slice(s![cursor..cursor + count]).to_owned();
-            cursor += count;
-        }
-        let time_block = &mut blocks[F::TIME_BLOCK];
-        time_block.offset = geometry.offset_exit.clone();
-        time_block.stacked_offset = Some(gam_linalg::utils::stack_offsets(&[
-            &geometry.offset_entry,
-            &geometry.offset_exit,
-            &geometry.derivative_offset_exit,
-        ]));
-        let family = seed_family.at_chart_point(Arc::new(geometry), time_linear_constraints);
-        Ok((family, blocks))
+    let realize = |theta: &Array1<f64>| {
+        realize_latent_chart_point(seed_family, seed_blocks, guard_design, derivative_guard, chart, theta)
     };
     let check_designs = |specs: &[TermCollectionSpec], designs: &[TermCollectionDesign]| {
         if specs.len() == 1 && designs.len() == 1 {
@@ -1219,20 +1218,27 @@ pub(crate) fn fit_latent_binary_terms(
     let mean_offset =
         mean_design.compose_offset(spec.mean_offset.view(), "latent-binary mean block")?;
     let resolvedspec = freeze_term_collection_from_design(&spec.meanspec, &mean_design)?;
-    let time_prepared = prepare_latent_time_block(&spec.time_block, None, spec.derivative_guard)?;
+    let time_prepared = prepare_latent_time_block(
+        &spec.time_block,
+        None,
+        &Array1::zeros(spec.event_target.len()),
+        &spec.event_target,
+        spec.derivative_guard,
+    )?;
 
     let family = LatentBinaryFamily {
         event_target: spec.event_target.clone(),
         weights: spec.weights.clone(),
         latent_sd,
         hazard_loading,
+        entry_at_origin: spec.age_entry.mapv(|age| age <= ENTRY_AT_ORIGIN_THRESHOLD),
         unloaded_mass_entry: spec.unloaded_mass_entry.clone(),
         unloaded_mass_exit: spec.unloaded_mass_exit.clone(),
         x_time_entry: time_prepared.design_entry.clone(),
         x_time_exit: time_prepared.design_exit.clone(),
         x_mean: mean_design.design.clone(),
-        time_linear_constraints: time_prepared.linear_constraints.clone(),
-        quadctx: Arc::new(QuadratureContext::new()),
+        time_derivative_guard_rows: time_prepared.derivative_guard_rows.clone(),
+        kernels: Arc::new(KernelStore::new(spec.event_target.len())),
         baseline_theta_rows: None,
         jeffreys_armed: true,
     };
@@ -1262,7 +1268,7 @@ pub(crate) fn fit_latent_binary_terms(
                 &family,
                 &blocks,
                 &spec.meanspec,
-                &spec.time_block,
+                &time_prepared.guard_design,
                 spec.derivative_guard,
                 &chart,
                 options,
@@ -1427,9 +1433,29 @@ fn validate_latent_binary_inputs(
     }
 }
 
+/// What the time guard keeps above its floor, read off one set of time channels:
+/// the rate `q̇` at every exit and, on an interval row, the rise `q(R) − q(L)`. The
+/// likelihood `log[S(L) − S(R)]` exists only where `q` rises from `L` to `R`, which
+/// the rates at the exits alone do not give.
+fn guarded_by_time(
+    event_codes: &Array1<u8>,
+    rate: ArrayView1<'_, f64>,
+    left: ArrayView1<'_, f64>,
+    right: ArrayView1<'_, f64>,
+) -> Array1<f64> {
+    let rises = event_codes
+        .iter()
+        .enumerate()
+        .filter(|(_, code)| **code == LATENT_SURVIVAL_EVENT_INTERVAL)
+        .map(|(row, _)| right[row] - left[row]);
+    rate.iter().copied().chain(rises).collect()
+}
+
 fn prepare_latent_time_block(
     input: &TimeBlockInput,
     design_right: Option<&DesignMatrix>,
+    offset_right: &Array1<f64>,
+    event_codes: &Array1<u8>,
     derivative_guard: f64,
 ) -> Result<PreparedLatentTimeBlock, LatentSurvivalError> {
     let design_entry = input
@@ -1464,19 +1490,32 @@ fn prepare_latent_time_block(
         }
         None => design_exit.clone(),
     };
-    let linear_constraints = time_derivative_guard_constraints(
-        &input.design_derivative_exit,
-        &input.derivative_offset_exit,
-        derivative_guard,
-    )?;
-    let initial_beta = match linear_constraints.as_ref() {
+    let guard_offset = guarded_by_time(
+        event_codes,
+        input.derivative_offset_exit.view(),
+        input.offset_exit.view(),
+        offset_right.view(),
+    );
+    let mut guard_design = Array2::zeros((guard_offset.len(), design_exit.ncols()));
+    for (column, mut guarded) in guard_design.columns_mut().into_iter().enumerate() {
+        guarded.assign(&guarded_by_time(
+            event_codes,
+            design_derivative_exit.column(column),
+            design_exit.column(column),
+            design_right.column(column),
+        ));
+    }
+    let guard_design = DesignMatrix::from(guard_design);
+    let derivative_guard_rows =
+        time_derivative_guard_rows(&guard_design, &guard_offset, derivative_guard)?;
+    let initial_beta = match derivative_guard_rows.as_ref() {
         // `project_onto_linear_constraints` validates that any supplied
         // `initial_beta` matches `design_exit.ncols()`; surface a mismatch as a
         // structured error rather than letting an ndarray broadcast panic
         // (issue #374).
-        Some(constraints) => Some(project_onto_linear_constraints(
+        Some(rows) => Some(project_onto_linear_constraints(
             design_exit.ncols(),
-            constraints,
+            &rows.constraints,
             input.initial_beta.as_ref(),
         )?),
         None => None,
@@ -1486,7 +1525,8 @@ fn prepare_latent_time_block(
         design_exit,
         design_derivative_exit,
         design_right,
-        linear_constraints,
+        guard_design,
+        derivative_guard_rows,
         penalties: input.penalties.clone(),
         initial_beta,
     })
@@ -1554,6 +1594,7 @@ fn build_time_blockspec(
             stacked_design,
         )))),
         stacked_offset: Some(stacked_offset),
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -1572,8 +1613,7 @@ fn build_mean_blockspec(design: &TermCollectionDesign, offset: Array1<f64>) -> P
         // the identifiability audit, as in survival location-scale (#366, #556).
         gauge_priority: 150,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -1605,8 +1645,7 @@ fn build_log_sigma_blockspec(initial_sigma: f64, n_obs: usize) -> ParameterBlock
         // yields any shared constant to the location blocks.
         gauge_priority: 120,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -1743,12 +1782,11 @@ include!("row_kernel_jets.rs");
 
 #[cfg(test)]
 mod tests_multidir_row {
-    use super::tests_multidir_kernel::latent_kernel_sum_log_jet;
+    use super::tests_multidir_kernel::{LatentMultiDirJet, latent_kernel_sum_log_jet};
     use super::*;
-    use gam_math::jet_partitions::MultiDirJet as LatentMultiDirJet;
 
     pub(super) fn latent_survival_row_primary_log_jet_multidir_reference(
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         row: &LatentSurvivalRow,
         point: LatentSurvivalPrimaryPoint,
         directions: &[LatentSurvivalPrimaryDirection],
@@ -1776,7 +1814,7 @@ mod tests_multidir_row {
             .collect::<Vec<_>>();
 
         let denominator = latent_kernel_sum_log_jet(
-            quadctx,
+            kernels,
             &[LatentKernelPrimaryTerm {
                 coeff: 1.0,
                 q_exp: 0,
@@ -1848,7 +1886,7 @@ mod tests_multidir_row {
                     }
                 };
                 latent_kernel_sum_log_jet(
-                    quadctx,
+                    kernels,
                     &numerator_terms,
                     exit_state,
                     &exit_directions,
@@ -1857,7 +1895,7 @@ mod tests_multidir_row {
             }
             LatentSurvivalEventType::IntervalCensored => {
                 latent_survival_interval_numerator_log_jet_multidir_reference(
-                    quadctx, row, point, directions,
+                    kernels, row, point, directions,
                 )?
             }
         };
@@ -1895,7 +1933,7 @@ mod tests_multidir_row {
     /// multi-direction oracle, so absolute tail mass cannot underflow and the
     /// reference cannot silently publish a non-finite higher coefficient.
     fn latent_survival_interval_numerator_log_jet_multidir_reference(
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         row: &LatentSurvivalRow,
         point: LatentSurvivalPrimaryPoint,
         directions: &[LatentSurvivalPrimaryDirection],
@@ -1942,23 +1980,23 @@ mod tests_multidir_row {
             .collect::<Vec<_>>();
 
         let log_left = latent_kernel_sum_log_jet(
-            quadctx,
+            kernels,
             &single_k0,
             left_state,
             &left_directions,
             "latent survival interval left boundary",
         )?;
         let log_right = latent_kernel_sum_log_jet(
-            quadctx,
+            kernels,
             &single_k0,
             right_state,
             &right_directions,
             "latent survival interval right boundary",
         )?;
 
-        // `MultiDirJet` is the runtime-width test oracle rather than a
-        // `JetField`, so spell out the same log-domain identity while sharing
-        // the certified unary derivative stack with production.
+        // `LatentMultiDirJet` is not a `JetField`, so spell out the same
+        // log-domain identity while sharing the certified unary derivative
+        // stack with production.
         let weighted_left = log_left.add(&LatentMultiDirJet::constant(
             directions.len(),
             -row.mass_unloaded_left,
@@ -2007,7 +2045,7 @@ mod tests_multidir_row {
 /// the derivative layout used to lift each analytic kernel-sum primitive.
 fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>>(
     backend: &B,
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
 ) -> Result<B::Jet, LatentSurvivalError> {
@@ -2030,9 +2068,12 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
     let entry_directions: [LatentKernelPrimaryDirection; K] = std::array::from_fn(|a| {
         latent_survival_map_entry_direction(latent_survival_basis_direction(a))
     });
-    let denominator = backend
-        .kernel_sum_log(
-            quadctx,
+    let denominator = if row.mass_entry == 0.0 {
+        // Entry at time zero truncates nothing.
+        B::Jet::row_constant(0.0)
+    } else {
+        backend.kernel_sum_log(
+            kernels,
             &[LatentKernelPrimaryTerm {
                 coeff: 1.0,
                 q_exp: 0,
@@ -2043,7 +2084,8 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
             entry_state,
             &entry_directions,
             "latent survival denominator",
-        )?;
+        )?
+    };
 
     let numerator = match row.event_type {
         LatentSurvivalEventType::RightCensored => {
@@ -2062,7 +2104,7 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
             });
             backend
                 .kernel_sum_log(
-                    quadctx,
+                    kernels,
                     &[LatentKernelPrimaryTerm {
                         coeff: 1.0,
                         q_exp: 0,
@@ -2109,7 +2151,7 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
             ];
             backend
                 .kernel_sum_log(
-                    quadctx,
+                    kernels,
                     &numerator_terms,
                     exit_state,
                     &exit_directions,
@@ -2117,7 +2159,7 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
                 )?
         }
         LatentSurvivalEventType::IntervalCensored => {
-            latent_survival_interval_numerator_jet(backend, quadctx, row, point)?
+            latent_survival_interval_numerator_jet(backend, kernels, row, point)?
         }
     };
 
@@ -2132,7 +2174,7 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
 
 fn latent_survival_interval_numerator_jet<const K: usize, B: LatentPrimaryJetBackend<K>>(
     backend: &B,
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
 ) -> Result<B::Jet, LatentSurvivalError> {
@@ -2173,7 +2215,7 @@ fn latent_survival_interval_numerator_jet<const K: usize, B: LatentPrimaryJetBac
     });
     let log_left = backend
         .kernel_sum_log(
-            quadctx,
+            kernels,
             &single_k0,
             left_state,
             &left_directions,
@@ -2181,7 +2223,7 @@ fn latent_survival_interval_numerator_jet<const K: usize, B: LatentPrimaryJetBac
         )?;
     let log_right = backend
         .kernel_sum_log(
-            quadctx,
+            kernels,
             &single_k0,
             right_state,
             &right_directions,
@@ -2199,45 +2241,15 @@ fn latent_survival_interval_numerator_jet<const K: usize, B: LatentPrimaryJetBac
     )
 }
 
-/// # Accuracy of the `log σ` curvature (#2566)
+/// Log-likelihood, gradient and negative Hessian of one row in its primary
+/// coordinates.
 ///
-/// The value and gradient channels are trustworthy across the whole σ range. The
-/// **second-derivative** channel is not, and the boundary has been measured
-/// rather than estimated.
-///
-/// A 0.05-step sweep of `log σ` on the #2566 fixture
-/// (`zz_measure_2566_curvature_fine_sweep`) shows `value` and `gradient` smooth
-/// and monotone to every printed digit while the returned curvature degrades
-/// progressively — relative step-to-step jumps run `0.05, 0.07, 0.19, 0.47, 0.84,
-/// 2.89, 9.78` — and past `log σ ≈ 5.45` it **changes sign between adjacent
-/// samples**, repeatedly.
-///
-/// That is catastrophic cancellation in forming the second cumulant, not a
-/// routing switch: a branch gives a consistently wrong value on one side of a
-/// threshold, whereas this oscillates. Three consequences the measurements
-/// already settled, so nobody has to re-derive them:
-///
-/// * more quadrature resolution MOVES the crossing and cannot remove it — going
-///   513 → 1025 nodes bought 335× at `log σ = 5` and left `log σ ≥ 6` untouched,
-///   because the cancelled quantity keeps shrinking while the roundoff floor does
-///   not;
-/// * `max_k` is not the mechanism (the bundle mode is constant in `k` over
-///   `0..8`), and `IntegratedExpectationMode` cannot flag it — the mode is
-///   `ControlledAsymptotic` at both the healthy `log σ = 4` and the inverted
-///   `log σ = 7`;
-/// * past the crossing the curvature stops tracking its inputs at all: a node
-///   change that moved the gradient channel 34% left the Hessian unmoved.
-///
-/// **Usable to `log σ ≈ 5.4` on this fixture.** Beyond it there is no correct
-/// value to return, so a consumer needing a definite Hessian must refuse rather
-/// than scale its tolerance. No discriminator to refuse on exists today: the
-/// independent Richardson authority that measured this boundary (it read `0.853`
-/// at `log σ = 4` against `109.765` at `log σ = 6`) was removed as unconsumed
-/// (d484a091a), together with the certificate type it filled. A genuine repair
-/// needs the cumulant formed without the cancelling difference, which is a
-/// reformulation rather than a tolerance.
+/// Along `log σ` these are `σ²∂_a²` and `2σ²∂_a² + σ⁴∂_a⁴` of the kernel. Each is
+/// one integral once `σ` is large, so their error stays of order `ε` where the
+/// same sums over the rungs lose a factor `σ⁵`; [`latent_kernel_evaluate_terms`]
+/// takes whichever is more exact (#2566).
 fn latent_survival_row_primary_gradient_hessian(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     include_log_sigma: bool,
@@ -2245,7 +2257,7 @@ fn latent_survival_row_primary_gradient_hessian(
     if include_log_sigma {
         let out = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
             &LatentOrder2Backend,
-            quadctx,
+            kernels,
             row,
             point,
         )?;
@@ -2262,7 +2274,7 @@ fn latent_survival_row_primary_gradient_hessian(
     } else {
         let out = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
             &LatentOrder2Backend,
-            quadctx,
+            kernels,
             row,
             point,
         )?;
@@ -2301,7 +2313,7 @@ fn latent_survival_row_primary_gradient_hessian(
 /// The `include_log_sigma` switch selects the same `K` the gradient/Hessian
 /// entry point selects, because `K` is what sizes the kernel bundle.
 fn latent_survival_row_primary_value(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     include_log_sigma: bool,
@@ -2309,7 +2321,7 @@ fn latent_survival_row_primary_value(
     if include_log_sigma {
         latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
             &LatentValueBackend,
-            quadctx,
+            kernels,
             row,
             point,
         )
@@ -2317,7 +2329,7 @@ fn latent_survival_row_primary_value(
     } else {
         latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
             &LatentValueBackend,
-            quadctx,
+            kernels,
             row,
             point,
         )
@@ -2325,8 +2337,78 @@ fn latent_survival_row_primary_value(
     }
 }
 
-fn latent_survival_row_primary_one_seed_fixed_sigma(
+/// Log-probability of staying event-free from entry to exit under a frailty of
+/// standard deviation `sigma`: the value of the right-censored row the latent
+/// families fit, at `q = log` loaded cumulative mass.
+pub fn latent_window_log_survival(
     quadctx: &QuadratureContext,
+    (q_entry, q_exit): (f64, f64),
+    (unloaded_mass_entry, unloaded_mass_exit): (f64, f64),
+    mu: f64,
+    sigma: f64,
+) -> Result<f64, LatentSurvivalError> {
+    let row = LatentSurvivalRow::right_censored(
+        q_entry.exp(),
+        q_exit.exp(),
+        unloaded_mass_entry,
+        unloaded_mass_exit,
+    );
+    row.validate()
+        .map_err(|error| LatentSurvivalError::InvalidDataset {
+            reason: error.to_string(),
+        })?;
+    let point = LatentSurvivalPrimaryPoint {
+        q_entry,
+        q_exit,
+        qdot_exit: 1.0,
+        q_right: q_exit,
+        mu,
+        sigma,
+    };
+    latent_survival_row_primary_value(RowKernels::once(quadctx), &row, point, false)
+}
+
+/// Log-likelihood of one row at `mu` and `sigma`, its derivative along `log σ`,
+/// and minus its second derivative there, from the row the latent families fit.
+pub fn latent_survival_row_frailty_score(
+    quadctx: &QuadratureContext,
+    row: &LatentSurvivalRow,
+    mu: f64,
+    sigma: f64,
+) -> Result<[f64; 3], LatentSurvivalError> {
+    row.validate()
+        .map_err(|error| LatentSurvivalError::InvalidDataset {
+            reason: error.to_string(),
+        })?;
+    let (exit, right, qdot_exit) = match row.event_type {
+        LatentSurvivalEventType::RightCensored => (row.mass_exit, row.mass_exit, 1.0),
+        LatentSurvivalEventType::ExactEvent => (
+            row.mass_exit,
+            row.mass_exit,
+            row.hazard_loaded / row.mass_exit,
+        ),
+        LatentSurvivalEventType::IntervalCensored => (row.mass_left, row.mass_right, 1.0),
+    };
+    let point = LatentSurvivalPrimaryPoint {
+        q_entry: row.mass_entry.ln(),
+        q_exit: exit.ln(),
+        qdot_exit,
+        q_right: right.ln(),
+        mu,
+        sigma,
+    };
+    let jet = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
+        &LatentOrder2Backend,
+        RowKernels::once(quadctx),
+        row,
+        point,
+    )?;
+    let s = LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
+    Ok([jet.value(), jet.g()[s], -jet.h()[s][s]])
+}
+
+fn latent_survival_row_primary_one_seed_fixed_sigma(
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction: &Array1<f64>,
@@ -2335,12 +2417,12 @@ fn latent_survival_row_primary_one_seed_fixed_sigma(
         direction: std::array::from_fn(|a| direction[a]),
     };
     latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-        &backend, quadctx, row, point,
+        &backend, kernels, row, point,
     )
 }
 
 fn latent_survival_row_primary_two_seed_fixed_sigma(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction_u: &Array1<f64>,
@@ -2351,12 +2433,12 @@ fn latent_survival_row_primary_two_seed_fixed_sigma(
         direction_v: std::array::from_fn(|a| direction_v[a]),
     };
     latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-        &backend, quadctx, row, point,
+        &backend, kernels, row, point,
     )
 }
 
 fn latent_survival_row_primary_third_contracted(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction: &Array1<f64>,
@@ -2367,7 +2449,7 @@ fn latent_survival_row_primary_third_contracted(
             direction: std::array::from_fn(|a| direction[a]),
         };
         let out = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &backend, quadctx, row, point,
+            &backend, kernels, row, point,
         )?;
         let third = out.contracted_third();
         Ok(Array2::from_shape_fn(
@@ -2375,7 +2457,7 @@ fn latent_survival_row_primary_third_contracted(
             |(a, b)| -third[a][b],
         ))
     } else {
-        let out = latent_survival_row_primary_one_seed_fixed_sigma(quadctx, row, point, direction)?;
+        let out = latent_survival_row_primary_one_seed_fixed_sigma(kernels, row, point, direction)?;
         let third = out.contracted_third();
         Ok(Array2::from_shape_fn(
             (LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM),
@@ -2395,7 +2477,7 @@ fn latent_survival_row_primary_third_contracted(
 /// baseline-chart axis moves only the offsets, so its row direction is a primary
 /// vector and one lift serves its value, score and information derivative.
 fn latent_survival_row_primary_one_seed_channels(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction: &Array1<f64>,
@@ -2407,7 +2489,7 @@ fn latent_survival_row_primary_one_seed_channels(
             direction: std::array::from_fn(|a| direction[a]),
         };
         let out = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &backend, quadctx, row, point,
+            &backend, kernels, row, point,
         )?;
         let gradient = out.base.g();
         let hessian = out.base.h();
@@ -2418,7 +2500,7 @@ fn latent_survival_row_primary_one_seed_channels(
             Array2::from_shape_fn((dim, dim), |(a, b)| -third[a][b]),
         ))
     } else {
-        let out = latent_survival_row_primary_one_seed_fixed_sigma(quadctx, row, point, direction)?;
+        let out = latent_survival_row_primary_one_seed_fixed_sigma(kernels, row, point, direction)?;
         let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
         let gradient = out.base.g();
         let hessian = out.base.h();
@@ -2496,13 +2578,13 @@ fn latent_survival_row_unloaded_scale_jet<
     B: LatentPrimaryJetBackend<K, Jet: JetScalar<K>>,
 >(
     backend: &B,
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
 ) -> Result<B::Jet, LatentSurvivalError> {
     latent_survival_row_background_scale_jet(
         backend,
-        quadctx,
+        kernels,
         row,
         point,
         LatentBackgroundScaleOrder::First,
@@ -2527,7 +2609,7 @@ fn latent_survival_row_background_scale_jet<
     B: LatentPrimaryJetBackend<K, Jet: JetScalar<K>>,
 >(
     backend: &B,
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     order: LatentBackgroundScaleOrder,
@@ -2575,7 +2657,7 @@ fn latent_survival_row_background_scale_jet<
                 )
             });
             let numerator = backend.kernel_sum_log(
-                quadctx,
+                kernels,
                 &[
                     LatentKernelPrimaryTerm {
                         coeff: row.hazard_unloaded,
@@ -2597,7 +2679,7 @@ fn latent_survival_row_background_scale_jet<
                 "latent survival numerator",
             )?;
             let background = backend.kernel_sum_log(
-                quadctx,
+                kernels,
                 &single_k0,
                 exit_state,
                 &exit_directions,
@@ -2642,14 +2724,14 @@ fn latent_survival_row_background_scale_jet<
                 latent_survival_map_right_direction(latent_survival_basis_direction(a))
             });
             let log_left = backend.kernel_sum_log(
-                quadctx,
+                kernels,
                 &single_k0,
                 left_state,
                 &left_directions,
                 "latent survival interval left boundary",
             )?;
             let log_right = backend.kernel_sum_log(
-                quadctx,
+                kernels,
                 &single_k0,
                 right_state,
                 &right_directions,
@@ -2726,45 +2808,10 @@ fn latent_scaled_shifted_odds_stack(
     Ok(stack)
 }
 
-/// `(φ, ∇φ, ∇²φ)` of [`latent_survival_row_unloaded_scale_jet`] from one order-2
-/// lift, masked to the live primaries (#2714).
-fn latent_survival_row_unloaded_scale_channels(
-    quadctx: &QuadratureContext,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    include_log_sigma: bool,
-) -> Result<(f64, Array1<f64>, Array2<f64>), LatentSurvivalError> {
-    latent_survival_row_background_scale_channels(
-        quadctx,
-        row,
-        point,
-        include_log_sigma,
-        LatentBackgroundScaleOrder::First,
-    )
-}
-
-/// `(∂φ/∂ln m, ∇∂φ/∂ln m, ∇²∂φ/∂ln m)` of
-/// [`latent_survival_row_background_scale_jet`] from one order-2 lift, masked to
-/// the live primaries (#2677).
-fn latent_survival_row_unloaded_scale_second_channels(
-    quadctx: &QuadratureContext,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    include_log_sigma: bool,
-) -> Result<(f64, Array1<f64>, Array2<f64>), LatentSurvivalError> {
-    latent_survival_row_background_scale_channels(
-        quadctx,
-        row,
-        point,
-        include_log_sigma,
-        LatentBackgroundScaleOrder::Second,
-    )
-}
-
 /// The background-scale channels of order `order` of one latent survival row from
 /// one order-2 lift, masked to the live primaries (#2677).
 fn latent_survival_row_background_scale_channels(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     include_log_sigma: bool,
@@ -2774,7 +2821,7 @@ fn latent_survival_row_background_scale_channels(
     if include_log_sigma {
         let jet = latent_survival_row_background_scale_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
             &LatentOrder2Backend,
-            quadctx,
+            kernels,
             row,
             point,
             order,
@@ -2789,7 +2836,7 @@ fn latent_survival_row_background_scale_channels(
     } else {
         let jet = latent_survival_row_background_scale_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
             &LatentOrder2Backend,
-            quadctx,
+            kernels,
             row,
             point,
             order,
@@ -2814,7 +2861,7 @@ fn latent_survival_row_background_scale_channels(
 /// `∇³φ[u]` of [`latent_survival_row_unloaded_scale_jet`] from one one-seed lift,
 /// masked to the live primaries (#2714).
 fn latent_survival_row_unloaded_scale_third(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction: &Array1<f64>,
@@ -2826,7 +2873,7 @@ fn latent_survival_row_unloaded_scale_third(
             direction: std::array::from_fn(|a| direction[a]),
         };
         let third = latent_survival_row_unloaded_scale_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &backend, quadctx, row, point,
+            &backend, kernels, row, point,
         )?
         .contracted_third();
         Ok(Array2::from_shape_fn((dim, dim), |(a, b)| third[a][b]))
@@ -2835,7 +2882,7 @@ fn latent_survival_row_unloaded_scale_third(
             direction: std::array::from_fn(|a| direction[a]),
         };
         let third = latent_survival_row_unloaded_scale_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-            &backend, quadctx, row, point,
+            &backend, kernels, row, point,
         )?
         .contracted_third();
         let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
@@ -2862,14 +2909,14 @@ fn latent_binary_row_unloaded_scale_jet<
         >,
 >(
     backend: &B,
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
 ) -> Result<B::Jet, LatentSurvivalError> {
     latent_binary_row_background_scale_jet(
         backend,
-        quadctx,
+        kernels,
         row,
         point,
         event,
@@ -2888,7 +2935,7 @@ fn latent_binary_row_background_scale_jet<
         >,
 >(
     backend: &B,
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
@@ -2899,7 +2946,7 @@ fn latent_binary_row_background_scale_jet<
         return Ok(B::Jet::constant(shift));
     }
     let log_survival = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-        backend, quadctx, row, point,
+        backend, kernels, row, point,
     )?;
     let odds = latent_unary_derivatives_survival_odds(
         log_survival.value(),
@@ -2925,45 +2972,10 @@ fn latent_binary_row_background_scale_jet<
     Ok(out)
 }
 
-/// `(φ, ∇φ, ∇²φ)` of [`latent_binary_row_unloaded_scale_jet`] from one order-2
-/// lift, masked to the live primaries (#2714).
-fn latent_binary_row_unloaded_scale_channels(
-    quadctx: &QuadratureContext,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    event: u8,
-) -> Result<(f64, Array1<f64>, Array2<f64>), LatentSurvivalError> {
-    latent_binary_row_background_scale_channels(
-        quadctx,
-        row,
-        point,
-        event,
-        LatentBackgroundScaleOrder::First,
-    )
-}
-
-/// `(∂φ/∂ln m, ∇∂φ/∂ln m, ∇²∂φ/∂ln m)` of
-/// [`latent_binary_row_background_scale_jet`] from one order-2 lift, masked to
-/// the live primaries (#2677).
-fn latent_binary_row_unloaded_scale_second_channels(
-    quadctx: &QuadratureContext,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    event: u8,
-) -> Result<(f64, Array1<f64>, Array2<f64>), LatentSurvivalError> {
-    latent_binary_row_background_scale_channels(
-        quadctx,
-        row,
-        point,
-        event,
-        LatentBackgroundScaleOrder::Second,
-    )
-}
-
 /// The background-scale channels of order `order` of one latent-binary row from
 /// one order-2 lift, masked to the live primaries (#2677).
 fn latent_binary_row_background_scale_channels(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
@@ -2973,7 +2985,7 @@ fn latent_binary_row_background_scale_channels(
     let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
     let jet = latent_binary_row_background_scale_jet(
         &LatentOrder2Backend,
-        quadctx,
+        kernels,
         row,
         point,
         event,
@@ -2997,7 +3009,7 @@ fn latent_binary_row_background_scale_channels(
 /// `∇³φ[u]` of [`latent_binary_row_unloaded_scale_jet`] from one one-seed lift,
 /// masked to the live primaries (#2714).
 fn latent_binary_row_unloaded_scale_third(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
@@ -3009,7 +3021,7 @@ fn latent_binary_row_unloaded_scale_third(
         direction: std::array::from_fn(|a| direction[a]),
     };
     let third =
-        latent_binary_row_unloaded_scale_jet(&backend, quadctx, row, point, event)?.contracted_third();
+        latent_binary_row_unloaded_scale_jet(&backend, kernels, row, point, event)?.contracted_third();
     Ok(Array2::from_shape_fn((dim, dim), |(a, b)| {
         if live(a) && live(b) {
             third[a][b]
@@ -3020,7 +3032,7 @@ fn latent_binary_row_unloaded_scale_third(
 }
 
 fn latent_survival_row_primary_fourth_contracted(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction_u: &Array1<f64>,
@@ -3033,7 +3045,7 @@ fn latent_survival_row_primary_fourth_contracted(
             direction_v: std::array::from_fn(|a| direction_v[a]),
         };
         let out = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &backend, quadctx, row, point,
+            &backend, kernels, row, point,
         )?;
         let fourth = out.contracted_fourth();
         Ok(Array2::from_shape_fn(
@@ -3042,7 +3054,7 @@ fn latent_survival_row_primary_fourth_contracted(
         ))
     } else {
         let out = latent_survival_row_primary_two_seed_fixed_sigma(
-            quadctx,
+            kernels,
             row,
             point,
             direction_u,
@@ -3066,7 +3078,7 @@ fn latent_survival_row_primary_fourth_contracted(
 /// masked to the live primaries (#2677): the row kernel of the third information
 /// derivative `D³H[u, v, e_a]`.
 fn latent_survival_row_primary_fifth_contracted(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction_u: &Array1<f64>,
@@ -3081,7 +3093,7 @@ fn latent_survival_row_primary_fifth_contracted(
             direction_v: std::array::from_fn(|a| direction_v[a]),
             direction_w: std::array::from_fn(|a| direction_w[a]),
         };
-        let fifth = *latent_survival_row_primary_jet(&backend, quadctx, row, point)?.parts[7].h();
+        let fifth = *latent_survival_row_primary_jet(&backend, kernels, row, point)?.parts[7].h();
         Ok(Array2::from_shape_fn((dim, dim), |(a, b)| -fifth[a][b]))
     } else {
         let backend = LatentThreeSeedBackend::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA> {
@@ -3089,7 +3101,7 @@ fn latent_survival_row_primary_fifth_contracted(
             direction_v: std::array::from_fn(|a| direction_v[a]),
             direction_w: std::array::from_fn(|a| direction_w[a]),
         };
-        let fifth = *latent_survival_row_primary_jet(&backend, quadctx, row, point)?.parts[7].h();
+        let fifth = *latent_survival_row_primary_jet(&backend, kernels, row, point)?.parts[7].h();
         let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
         Ok(Array2::from_shape_fn((dim, dim), |(a, b)| {
             if live(a) && live(b) {
@@ -3105,7 +3117,7 @@ fn latent_survival_row_primary_fifth_contracted(
 /// (#2677). A survivor's log-likelihood is its log survival `s`; an event's is
 /// `log(1 − eˢ)`, composed over the same lift.
 fn latent_binary_row_contracted_fifth(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
@@ -3119,7 +3131,7 @@ fn latent_binary_row_contracted_fifth(
         direction_v: std::array::from_fn(|a| direction_v[a]),
         direction_w: std::array::from_fn(|a| direction_w[a]),
     };
-    let log_survival = latent_survival_row_primary_jet(&backend, quadctx, row, point)?;
+    let log_survival = latent_survival_row_primary_jet(&backend, kernels, row, point)?;
     let log_likelihood = match event {
         0 => log_survival,
         1 => log_survival
@@ -3152,7 +3164,7 @@ mod tests_multidir_channels {
     use super::*;
 
     pub(super) fn latent_survival_row_primary_gradient_hessian_multidir_reference(
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         row: &LatentSurvivalRow,
         point: LatentSurvivalPrimaryPoint,
         include_log_sigma: bool,
@@ -3166,12 +3178,12 @@ mod tests_multidir_channels {
             LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
         };
         let log_lik =
-            latent_survival_row_primary_log_jet_multidir_reference(quadctx, row, point, &[])?
+            latent_survival_row_primary_log_jet_multidir_reference(kernels, row, point, &[])?
                 .coeff(0);
         for a in 0..active_primary {
             let dir_a = latent_survival_basis_direction(a);
             gradient[a] = latent_survival_row_primary_log_jet_multidir_reference(
-                quadctx,
+                kernels,
                 row,
                 point,
                 &[dir_a],
@@ -3179,7 +3191,7 @@ mod tests_multidir_channels {
             .coeff(1);
             for b in a..active_primary {
                 let coeff = latent_survival_row_primary_log_jet_multidir_reference(
-                    quadctx,
+                    kernels,
                     row,
                     point,
                     &[dir_a, latent_survival_basis_direction(b)],
@@ -3193,7 +3205,7 @@ mod tests_multidir_channels {
     }
 
     pub(super) fn latent_survival_row_primary_third_contracted_multidir_reference(
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         row: &LatentSurvivalRow,
         point: LatentSurvivalPrimaryPoint,
         direction: &Array1<f64>,
@@ -3218,7 +3230,7 @@ mod tests_multidir_channels {
             let dir_a = latent_survival_basis_direction(a);
             for b in a..active_primary {
                 let coeff = latent_survival_row_primary_log_jet_multidir_reference(
-                    quadctx,
+                    kernels,
                     row,
                     point,
                     &[dir_a, latent_survival_basis_direction(b), dir],
@@ -3232,7 +3244,7 @@ mod tests_multidir_channels {
     }
 
     pub(super) fn latent_survival_row_primary_fourth_contracted_multidir_reference(
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         row: &LatentSurvivalRow,
         point: LatentSurvivalPrimaryPoint,
         direction_u: &Array1<f64>,
@@ -3266,7 +3278,7 @@ mod tests_multidir_channels {
             let dir_a = latent_survival_basis_direction(a);
             for b in a..active_primary {
                 let coeff = latent_survival_row_primary_log_jet_multidir_reference(
-                    quadctx,
+                    kernels,
                     row,
                     point,
                     &[dir_a, latent_survival_basis_direction(b), dir_u, dir_v],
@@ -3286,33 +3298,6 @@ struct LatentSurvivalJointSlices {
     mean: std::ops::Range<usize>,
     log_sigma: Option<std::ops::Range<usize>>,
     total: usize,
-}
-
-#[derive(Clone)]
-struct LatentSurvivalJointGradientAccum {
-    ll: CompensatedRowSum,
-    gradient: Array1<f64>,
-}
-
-#[derive(Clone)]
-struct LatentSurvivalJointDenseAccum {
-    ll: CompensatedRowSum,
-    gradient: Array1<f64>,
-    hessian: Array2<f64>,
-}
-
-#[derive(Clone)]
-/// One row's lift request along a primary axis `e_γ`, for a joint-Hessian
-/// derivative whose row kernel is linear in that seed (#2714, #2677).
-struct LatentSurvivalPrimaryLift<'a> {
-    row_idx: usize,
-    row: &'a LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    primary: &'a Array1<f64>,
-}
-
-struct LatentSurvivalDenseHessianAccum {
-    hessian: Array2<f64>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3385,11 +3370,6 @@ where
 impl LatentSurvivalFamily {
     /// Assemble the per-row [`LatentSurvivalRow`] for `row_idx` from the family's
     /// unloaded-mass/hazard fields and the supplied per-row time quantiles.
-    ///
-    /// Shared by every per-row reduction (log-likelihood, gradient, Hessian,
-    /// directional third derivatives): each previously inlined an identical
-    /// `event_type` lookup followed by the same 12-argument
-    /// `build_latent_survival_row` call. Behavior is unchanged.
     fn build_row_at(
         &self,
         row_idx: usize,
@@ -3403,6 +3383,7 @@ impl LatentSurvivalFamily {
             row_idx,
             self.hazard_loading,
             event_type,
+            self.entry_at_origin[row_idx],
             q_entry,
             q_exit,
             qdot_exit,
@@ -3414,1049 +3395,6 @@ impl LatentSurvivalFamily {
         )
     }
 
-    fn joint_slices(&self) -> LatentSurvivalJointSlices {
-        let p_time = self.x_time_exit.ncols();
-        let p_mean = self.x_mean.ncols();
-        let time = 0..p_time;
-        let mean = p_time..p_time + p_mean;
-        let log_sigma = self
-            .latent_sd_fixed
-            .is_none()
-            .then_some((p_time + p_mean)..(p_time + p_mean + 1));
-        LatentSurvivalJointSlices {
-            total: log_sigma
-                .as_ref()
-                .map_or(p_time + p_mean, |range| range.end),
-            time,
-            mean,
-            log_sigma,
-        }
-    }
-
-    fn row_primary_direction_from_flat(
-        &self,
-        row: usize,
-        slices: &LatentSurvivalJointSlices,
-        d_beta_flat: &Array1<f64>,
-    ) -> Array1<f64> {
-        let mut out = Array1::<f64>::zeros(LATENT_SURVIVAL_PRIMARY_DIM);
-        let d_time = d_beta_flat.slice(s![slices.time.clone()]);
-        out[LATENT_SURVIVAL_PRIMARY_Q_ENTRY] = self.x_time_entry.row(row).dot(&d_time);
-        out[LATENT_SURVIVAL_PRIMARY_Q_EXIT] = self.x_time_exit.row(row).dot(&d_time);
-        out[LATENT_SURVIVAL_PRIMARY_QDOT_EXIT] = self.x_time_derivative_exit.row(row).dot(&d_time);
-        out[LATENT_SURVIVAL_PRIMARY_Q_RIGHT] = self.x_time_right.row(row).dot(&d_time);
-        out[LATENT_SURVIVAL_PRIMARY_MU] = self
-            .x_mean
-            .dot_row_view(row, d_beta_flat.slice(s![slices.mean.clone()]));
-        if let Some(range) = &slices.log_sigma {
-            out[LATENT_SURVIVAL_PRIMARY_LOG_SIGMA] = d_beta_flat[range.start];
-        }
-        out
-    }
-
-    fn joint_block_ranges(&self) -> Vec<std::ops::Range<usize>> {
-        let slices = self.joint_slices();
-        let mut ranges = vec![slices.time.clone(), slices.mean.clone()];
-        if let Some(log_sigma) = slices.log_sigma {
-            ranges.push(log_sigma);
-        }
-        ranges
-    }
-
-    fn add_pullback_primary_gradient(
-        &self,
-        target: &mut Array1<f64>,
-        row: usize,
-        slices: &LatentSurvivalJointSlices,
-        primary_gradient: &Array1<f64>,
-        weight: f64,
-    ) -> Result<(), String> {
-        for (primary_idx, time_vec) in [
-            (LATENT_SURVIVAL_PRIMARY_Q_ENTRY, self.x_time_entry.row(row)),
-            (LATENT_SURVIVAL_PRIMARY_Q_EXIT, self.x_time_exit.row(row)),
-            (
-                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT,
-                self.x_time_derivative_exit.row(row),
-            ),
-            (LATENT_SURVIVAL_PRIMARY_Q_RIGHT, self.x_time_right.row(row)),
-        ] {
-            let scale = checked_weighted_row_value(
-                weight,
-                primary_gradient[primary_idx],
-                row,
-                "primary gradient",
-            )?;
-            if scale == 0.0 {
-                continue;
-            }
-            for i in 0..time_vec.len() {
-                let xi = time_vec[i];
-                if xi != 0.0 {
-                    target[slices.time.start + i] += scale * xi;
-                }
-            }
-        }
-
-        let mean_scale = checked_weighted_row_value(
-            weight,
-            primary_gradient[LATENT_SURVIVAL_PRIMARY_MU],
-            row,
-            "mean gradient",
-        )?;
-        if mean_scale != 0.0 {
-            self.x_mean
-                .axpy_row_into(
-                    row,
-                    mean_scale,
-                    &mut target.slice_mut(s![slices.mean.clone()]),
-                )
-                .map_err(|error| {
-                    format!(
-                        "latent survival mean gradient pullback dimension mismatch: row={row}, mean_slice={:?}, target_len={}, x_mean_cols={}, error={error}",
-                        slices.mean,
-                        target.len(),
-                        self.x_mean.ncols()
-                    )
-                })?;
-        }
-
-        if let Some(log_sigma) = &slices.log_sigma {
-            target[log_sigma.start] += checked_weighted_row_value(
-                weight,
-                primary_gradient[LATENT_SURVIVAL_PRIMARY_LOG_SIGMA],
-                row,
-                "log-sigma gradient",
-            )?;
-        }
-        Ok(())
-    }
-
-    fn add_pullback_primary_hessian(
-        &self,
-        target: &mut Array2<f64>,
-        row: usize,
-        slices: &LatentSurvivalJointSlices,
-        primary_hessian: &Array2<f64>,
-    ) -> Result<(), String> {
-        let time_weights = [
-            primary_hessian[[
-                LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-                LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-            ]],
-            primary_hessian[[
-                LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-                LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-            ]],
-            primary_hessian[[
-                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT,
-                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT,
-            ]],
-            primary_hessian[[
-                LATENT_SURVIVAL_PRIMARY_Q_RIGHT,
-                LATENT_SURVIVAL_PRIMARY_Q_RIGHT,
-            ]],
-        ];
-        let time_cross_weights = [
-            (
-                LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-                LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-                &self.x_time_entry,
-                &self.x_time_exit,
-            ),
-            (
-                LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT,
-                &self.x_time_entry,
-                &self.x_time_derivative_exit,
-            ),
-            (
-                LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT,
-                &self.x_time_exit,
-                &self.x_time_derivative_exit,
-            ),
-            (
-                LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-                LATENT_SURVIVAL_PRIMARY_Q_RIGHT,
-                &self.x_time_entry,
-                &self.x_time_right,
-            ),
-            (
-                LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-                LATENT_SURVIVAL_PRIMARY_Q_RIGHT,
-                &self.x_time_exit,
-                &self.x_time_right,
-            ),
-            (
-                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT,
-                LATENT_SURVIVAL_PRIMARY_Q_RIGHT,
-                &self.x_time_derivative_exit,
-                &self.x_time_right,
-            ),
-        ];
-        {
-            let time_target = &mut target.slice_mut(s![slices.time.clone(), slices.time.clone()]);
-            dense_outer_accumulate(time_target, time_weights[0], self.x_time_entry.row(row));
-            dense_outer_accumulate(time_target, time_weights[1], self.x_time_exit.row(row));
-            dense_outer_accumulate(
-                time_target,
-                time_weights[2],
-                self.x_time_derivative_exit.row(row),
-            );
-            dense_outer_accumulate(time_target, time_weights[3], self.x_time_right.row(row));
-            for (a, b, lhs, rhs) in time_cross_weights {
-                let weight = primary_hessian[[a, b]];
-                if weight == 0.0 {
-                    continue;
-                }
-                dense_symmetric_cross_accumulate(time_target, weight, lhs.row(row), rhs.row(row));
-            }
-        }
-
-        let mean_weight = primary_hessian[[LATENT_SURVIVAL_PRIMARY_MU, LATENT_SURVIVAL_PRIMARY_MU]];
-        self.x_mean
-            .syr_row_into_view(
-                row,
-                mean_weight,
-                target.slice_mut(s![slices.mean.clone(), slices.mean.clone()]),
-            )
-            .map_err(|error| {
-                format!(
-                    "latent survival mean Hessian pullback dimension mismatch: row={row}, mean_slice={:?}, target_dim={:?}, x_mean_cols={}, error={error}",
-                    slices.mean,
-                    target.dim(),
-                    self.x_mean.ncols()
-                )
-            })?;
-
-        let mean_row = self
-            .x_mean
-            .try_row_chunk(row..row + 1)
-            .map_err(|error| {
-                format!(
-                    "latent survival mean pullback row chunk failed: row={row}, x_mean_rows={}, x_mean_cols={}, error={error}",
-                    self.x_mean.nrows(),
-                    self.x_mean.ncols()
-                )
-            })?;
-        let mean_vec = mean_row.row(0);
-        let time_mean_weights = [
-            (LATENT_SURVIVAL_PRIMARY_Q_ENTRY, self.x_time_entry.row(row)),
-            (LATENT_SURVIVAL_PRIMARY_Q_EXIT, self.x_time_exit.row(row)),
-            (
-                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT,
-                self.x_time_derivative_exit.row(row),
-            ),
-            (LATENT_SURVIVAL_PRIMARY_Q_RIGHT, self.x_time_right.row(row)),
-        ];
-        for (primary_idx, time_vec) in time_mean_weights {
-            let weight = primary_hessian[[primary_idx, LATENT_SURVIVAL_PRIMARY_MU]];
-            if weight == 0.0 {
-                continue;
-            }
-            for i in 0..time_vec.len() {
-                let xi = time_vec[i];
-                if xi == 0.0 {
-                    continue;
-                }
-                for j in 0..mean_vec.len() {
-                    let xj = mean_vec[j];
-                    if xj == 0.0 {
-                        continue;
-                    }
-                    target[[slices.time.start + i, slices.mean.start + j]] += weight * xi * xj;
-                    target[[slices.mean.start + j, slices.time.start + i]] += weight * xj * xi;
-                }
-            }
-        }
-
-        if let Some(log_sigma) = &slices.log_sigma {
-            let sigma_idx = log_sigma.start;
-            target[[sigma_idx, sigma_idx]] += primary_hessian[[
-                LATENT_SURVIVAL_PRIMARY_LOG_SIGMA,
-                LATENT_SURVIVAL_PRIMARY_LOG_SIGMA,
-            ]];
-
-            for (primary_idx, time_vec) in [
-                (LATENT_SURVIVAL_PRIMARY_Q_ENTRY, self.x_time_entry.row(row)),
-                (LATENT_SURVIVAL_PRIMARY_Q_EXIT, self.x_time_exit.row(row)),
-                (
-                    LATENT_SURVIVAL_PRIMARY_QDOT_EXIT,
-                    self.x_time_derivative_exit.row(row),
-                ),
-                (LATENT_SURVIVAL_PRIMARY_Q_RIGHT, self.x_time_right.row(row)),
-            ] {
-                let weight = primary_hessian[[primary_idx, LATENT_SURVIVAL_PRIMARY_LOG_SIGMA]];
-                if weight == 0.0 {
-                    continue;
-                }
-                for i in 0..time_vec.len() {
-                    let xi = time_vec[i];
-                    if xi == 0.0 {
-                        continue;
-                    }
-                    target[[slices.time.start + i, sigma_idx]] += weight * xi;
-                    target[[sigma_idx, slices.time.start + i]] += weight * xi;
-                }
-            }
-
-            let mean_sigma_weight = primary_hessian[[
-                LATENT_SURVIVAL_PRIMARY_MU,
-                LATENT_SURVIVAL_PRIMARY_LOG_SIGMA,
-            ]];
-            if mean_sigma_weight != 0.0 {
-                for j in 0..mean_vec.len() {
-                    let xj = mean_vec[j];
-                    if xj == 0.0 {
-                        continue;
-                    }
-                    target[[slices.mean.start + j, sigma_idx]] += mean_sigma_weight * xj;
-                    target[[sigma_idx, slices.mean.start + j]] += mean_sigma_weight * xj;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn evaluate_exact_newton_joint_gradient_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<(f64, Array1<f64>), String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
-        let q_right = self.time_q_right(block_states)?;
-        let sigma = self.latent_sd(block_states)?;
-        let slices = self.joint_slices();
-        let include_log_sigma = slices.log_sigma.is_some();
-        let total = slices.total;
-        let acc = deterministic_latent_survival_row_reduction(
-            self.event_target.len(),
-            || LatentSurvivalJointGradientAccum {
-                ll: CompensatedRowSum::default(),
-                gradient: Array1::<f64>::zeros(total),
-            },
-            |row_idx, acc| {
-                let wi = weights.at(row_idx);
-                if wi == 0.0 {
-                    return Ok(());
-                }
-                let row = self.build_row_at(
-                    row_idx,
-                    q_entry[row_idx],
-                    q_exit[row_idx],
-                    qdot_exit[row_idx],
-                    q_right[row_idx],
-                )?;
-                let point = LatentSurvivalPrimaryPoint {
-                    q_entry: q_entry[row_idx],
-                    q_exit: q_exit[row_idx],
-                    qdot_exit: qdot_exit[row_idx],
-                    q_right: q_right[row_idx],
-                    mu: mu[row_idx],
-                    sigma,
-                };
-                let (row_ll, primary_gradient, _) = latent_survival_row_primary_gradient_hessian(
-                    &self.quadctx,
-                    &row,
-                    point,
-                    include_log_sigma,
-                )?;
-                acc.ll.add(checked_weighted_row_value(
-                    wi,
-                    row_ll,
-                    row_idx,
-                    "log likelihood",
-                )?);
-                self.add_pullback_primary_gradient(
-                    &mut acc.gradient,
-                    row_idx,
-                    &slices,
-                    &primary_gradient,
-                    wi,
-                )?;
-                Ok(())
-            },
-            |total_acc, chunk_acc| {
-                total_acc.ll.add(chunk_acc.ll.value());
-                total_acc.gradient += &chunk_acc.gradient;
-            },
-        )?;
-        let ll = require_finite_likelihood_scalar(acc.ll.value(), "log likelihood")?;
-        require_finite_likelihood_vector(&acc.gradient, "gradient")?;
-        Ok((ll, acc.gradient))
-    }
-
-    /// Block-diagonal-only pullback: writes only time-time, mean-mean, and
-    /// log_sigma-log_sigma rowwise contributions into per-block targets.
-    /// Used by `evaluate()` to populate per-block working sets without ever
-    /// materializing the cross blocks the inner solver does not consume.
-    fn add_pullback_primary_block_diagonals(
-        &self,
-        row: usize,
-        primary_hessian: &Array2<f64>,
-        time_target: &mut Array2<f64>,
-        mean_target: &mut Array2<f64>,
-        log_sigma_target: Option<&mut Array2<f64>>,
-    ) -> Result<(), String> {
-        let h = primary_hessian;
-        // Time block: 4 squared rows (entry/exit/qdot/right) + 6 symmetric
-        // crosses. The interval right-boundary functional `q_right` shares the
-        // time-block coefficients, so it accumulates into the same time target.
-        dense_outer_accumulate(
-            time_target,
-            h[[
-                LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-                LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-            ]],
-            self.x_time_entry.row(row),
-        );
-        dense_outer_accumulate(
-            time_target,
-            h[[
-                LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-                LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-            ]],
-            self.x_time_exit.row(row),
-        );
-        dense_outer_accumulate(
-            time_target,
-            h[[
-                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT,
-                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT,
-            ]],
-            self.x_time_derivative_exit.row(row),
-        );
-        dense_outer_accumulate(
-            time_target,
-            h[[
-                LATENT_SURVIVAL_PRIMARY_Q_RIGHT,
-                LATENT_SURVIVAL_PRIMARY_Q_RIGHT,
-            ]],
-            self.x_time_right.row(row),
-        );
-        for (a, b, lhs, rhs) in [
-            (
-                LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-                LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-                &self.x_time_entry,
-                &self.x_time_exit,
-            ),
-            (
-                LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT,
-                &self.x_time_entry,
-                &self.x_time_derivative_exit,
-            ),
-            (
-                LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT,
-                &self.x_time_exit,
-                &self.x_time_derivative_exit,
-            ),
-            (
-                LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-                LATENT_SURVIVAL_PRIMARY_Q_RIGHT,
-                &self.x_time_entry,
-                &self.x_time_right,
-            ),
-            (
-                LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-                LATENT_SURVIVAL_PRIMARY_Q_RIGHT,
-                &self.x_time_exit,
-                &self.x_time_right,
-            ),
-            (
-                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT,
-                LATENT_SURVIVAL_PRIMARY_Q_RIGHT,
-                &self.x_time_derivative_exit,
-                &self.x_time_right,
-            ),
-        ] {
-            let weight = h[[a, b]];
-            if weight == 0.0 {
-                continue;
-            }
-            dense_symmetric_cross_accumulate(time_target, weight, lhs.row(row), rhs.row(row));
-        }
-        // Mean block.
-        let mean_weight = h[[LATENT_SURVIVAL_PRIMARY_MU, LATENT_SURVIVAL_PRIMARY_MU]];
-        self.x_mean
-            .syr_row_into_view(row, mean_weight, mean_target.view_mut())
-            .map_err(|error| {
-                format!(
-                    "latent survival mean block-diagonal pullback dimension mismatch: row={row}, mean_target_dim={:?}, x_mean_cols={}, error={error}",
-                    mean_target.dim(),
-                    self.x_mean.ncols()
-                )
-            })?;
-        // Log-σ block (scalar).
-        if let Some(target) = log_sigma_target {
-            target[[0, 0]] += h[[
-                LATENT_SURVIVAL_PRIMARY_LOG_SIGMA,
-                LATENT_SURVIVAL_PRIMARY_LOG_SIGMA,
-            ]];
-        }
-        Ok(())
-    }
-
-    /// Block-diagonal evaluator used by `evaluate()`. Returns the per-row
-    /// log-likelihood, the joint gradient (sliced into block gradients by
-    /// the caller), and the three per-block diagonal Hessians without ever
-    /// materializing the full joint matrix.
-    fn evaluate_exact_newton_block_diagonals(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<
-        (
-            f64,
-            Array1<f64>,
-            Array2<f64>,
-            Array2<f64>,
-            Option<Array2<f64>>,
-        ),
-        String,
-    > {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
-        let q_right = self.time_q_right(block_states)?;
-        let sigma = self.latent_sd(block_states)?;
-        let slices = self.joint_slices();
-        let include_log_sigma = slices.log_sigma.is_some();
-        let mut ll = CompensatedRowSum::default();
-        let mut gradient = Array1::<f64>::zeros(slices.total);
-        let p_time = slices.time.len();
-        let p_mean = slices.mean.len();
-        let mut hess_time = Array2::<f64>::zeros((p_time, p_time));
-        let mut hess_mean = Array2::<f64>::zeros((p_mean, p_mean));
-        let mut hess_log_sigma = if include_log_sigma {
-            Some(Array2::<f64>::zeros((1, 1)))
-        } else {
-            None
-        };
-        for row_idx in 0..self.event_target.len() {
-            let wi = weights.at(row_idx);
-            if wi == 0.0 {
-                continue;
-            }
-            let row = self.build_row_at(
-                row_idx,
-                q_entry[row_idx],
-                q_exit[row_idx],
-                qdot_exit[row_idx],
-                q_right[row_idx],
-            )?;
-            let (row_ll, primary_gradient, primary_hessian) =
-                latent_survival_row_primary_gradient_hessian(
-                    &self.quadctx,
-                    &row,
-                    LatentSurvivalPrimaryPoint {
-                        q_entry: q_entry[row_idx],
-                        q_exit: q_exit[row_idx],
-                        qdot_exit: qdot_exit[row_idx],
-                        q_right: q_right[row_idx],
-                        mu: mu[row_idx],
-                        sigma,
-                    },
-                    include_log_sigma,
-                )?;
-            ll.add(checked_weighted_row_value(
-                wi,
-                row_ll,
-                row_idx,
-                "log likelihood",
-            )?);
-            self.add_pullback_primary_gradient(
-                &mut gradient,
-                row_idx,
-                &slices,
-                &primary_gradient,
-                wi,
-            )?;
-            let weighted_primary_hessian =
-                checked_weighted_row_matrix(wi, &primary_hessian, row_idx, "primary Hessian")?;
-            self.add_pullback_primary_block_diagonals(
-                row_idx,
-                &weighted_primary_hessian,
-                &mut hess_time,
-                &mut hess_mean,
-                hess_log_sigma.as_mut(),
-            )?;
-        }
-        let ll = require_finite_likelihood_scalar(ll.value(), "log likelihood")?;
-        require_finite_likelihood_vector(&gradient, "gradient")?;
-        require_finite_likelihood_matrix(&hess_time, "time Hessian")?;
-        require_finite_likelihood_matrix(&hess_mean, "mean Hessian")?;
-        if let Some(hessian) = hess_log_sigma.as_ref() {
-            require_finite_likelihood_matrix(hessian, "log-sigma Hessian")?;
-        }
-        Ok((ll, gradient, hess_time, hess_mean, hess_log_sigma))
-    }
-
-    fn evaluate_exact_newton_joint_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<(f64, Array1<f64>, Array2<f64>), String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
-        let q_right = self.time_q_right(block_states)?;
-        let sigma = self.latent_sd(block_states)?;
-        let slices = self.joint_slices();
-        let include_log_sigma = slices.log_sigma.is_some();
-        let total = slices.total;
-        let acc = deterministic_latent_survival_row_reduction(
-            self.event_target.len(),
-            || LatentSurvivalJointDenseAccum {
-                ll: CompensatedRowSum::default(),
-                gradient: Array1::<f64>::zeros(total),
-                hessian: Array2::<f64>::zeros((total, total)),
-            },
-            |row_idx, acc| {
-                let wi = weights.at(row_idx);
-                if wi == 0.0 {
-                    return Ok(());
-                }
-                let row = self.build_row_at(
-                    row_idx,
-                    q_entry[row_idx],
-                    q_exit[row_idx],
-                    qdot_exit[row_idx],
-                    q_right[row_idx],
-                )?;
-                let (row_ll, primary_gradient, primary_hessian) =
-                    latent_survival_row_primary_gradient_hessian(
-                        &self.quadctx,
-                        &row,
-                        LatentSurvivalPrimaryPoint {
-                            q_entry: q_entry[row_idx],
-                            q_exit: q_exit[row_idx],
-                            qdot_exit: qdot_exit[row_idx],
-                            q_right: q_right[row_idx],
-                            mu: mu[row_idx],
-                            sigma,
-                        },
-                        include_log_sigma,
-                    )?;
-                acc.ll.add(checked_weighted_row_value(
-                    wi,
-                    row_ll,
-                    row_idx,
-                    "log likelihood",
-                )?);
-                self.add_pullback_primary_gradient(
-                    &mut acc.gradient,
-                    row_idx,
-                    &slices,
-                    &primary_gradient,
-                    wi,
-                )?;
-                let weighted_primary_hessian =
-                    checked_weighted_row_matrix(wi, &primary_hessian, row_idx, "primary Hessian")?;
-                self.add_pullback_primary_hessian(
-                    &mut acc.hessian,
-                    row_idx,
-                    &slices,
-                    &weighted_primary_hessian,
-                )?;
-                Ok(())
-            },
-            |total_acc, chunk_acc| {
-                total_acc.ll.add(chunk_acc.ll.value());
-                total_acc.gradient += &chunk_acc.gradient;
-                total_acc.hessian += &chunk_acc.hessian;
-            },
-        )?;
-        let ll = require_finite_likelihood_scalar(acc.ll.value(), "log likelihood")?;
-        require_finite_likelihood_vector(&acc.gradient, "gradient")?;
-        require_finite_likelihood_matrix(&acc.hessian, "Hessian")?;
-        Ok((ll, acc.gradient, acc.hessian))
-    }
-
-    fn exact_newton_joint_hessian_directional_derivative_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
-        let q_right = self.time_q_right(block_states)?;
-        let sigma = self.latent_sd(block_states)?;
-        let slices = self.joint_slices();
-        if d_beta_flat.len() != slices.total {
-            return Err(format!(
-                "latent survival joint dH direction length mismatch: got {}, expected {}",
-                d_beta_flat.len(),
-                slices.total
-            ));
-        }
-        let include_log_sigma = slices.log_sigma.is_some();
-        let total = slices.total;
-        let acc = deterministic_latent_survival_row_reduction(
-            self.event_target.len(),
-            || LatentSurvivalDenseHessianAccum {
-                hessian: Array2::<f64>::zeros((total, total)),
-            },
-            |row_idx, acc| {
-                let wi = weights.at(row_idx);
-                if wi == 0.0 {
-                    return Ok(());
-                }
-                let row = self.build_row_at(
-                    row_idx,
-                    q_entry[row_idx],
-                    q_exit[row_idx],
-                    qdot_exit[row_idx],
-                    q_right[row_idx],
-                )?;
-                let direction = self.row_primary_direction_from_flat(row_idx, &slices, d_beta_flat);
-                let third = latent_survival_row_primary_third_contracted(
-                    &self.quadctx,
-                    &row,
-                    LatentSurvivalPrimaryPoint {
-                        q_entry: q_entry[row_idx],
-                        q_exit: q_exit[row_idx],
-                        qdot_exit: qdot_exit[row_idx],
-                        q_right: q_right[row_idx],
-                        mu: mu[row_idx],
-                        sigma,
-                    },
-                    &direction,
-                    include_log_sigma,
-                )?;
-                let weighted_third =
-                    checked_weighted_row_matrix(wi, &third, row_idx, "contracted third")?;
-                self.add_pullback_primary_hessian(
-                    &mut acc.hessian,
-                    row_idx,
-                    &slices,
-                    &weighted_third,
-                )?;
-                Ok(())
-            },
-            |total_acc, chunk_acc| {
-                total_acc.hessian += &chunk_acc.hessian;
-            },
-        )?;
-        require_finite_likelihood_matrix(&acc.hessian, "directional Hessian derivative")?;
-        Ok(acc.hessian)
-    }
-
-    /// Every canonical-axis first directional derivative of the joint Hessian,
-    /// `Hdot[e_a]` for `a = 0..p`, with one row lift per primary instead of one
-    /// full row pass per axis (#2714).
-    ///
-    /// The per-axis route, `exact_newton_joint_hessian_directional_derivative_dense`
-    /// called `p` times, rebuilds every row's kernel bundles and runs a one-seed
-    /// third-order lift along `X_i e_a` on each pass, and that sweep is what the
-    /// joint-Newton Jeffreys term reads on every cycle. The lift is linear in its
-    /// seed and `X_i e_a` only combines the row's primary axes, so each row lifts
-    /// once along every primary `e_γ` its design touches, and every axis closes as
-    ///
-    /// ```text
-    ///   Hdot[e_a]_i = X_iᵀ (Σ_γ (X_i e_a)_γ T_{i,γ}) X_i
-    /// ```
-    ///
-    /// through the same chunked pullback reduction the per-axis route runs. The
-    /// lifts are held per row (at most six `6×6` matrices) and the axes are
-    /// reduced one at a time, so in-flight memory is `O(n + p²)` per axis on top
-    /// of the `p³` result rather than a `p³` accumulator per chunk.
-    fn exact_newton_joint_hessian_directional_derivative_all_axes_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Vec<Array2<f64>>, String> {
-        let include_log_sigma = self.joint_slices().log_sigma.is_some();
-        self.joint_hessian_axes_from_primary_lifts(block_states, "contracted third", |lift| {
-            latent_survival_row_primary_third_contracted(
-                &self.quadctx,
-                lift.row,
-                lift.point,
-                lift.primary,
-                include_log_sigma,
-            )
-            .map_err(String::from)
-        })
-    }
-
-    /// `{D³H[u, v, e_a]}` over every coefficient axis, the third information
-    /// derivative an armed Jeffreys term's exact outer Hessian reads (#2677). The
-    /// row kernel is linear in its third seed, so the axes close as the first
-    /// derivative's do, from one three-seed lift along `(X_i u, X_i v, e_γ)` per
-    /// touched primary.
-    fn exact_newton_joint_hessian_third_directional_derivative_all_axes_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Vec<Array2<f64>>, String> {
-        let slices = self.joint_slices();
-        if d_beta_u_flat.len() != slices.total || d_beta_v_flat.len() != slices.total {
-            return Err(format!(
-                "latent survival joint d3H direction length mismatch: got {} and {}, expected {}",
-                d_beta_u_flat.len(),
-                d_beta_v_flat.len(),
-                slices.total
-            ));
-        }
-        let include_log_sigma = slices.log_sigma.is_some();
-        self.joint_hessian_axes_from_primary_lifts(block_states, "contracted fifth", |lift| {
-            let direction_u =
-                self.row_primary_direction_from_flat(lift.row_idx, &slices, d_beta_u_flat);
-            let direction_v =
-                self.row_primary_direction_from_flat(lift.row_idx, &slices, d_beta_v_flat);
-            latent_survival_row_primary_fifth_contracted(
-                &self.quadctx,
-                lift.row,
-                lift.point,
-                &direction_u,
-                &direction_v,
-                lift.primary,
-                include_log_sigma,
-            )
-            .map_err(String::from)
-        })
-    }
-
-    /// Every canonical axis `e_a` of a joint-Hessian derivative whose row kernel is
-    /// linear in one primary seed, from one lift per row along every primary `e_γ`
-    /// its design touches:
-    ///
-    /// ```text
-    ///   D[e_a]_i = X_iᵀ (Σ_γ (X_i e_a)_γ F_{i,γ}) X_i
-    /// ```
-    ///
-    /// `lift` returns the row kernel `F_{i,γ}`; `channel` names it in refusals.
-    fn joint_hessian_axes_from_primary_lifts(
-        &self,
-        block_states: &[ParameterBlockState],
-        channel: &str,
-        lift: impl Fn(LatentSurvivalPrimaryLift<'_>) -> Result<Array2<f64>, String> + Sync,
-    ) -> Result<Vec<Array2<f64>>, String> {
-        use rayon::iter::{IntoParallelIterator, ParallelIterator};
-
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
-        let q_right = self.time_q_right(block_states)?;
-        let sigma = self.latent_sd(block_states)?;
-        let slices = self.joint_slices();
-        let include_log_sigma = slices.log_sigma.is_some();
-        let live_primaries = if include_log_sigma {
-            LATENT_SURVIVAL_PRIMARY_DIM
-        } else {
-            LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
-        };
-        let total = slices.total;
-        let unit = |index: usize, len: usize| {
-            let mut axis = Array1::<f64>::zeros(len);
-            axis[index] = 1.0;
-            axis
-        };
-        let row_lifts: Vec<Option<Vec<Option<Array2<f64>>>>> = (0..self.event_target.len())
-            .into_par_iter()
-            .map(|row_idx| -> Result<Option<Vec<Option<Array2<f64>>>>, String> {
-                if weights.at(row_idx) == 0.0 {
-                    return Ok(None);
-                }
-                // A primary is read by some axis exactly when its design row is
-                // nonzero; the mean and log-sigma primaries are read whenever
-                // their blocks exist.
-                let mut touched = [false; LATENT_SURVIVAL_PRIMARY_DIM];
-                touched[LATENT_SURVIVAL_PRIMARY_Q_ENTRY] =
-                    self.x_time_entry.row(row_idx).iter().any(|&value| value != 0.0);
-                touched[LATENT_SURVIVAL_PRIMARY_Q_EXIT] =
-                    self.x_time_exit.row(row_idx).iter().any(|&value| value != 0.0);
-                touched[LATENT_SURVIVAL_PRIMARY_QDOT_EXIT] = self
-                    .x_time_derivative_exit
-                    .row(row_idx)
-                    .iter()
-                    .any(|&value| value != 0.0);
-                touched[LATENT_SURVIVAL_PRIMARY_Q_RIGHT] =
-                    self.x_time_right.row(row_idx).iter().any(|&value| value != 0.0);
-                touched[LATENT_SURVIVAL_PRIMARY_MU] = !slices.mean.is_empty();
-                touched[LATENT_SURVIVAL_PRIMARY_LOG_SIGMA] = include_log_sigma;
-                let row = self.build_row_at(
-                    row_idx,
-                    q_entry[row_idx],
-                    q_exit[row_idx],
-                    qdot_exit[row_idx],
-                    q_right[row_idx],
-                )?;
-                let point = LatentSurvivalPrimaryPoint {
-                    q_entry: q_entry[row_idx],
-                    q_exit: q_exit[row_idx],
-                    qdot_exit: qdot_exit[row_idx],
-                    q_right: q_right[row_idx],
-                    mu: mu[row_idx],
-                    sigma,
-                };
-                let lifts = (0..live_primaries)
-                    .map(|gamma| -> Result<Option<Array2<f64>>, String> {
-                        if !touched[gamma] {
-                            return Ok(None);
-                        }
-                        lift(LatentSurvivalPrimaryLift {
-                            row_idx,
-                            row: &row,
-                            point,
-                            primary: &unit(gamma, LATENT_SURVIVAL_PRIMARY_DIM),
-                        })
-                        .map(Some)
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                Ok(Some(lifts))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-
-        let axis_quantity = format!("{channel} Hessian axis derivative");
-        let mut axes = Vec::with_capacity(total);
-        for axis_index in 0..total {
-            let axis = unit(axis_index, total);
-            let acc = deterministic_latent_survival_row_reduction(
-                self.event_target.len(),
-                || LatentSurvivalDenseHessianAccum {
-                    hessian: Array2::<f64>::zeros((total, total)),
-                },
-                |row_idx, acc| {
-                    let Some(lifts) = row_lifts[row_idx].as_ref() else {
-                        return Ok(());
-                    };
-                    let direction = self.row_primary_direction_from_flat(row_idx, &slices, &axis);
-                    let mut combined = Array2::<f64>::zeros((
-                        LATENT_SURVIVAL_PRIMARY_DIM,
-                        LATENT_SURVIVAL_PRIMARY_DIM,
-                    ));
-                    for (&component, kernel) in direction.iter().zip(lifts.iter()) {
-                        if component == 0.0 {
-                            continue;
-                        }
-                        let kernel = kernel.as_ref().ok_or_else(|| {
-                            format!(
-                                "latent survival all-axes {channel}: row {row_idx} reads a primary \
-                                 whose design row was classified as untouched"
-                            )
-                        })?;
-                        combined.scaled_add(component, kernel);
-                    }
-                    let weighted = checked_weighted_row_matrix(
-                        weights.at(row_idx),
-                        &combined,
-                        row_idx,
-                        channel,
-                    )?;
-                    self.add_pullback_primary_hessian(
-                        &mut acc.hessian,
-                        row_idx,
-                        &slices,
-                        &weighted,
-                    )?;
-                    Ok(())
-                },
-                |total_acc, chunk_acc| {
-                    total_acc.hessian += &chunk_acc.hessian;
-                },
-            )?;
-            require_finite_likelihood_matrix(&acc.hessian, &axis_quantity)?;
-            axes.push(acc.hessian);
-        }
-        Ok(axes)
-    }
-
-    fn exact_newton_joint_hessian_second_directional_derivative_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
-        let q_right = self.time_q_right(block_states)?;
-        let sigma = self.latent_sd(block_states)?;
-        let slices = self.joint_slices();
-        if d_beta_u_flat.len() != slices.total || d_beta_v_flat.len() != slices.total {
-            return Err(format!(
-                "latent survival joint d2H direction length mismatch: got {} and {}, expected {}",
-                d_beta_u_flat.len(),
-                d_beta_v_flat.len(),
-                slices.total
-            ));
-        }
-        let include_log_sigma = slices.log_sigma.is_some();
-        let total = slices.total;
-        let acc = deterministic_latent_survival_row_reduction(
-            self.event_target.len(),
-            || LatentSurvivalDenseHessianAccum {
-                hessian: Array2::<f64>::zeros((total, total)),
-            },
-            |row_idx, acc| {
-                let wi = weights.at(row_idx);
-                if wi == 0.0 {
-                    return Ok(());
-                }
-                let row = self.build_row_at(
-                    row_idx,
-                    q_entry[row_idx],
-                    q_exit[row_idx],
-                    qdot_exit[row_idx],
-                    q_right[row_idx],
-                )?;
-                let direction_u =
-                    self.row_primary_direction_from_flat(row_idx, &slices, d_beta_u_flat);
-                let direction_v =
-                    self.row_primary_direction_from_flat(row_idx, &slices, d_beta_v_flat);
-                let fourth = latent_survival_row_primary_fourth_contracted(
-                    &self.quadctx,
-                    &row,
-                    LatentSurvivalPrimaryPoint {
-                        q_entry: q_entry[row_idx],
-                        q_exit: q_exit[row_idx],
-                        qdot_exit: qdot_exit[row_idx],
-                        q_right: q_right[row_idx],
-                        mu: mu[row_idx],
-                        sigma,
-                    },
-                    &direction_u,
-                    &direction_v,
-                    include_log_sigma,
-                )?;
-                let weighted_fourth =
-                    checked_weighted_row_matrix(wi, &fourth, row_idx, "contracted fourth")?;
-                self.add_pullback_primary_hessian(
-                    &mut acc.hessian,
-                    row_idx,
-                    &slices,
-                    &weighted_fourth,
-                )?;
-                Ok(())
-            },
-            |total_acc, chunk_acc| {
-                total_acc.hessian += &chunk_acc.hessian;
-            },
-        )?;
-        require_finite_likelihood_matrix(&acc.hessian, "second directional Hessian derivative")?;
-        Ok(acc.hessian)
-    }
-
-    /// The row direction of baseline-chart axis `axis`. The chart moves only the
-    /// four additive time offsets, so `∂q_i/∂θ_axis` is a primary vector with no
-    /// mean or log-σ component (#2714).
-    fn baseline_theta_row_direction(
-        rows: &crate::survival::construction::LatentSurvivalOffsetGeometry,
-        row: usize,
-        axis: usize,
-    ) -> Array1<f64> {
-        let mut direction = Array1::<f64>::zeros(LATENT_SURVIVAL_PRIMARY_DIM);
-        direction[LATENT_SURVIVAL_PRIMARY_Q_ENTRY] = rows.offset_entry_theta[[row, axis]];
-        direction[LATENT_SURVIVAL_PRIMARY_Q_EXIT] = rows.offset_exit_theta[[row, axis]];
-        direction[LATENT_SURVIVAL_PRIMARY_QDOT_EXIT] =
-            rows.derivative_offset_exit_theta[[row, axis]];
-        direction[LATENT_SURVIVAL_PRIMARY_Q_RIGHT] = rows.offset_right_theta[[row, axis]];
-        direction
-    }
-
     /// The baseline-chart axis a hyper coordinate addresses (#2714).
     pub(crate) fn baseline_theta_family_axis(
         &self,
@@ -4465,692 +3403,6 @@ impl LatentSurvivalFamily {
     ) -> Result<(Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>, usize), String>
     {
         latent_baseline_theta_family_axis(self.baseline_theta_rows.as_ref(), hyper_layout, psi_index)
-    }
-
-    /// Fixed-β first-order terms of baseline-chart axis `axis` (#2714):
-    ///
-    /// ```text
-    ///   V_θ = −Σ_i w_i ∇ℓ_i·d_i,
-    ///   g_θ = Σ_i w_i X_iᵀ (−∇²ℓ_i d_i),
-    ///   H_θ = Σ_i w_i X_iᵀ (−∇³ℓ_i[d_i]) X_i,
-    /// ```
-    ///
-    /// with `d_i = ∂q_i/∂θ` the row's offset direction. The Jeffreys information
-    /// is the observed Hessian, so `H_θ` is also its explicit θ-derivative.
-    fn baseline_theta_psi_terms_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-        rows: &crate::survival::construction::LatentSurvivalOffsetGeometry,
-        axis: usize,
-    ) -> Result<gam_problem::ExactNewtonJointPsiTerms, String> {
-        if rows
-            .unloaded
-            .as_ref()
-            .is_some_and(|unloaded| unloaded.axis == axis)
-        {
-            return self.unloaded_scale_psi_terms_dense(block_states);
-        }
-        struct BaselinePsiAccum {
-            objective: CompensatedRowSum,
-            score: Array1<f64>,
-            hessian: Array2<f64>,
-        }
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
-        let q_right = self.time_q_right(block_states)?;
-        let sigma = self.latent_sd(block_states)?;
-        let slices = self.joint_slices();
-        let include_log_sigma = slices.log_sigma.is_some();
-        let total = slices.total;
-        if axis >= rows.theta.len() || rows.offset_exit_theta.nrows() != self.event_target.len() {
-            return Err(format!(
-                "latent survival baseline psi axis {axis} is outside a {}-coordinate chart realized over {} rows for {} observations",
-                rows.theta.len(),
-                rows.offset_exit_theta.nrows(),
-                self.event_target.len()
-            ));
-        }
-        let acc = deterministic_latent_survival_row_reduction(
-            self.event_target.len(),
-            || BaselinePsiAccum {
-                objective: CompensatedRowSum::default(),
-                score: Array1::<f64>::zeros(total),
-                hessian: Array2::<f64>::zeros((total, total)),
-            },
-            |row_idx, acc| {
-                let wi = weights.at(row_idx);
-                if wi == 0.0 {
-                    return Ok(());
-                }
-                let row = self.build_row_at(
-                    row_idx,
-                    q_entry[row_idx],
-                    q_exit[row_idx],
-                    qdot_exit[row_idx],
-                    q_right[row_idx],
-                )?;
-                let direction = Self::baseline_theta_row_direction(rows, row_idx, axis);
-                let (gradient, neg_hessian, neg_third) =
-                    latent_survival_row_primary_one_seed_channels(
-                        &self.quadctx,
-                        &row,
-                        LatentSurvivalPrimaryPoint {
-                            q_entry: q_entry[row_idx],
-                            q_exit: q_exit[row_idx],
-                            qdot_exit: qdot_exit[row_idx],
-                            q_right: q_right[row_idx],
-                            mu: mu[row_idx],
-                            sigma,
-                        },
-                        &direction,
-                        include_log_sigma,
-                    )?;
-                acc.objective.add(checked_weighted_row_value(
-                    wi,
-                    -gradient.dot(&direction),
-                    row_idx,
-                    "baseline psi objective",
-                )?);
-                self.add_pullback_primary_gradient(
-                    &mut acc.score,
-                    row_idx,
-                    &slices,
-                    &neg_hessian.dot(&direction),
-                    wi,
-                )?;
-                let weighted_third =
-                    checked_weighted_row_matrix(wi, &neg_third, row_idx, "baseline psi third")?;
-                self.add_pullback_primary_hessian(
-                    &mut acc.hessian,
-                    row_idx,
-                    &slices,
-                    &weighted_third,
-                )?;
-                Ok(())
-            },
-            |total_acc, chunk_acc| {
-                total_acc.objective.add(chunk_acc.objective.value());
-                total_acc.score += &chunk_acc.score;
-                total_acc.hessian += &chunk_acc.hessian;
-            },
-        )?;
-        let objective_psi =
-            require_finite_likelihood_scalar(acc.objective.value(), "baseline psi objective")?;
-        require_finite_likelihood_vector(&acc.score, "baseline psi score")?;
-        require_finite_likelihood_matrix(&acc.hessian, "baseline psi information derivative")?;
-        Ok(gam_problem::ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi: acc.score,
-            hessian_psi: acc.hessian,
-            hessian_psi_operator: None,
-        })
-    }
-
-    /// `D_β H_θ[u] = Σ_i w_i X_iᵀ (−∇⁴ℓ_i[d_i, X_i u]) X_i` for baseline-chart
-    /// axis `axis` (#2714): the mixed information derivative the explicit
-    /// Jeffreys score and curvature read along every coefficient axis.
-    fn baseline_theta_hessian_directional_derivative_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-        rows: &crate::survival::construction::LatentSurvivalOffsetGeometry,
-        axis: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        if rows
-            .unloaded
-            .as_ref()
-            .is_some_and(|unloaded| unloaded.axis == axis)
-        {
-            return self.unloaded_scale_hessian_directional_derivative_dense(
-                block_states,
-                d_beta_flat,
-            );
-        }
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
-        let q_right = self.time_q_right(block_states)?;
-        let sigma = self.latent_sd(block_states)?;
-        let slices = self.joint_slices();
-        if d_beta_flat.len() != slices.total || axis >= rows.theta.len() {
-            return Err(format!(
-                "latent survival baseline psi-Hessian derivative: direction length {} against {} coefficients, axis {axis} of {}",
-                d_beta_flat.len(),
-                slices.total,
-                rows.theta.len()
-            ));
-        }
-        let include_log_sigma = slices.log_sigma.is_some();
-        let total = slices.total;
-        let acc = deterministic_latent_survival_row_reduction(
-            self.event_target.len(),
-            || LatentSurvivalDenseHessianAccum {
-                hessian: Array2::<f64>::zeros((total, total)),
-            },
-            |row_idx, acc| {
-                let wi = weights.at(row_idx);
-                if wi == 0.0 {
-                    return Ok(());
-                }
-                let row = self.build_row_at(
-                    row_idx,
-                    q_entry[row_idx],
-                    q_exit[row_idx],
-                    qdot_exit[row_idx],
-                    q_right[row_idx],
-                )?;
-                let direction_theta = Self::baseline_theta_row_direction(rows, row_idx, axis);
-                let direction_beta =
-                    self.row_primary_direction_from_flat(row_idx, &slices, d_beta_flat);
-                let fourth = latent_survival_row_primary_fourth_contracted(
-                    &self.quadctx,
-                    &row,
-                    LatentSurvivalPrimaryPoint {
-                        q_entry: q_entry[row_idx],
-                        q_exit: q_exit[row_idx],
-                        qdot_exit: qdot_exit[row_idx],
-                        q_right: q_right[row_idx],
-                        mu: mu[row_idx],
-                        sigma,
-                    },
-                    &direction_theta,
-                    &direction_beta,
-                    include_log_sigma,
-                )?;
-                let weighted_fourth =
-                    checked_weighted_row_matrix(wi, &fourth, row_idx, "baseline psi fourth")?;
-                self.add_pullback_primary_hessian(
-                    &mut acc.hessian,
-                    row_idx,
-                    &slices,
-                    &weighted_fourth,
-                )?;
-                Ok(())
-            },
-            |total_acc, chunk_acc| {
-                total_acc.hessian += &chunk_acc.hessian;
-            },
-        )?;
-        require_finite_likelihood_matrix(
-            &acc.hessian,
-            "baseline psi information second derivative",
-        )?;
-        Ok(acc.hessian)
-    }
-
-    /// Fixed-β first-order terms of the background-scale axis `ln m` of a
-    /// loaded/unloaded chart (#2714). With `φ_i = ∂ℓ_i/∂ln m`
-    /// ([`latent_survival_row_unloaded_scale_jet`]):
-    ///
-    /// ```text
-    ///   V_θ = −Σ_i w_i φ_i,   g_θ = −Σ_i w_i X_iᵀ ∇φ_i,   H_θ = −Σ_i w_i X_iᵀ ∇²φ_i X_i.
-    /// ```
-    fn unloaded_scale_psi_terms_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<gam_problem::ExactNewtonJointPsiTerms, String> {
-        struct UnloadedPsiAccum {
-            objective: CompensatedRowSum,
-            score: Array1<f64>,
-            hessian: Array2<f64>,
-        }
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
-        let q_right = self.time_q_right(block_states)?;
-        let sigma = self.latent_sd(block_states)?;
-        let slices = self.joint_slices();
-        let include_log_sigma = slices.log_sigma.is_some();
-        let total = slices.total;
-        let acc = deterministic_latent_survival_row_reduction(
-            self.event_target.len(),
-            || UnloadedPsiAccum {
-                objective: CompensatedRowSum::default(),
-                score: Array1::<f64>::zeros(total),
-                hessian: Array2::<f64>::zeros((total, total)),
-            },
-            |row_idx, acc| {
-                let wi = weights.at(row_idx);
-                if wi == 0.0 {
-                    return Ok(());
-                }
-                let row = self.build_row_at(
-                    row_idx,
-                    q_entry[row_idx],
-                    q_exit[row_idx],
-                    qdot_exit[row_idx],
-                    q_right[row_idx],
-                )?;
-                let (value, gradient, hessian) = latent_survival_row_unloaded_scale_channels(
-                    &self.quadctx,
-                    &row,
-                    LatentSurvivalPrimaryPoint {
-                        q_entry: q_entry[row_idx],
-                        q_exit: q_exit[row_idx],
-                        qdot_exit: qdot_exit[row_idx],
-                        q_right: q_right[row_idx],
-                        mu: mu[row_idx],
-                        sigma,
-                    },
-                    include_log_sigma,
-                )?;
-                acc.objective.add(checked_weighted_row_value(
-                    wi,
-                    -value,
-                    row_idx,
-                    "background-scale psi objective",
-                )?);
-                self.add_pullback_primary_gradient(
-                    &mut acc.score,
-                    row_idx,
-                    &slices,
-                    &(-&gradient),
-                    wi,
-                )?;
-                let weighted_hessian = checked_weighted_row_matrix(
-                    wi,
-                    &(-&hessian),
-                    row_idx,
-                    "background-scale psi information",
-                )?;
-                self.add_pullback_primary_hessian(
-                    &mut acc.hessian,
-                    row_idx,
-                    &slices,
-                    &weighted_hessian,
-                )?;
-                Ok(())
-            },
-            |total_acc, chunk_acc| {
-                total_acc.objective.add(chunk_acc.objective.value());
-                total_acc.score += &chunk_acc.score;
-                total_acc.hessian += &chunk_acc.hessian;
-            },
-        )?;
-        let objective_psi = require_finite_likelihood_scalar(
-            acc.objective.value(),
-            "background-scale psi objective",
-        )?;
-        require_finite_likelihood_vector(&acc.score, "background-scale psi score")?;
-        require_finite_likelihood_matrix(
-            &acc.hessian,
-            "background-scale psi information derivative",
-        )?;
-        Ok(gam_problem::ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi: acc.score,
-            hessian_psi: acc.hessian,
-            hessian_psi_operator: None,
-        })
-    }
-
-    /// `D_β H_θ[u] = −Σ_i w_i X_iᵀ ∇³φ_i[X_i u] X_i` for the background-scale axis
-    /// `ln m` of a loaded/unloaded chart (#2714).
-    fn unloaded_scale_hessian_directional_derivative_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
-        let q_right = self.time_q_right(block_states)?;
-        let sigma = self.latent_sd(block_states)?;
-        let slices = self.joint_slices();
-        if d_beta_flat.len() != slices.total {
-            return Err(format!(
-                "latent survival background-scale psi-Hessian derivative: direction length {} against {} coefficients",
-                d_beta_flat.len(),
-                slices.total
-            ));
-        }
-        let include_log_sigma = slices.log_sigma.is_some();
-        let total = slices.total;
-        let acc = deterministic_latent_survival_row_reduction(
-            self.event_target.len(),
-            || LatentSurvivalDenseHessianAccum {
-                hessian: Array2::<f64>::zeros((total, total)),
-            },
-            |row_idx, acc| {
-                let wi = weights.at(row_idx);
-                if wi == 0.0 {
-                    return Ok(());
-                }
-                let row = self.build_row_at(
-                    row_idx,
-                    q_entry[row_idx],
-                    q_exit[row_idx],
-                    qdot_exit[row_idx],
-                    q_right[row_idx],
-                )?;
-                let direction_beta =
-                    self.row_primary_direction_from_flat(row_idx, &slices, d_beta_flat);
-                let third = latent_survival_row_unloaded_scale_third(
-                    &self.quadctx,
-                    &row,
-                    LatentSurvivalPrimaryPoint {
-                        q_entry: q_entry[row_idx],
-                        q_exit: q_exit[row_idx],
-                        qdot_exit: qdot_exit[row_idx],
-                        q_right: q_right[row_idx],
-                        mu: mu[row_idx],
-                        sigma,
-                    },
-                    &direction_beta,
-                    include_log_sigma,
-                )?;
-                let weighted_third = checked_weighted_row_matrix(
-                    wi,
-                    &(-&third),
-                    row_idx,
-                    "background-scale psi mixed information",
-                )?;
-                self.add_pullback_primary_hessian(
-                    &mut acc.hessian,
-                    row_idx,
-                    &slices,
-                    &weighted_third,
-                )?;
-                Ok(())
-            },
-            |total_acc, chunk_acc| {
-                total_acc.hessian += &chunk_acc.hessian;
-            },
-        )?;
-        require_finite_likelihood_matrix(
-            &acc.hessian,
-            "background-scale psi information second derivative",
-        )?;
-        Ok(acc.hessian)
-    }
-
-    /// `∇²_β tr(W · H(β))` for a symmetric trace weight `W`, in ONE row pass
-    /// (#2714).
-    ///
-    /// The exact Jeffreys completion otherwise contracts `W` against `p(p+1)/2`
-    /// full-data passes `H''[e_a, e_b]`, and every pass rebuilds every row's
-    /// kernel bundles. The contraction only needs each row's primary
-    /// coordinates:
-    ///
-    /// ```text
-    ///   Σ_cd W_cd H''[e_a, e_b]_cd = Σ_i w_i · x_aᵀ M_i x_b,
-    ///   M_i = Σ_γδ Wp_i[γ, δ] · F_i(e_γ, e_δ),   Wp_i = X_i W X_iᵀ,
-    /// ```
-    ///
-    /// where `F_i(u, v)` is the row's contracted fourth
-    /// ([`latent_survival_row_primary_fourth_contracted`]) and `X_i` its primary
-    /// Jacobian. `F_i` is symmetric in `(u, v)`, so the sum runs over the upper
-    /// triangle with the off-diagonal weight doubled: at most 21 row jets per row,
-    /// independent of `p`. Linear in `W` and never factorizes it, so a signed
-    /// weight carrying gate or floor motion is admitted as the trait requires.
-    fn jeffreys_information_contracted_trace_hessian_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-        weight: &Array2<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
-        let q_right = self.time_q_right(block_states)?;
-        let sigma = self.latent_sd(block_states)?;
-        let slices = self.joint_slices();
-        let total = slices.total;
-        if weight.dim() != (total, total) {
-            return Err(format!(
-                "latent survival contracted trace Hessian: weight shape {:?}, expected ({total}, {total})",
-                weight.dim()
-            ));
-        }
-        let include_log_sigma = slices.log_sigma.is_some();
-        let live_primaries = if include_log_sigma {
-            LATENT_SURVIVAL_PRIMARY_DIM
-        } else {
-            LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
-        };
-        let primary_axis = |axis: usize| {
-            let mut unit = Array1::<f64>::zeros(LATENT_SURVIVAL_PRIMARY_DIM);
-            unit[axis] = 1.0;
-            unit
-        };
-        let acc = deterministic_latent_survival_row_reduction(
-            self.event_target.len(),
-            || LatentSurvivalDenseHessianAccum {
-                hessian: Array2::<f64>::zeros((total, total)),
-            },
-            |row_idx, acc| {
-                let wi = weights.at(row_idx);
-                if wi == 0.0 {
-                    return Ok(());
-                }
-                let row = self.build_row_at(
-                    row_idx,
-                    q_entry[row_idx],
-                    q_exit[row_idx],
-                    qdot_exit[row_idx],
-                    q_right[row_idx],
-                )?;
-                let point = LatentSurvivalPrimaryPoint {
-                    q_entry: q_entry[row_idx],
-                    q_exit: q_exit[row_idx],
-                    qdot_exit: qdot_exit[row_idx],
-                    q_right: q_right[row_idx],
-                    mu: mu[row_idx],
-                    sigma,
-                };
-                // Wp[γ, δ] = x_γᵀ W x_δ with x_δ = X_iᵀ e_δ.
-                let mut primary_weight =
-                    Array2::<f64>::zeros((LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM));
-                for delta in 0..live_primaries {
-                    let mut x_delta = Array1::<f64>::zeros(total);
-                    self.add_pullback_primary_gradient(
-                        &mut x_delta,
-                        row_idx,
-                        &slices,
-                        &primary_axis(delta),
-                        1.0,
-                    )?;
-                    let weighted_column = self.row_primary_direction_from_flat(
-                        row_idx,
-                        &slices,
-                        &weight.dot(&x_delta),
-                    );
-                    for gamma in 0..live_primaries {
-                        primary_weight[[gamma, delta]] = weighted_column[gamma];
-                    }
-                }
-                let mut contracted =
-                    Array2::<f64>::zeros((LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM));
-                for gamma in 0..live_primaries {
-                    for delta in gamma..live_primaries {
-                        let pair_weight = if gamma == delta {
-                            primary_weight[[gamma, gamma]]
-                        } else {
-                            primary_weight[[gamma, delta]] + primary_weight[[delta, gamma]]
-                        };
-                        if pair_weight == 0.0 {
-                            continue;
-                        }
-                        let fourth = latent_survival_row_primary_fourth_contracted(
-                            &self.quadctx,
-                            &row,
-                            point,
-                            &primary_axis(gamma),
-                            &primary_axis(delta),
-                            include_log_sigma,
-                        )?;
-                        contracted.scaled_add(pair_weight, &fourth);
-                    }
-                }
-                let weighted_contracted = checked_weighted_row_matrix(
-                    wi,
-                    &contracted,
-                    row_idx,
-                    "contracted trace fourth",
-                )?;
-                self.add_pullback_primary_hessian(
-                    &mut acc.hessian,
-                    row_idx,
-                    &slices,
-                    &weighted_contracted,
-                )?;
-                Ok(())
-            },
-            |total_acc, chunk_acc| {
-                total_acc.hessian += &chunk_acc.hessian;
-            },
-        )?;
-        require_finite_likelihood_matrix(&acc.hessian, "contracted trace Hessian")?;
-        Ok(acc.hessian)
-    }
-}
-
-fn log_kernel_ratio(
-    bundle: &crate::survival::lognormal_kernel::LogLognormalKernelBundle,
-    num: usize,
-    den: usize,
-) -> f64 {
-    let delta = bundle.get(num) - bundle.get(den);
-    if delta.is_finite() {
-        delta.exp()
-    } else if delta > 0.0 {
-        f64::INFINITY
-    } else {
-        0.0
-    }
-}
-
-fn logk_q_derivatives(
-    quadctx: &QuadratureContext,
-    k: usize,
-    mass: f64,
-    mu: f64,
-    sigma: f64,
-) -> Result<(f64, f64, IntegratedExpectationMode), LatentSurvivalError> {
-    if mass <= 0.0 {
-        return Ok((0.0, 0.0, IntegratedExpectationMode::ExactClosedForm));
-    }
-    let bundle = log_kernel_bundle(quadctx, mass, mu, sigma, k + 2).map_err(|e| {
-        LatentSurvivalError::NumericalFailure {
-            reason: format!("latent survival kernel evaluation failed: {e}"),
-        }
-    })?;
-    let r1 = log_kernel_ratio(&bundle, k + 1, k);
-    let r2 = log_kernel_ratio(&bundle, k + 2, k);
-    let d1 = -mass * r1;
-    // #2610 -- \ is a CANCELLING difference. Past     // the two terms agree to \ of their own size, so the
-    // subtraction keeps only the bits they do not share and the result changes
-    // SIGN between adjacent 0.05 steps of \. No working precision
-    // repairs it: 513 -> 1025 quadrature nodes bought 335x at \ and
-    // nothing at \, because the cancelled quantity keeps shrinking
-    // while the roundoff floor does not (#2566).
-    //
-    // \ forms the same quantity without the subtraction:
-    // it factors the common ratio out into an \ and takes the second
-    // difference of the ANALYTIC prefix in closed form -- exactly \ for
-    // every \ and \ -- so only the slowly-varying Laplace half is
-    // differenced numerically. It was written for this defect and had NO
-    // production caller; this is that caller.
-    //
-    // It refuses rather than degrade when a rung is missing or an input is
-    // non-finite, and the difference form is then the only route left. Taking
-    // that route silently is what let this defect hide, so the fallback says so.
-    let second_cumulant = match bundle.second_cumulant_ratio(k, sigma) {
-        Some(value) => value,
-        None => {
-            log::debug!(
-                "[#2610] cancellation-free second cumulant unavailable at k={k} \
-                 (sigma={sigma:.6e}, mass={mass:.6e}); falling back to the \
-                 differencing form, whose relative error grows without bound past \
-                 log sigma ~ 5.4"
-            );
-            r2 - r1 * r1
-        }
-    };
-    let d2 = d1 + mass * mass * second_cumulant;
-    Ok((d1, d2, bundle.mode))
-}
-
-fn latent_survival_time_jet(
-    quadctx: &QuadratureContext,
-    row: &LatentSurvivalRow,
-    qdot_exit: f64,
-    mu: f64,
-    sigma: f64,
-) -> Result<LatentSurvivalTimeJet, LatentSurvivalError> {
-    let (entry_d1, entry_d2, _) = logk_q_derivatives(quadctx, 0, row.mass_entry, mu, sigma)?;
-    match row.event_type {
-        LatentSurvivalEventType::RightCensored => {
-            let (exit_d1, exit_d2, _) = logk_q_derivatives(quadctx, 0, row.mass_exit, mu, sigma)?;
-            Ok(LatentSurvivalTimeJet {
-                grad_entry: -entry_d1,
-                grad_exit: exit_d1,
-                neg_hess_entry: entry_d2,
-                neg_hess_exit: -exit_d2,
-            })
-        }
-        LatentSurvivalEventType::ExactEvent => {
-            if !(qdot_exit.is_finite() && qdot_exit > 0.0) {
-                return Err(LatentSurvivalError::NumericalFailure {
-                    reason: format!(
-                        "latent survival requires positive finite baseline hazard derivative, got {qdot_exit}"
-                    ),
-                });
-            }
-            if row.hazard_unloaded > 0.0 {
-                let bundle =
-                    log_kernel_bundle(quadctx, row.mass_exit, mu, sigma, 3).map_err(|e| {
-                        LatentSurvivalError::NumericalFailure {
-                            reason: format!("latent survival kernel evaluation failed: {e}"),
-                        }
-                    })?;
-                let (unloaded_d1, unloaded_d2, _) =
-                    logk_q_derivatives(quadctx, 0, row.mass_exit, mu, sigma)?;
-                let (loaded_log_d1, loaded_d2, _) =
-                    logk_q_derivatives(quadctx, 1, row.mass_exit, mu, sigma)?;
-                let loaded_d1 = 1.0 + loaded_log_d1;
-                let log_loaded = row.hazard_loaded.ln() + bundle.get(1);
-                let log_unloaded = row.hazard_unloaded.ln() + bundle.get(0);
-                let shift = log_loaded.max(log_unloaded);
-                let loaded_weight = (log_loaded - shift).exp();
-                let unloaded_weight = (log_unloaded - shift).exp();
-                let normalizer = loaded_weight + unloaded_weight;
-                if !(normalizer.is_finite() && normalizer > 0.0) {
-                    return Err(LatentSurvivalError::NumericalFailure {
-                        reason: "latent survival exact-event numerator became non-finite under loaded/unloaded hazard decomposition"
-                            .to_string(),
-                    });
-                }
-                let w_loaded = loaded_weight / normalizer;
-                let w_unloaded = unloaded_weight / normalizer;
-                let grad_exit = w_loaded * loaded_d1 + w_unloaded * unloaded_d1;
-                let d2_exit = w_loaded * (loaded_d2 + loaded_d1 * loaded_d1)
-                    + w_unloaded * (unloaded_d2 + unloaded_d1 * unloaded_d1)
-                    - grad_exit * grad_exit;
-                Ok(LatentSurvivalTimeJet {
-                    grad_entry: -entry_d1,
-                    grad_exit,
-                    neg_hess_entry: entry_d2,
-                    neg_hess_exit: -d2_exit,
-                })
-            } else {
-                let (exit_d1, exit_d2, _) =
-                    logk_q_derivatives(quadctx, 1, row.mass_exit, mu, sigma)?;
-                Ok(LatentSurvivalTimeJet {
-                    grad_entry: -entry_d1,
-                    grad_exit: 1.0 + exit_d1,
-                    neg_hess_entry: entry_d2,
-                    neg_hess_exit: -exit_d2,
-                })
-            }
-        }
-        LatentSurvivalEventType::IntervalCensored => {
-            Err(LatentSurvivalError::UnsupportedConfiguration {
-                reason:
-                    "latent survival dynamic time derivatives do not implement interval censoring"
-                        .to_string(),
-            })
-        }
     }
 }
 
@@ -5206,6 +3458,7 @@ fn build_latent_survival_row(
     row_index: usize,
     hazard_loading: HazardLoading,
     event_type: LatentSurvivalEventType,
+    entry_at_origin: bool,
     q_entry: f64,
     q_exit: f64,
     qdot_exit: f64,
@@ -5222,7 +3475,7 @@ fn build_latent_survival_row(
             ),
         });
     }
-    if q_exit < q_entry {
+    if !entry_at_origin && q_exit < q_entry {
         return Err(LatentSurvivalError::NumericalFailure {
             reason: format!(
                 "latent survival requires q_exit >= q_entry so cumulative mass is monotone, got q_entry={q_entry}, q_exit={q_exit}"
@@ -5249,7 +3502,9 @@ fn build_latent_survival_row(
             ),
         });
     }
-    let mass_entry = q_entry.exp();
+    // The time basis evaluates an entry at the origin at a small positive age, where a
+    // baseline of small shape has already gathered mass; `H(0) = 0` has none.
+    let mass_entry = if entry_at_origin { 0.0 } else { q_entry.exp() };
     let mass_exit = q_exit.exp();
     let row = match event_type {
         LatentSurvivalEventType::RightCensored => {
@@ -5354,16 +3609,9 @@ struct BinaryFromLogSurvival {
     log_lik: f64,
     /// dℓ/ds where s = log_survival and ℓ = log_lik. For event=1 this is
     /// ℓ' = -S/(1-S); for event=0 this is ℓ' = 1 (because ℓ ≡ s).
+    /// It scales the survival gradient and the survival curvature alike:
+    /// `-∇²ℓ = grad_scale · (-∇²s) + outer_scale · ∇s ∇sᵀ`.
     grad_scale: f64,
-    /// Coefficient applied to `survival_jet.neg_hessian` (which equals
-    /// -d²s/dβ²) when assembling the negative Hessian of `wi * log_lik`
-    /// against β. The Newton accumulator computes
-    ///     neg_Hess(log_lik) = grad_scale * neg_hessian + outer_scale * score²
-    /// so by the chain rule this MUST equal `grad_scale` (= ℓ'). Keeping
-    /// the two fields separate is purely for readability at call sites;
-    /// the `assert!` in [`binary_from_log_survival`] enforces the
-    /// equality.
-    neg_hess_scale: f64,
     /// -ℓ''(s). For event=1 this is +S/(1-S)²; for event=0 it is 0.
     outer_scale: f64,
 }
@@ -5473,7 +3721,6 @@ fn binary_from_log_survival(
         return Ok(BinaryFromLogSurvival {
             log_lik: binary_log_likelihood_from_log_survival(log_survival, event)?,
             grad_scale: 1.0,
-            neg_hess_scale: 1.0,
             outer_scale: 0.0,
         });
     }
@@ -5483,14 +3730,6 @@ fn binary_from_log_survival(
         });
     }
     let (log_lik, ell_prime, ell_pp) = binary_log_survival_scales(log_survival)?;
-    // The Newton accumulator at the call sites computes
-    //     neg_Hess(log_lik) = neg_hess_scale * (-d²s/dβ²) + outer_scale * (ds/dβ)²
-    // so by the chain rule the coefficient on the neg-Hessian term IS ℓ' — the
-    // same ℓ' the gradient scales by. Both fields therefore read ONE binding:
-    // the identity is a fact of the construction rather than a tolerance
-    // between two numbers. The assertion that stood here compared `ell_prime`
-    // with itself, so it was green whatever the construction did.
-    let chain_scale = ell_prime;
     let outer_scale = -ell_pp;
     assert!(
         outer_scale >= 0.0 || !outer_scale.is_finite(),
@@ -5498,8 +3737,7 @@ fn binary_from_log_survival(
     );
     Ok(BinaryFromLogSurvival {
         log_lik,
-        grad_scale: chain_scale,
-        neg_hess_scale: chain_scale,
+        grad_scale: ell_prime,
         outer_scale,
     })
 }
@@ -5570,6 +3808,7 @@ pub struct LatentSurvivalAloRowInput<'a> {
     pub hazard_loading: HazardLoading,
     pub event_code: u8,
     pub prior_weight: f64,
+    pub entry_at_origin: bool,
     pub q_entry: f64,
     pub q_exit: f64,
     pub qdot_exit: f64,
@@ -5589,19 +3828,13 @@ pub struct LatentBinaryAloRowInput<'a> {
     pub hazard_loading: HazardLoading,
     pub event: u8,
     pub prior_weight: f64,
+    pub entry_at_origin: bool,
     pub q_entry: f64,
     pub q_exit: f64,
     pub mu: f64,
     pub sigma: f64,
     pub unloaded_mass_entry: f64,
     pub unloaded_mass_exit: f64,
-}
-
-/// Exact NLL row geometry returned by the saved latent-window replay seam.
-pub struct LatentWindowAloRowGeometry {
-    pub nll_score: Array1<f64>,
-    pub observed_hessian: Array2<f64>,
-    pub coordinate_values: Array1<f64>,
 }
 
 fn validate_saved_alo_weight(weight: f64, context: &str) -> Result<(), String> {
@@ -5659,7 +3892,7 @@ fn checked_saved_alo_scale_matrix(
 /// applies the row weight and flips only the score to the NLL convention.
 pub fn latent_survival_alo_row_geometry(
     input: LatentSurvivalAloRowInput<'_>,
-) -> Result<LatentWindowAloRowGeometry, String> {
+) -> Result<AloRowGeometry, String> {
     validate_saved_alo_weight(input.prior_weight, "latent-survival ALO")?;
     let mut coordinate_values = vec![
         input.q_entry,
@@ -5678,7 +3911,7 @@ pub fn latent_survival_alo_row_geometry(
     let coordinate_values = Array1::from_vec(coordinate_values);
     let dimension = coordinate_values.len();
     if input.prior_weight == 0.0 {
-        return Ok(LatentWindowAloRowGeometry {
+        return Ok(AloRowGeometry {
             nll_score: Array1::zeros(dimension),
             observed_hessian: Array2::zeros((dimension, dimension)),
             coordinate_values,
@@ -5706,6 +3939,7 @@ pub fn latent_survival_alo_row_geometry(
         0,
         input.hazard_loading,
         event_type,
+        input.entry_at_origin,
         input.q_entry,
         input.q_exit,
         input.qdot_exit,
@@ -5718,7 +3952,7 @@ pub fn latent_survival_alo_row_geometry(
     .map_err(String::from)?;
     let (_, log_likelihood_score, negative_log_likelihood_hessian) =
         latent_survival_row_primary_gradient_hessian(
-            input.quadrature,
+            RowKernels::once(input.quadrature),
             &row,
             LatentSurvivalPrimaryPoint {
                 q_entry: input.q_entry,
@@ -5742,7 +3976,7 @@ pub fn latent_survival_alo_row_geometry(
         input.prior_weight,
         "latent-survival ALO observed Hessian",
     )?;
-    Ok(LatentWindowAloRowGeometry {
+    Ok(AloRowGeometry {
         nll_score,
         observed_hessian,
         coordinate_values,
@@ -5755,12 +3989,12 @@ pub fn latent_survival_alo_row_geometry(
 /// separate downstream ALO covariance channel.
 pub fn latent_binary_alo_row_geometry(
     input: LatentBinaryAloRowInput<'_>,
-) -> Result<LatentWindowAloRowGeometry, String> {
+) -> Result<AloRowGeometry, String> {
     validate_saved_alo_weight(input.prior_weight, "latent-binary ALO")?;
     let coordinate_values = Array1::from_vec(vec![input.q_entry, input.q_exit, input.mu]);
     const DIMENSION: usize = 3;
     if input.prior_weight == 0.0 {
-        return Ok(LatentWindowAloRowGeometry {
+        return Ok(AloRowGeometry {
             nll_score: Array1::zeros(DIMENSION),
             observed_hessian: Array2::zeros((DIMENSION, DIMENSION)),
             coordinate_values,
@@ -5785,6 +4019,7 @@ pub fn latent_binary_alo_row_geometry(
         0,
         input.hazard_loading,
         LatentSurvivalEventType::RightCensored,
+        input.entry_at_origin,
         input.q_entry,
         input.q_exit,
         1.0,
@@ -5797,7 +4032,7 @@ pub fn latent_binary_alo_row_geometry(
     .map_err(String::from)?;
     let (log_survival, survival_score, survival_negative_hessian) =
         latent_survival_row_primary_gradient_hessian(
-            input.quadrature,
+            RowKernels::once(input.quadrature),
             &row,
             LatentSurvivalPrimaryPoint {
                 q_entry: input.q_entry,
@@ -5822,7 +4057,7 @@ pub fn latent_binary_alo_row_geometry(
         Array2::from_shape_fn((DIMENSION, DIMENSION), |(left, right)| {
             let source_left = primary_indices[left];
             let source_right = primary_indices[right];
-            binary.neg_hess_scale * survival_negative_hessian[[source_left, source_right]]
+            binary.grad_scale * survival_negative_hessian[[source_left, source_right]]
                 + binary.outer_scale * survival_score[source_left] * survival_score[source_right]
         });
     let nll_score = checked_saved_alo_scale_vector(
@@ -5835,7 +4070,7 @@ pub fn latent_binary_alo_row_geometry(
         input.prior_weight,
         "latent-binary ALO observed Hessian",
     )?;
-    Ok(LatentWindowAloRowGeometry {
+    Ok(AloRowGeometry {
         nll_score,
         observed_hessian,
         coordinate_values,
@@ -5877,6 +4112,27 @@ fn latent_baseline_theta_family_axis(
     }
 }
 
+/// The time guard's motion `(0, −∂o/s)` when a chart axis or a pair of them
+/// moves the guarded offsets at `offset_rate` (gam#3171).
+fn latent_time_guard_motion(
+    guard: Option<&TimeDerivativeGuardRows>,
+    block_states: &[ParameterBlockState],
+    specs: &[ParameterBlockSpec],
+    is_time_block: bool,
+    offset_rate: &Array1<f64>,
+) -> Result<Option<ConstraintSet>, String> {
+    if specs.len() != block_states.len() {
+        return Err(format!(
+            "latent time guard motion: {} parameter-block specs for {} block states",
+            specs.len(),
+            block_states.len()
+        ));
+    }
+    Ok(guard
+        .filter(|_| is_time_block)
+        .map(|rows| ConstraintSet::Dense(rows.offset_motion(offset_rate.view()))))
+}
+
 /// A latent-binary row's NLL channels along one primary direction `u`, from one
 /// one-seed fixed-σ lift (#2714): `(∇ℓ_bin, −∇²ℓ_bin, D_u(−∇²ℓ_bin))`.
 ///
@@ -5893,7 +4149,7 @@ fn latent_baseline_theta_family_axis(
 /// where `grad_scale`, `outer_scale` and `outer_scale′` are functions of the row's
 /// value alone.
 fn latent_binary_row_one_seed_channels(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
@@ -5904,7 +4160,7 @@ fn latent_binary_row_one_seed_channels(
     // OneSeed already carries the ordinary value/gradient/Hessian in its base
     // part; the binary outer chain reuses those channels instead of running a
     // separate Order2 row first.
-    let row_jet = latent_survival_row_primary_one_seed_fixed_sigma(quadctx, row, point, direction)?;
+    let row_jet = latent_survival_row_primary_one_seed_fixed_sigma(kernels, row, point, direction)?;
     let (binary, outer_scale_prime) =
         binary_from_log_survival_through_third(row_jet.base.value(), event)?;
     let base_gradient = row_jet.base.g();
@@ -5948,7 +4204,7 @@ fn latent_binary_row_one_seed_channels(
 /// mixed two-seed Hessian, so the binary chain closes without the four complete
 /// rows (Order2 + OneSeed(u) + OneSeed(v) + TwoSeed(u,v)) a composition would run.
 fn latent_binary_row_contracted_fourth(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
@@ -5956,7 +4212,7 @@ fn latent_binary_row_contracted_fourth(
     direction_v: &Array1<f64>,
 ) -> Result<Array2<f64>, LatentSurvivalError> {
     let row_jet =
-        latent_survival_row_primary_two_seed_fixed_sigma(quadctx, row, point, direction_u, direction_v)?;
+        latent_survival_row_primary_two_seed_fixed_sigma(kernels, row, point, direction_u, direction_v)?;
     let (binary, outer_scale_prime, outer_scale_second) =
         binary_from_log_survival_through_fourth(row_jet.base.value(), event)?;
     let base_gradient = row_jet.base.g();
@@ -6038,6 +4294,7 @@ impl LatentBinaryFamily {
             row_idx,
             self.hazard_loading,
             LatentSurvivalEventType::RightCensored,
+            self.entry_at_origin[row_idx],
             q_entry,
             q_exit,
             1.0,
@@ -6049,593 +4306,6 @@ impl LatentBinaryFamily {
         )
     }
 
-    fn joint_slices(&self) -> LatentSurvivalJointSlices {
-        let p_time = self.x_time_exit.ncols();
-        let p_mean = self.x_mean.ncols();
-        LatentSurvivalJointSlices {
-            time: 0..p_time,
-            mean: p_time..p_time + p_mean,
-            log_sigma: None,
-            total: p_time + p_mean,
-        }
-    }
-
-    fn row_primary_direction_from_flat(
-        &self,
-        row: usize,
-        slices: &LatentSurvivalJointSlices,
-        d_beta_flat: &Array1<f64>,
-    ) -> Array1<f64> {
-        let mut out = Array1::<f64>::zeros(LATENT_SURVIVAL_PRIMARY_DIM);
-        let d_time = d_beta_flat.slice(s![slices.time.clone()]);
-        out[LATENT_SURVIVAL_PRIMARY_Q_ENTRY] = self.x_time_entry.row(row).dot(&d_time);
-        out[LATENT_SURVIVAL_PRIMARY_Q_EXIT] = self.x_time_exit.row(row).dot(&d_time);
-        out[LATENT_SURVIVAL_PRIMARY_MU] = self
-            .x_mean
-            .dot_row_view(row, d_beta_flat.slice(s![slices.mean.clone()]));
-        out
-    }
-
-    fn add_pullback_primary_gradient(
-        &self,
-        target: &mut Array1<f64>,
-        row: usize,
-        slices: &LatentSurvivalJointSlices,
-        primary_gradient: &Array1<f64>,
-        weight: f64,
-    ) -> Result<(), String> {
-        for (primary_idx, time_vec) in [
-            (LATENT_SURVIVAL_PRIMARY_Q_ENTRY, self.x_time_entry.row(row)),
-            (LATENT_SURVIVAL_PRIMARY_Q_EXIT, self.x_time_exit.row(row)),
-        ] {
-            let scale = checked_weighted_row_value(
-                weight,
-                primary_gradient[primary_idx],
-                row,
-                "binary primary gradient",
-            )?;
-            if scale == 0.0 {
-                continue;
-            }
-            for i in 0..time_vec.len() {
-                let xi = time_vec[i];
-                if xi != 0.0 {
-                    target[slices.time.start + i] += scale * xi;
-                }
-            }
-        }
-
-        let mean_scale = checked_weighted_row_value(
-            weight,
-            primary_gradient[LATENT_SURVIVAL_PRIMARY_MU],
-            row,
-            "binary mean gradient",
-        )?;
-        if mean_scale != 0.0 {
-            self.x_mean
-                .axpy_row_into(
-                    row,
-                    mean_scale,
-                    &mut target.slice_mut(s![slices.mean.clone()]),
-                )
-                .map_err(|error| {
-                    format!(
-                        "latent binary mean gradient pullback dimension mismatch: row={row}, mean_slice={:?}, target_len={}, x_mean_cols={}, error={error}",
-                        slices.mean,
-                        target.len(),
-                        self.x_mean.ncols()
-                    )
-                })?;
-        }
-        Ok(())
-    }
-
-    fn add_pullback_primary_hessian(
-        &self,
-        target: &mut Array2<f64>,
-        row: usize,
-        slices: &LatentSurvivalJointSlices,
-        primary_hessian: &Array2<f64>,
-    ) {
-        {
-            let time_target = &mut target.slice_mut(s![slices.time.clone(), slices.time.clone()]);
-            dense_outer_accumulate(
-                time_target,
-                primary_hessian[[
-                    LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-                    LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-                ]],
-                self.x_time_entry.row(row),
-            );
-            dense_outer_accumulate(
-                time_target,
-                primary_hessian[[
-                    LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-                    LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-                ]],
-                self.x_time_exit.row(row),
-            );
-            dense_symmetric_cross_accumulate(
-                time_target,
-                primary_hessian[[
-                    LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-                    LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-                ]],
-                self.x_time_entry.row(row),
-                self.x_time_exit.row(row),
-            );
-        }
-
-        let mean_weight = primary_hessian[[LATENT_SURVIVAL_PRIMARY_MU, LATENT_SURVIVAL_PRIMARY_MU]];
-        self.x_mean
-            .syr_row_into_view(
-                row,
-                mean_weight,
-                target.slice_mut(s![slices.mean.clone(), slices.mean.clone()]),
-            )
-            .unwrap_or_else(|error| {
-                // SAFETY: `slices.mean` × `slices.mean` slab sized at
-                // construction to `x_mean.ncols()` × `x_mean.ncols()`;
-                // an error here is caller-side shape drift, an invariant
-                // violation. A swallowed sentinel would silently corrupt the
-                // joint Hessian, so fail loudly instead.
-                panic!(
-                    "latent binary mean Hessian pullback dimension mismatch: row={row}, mean_slice={:?}, target_dim={:?}, x_mean_cols={}, error={error}",
-                    slices.mean,
-                    target.dim(),
-                    self.x_mean.ncols()
-                )
-            });
-
-        let mean_row = self
-            .x_mean
-            .try_row_chunk(row..row + 1)
-            .unwrap_or_else(|error| {
-                // SAFETY: row index comes from the enclosing `0..n` loop
-                // bound by `self.x_mean.nrows()`, so `row..row+1` is
-                // always a valid single-row chunk.
-                panic!(
-                    "latent binary mean pullback row chunk failed: row={row}, x_mean_rows={}, x_mean_cols={}, error={error}",
-                    self.x_mean.nrows(),
-                    self.x_mean.ncols()
-                )
-            });
-        let mean_vec = mean_row.row(0);
-        for (primary_idx, time_vec) in [
-            (LATENT_SURVIVAL_PRIMARY_Q_ENTRY, self.x_time_entry.row(row)),
-            (LATENT_SURVIVAL_PRIMARY_Q_EXIT, self.x_time_exit.row(row)),
-        ] {
-            let weight = primary_hessian[[primary_idx, LATENT_SURVIVAL_PRIMARY_MU]];
-            if weight == 0.0 {
-                continue;
-            }
-            for i in 0..time_vec.len() {
-                let xi = time_vec[i];
-                if xi == 0.0 {
-                    continue;
-                }
-                for j in 0..mean_vec.len() {
-                    let xj = mean_vec[j];
-                    if xj == 0.0 {
-                        continue;
-                    }
-                    target[[slices.time.start + i, slices.mean.start + j]] += weight * xi * xj;
-                    target[[slices.mean.start + j, slices.time.start + i]] += weight * xj * xi;
-                }
-            }
-        }
-    }
-
-    fn evaluate_exact_newton_joint_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<(f64, Array1<f64>, Array2<f64>), String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-binary")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, mu) = self.split_time_eta(block_states)?;
-        let slices = self.joint_slices();
-        let mut ll = CompensatedRowSum::default();
-        let mut gradient = Array1::<f64>::zeros(slices.total);
-        let mut hessian = Array2::<f64>::zeros((slices.total, slices.total));
-        for row_idx in 0..self.event_target.len() {
-            let wi = weights.at(row_idx);
-            if wi == 0.0 {
-                continue;
-            }
-            let row =
-                self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
-            let (row_log_survival, survival_gradient, survival_hessian) =
-                latent_survival_row_primary_gradient_hessian(
-                    &self.quadctx,
-                    &row,
-                    LatentSurvivalPrimaryPoint {
-                        q_entry: q_entry[row_idx],
-                        q_exit: q_exit[row_idx],
-                        qdot_exit: 1.0,
-                        q_right: q_exit[row_idx],
-                        mu: mu[row_idx],
-                        sigma: self.latent_sd,
-                    },
-                    false,
-                )?;
-            let binary = binary_from_log_survival(row_log_survival, self.event_target[row_idx])?;
-            ll.add(checked_weighted_row_value(
-                wi,
-                binary.log_lik,
-                row_idx,
-                "binary log likelihood",
-            )?);
-            let primary_gradient = binary.grad_scale * &survival_gradient;
-            let mut primary_hessian = binary.grad_scale * survival_hessian;
-            for a in 0..LATENT_SURVIVAL_PRIMARY_DIM {
-                for b in 0..LATENT_SURVIVAL_PRIMARY_DIM {
-                    primary_hessian[[a, b]] +=
-                        binary.outer_scale * survival_gradient[a] * survival_gradient[b];
-                }
-            }
-            self.add_pullback_primary_gradient(
-                &mut gradient,
-                row_idx,
-                &slices,
-                &primary_gradient,
-                wi,
-            )?;
-            let weighted_primary_hessian = checked_weighted_row_matrix(
-                wi,
-                &primary_hessian,
-                row_idx,
-                "binary primary Hessian",
-            )?;
-            self.add_pullback_primary_hessian(
-                &mut hessian,
-                row_idx,
-                &slices,
-                &weighted_primary_hessian,
-            );
-        }
-        let ll = require_finite_likelihood_scalar(ll.value(), "binary log likelihood")?;
-        require_finite_likelihood_vector(&gradient, "binary gradient")?;
-        require_finite_likelihood_matrix(&hessian, "binary Hessian")?;
-        Ok((ll, gradient, hessian))
-    }
-
-    fn exact_newton_joint_hessian_directional_derivative_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-binary")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, mu) = self.split_time_eta(block_states)?;
-        let slices = self.joint_slices();
-        if d_beta_flat.len() != slices.total {
-            return Err(format!(
-                "latent binary joint dH direction length mismatch: got {}, expected {}",
-                d_beta_flat.len(),
-                slices.total
-            ));
-        }
-        let mut out = Array2::<f64>::zeros((slices.total, slices.total));
-        for row_idx in 0..self.event_target.len() {
-            let wi = weights.at(row_idx);
-            if wi == 0.0 {
-                continue;
-            }
-            let row =
-                self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
-            let direction = self.row_primary_direction_from_flat(row_idx, &slices, d_beta_flat);
-            let primary = latent_binary_row_one_seed_channels(
-                &self.quadctx,
-                &row,
-                LatentSurvivalPrimaryPoint {
-                    q_entry: q_entry[row_idx],
-                    q_exit: q_exit[row_idx],
-                    qdot_exit: 1.0,
-                    q_right: q_exit[row_idx],
-                    mu: mu[row_idx],
-                    sigma: self.latent_sd,
-                },
-                self.event_target[row_idx],
-                &direction,
-            )?
-            .2;
-            let weighted_primary =
-                checked_weighted_row_matrix(wi, &primary, row_idx, "binary contracted third")?;
-            self.add_pullback_primary_hessian(&mut out, row_idx, &slices, &weighted_primary);
-        }
-        require_finite_likelihood_matrix(&out, "binary directional Hessian derivative")?;
-        Ok(out)
-    }
-
-    /// Every canonical-axis first directional derivative of the latent-binary joint
-    /// Hessian from one row pass (#2714): the binary twin of the survival family's
-    /// one-build lift.
-    ///
-    /// Per row the binary chain reads the survival value, gradient `g`, Hessian `H`
-    /// and the one-seed third contraction `T(u)` along `u = X_i e_a`:
-    ///
-    /// ```text
-    ///   grad_scale·T(u) − outer_scale·(g·u)·H + outer_scale′·(g·u)·g gᵀ
-    ///     + outer_scale·((−H u) gᵀ + g (−H u)ᵀ),
-    /// ```
-    ///
-    /// where `grad_scale`, `outer_scale` and `outer_scale′` are functions of the row's
-    /// value alone. That is linear in `u`, and `X_i e_a` only combines the primaries a
-    /// binary row reads (`q_entry`, `q_exit`, `μ`), so each row lifts once per primary
-    /// and closes every axis. The per-axis sweep this replaces ran `p` serial row
-    /// passes on every joint-Newton cycle that forms the Jeffreys term.
-    fn exact_newton_joint_hessian_directional_derivative_all_axes_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Vec<Array2<f64>>, String> {
-        const BINARY_PRIMARIES: [usize; 3] = [
-            LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-            LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-            LATENT_SURVIVAL_PRIMARY_MU,
-        ];
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-binary")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, mu) = self.split_time_eta(block_states)?;
-        let slices = self.joint_slices();
-        let total = slices.total;
-        let unit = |index: usize, len: usize| {
-            let mut axis = Array1::<f64>::zeros(len);
-            axis[index] = 1.0;
-            axis
-        };
-        let coefficient_axes: Vec<Array1<f64>> = (0..total).map(|a| unit(a, total)).collect();
-        let mut out = vec![Array2::<f64>::zeros((total, total)); total];
-        for row_idx in 0..self.event_target.len() {
-            let wi = weights.at(row_idx);
-            if wi == 0.0 {
-                continue;
-            }
-            let row =
-                self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
-            let point = LatentSurvivalPrimaryPoint {
-                q_entry: q_entry[row_idx],
-                q_exit: q_exit[row_idx],
-                qdot_exit: 1.0,
-                q_right: q_exit[row_idx],
-                mu: mu[row_idx],
-                sigma: self.latent_sd,
-            };
-            let lifts = BINARY_PRIMARIES
-                .iter()
-                .map(|&gamma| {
-                    latent_survival_row_primary_one_seed_fixed_sigma(
-                        &self.quadctx,
-                        &row,
-                        point,
-                        &unit(gamma, LATENT_SURVIVAL_PRIMARY_DIM),
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            // The base channels do not depend on the seed: read them off the first lift.
-            let base = &lifts[0].base;
-            let (binary, outer_scale_prime) =
-                binary_from_log_survival_through_third(base.value(), self.event_target[row_idx])?;
-            let base_gradient = base.g();
-            let base_hessian = base.h();
-            let survival_gradient = Array1::from_shape_fn(LATENT_SURVIVAL_PRIMARY_DIM, |a| {
-                if a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA {
-                    base_gradient[a]
-                } else {
-                    0.0
-                }
-            });
-            let survival_hessian = Array2::from_shape_fn(
-                (LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM),
-                |(a, b)| {
-                    if a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
-                        && b < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
-                    {
-                        -base_hessian[a][b]
-                    } else {
-                        0.0
-                    }
-                },
-            );
-            let primary_thirds: Vec<Array2<f64>> = lifts
-                .iter()
-                .map(|lift| {
-                    let contracted_third = lift.contracted_third();
-                    Array2::from_shape_fn(
-                        (LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM),
-                        |(a, b)| {
-                            if a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
-                                && b < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
-                            {
-                                -contracted_third[a][b]
-                            } else {
-                                0.0
-                            }
-                        },
-                    )
-                })
-                .collect();
-            for (axis, target) in coefficient_axes.iter().zip(out.iter_mut()) {
-                let direction = self.row_primary_direction_from_flat(row_idx, &slices, axis);
-                let mut third =
-                    Array2::<f64>::zeros((LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM));
-                for (&gamma, primary_third) in BINARY_PRIMARIES.iter().zip(primary_thirds.iter()) {
-                    if direction[gamma] != 0.0 {
-                        third.scaled_add(direction[gamma], primary_third);
-                    }
-                }
-                let g_u = -survival_hessian.dot(&direction);
-                let t_u = survival_gradient.dot(&direction);
-                let mut primary = binary.grad_scale * third;
-                primary.scaled_add(-binary.outer_scale * t_u, &survival_hessian);
-                for a in 0..LATENT_SURVIVAL_PRIMARY_DIM {
-                    for b in 0..LATENT_SURVIVAL_PRIMARY_DIM {
-                        primary[[a, b]] +=
-                            outer_scale_prime * t_u * survival_gradient[a] * survival_gradient[b]
-                                + binary.outer_scale
-                                    * (g_u[a] * survival_gradient[b] + survival_gradient[a] * g_u[b]);
-                    }
-                }
-                let weighted_primary =
-                    checked_weighted_row_matrix(wi, &primary, row_idx, "binary contracted third")?;
-                self.add_pullback_primary_hessian(target, row_idx, &slices, &weighted_primary);
-            }
-        }
-        for axis in &out {
-            require_finite_likelihood_matrix(axis, "binary directional Hessian derivative")?;
-        }
-        Ok(out)
-    }
-
-    fn exact_newton_joint_hessian_second_directional_derivative_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-binary")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, mu) = self.split_time_eta(block_states)?;
-        let slices = self.joint_slices();
-        if d_beta_u_flat.len() != slices.total || d_beta_v_flat.len() != slices.total {
-            return Err(format!(
-                "latent binary joint d2H direction length mismatch: got {} and {}, expected {}",
-                d_beta_u_flat.len(),
-                d_beta_v_flat.len(),
-                slices.total
-            ));
-        }
-        let mut out = Array2::<f64>::zeros((slices.total, slices.total));
-        for row_idx in 0..self.event_target.len() {
-            let wi = weights.at(row_idx);
-            if wi == 0.0 {
-                continue;
-            }
-            let row =
-                self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
-            let direction_u = self.row_primary_direction_from_flat(row_idx, &slices, d_beta_u_flat);
-            let direction_v = self.row_primary_direction_from_flat(row_idx, &slices, d_beta_v_flat);
-            let primary = latent_binary_row_contracted_fourth(
-                &self.quadctx,
-                &row,
-                LatentSurvivalPrimaryPoint {
-                    q_entry: q_entry[row_idx],
-                    q_exit: q_exit[row_idx],
-                    qdot_exit: 1.0,
-                    q_right: q_exit[row_idx],
-                    mu: mu[row_idx],
-                    sigma: self.latent_sd,
-                },
-                self.event_target[row_idx],
-                &direction_u,
-                &direction_v,
-            )?;
-            let weighted_primary =
-                checked_weighted_row_matrix(wi, &primary, row_idx, "binary contracted fourth")?;
-            self.add_pullback_primary_hessian(&mut out, row_idx, &slices, &weighted_primary);
-        }
-        require_finite_likelihood_matrix(&out, "binary second directional Hessian derivative")?;
-        Ok(out)
-    }
-
-    /// `{D³H[u, v, e_a]}` over every coefficient axis (#2677): per row, one
-    /// three-seed fixed-σ lift along `(X_i u, X_i v, e_γ)` for each binary primary,
-    /// combined over the axes as the first derivative combines its lifts.
-    fn exact_newton_joint_hessian_third_directional_derivative_all_axes_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Vec<Array2<f64>>, String> {
-        const BINARY_PRIMARIES: [usize; 3] = [
-            LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-            LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-            LATENT_SURVIVAL_PRIMARY_MU,
-        ];
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-binary")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, mu) = self.split_time_eta(block_states)?;
-        let slices = self.joint_slices();
-        if d_beta_u_flat.len() != slices.total || d_beta_v_flat.len() != slices.total {
-            return Err(format!(
-                "latent binary joint d3H direction length mismatch: got {} and {}, expected {}",
-                d_beta_u_flat.len(),
-                d_beta_v_flat.len(),
-                slices.total
-            ));
-        }
-        let total = slices.total;
-        let unit = |index: usize, len: usize| {
-            let mut axis = Array1::<f64>::zeros(len);
-            axis[index] = 1.0;
-            axis
-        };
-        let coefficient_axes: Vec<Array1<f64>> = (0..total).map(|a| unit(a, total)).collect();
-        let mut out = vec![Array2::<f64>::zeros((total, total)); total];
-        for row_idx in 0..self.event_target.len() {
-            let wi = weights.at(row_idx);
-            if wi == 0.0 {
-                continue;
-            }
-            let row =
-                self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
-            let point = LatentSurvivalPrimaryPoint {
-                q_entry: q_entry[row_idx],
-                q_exit: q_exit[row_idx],
-                qdot_exit: 1.0,
-                q_right: q_exit[row_idx],
-                mu: mu[row_idx],
-                sigma: self.latent_sd,
-            };
-            let direction_u = self.row_primary_direction_from_flat(row_idx, &slices, d_beta_u_flat);
-            let direction_v = self.row_primary_direction_from_flat(row_idx, &slices, d_beta_v_flat);
-            let primary_fifths = BINARY_PRIMARIES
-                .iter()
-                .map(|&gamma| {
-                    latent_binary_row_contracted_fifth(
-                        &self.quadctx,
-                        &row,
-                        point,
-                        self.event_target[row_idx],
-                        &direction_u,
-                        &direction_v,
-                        &unit(gamma, LATENT_SURVIVAL_PRIMARY_DIM),
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            for (axis, target) in coefficient_axes.iter().zip(out.iter_mut()) {
-                let direction = self.row_primary_direction_from_flat(row_idx, &slices, axis);
-                let mut fifth =
-                    Array2::<f64>::zeros((LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM));
-                for (&gamma, primary_fifth) in BINARY_PRIMARIES.iter().zip(primary_fifths.iter()) {
-                    if direction[gamma] != 0.0 {
-                        fifth.scaled_add(direction[gamma], primary_fifth);
-                    }
-                }
-                let weighted_fifth =
-                    checked_weighted_row_matrix(wi, &fifth, row_idx, "binary contracted fifth")?;
-                self.add_pullback_primary_hessian(target, row_idx, &slices, &weighted_fifth);
-            }
-        }
-        for axis in &out {
-            require_finite_likelihood_matrix(axis, "binary third directional Hessian derivative")?;
-        }
-        Ok(out)
-    }
-
-    /// The latent-binary row direction of baseline-chart axis `axis`. The
-    /// deployment holds `q̇_exit = 1` and reads no interval bound, so only the entry
-    /// and exit offsets move (#2714).
-    fn baseline_theta_row_direction(
-        rows: &crate::survival::construction::LatentSurvivalOffsetGeometry,
-        row: usize,
-        axis: usize,
-    ) -> Array1<f64> {
-        let mut direction = Array1::<f64>::zeros(LATENT_SURVIVAL_PRIMARY_DIM);
-        direction[LATENT_SURVIVAL_PRIMARY_Q_ENTRY] = rows.offset_entry_theta[[row, axis]];
-        direction[LATENT_SURVIVAL_PRIMARY_Q_EXIT] = rows.offset_exit_theta[[row, axis]];
-        direction
-    }
-
     /// The baseline-chart axis a hyper coordinate addresses (#2714).
     pub(crate) fn baseline_theta_family_axis(
         &self,
@@ -6645,549 +4315,25 @@ impl LatentBinaryFamily {
     {
         latent_baseline_theta_family_axis(self.baseline_theta_rows.as_ref(), hyper_layout, psi_index)
     }
-
-    /// Fixed-β first-order terms of baseline-chart axis `axis` for the binary
-    /// deployment (#2714), the binary twin of
-    /// [`LatentSurvivalFamily::baseline_theta_psi_terms_dense`]:
-    /// `V_θ = −Σ w ∇ℓ_bin·d`, `g_θ = Σ w Xᵀ(−∇²ℓ_bin d)`, `H_θ = Σ w Xᵀ D_d(−∇²ℓ_bin) X`.
-    fn baseline_theta_psi_terms_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-        rows: &crate::survival::construction::LatentSurvivalOffsetGeometry,
-        axis: usize,
-    ) -> Result<gam_problem::ExactNewtonJointPsiTerms, String> {
-        if rows
-            .unloaded
-            .as_ref()
-            .is_some_and(|unloaded| unloaded.axis == axis)
-        {
-            return self.unloaded_scale_psi_terms_dense(block_states);
-        }
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-binary")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, mu) = self.split_time_eta(block_states)?;
-        let slices = self.joint_slices();
-        let total = slices.total;
-        if axis >= rows.theta.len() || rows.offset_exit_theta.nrows() != self.event_target.len() {
-            return Err(format!(
-                "latent binary baseline psi axis {axis} is outside a {}-coordinate chart realized over {} rows for {} observations",
-                rows.theta.len(),
-                rows.offset_exit_theta.nrows(),
-                self.event_target.len()
-            ));
-        }
-        let mut objective = CompensatedRowSum::default();
-        let mut score = Array1::<f64>::zeros(total);
-        let mut hessian = Array2::<f64>::zeros((total, total));
-        for row_idx in 0..self.event_target.len() {
-            let wi = weights.at(row_idx);
-            if wi == 0.0 {
-                continue;
-            }
-            let row =
-                self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
-            let direction = Self::baseline_theta_row_direction(rows, row_idx, axis);
-            let (gradient, neg_hessian, neg_third) = latent_binary_row_one_seed_channels(
-                &self.quadctx,
-                &row,
-                LatentSurvivalPrimaryPoint {
-                    q_entry: q_entry[row_idx],
-                    q_exit: q_exit[row_idx],
-                    qdot_exit: 1.0,
-                    q_right: q_exit[row_idx],
-                    mu: mu[row_idx],
-                    sigma: self.latent_sd,
-                },
-                self.event_target[row_idx],
-                &direction,
-            )?;
-            objective.add(checked_weighted_row_value(
-                wi,
-                -gradient.dot(&direction),
-                row_idx,
-                "binary baseline psi objective",
-            )?);
-            self.add_pullback_primary_gradient(
-                &mut score,
-                row_idx,
-                &slices,
-                &neg_hessian.dot(&direction),
-                wi,
-            )?;
-            let weighted_third =
-                checked_weighted_row_matrix(wi, &neg_third, row_idx, "binary baseline psi third")?;
-            self.add_pullback_primary_hessian(&mut hessian, row_idx, &slices, &weighted_third);
-        }
-        let objective_psi =
-            require_finite_likelihood_scalar(objective.value(), "binary baseline psi objective")?;
-        require_finite_likelihood_vector(&score, "binary baseline psi score")?;
-        require_finite_likelihood_matrix(&hessian, "binary baseline psi information derivative")?;
-        Ok(gam_problem::ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi: score,
-            hessian_psi: hessian,
-            hessian_psi_operator: None,
-        })
-    }
-
-    /// Fixed-β first-order terms of the background-scale axis `ln m` of the binary
-    /// deployment of a loaded/unloaded chart (#2714), with `φ_i = ∂ℓ_i/∂ln m` from
-    /// [`latent_binary_row_unloaded_scale_jet`]:
-    ///
-    /// ```text
-    ///   V_θ = −Σ_i w_i φ_i,   g_θ = −Σ_i w_i X_iᵀ ∇φ_i,   H_θ = −Σ_i w_i X_iᵀ ∇²φ_i X_i.
-    /// ```
-    fn unloaded_scale_psi_terms_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<gam_problem::ExactNewtonJointPsiTerms, String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-binary")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, mu) = self.split_time_eta(block_states)?;
-        let slices = self.joint_slices();
-        let total = slices.total;
-        let mut objective = CompensatedRowSum::default();
-        let mut score = Array1::<f64>::zeros(total);
-        let mut hessian = Array2::<f64>::zeros((total, total));
-        for row_idx in 0..self.event_target.len() {
-            let wi = weights.at(row_idx);
-            if wi == 0.0 {
-                continue;
-            }
-            let row =
-                self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
-            let (value, gradient, curvature) = latent_binary_row_unloaded_scale_channels(
-                &self.quadctx,
-                &row,
-                LatentSurvivalPrimaryPoint {
-                    q_entry: q_entry[row_idx],
-                    q_exit: q_exit[row_idx],
-                    qdot_exit: 1.0,
-                    q_right: q_exit[row_idx],
-                    mu: mu[row_idx],
-                    sigma: self.latent_sd,
-                },
-                self.event_target[row_idx],
-            )?;
-            objective.add(checked_weighted_row_value(
-                wi,
-                -value,
-                row_idx,
-                "binary background-scale psi objective",
-            )?);
-            self.add_pullback_primary_gradient(&mut score, row_idx, &slices, &(-&gradient), wi)?;
-            let weighted_curvature = checked_weighted_row_matrix(
-                wi,
-                &(-&curvature),
-                row_idx,
-                "binary background-scale psi information",
-            )?;
-            self.add_pullback_primary_hessian(&mut hessian, row_idx, &slices, &weighted_curvature);
-        }
-        let objective_psi = require_finite_likelihood_scalar(
-            objective.value(),
-            "binary background-scale psi objective",
-        )?;
-        require_finite_likelihood_vector(&score, "binary background-scale psi score")?;
-        require_finite_likelihood_matrix(
-            &hessian,
-            "binary background-scale psi information derivative",
-        )?;
-        Ok(gam_problem::ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi: score,
-            hessian_psi: hessian,
-            hessian_psi_operator: None,
-        })
-    }
-
-    /// `D_β H_θ[u] = −Σ_i w_i X_iᵀ ∇³φ_i[X_i u] X_i` for the background-scale axis
-    /// `ln m` of the binary deployment of a loaded/unloaded chart (#2714).
-    fn unloaded_scale_hessian_directional_derivative_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-binary")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, mu) = self.split_time_eta(block_states)?;
-        let slices = self.joint_slices();
-        if d_beta_flat.len() != slices.total {
-            return Err(format!(
-                "latent binary background-scale psi-Hessian derivative: direction length {} against {} coefficients",
-                d_beta_flat.len(),
-                slices.total
-            ));
-        }
-        let mut out = Array2::<f64>::zeros((slices.total, slices.total));
-        for row_idx in 0..self.event_target.len() {
-            let wi = weights.at(row_idx);
-            if wi == 0.0 {
-                continue;
-            }
-            let row =
-                self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
-            let direction_beta = self.row_primary_direction_from_flat(row_idx, &slices, d_beta_flat);
-            let third = latent_binary_row_unloaded_scale_third(
-                &self.quadctx,
-                &row,
-                LatentSurvivalPrimaryPoint {
-                    q_entry: q_entry[row_idx],
-                    q_exit: q_exit[row_idx],
-                    qdot_exit: 1.0,
-                    q_right: q_exit[row_idx],
-                    mu: mu[row_idx],
-                    sigma: self.latent_sd,
-                },
-                self.event_target[row_idx],
-                &direction_beta,
-            )?;
-            let weighted_third = checked_weighted_row_matrix(
-                wi,
-                &(-&third),
-                row_idx,
-                "binary background-scale psi mixed information",
-            )?;
-            self.add_pullback_primary_hessian(&mut out, row_idx, &slices, &weighted_third);
-        }
-        require_finite_likelihood_matrix(
-            &out,
-            "binary background-scale psi information second derivative",
-        )?;
-        Ok(out)
-    }
-
-    /// `D_β H_θ[u] = Σ w Xᵀ D_d D_{Xu}(−∇²ℓ_bin) X` for baseline-chart axis `axis`
-    /// of the binary deployment (#2714).
-    fn baseline_theta_hessian_directional_derivative_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-        rows: &crate::survival::construction::LatentSurvivalOffsetGeometry,
-        axis: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        if rows
-            .unloaded
-            .as_ref()
-            .is_some_and(|unloaded| unloaded.axis == axis)
-        {
-            return self.unloaded_scale_hessian_directional_derivative_dense(
-                block_states,
-                d_beta_flat,
-            );
-        }
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-binary")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, mu) = self.split_time_eta(block_states)?;
-        let slices = self.joint_slices();
-        if d_beta_flat.len() != slices.total || axis >= rows.theta.len() {
-            return Err(format!(
-                "latent binary baseline psi-Hessian derivative: direction length {} against {} coefficients, axis {axis} of {}",
-                d_beta_flat.len(),
-                slices.total,
-                rows.theta.len()
-            ));
-        }
-        let mut out = Array2::<f64>::zeros((slices.total, slices.total));
-        for row_idx in 0..self.event_target.len() {
-            let wi = weights.at(row_idx);
-            if wi == 0.0 {
-                continue;
-            }
-            let row =
-                self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
-            let direction_theta = Self::baseline_theta_row_direction(rows, row_idx, axis);
-            let direction_beta = self.row_primary_direction_from_flat(row_idx, &slices, d_beta_flat);
-            let fourth = latent_binary_row_contracted_fourth(
-                &self.quadctx,
-                &row,
-                LatentSurvivalPrimaryPoint {
-                    q_entry: q_entry[row_idx],
-                    q_exit: q_exit[row_idx],
-                    qdot_exit: 1.0,
-                    q_right: q_exit[row_idx],
-                    mu: mu[row_idx],
-                    sigma: self.latent_sd,
-                },
-                self.event_target[row_idx],
-                &direction_theta,
-                &direction_beta,
-            )?;
-            let weighted_fourth =
-                checked_weighted_row_matrix(wi, &fourth, row_idx, "binary baseline psi fourth")?;
-            self.add_pullback_primary_hessian(&mut out, row_idx, &slices, &weighted_fourth);
-        }
-        require_finite_likelihood_matrix(
-            &out,
-            "binary baseline psi information second derivative",
-        )?;
-        Ok(out)
-    }
 }
 
-/// Shared interface that both `LatentSurvivalFamily` and `LatentBinaryFamily`
-/// expose to the joint Hessian workspace.
-///
-/// The two families produce the same `ExactNewtonJointHessianWorkspace`
-/// shape — five of the six workspace methods are pure delegations to a
-/// matching family method (dense evaluation, directional derivatives, and the
-/// `slices` cache). The only family-specific piece is the per-row matvec body:
-/// the survival family iterates over real (entry, exit, ḋ) triples and may
-/// carry a log-σ block, while the binary family rewrites the same row kernel
-/// through `binary_from_log_survival(·)` to recover the per-row binary
-/// gradient/Hessian. That single difference is captured by `ws_matvec_into`;
-/// every other method is shared by the generic `LatentHessianWorkspace<F>`
-/// below.
-trait LatentJointHessianFamily {
-    fn ws_joint_slices(&self) -> LatentSurvivalJointSlices;
-
-    fn ws_evaluate_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<(f64, Array1<f64>, Array2<f64>), String>;
-
-    fn ws_dh_directional(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Array2<f64>, String>;
-
-    fn ws_dh_second_directional(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_u: &Array1<f64>,
-        d_beta_v: &Array1<f64>,
-    ) -> Result<Array2<f64>, String>;
-
-    /// Family-specific per-row Hessian matvec body, hoisted out of the
-    /// workspace impl. Writes `out := H · v` (with `out.fill(0.0)` already
-    /// performed by the caller) using the family's row kernel.
-    fn ws_matvec_into(
-        &self,
-        slices: &LatentSurvivalJointSlices,
-        block_states: &[ParameterBlockState],
-        v: &Array1<f64>,
-        out: &mut Array1<f64>,
-    ) -> Result<bool, String>;
-
-    /// Every canonical-axis first Hessian derivative from one build of the
-    /// family's row lifts (#2714).
-    fn ws_dh_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Vec<Array2<f64>>, String>;
-
-    /// Family-name fragment used in the workspace's dimension-mismatch error
-    /// message, so callers still see "latent survival …" / "latent binary …"
-    /// after the workspace impl was unified.
-    fn ws_label() -> &'static str;
-}
-
-impl LatentJointHessianFamily for LatentSurvivalFamily {
-    fn ws_joint_slices(&self) -> LatentSurvivalJointSlices {
-        self.joint_slices()
-    }
-
-    fn ws_evaluate_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<(f64, Array1<f64>, Array2<f64>), String> {
-        self.evaluate_exact_newton_joint_dense(block_states)
-    }
-
-    fn ws_dh_directional(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        self.exact_newton_joint_hessian_directional_derivative_dense(block_states, d_beta_flat)
-    }
-
-    fn ws_dh_second_directional(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_u: &Array1<f64>,
-        d_beta_v: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        self.exact_newton_joint_hessian_second_directional_derivative_dense(
-            block_states,
-            d_beta_u,
-            d_beta_v,
-        )
-    }
-
-    fn ws_matvec_into(
-        &self,
-        slices: &LatentSurvivalJointSlices,
-        block_states: &[ParameterBlockState],
-        v: &Array1<f64>,
-        out: &mut Array1<f64>,
-    ) -> Result<bool, String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
-        let q_right = self.time_q_right(block_states)?;
-        let sigma = self.latent_sd(block_states)?;
-        let include_log_sigma = slices.log_sigma.is_some();
-        for row_idx in 0..self.event_target.len() {
-            let wi = weights.at(row_idx);
-            if wi == 0.0 {
-                continue;
-            }
-            let row = self.build_row_at(
-                row_idx,
-                q_entry[row_idx],
-                q_exit[row_idx],
-                qdot_exit[row_idx],
-                q_right[row_idx],
-            )?;
-            let (_, _, primary_hessian) = latent_survival_row_primary_gradient_hessian(
-                &self.quadctx,
-                &row,
-                LatentSurvivalPrimaryPoint {
-                    q_entry: q_entry[row_idx],
-                    q_exit: q_exit[row_idx],
-                    qdot_exit: qdot_exit[row_idx],
-                    q_right: q_right[row_idx],
-                    mu: mu[row_idx],
-                    sigma,
-                },
-                include_log_sigma,
-            )?;
-            let primary_dir = self.row_primary_direction_from_flat(row_idx, slices, v);
-            let primary_hv = primary_hessian.dot(&primary_dir);
-            self.add_pullback_primary_gradient(out, row_idx, slices, &primary_hv, wi)?;
-        }
-        require_finite_likelihood_vector(out, "Hessian matvec")?;
-        Ok(true)
-    }
-
-    fn ws_dh_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Vec<Array2<f64>>, String> {
-        self.exact_newton_joint_hessian_directional_derivative_all_axes_dense(block_states)
-    }
-
-    fn ws_label() -> &'static str {
-        "survival"
-    }
-}
-
-impl LatentJointHessianFamily for LatentBinaryFamily {
-    fn ws_joint_slices(&self) -> LatentSurvivalJointSlices {
-        self.joint_slices()
-    }
-
-    fn ws_evaluate_dense(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<(f64, Array1<f64>, Array2<f64>), String> {
-        self.evaluate_exact_newton_joint_dense(block_states)
-    }
-
-    fn ws_dh_directional(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        self.exact_newton_joint_hessian_directional_derivative_dense(block_states, d_beta_flat)
-    }
-
-    fn ws_dh_second_directional(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_u: &Array1<f64>,
-        d_beta_v: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        self.exact_newton_joint_hessian_second_directional_derivative_dense(
-            block_states,
-            d_beta_u,
-            d_beta_v,
-        )
-    }
-
-    fn ws_matvec_into(
-        &self,
-        slices: &LatentSurvivalJointSlices,
-        block_states: &[ParameterBlockState],
-        v: &Array1<f64>,
-        out: &mut Array1<f64>,
-    ) -> Result<bool, String> {
-        let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-binary")
-            .map_err(String::from)?;
-        let (q_entry, q_exit, mu) = self.split_time_eta(block_states)?;
-        for row_idx in 0..self.event_target.len() {
-            let wi = weights.at(row_idx);
-            if wi == 0.0 {
-                continue;
-            }
-            let row =
-                self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
-            let (row_log_survival, survival_gradient, survival_hessian) =
-                latent_survival_row_primary_gradient_hessian(
-                    &self.quadctx,
-                    &row,
-                    LatentSurvivalPrimaryPoint {
-                        q_entry: q_entry[row_idx],
-                        q_exit: q_exit[row_idx],
-                        qdot_exit: 1.0,
-                        q_right: q_exit[row_idx],
-                        mu: mu[row_idx],
-                        sigma: self.latent_sd,
-                    },
-                    false,
-                )?;
-            let binary = binary_from_log_survival(row_log_survival, self.event_target[row_idx])?;
-            let primary_dir = self.row_primary_direction_from_flat(row_idx, slices, v);
-            let mut primary_hv = binary.grad_scale * survival_hessian.dot(&primary_dir);
-            let outer_dot = survival_gradient.dot(&primary_dir);
-            for a in 0..LATENT_SURVIVAL_PRIMARY_DIM {
-                primary_hv[a] += binary.outer_scale * survival_gradient[a] * outer_dot;
-            }
-            self.add_pullback_primary_gradient(out, row_idx, slices, &primary_hv, wi)?;
-        }
-        require_finite_likelihood_vector(out, "binary Hessian matvec")?;
-        Ok(true)
-    }
-
-    fn ws_dh_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Vec<Array2<f64>>, String> {
-        self.exact_newton_joint_hessian_directional_derivative_all_axes_dense(block_states)
-    }
-
-    fn ws_label() -> &'static str {
-        "binary"
-    }
-}
-
-/// Joint exact-Newton Hessian workspace shared by `LatentSurvivalFamily` and
-/// `LatentBinaryFamily`. The two families plug into the workspace via
-/// `LatentJointHessianFamily`; this struct holds the shared bookkeeping
-/// (block states + cached slices) and routes every trait method either through
-/// a thin family delegation or through the family's `ws_matvec_into` row
-/// kernel.
-struct LatentHessianWorkspace<F: LatentJointHessianFamily> {
+/// Joint exact-Newton Hessian workspace of a latent family at fixed coefficients.
+struct LatentHessianWorkspace<F: LatentRowFamily> {
     family: F,
     block_states: Vec<ParameterBlockState>,
-    slices: LatentSurvivalJointSlices,
     /// One dense joint Hessian for this workspace's fixed β. A joint-Newton
     /// cycle reads it as the solve source and again for the Jeffreys term
-    /// (`hessian_dense_forced`), and each read was a full order-two row pass
+    /// (`hessian_dense`), and each read was a full order-two row pass
     /// over the same immutable states (#2714). Failures are cached too: an
     /// assembly error at fixed β is deterministic.
     dense_hessian: std::sync::OnceLock<Result<Array2<f64>, String>>,
 }
 
-impl<F: LatentJointHessianFamily> LatentHessianWorkspace<F> {
+impl<F: LatentRowFamily> LatentHessianWorkspace<F> {
     fn new(family: F, block_states: Vec<ParameterBlockState>) -> Self {
-        let slices = family.ws_joint_slices();
         Self {
             family,
             block_states,
-            slices,
             dense_hessian: std::sync::OnceLock::new(),
         }
     }
@@ -7196,7 +4342,7 @@ impl<F: LatentJointHessianFamily> LatentHessianWorkspace<F> {
         self.dense_hessian
             .get_or_init(|| {
                 self.family
-                    .ws_evaluate_dense(&self.block_states)
+                    .evaluate_exact_newton_joint_dense(&self.block_states)
                     .map(|(_, _, hessian)| hessian)
             })
             .clone()
@@ -7205,42 +4351,19 @@ impl<F: LatentJointHessianFamily> LatentHessianWorkspace<F> {
 
 impl<F> ExactNewtonJointHessianWorkspace for LatentHessianWorkspace<F>
 where
-    F: LatentJointHessianFamily + Send + Sync + 'static,
+    F: LatentRowFamily + Send + Sync + 'static,
 {
-    fn warm_up_outer_caches_for_mode(
-        &self,
-        eval_mode: gam_problem::EvalMode,
-    ) -> Result<(), String> {
-        match eval_mode {
-            gam_problem::EvalMode::ValueOnly
-            | gam_problem::EvalMode::ValueAndGradient
-            | gam_problem::EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         self.cached_dense_hessian().map(Some)
     }
 
     fn hessian_matvec(&self, v: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        let mut out = Array1::<f64>::zeros(self.slices.total);
-        self.hessian_matvec_into(v, &mut out)?;
-        Ok(Some(out))
+        self.family.joint_hessian_product(&self.block_states, v).map(Some)
     }
 
     fn hessian_matvec_into(&self, v: &Array1<f64>, out: &mut Array1<f64>) -> Result<bool, String> {
-        if v.len() != self.slices.total || out.len() != self.slices.total {
-            return Err(format!(
-                "latent {} Hessian matvec dimension mismatch: v={} out={} expected={}",
-                F::ws_label(),
-                v.len(),
-                out.len(),
-                self.slices.total
-            ));
-        }
-        out.fill(0.0);
-        self.family
-            .ws_matvec_into(&self.slices, &self.block_states, v, out)
+        out.assign(&self.family.joint_hessian_product(&self.block_states, v)?);
+        Ok(true)
     }
 
     fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
@@ -7253,12 +4376,14 @@ where
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         self.family
-            .ws_dh_directional(&self.block_states, d_beta_flat)
+            .exact_newton_joint_hessian_directional_derivative_dense(&self.block_states, d_beta_flat)
             .map(Some)
     }
 
     fn directional_derivative_all_axes(&self) -> Result<Option<Vec<Array2<f64>>>, String> {
-        self.family.ws_dh_all_axes(&self.block_states).map(Some)
+        self.family
+            .exact_newton_joint_hessian_directional_derivative_all_axes_dense(&self.block_states)
+            .map(Some)
     }
 
     fn second_directional_derivative(
@@ -7267,7 +4392,11 @@ where
         d_beta_v: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         self.family
-            .ws_dh_second_directional(&self.block_states, d_beta_u, d_beta_v)
+            .exact_newton_joint_hessian_second_directional_derivative_dense(
+                &self.block_states,
+                d_beta_u,
+                d_beta_v,
+            )
             .map(Some)
     }
 }
@@ -7280,12 +4409,24 @@ type LatentBinaryHessianWorkspace = LatentHessianWorkspace<LatentBinaryFamily>;
 mod baseline_chart_pairs;
 mod custom_family;
 mod jeffreys_rotated;
+mod row_passes;
+
+use baseline_chart_pairs::{
+    LatentChartPasses, latent_binary_row_unloaded_scale_fourth,
+    latent_binary_row_unloaded_scale_second_third, latent_survival_row_unloaded_scale_fourth,
+    latent_survival_row_unloaded_scale_second_third,
+};
+use jeffreys_rotated::LatentRotatedRows;
+use row_passes::{LatentPassRow, LatentRowFamily, RowResult, unit_axis};
 
 #[cfg(test)]
 mod tests_rho_domain_2902;
 
 #[cfg(test)]
 mod tests_jeffreys_rotated_2992;
+
+#[cfg(test)]
+mod tests_moving_guard;
 
 #[cfg(test)]
 mod tests_interval_warm_surrogate_3711;
@@ -7310,10 +4451,6 @@ mod tests_failure_category_2937 {
         let cases = [
             (LatentSurvivalError::InvalidFrailty { reason: reason() }, FailureCategory::Input),
             (LatentSurvivalError::InvalidDataset { reason: reason() }, FailureCategory::Input),
-            (
-                LatentSurvivalError::UnsupportedConfiguration { reason: reason() },
-                FailureCategory::Input,
-            ),
             (LatentSurvivalError::BlockMismatch { reason: reason() }, FailureCategory::Invariant),
             (
                 LatentSurvivalError::NumericalFailure { reason: reason() },

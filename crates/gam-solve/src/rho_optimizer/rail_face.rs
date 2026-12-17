@@ -1540,6 +1540,36 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
     }))
 }
 
+/// `n − M_p`, the degrees of freedom the profiled-Gaussian criterion divides its deviance by.
+///
+/// Both counts are the criterion's own. `n` is the number of rows with a positive prior weight:
+/// a row of weight zero carries no observation, and the criterion does not count it
+/// (`RemlState::positive_weight_observation_count`). `M_p = p − rank(Σ_k S_k)` takes the JOINT
+/// structural rank the penalty pseudo-logdet reports
+/// (`structural_rank_from_canonical_penalties`, every `λ_k > 0`); the sum of the per-penalty
+/// ranks over-counts where their ranges overlap.
+pub(super) fn criterion_residual_dof(
+    weights: ArrayView1<'_, f64>,
+    penalties: &[CanonicalPenalty],
+    p: usize,
+) -> Result<f64, String> {
+    let observations = weights.iter().filter(|&&weight| weight > 0.0).count();
+    let penalty_rank = gam_terms::construction::balanced_penalty_structural_rank(
+        penalties
+            .iter()
+            .map(|penalty| (penalty.local_ref().view(), penalty.col_range.clone())),
+        p,
+    )
+    .map_err(|error| format!("the criterion's joint penalty rank is unavailable: {error}"))?;
+    let null_dim = p.saturating_sub(penalty_rank);
+    if observations <= null_dim {
+        return Err(format!(
+            "no residual degrees of freedom at the limit: n={observations} <= M_p={null_dim}"
+        ));
+    }
+    Ok((observations - null_dim) as f64)
+}
+
 /// Build the analytic λ→∞ face-limit data from a model's parts.
 ///
 /// This is the Gaussian-identity closed form derived at the top of this module,
@@ -1630,36 +1660,14 @@ pub(crate) fn gaussian_rail_face_limit(
     }
     let penalty_energy = limit_beta.dot(&split.s_rest.dot(&limit_beta));
     let penalized_deviance = weighted_rss + penalty_energy;
-    // The profiled scale's denominator must be the CRITERION's own
-    // degrees-of-freedom bookkeeping: `M_p = p − rank(Σ_k S_k)`, the JOINT
-    // structural rank the criterion's penalty pseudo-logdet reports
-    // (`structural_rank_from_canonical_penalties`, every λ_k > 0 on the
-    // face). The sum of the per-penalty ranks agrees only when the ranges
-    // are disjoint; when they OVERLAP it over-counts the rank, under-counts
-    // `M_p`, and mis-states the profiled scale the certificate reproduces.
-    let criterion_penalty_rank = match gam_terms::construction::balanced_penalty_structural_rank(
-        penalties
-            .iter()
-            .map(|penalty| (penalty.local_ref().view(), penalty.col_range.clone())),
-        p,
-    ) {
-        Ok(rank) => rank,
-        Err(error) => {
-            return RailFaceLimitOutcome::FaceUnavailable {
-                reason: format!("the criterion's joint penalty rank is unavailable: {error}"),
-            };
-        }
+    let residual_dof = match criterion_residual_dof(weights, penalties, p) {
+        Ok(dof) => dof,
+        Err(reason) => return RailFaceLimitOutcome::FaceUnavailable { reason },
     };
-    let null_dim = p.saturating_sub(criterion_penalty_rank);
-    if n <= null_dim {
-        return RailFaceLimitOutcome::FaceUnavailable {
-            reason: format!("no residual degrees of freedom at the limit: n={n} <= M_p={null_dim}"),
-        };
-    }
     // The REML profiled scale, `D_p/(n − M_p)`, evaluated AT the limit fit.
     // `M_p` does not move along the face, so the same denominator holds at
     // ρ̂ and at λ=∞.
-    let dispersion = penalized_deviance / ((n - null_dim) as f64);
+    let dispersion = penalized_deviance / residual_dof;
     if !dispersion.is_finite() || dispersion <= 0.0 {
         return RailFaceLimitOutcome::FaceUnavailable {
             reason: format!("the limit fit's profiled dispersion is unusable: {dispersion:.3e}"),

@@ -89,17 +89,14 @@ pub struct LineAverage<P> {
 }
 
 impl<P> LineAverage<P> {
-    /// The covariance of the means between the nodes. The covariance of the coefficients is this
-    /// plus the weighted sum of the nodes' own.
-    pub fn covariance_of_means(&self) -> Array2<f64> {
-        let mut total = Array2::zeros((self.mean.len(), self.mean.len()));
-        for node in &self.nodes {
-            let away = &node.point.mean - &self.mean;
-            for (mut row, &offset) in total.rows_mut().into_iter().zip(&away) {
-                row.scaled_add(node.weight * offset, &away);
-            }
+    /// `R`, one column a node, with `R·Rᵀ` the covariance of the means between the nodes. The
+    /// covariance of the coefficients is that plus the weighted sum of the nodes' own.
+    pub fn root_of_the_means(&self) -> Array2<f64> {
+        let mut root = Array2::zeros((self.mean.len(), self.nodes.len()));
+        for (mut column, node) in root.columns_mut().into_iter().zip(&self.nodes) {
+            column.assign(&((&node.point.mean - &self.mean) * node.weight.sqrt()));
         }
-        total
+        root
     }
 }
 
@@ -252,8 +249,11 @@ pub fn average_over_line<P, E>(
                     let height = stretch - point.cost;
                     points.insert(at, Priced { place, height, point });
                 }
-                let share = shares(&points, step)[points.range(..at).count()];
-                light = if share < negligible && !line.must_pass(place, side) { light + 1 } else { 0 };
+                // Two light places in a row end the walk, so before the last two up to `end` nothing
+                // has to be weighed.
+                let may_stop = at * side + 1 >= *end * side && !line.must_pass(place, side);
+                let is_light = || shares(&points, step)[points.range(..at).count()] < negligible;
+                light = if may_stop && is_light() { light + 1 } else { 0 };
                 at += side;
             }
             *end = at - side;

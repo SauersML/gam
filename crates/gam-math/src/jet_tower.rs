@@ -30,35 +30,14 @@
 //! drop (#736's residual gap) cannot be dropped here: there is no separate
 //! "channel" to forget — every derivative of the one expression is carried.
 //!
-//! # Why this exists (the bug genus)
+//! A hand-written tower keeps value, gradient and cross blocks in separate
+//! code, where one of them can drift (#736 was a sign flip in a cross-Hessian
+//! block that no consumer had read yet). Here the value channel is the
+//! production loss expression, so its derivative channels cannot disagree
+//! with it.
 //!
-//! Every family today hand-writes its tower: value in one function,
-//! gradient in another, `pdfthird_derivative`/`pdffourth_derivative`,
-//! entry/exit-specific cross blocks — thousands of lines of calculus that
-//! drift. #736 was a sign flip in a hand-written cross-Hessian block,
-//! invisible until a new consumer touched it; #948 is a derivative path
-//! that is not the derivative of the evaluated row loss (clamped-μ
-//! surrogate); the objective↔gradient desync class is the same disease at
-//! the criterion level. A tower-derived kernel is exact-by-construction:
-//! the value channel IS the production loss expression, so its derivative
-//! channels cannot desync from it.
-//!
-//! # Relation to `jet_partitions::MultiDirJet`
-//!
-//! The tree already carries a *directional* jet (bitmask coefficients over
-//! distinct seeded directions, heap-allocated, Bell-partition compose) used
-//! inside the marginal-slope and latent-survival families. It answers "the
-//! derivative along THESE specific directions" and must be re-seeded and
-//! re-evaluated per direction tuple (e.g. 10 symmetric `(a,b)` pairs for a
-//! K=4 fourth contraction). `Tower4` answers ALL of them from one
-//! evaluation: contraction happens AFTER differentiation, as plain linear
-//! algebra on the stored tensors. Use `MultiDirJet` when you need a handful
-//! of directions of a huge-K expression; use `Tower4` when you need the
-//! complete small-K tower — which is exactly the `RowKernel<K≤4>` shape.
-//! The `[f64; 5]` unary-derivative stacks
-//! (`unary_derivatives_neglog_phi`, …) are signature-compatible with
-//! [`Tower4::compose_unary`], so the families' existing special-function
-//! stacks are directly reusable.
+//! The `[f64; 5]` unary-derivative stacks (`unary_derivatives_neglog_phi`, …)
+//! plug into [`Tower4::compose_unary`] directly.
 //!
 //! # Stability discipline (why this is NOT autodiff)
 //!
@@ -83,27 +62,7 @@
 //! doubles where 35 would do. This is deliberate clarity-over-speed for the
 //! oracle role — indexing is trivially auditable, contraction loops are
 //! obvious, and the redundancy is itself a checked invariant (the algebra
-//! only ever writes symmetric values). Symmetric packing is a later,
-//! profile-justified optimization behind the same API.
-//!
-//! # Deployment ladder (#932)
-//!
-//! 1. This module: the algebra + the program seam + the oracle.
-//! 2. Universal oracle: every hand-written `RowKernel` gains a CI test
-//!    asserting channel-by-channel agreement with a [`RowProgram`] written
-//!    once, through a comparator that refuses non-finite and corrupted
-//!    channels (for example `rigid_full_tower_matches_independent_algebra_932`
-//!    and `tensor_oracle_rejects_wrong_channels_and_nonfinite_values_932` in
-//!    gam-models). This alone would have caught #736 at introduction.
-//! 3. Derive every channel through [`program_row_kernel`],
-//!    [`program_third_contracted`], [`program_fourth_contracted`], or
-//!    [`program_full_tower`], selecting only the representation its consumer
-//!    needs while retaining one expression.
-//! 4. New families (#914/#916/#917 ZI/ordinal/expectile, #921's location-
-//!    scale port) implement ONLY [`RowProgram`] and get an exact fourth-order
-//!    tower for the price of writing the likelihood.
-
-use crate::jet_algebra;
+//! only ever writes symmetric values).
 
 /// Truncated fourth-order multivariate Taylor scalar in `K` variables.
 ///
@@ -152,45 +111,11 @@ impl<const K: usize> Tower4<K> {
         out
     }
 
-    /// Read the (fully symmetric) derivative tensor entry whose differentiation
-    /// axes are `labels` (length 0..=4): value, `g`, `h`, `t3`, `t4`.
-    #[inline]
-    fn deriv(&self, labels: &[usize]) -> f64 {
-        assert!(
-            labels.len() <= 4,
-            "Tower4 carries at most fourth-order derivatives"
-        );
-        match labels.len() {
-            0 => self.v,
-            1 => self.g[labels[0]],
-            2 => self.h[labels[0]][labels[1]],
-            3 => self.t3[labels[0]][labels[1]][labels[2]],
-            _ => self.t4[labels[0]][labels[1]][labels[2]][labels[3]],
-        }
-    }
-
     /// Exact truncated Leibniz product `D_S(ab) = Σ_{T ⊆ S} D_T(a) · D_{S∖T}(b)`.
     ///
-    /// # Codegen
-    ///
-    /// Each output entry's `2^m` subset sum is written as a compact straight-line
-    /// expression instead of the shared `jet_algebra::leibniz_product` subset
-    /// walker (which, per entry, builds `SlotBuf`s and `match`-dispatches the
-    /// `deriv` closure across all `2^m` subsets). The loop nest over `(i,j,k,l)`
-    /// is unchanged — only the inner per-entry sum is unrolled — so this does NOT
-    /// unroll over `K` and does NOT bloat code: on a `Tower4<9>` mul-and-read
-    /// consumer the new form is faster AND smaller (asm: 34 outlined walker `bl`
-    /// calls → 0, 21.1 KiB → 14.3 KiB, +100 NEON `.2d` ops).
-    ///
-    /// BIT-IDENTICAL to the walker: each entry's terms are in the walker's exact
-    /// subset-enumeration order (subset bit `b` ↔ position `b`, `sub = 0..2^m`),
-    /// and the per-entry `acc` accumulator mirrors the walker's `total = 0.0`
-    /// start so a signed-zero leading product collapses to `+0.0` identically —
-    /// which matters because real jets carry exact-`0.0` channels
-    /// (`constant`/`variable` towers). Proven `to_bits`-identical on
-    /// `v`/`g`/`h`/`t3`/`t4` across `K ∈ {2,3,4,9}`, 5000 inputs each with ~30 %
-    /// exact-`0.0` channels and signed values (a no-leading-`0.0` form fails this
-    /// stress — the accumulator start is load-bearing).
+    /// The subset sum of each entry is written out, which keeps the loops over
+    /// the axes vectorisable.
+    /// Each sum starts at `0.0`, so a signed-zero product collapses to `+0.0`.
     pub fn mul(&self, o: &Self) -> Self {
         let a = self;
         let b = o;
@@ -288,27 +213,8 @@ impl<const K: usize> Tower4<K> {
     /// (Bell(3) = 5 terms at order 3, Bell(4) = 15 at order 4), grouped by
     /// block count: each partition into r blocks contributes
     /// `f⁽ʳ⁾ · Π_blocks D_block(u)`.
-    ///
-    /// # Codegen
-    ///
-    /// Evaluated as a compact closed form (the Bell(4)=15 set-partitions of
-    /// `t4`, Bell(3)=5 of `t3`, …) instead of routing through the recursive
-    /// `jet_algebra::faa_di_bruno` walker (per-output `for_each_partition`
-    /// recursion + per-block `SlotBuf` + closure dispatch). The loop nest is
-    /// identical to the walker's (`for i,j,k,l`); only the per-entry partition
-    /// sum is straight-line, so this does NOT unroll over `K` and does NOT
-    /// bloat code — measured on a `Tower4<9>` compose-and-read consumer the new
-    /// form is both faster and SMALLER (asm: 94 outlined walker `bl` calls → 0,
-    /// 47.5 KiB → 16.7 KiB, +197 NEON `.2d` ops).
-    ///
-    /// BIT-IDENTICAL to the walker: each channel's terms are emitted in the
-    /// walker's exact partition-enumeration order, each term's block products
-    /// are left-associated exactly as the walker's `prod *= block`, and the
-    /// per-channel `acc` accumulator mirrors the walker's `total = 0.0` start
-    /// (so signed-zero products collapse to `+0.0` identically). The order-4
-    /// term sequence was generated from the walker's own enumeration. Proven
-    /// `to_bits`-identical on `v`/`g`/`h`/`t3`/`t4` across `K ∈ {2,3,4,9}`,
-    /// 5000 random inputs each (zeroed / sign-varied stacks included).
+    /// The sums are written out, which keeps the loops over the axes vectorisable.
+    /// Each sum starts at `0.0`, so a signed-zero product collapses to `+0.0`.
     pub fn compose_unary(&self, d: [f64; 5]) -> Self {
         let mut out = Self::zero();
         out.v = d[0];
@@ -328,7 +234,7 @@ impl<const K: usize> Tower4<K> {
         for i in 0..K {
             for j in 0..K {
                 for k in 0..K {
-                    // walker partitions: {ijk} {ij}{k} {ik}{j} {i}{jk} {i}{j}{k}
+                    // partitions: {ijk} {ij}{k} {ik}{j} {i}{jk} {i}{j}{k}
                     let mut acc = 0.0;
                     acc += d[1] * self.t3[i][j][k];
                     acc += d[2] * self.h[i][j] * self.g[k];
@@ -343,7 +249,7 @@ impl<const K: usize> Tower4<K> {
             for j in 0..K {
                 for k in 0..K {
                     for l in 0..K {
-                        // Bell(4)=15 partitions, walker enumeration order.
+                        // the 15 partitions of {i,j,k,l}
                         let mut acc = 0.0;
                         acc += d[1] * self.t4[i][j][k][l];
                         acc += d[2] * self.t3[i][j][k] * self.g[l];
@@ -419,51 +325,7 @@ impl<const K: usize> Tower4<K> {
 
     /// ln Γ(self). Caller guarantees positivity.
     pub fn ln_gamma(&self) -> Self {
-        self.compose_unary(ln_gamma_derivative_stack(self.v))
-    }
-}
-
-impl<const K: usize> jet_algebra::JetAlgebra<5> for Tower4<K> {
-    #[inline]
-    fn derivative(&self, labels: &[usize]) -> f64 {
-        self.deriv(labels)
-    }
-
-    fn map_derivatives<F>(&self, mut f: F) -> Self
-    where
-        F: FnMut(&[usize]) -> f64,
-    {
-        let mut out = Self::zero();
-        out.v = f(&[]);
-        for i in 0..K {
-            let labels = [i];
-            out.g[i] = f(&labels);
-        }
-        for i in 0..K {
-            for j in 0..K {
-                let labels = [i, j];
-                out.h[i][j] = f(&labels);
-            }
-        }
-        for i in 0..K {
-            for j in 0..K {
-                for k in 0..K {
-                    let labels = [i, j, k];
-                    out.t3[i][j][k] = f(&labels);
-                }
-            }
-        }
-        for i in 0..K {
-            for j in 0..K {
-                for k in 0..K {
-                    for l in 0..K {
-                        let labels = [i, j, k, l];
-                        out.t4[i][j][k][l] = f(&labels);
-                    }
-                }
-            }
-        }
-        out
+        self.compose_unary(crate::polygamma::ln_gamma_derivative_stack(self.v))
     }
 }
 
@@ -519,48 +381,13 @@ impl<const K: usize> Tower2<K> {
         out
     }
 
-    /// Read the derivative tensor entry whose differentiation axes are
-    /// `labels` (length 0..=2): value, `g`, `h`.
-    #[inline]
-    fn deriv(&self, labels: &[usize]) -> f64 {
-        assert!(
-            labels.len() <= 2,
-            "Tower2 carries at most second-order derivatives"
-        );
-        match labels.len() {
-            0 => self.v,
-            1 => self.g[labels[0]],
-            _ => self.h[labels[0]][labels[1]],
-        }
-    }
-
     /// Exact truncated (order ≤ 2) Leibniz product. The `v`/`g`/`h` upper
     /// triangle matches [`Tower4::mul`] term-for-term.
     ///
-    /// # Symmetry fast path
-    ///
-    /// The order-≤2 Leibniz Hessian
-    /// `h[i][j] = a.v·b.h[i][j] + a.g[i]·b.g[j] + a.g[j]·b.g[i] + a.h[i][j]·b.v`
-    /// is symmetric under `i ↔ j` whenever the operand Hessians are — which they
-    /// always are: `constant`/`variable` seed a symmetric (zero) `h`, and
-    /// `mul`/`compose_unary`/`add`/`scale` each preserve symmetry, so the
-    /// invariant holds for every tower a row program can build. We therefore
-    /// compute only the upper triangle `j ≥ i` and mirror it into the lower
-    /// triangle. At the `K = 9` survival width that is `K(K+1)/2 = 45` four-product
-    /// entry evaluations instead of `K² = 81`, and the win is larger in wall-clock
-    /// because the `648`-entry `h` spills at `K = 9` — halving the expensive
-    /// stores/reloads roughly halves the kernel (measured ≈2× on a `Tower2<9>`
-    /// mul-and-read throughput microbench; the dominant `mul` under every packed
-    /// scalar bottoms out here).
-    ///
-    /// The upper-triangle entries are BIT-IDENTICAL to the old rectangular form
-    /// (same term/accumulation order). The lower triangle now equals its mirror
-    /// exactly, where the rectangular form rounded `h[i][j]` and `h[j][i]`
-    /// independently (the two cross products accumulate in opposite order) and
-    /// left a ≤1-ulp asymmetry; mirroring removes it, so the result is exactly
-    /// symmetric — strictly closer to the true symmetric Hessian, not merely a
-    /// reordering. Dense-`h` consumers are all tolerance-gated (rel-tol ≥ 1e-11 ≫
-    /// 1e-16).
+    /// The Hessian of a product of symmetric jets is symmetric, and every
+    /// tower a row program can build is symmetric, so only the upper triangle
+    /// is computed and then mirrored. At `K = 9` that is 45 entries instead of
+    /// 81, and the result is exactly symmetric.
     pub fn mul(&self, o: &Self) -> Self {
         let a = self;
         let b = o;
@@ -587,26 +414,9 @@ impl<const K: usize> Tower2<K> {
     /// approximation. The full-order `[f64; 5]` derivative stacks the families
     /// already produce can be passed by slicing their first three entries.
     ///
-    /// # Codegen
-    ///
-    /// Order-≤2 Faà di Bruno is a tiny closed form, so this evaluates it
-    /// directly instead of routing through the generic
-    /// `jet_algebra::faa_di_bruno` set-partition walker (recursion + per-block
-    /// closure dispatch). That matters because this is the kernel under EVERY
-    /// packed scalar — [`crate::jet_scalar::Order2`] / `OneSeed` / `TwoSeed`
-    /// composition all bottom out here — so the straight-line form (whose inner
-    /// loops auto-vectorise to NEON/SSE 2-wide and which emits zero outlined
-    /// walker calls) lifts all of them at once.
-    ///
-    /// The term and accumulation order is BIT-IDENTICAL to the walker it
-    /// replaces: each output channel mirrors the walker's `total = 0.0` start
-    /// (the explicit `acc` accumulator), so a signed-zero product collapses to
-    /// `+0.0` exactly as `total += prod` does. Proven `to_bits`-identical on
-    /// `v`/`g`/`h` across `K ∈ {2,3,4,9}`, 5000 random inputs each (incl.
-    /// zeroed / sign-varied stacks). The order-≤2 walker partitions are:
-    ///   `g[i]`   = `f′·u_i`                   (single block `{i}`)
-    ///   `h[i][j]` = `f′·u_ij + (f″·u_i)·u_j`  (blocks `{ij}` then `{i}{j}`),
-    /// with `f′ = d[1]`, `f″ = d[2]`, `u_* = self.{g,h}`.
+    /// [`crate::jet_scalar::Order2`], `OneSeed` and `TwoSeed` all compose through
+    /// this function.
+    /// Each sum starts at `0.0`, so a signed-zero product collapses to `+0.0`.
     pub fn compose_unary(&self, d: [f64; 3]) -> Self {
         let mut out = Self::zero();
         out.v = d[0];
@@ -648,32 +458,6 @@ impl<const K: usize> Tower2<K> {
     /// √self. Caller guarantees positivity.
     pub fn sqrt(&self) -> Self {
         self.compose_unary(sqrt_derivative_stack(self.v))
-    }
-}
-
-impl<const K: usize> jet_algebra::JetAlgebra<3> for Tower2<K> {
-    #[inline]
-    fn derivative(&self, labels: &[usize]) -> f64 {
-        self.deriv(labels)
-    }
-
-    fn map_derivatives<F>(&self, mut f: F) -> Self
-    where
-        F: FnMut(&[usize]) -> f64,
-    {
-        let mut out = Self::zero();
-        out.v = f(&[]);
-        for i in 0..K {
-            let labels = [i];
-            out.g[i] = f(&labels);
-        }
-        for i in 0..K {
-            for j in 0..K {
-                let labels = [i, j];
-                out.h[i][j] = f(&labels);
-            }
-        }
-        out
     }
 }
 
@@ -770,36 +554,8 @@ impl<const K: usize> Tower3<K> {
         out
     }
 
-    /// Read the (fully symmetric) derivative tensor entry whose differentiation
-    /// axes are `labels` (length 0..=3): value, `g`, `h`, `t3`.
-    #[inline]
-    fn deriv(&self, labels: &[usize]) -> f64 {
-        assert!(
-            labels.len() <= 3,
-            "Tower3 carries at most third-order derivatives"
-        );
-        match labels.len() {
-            0 => self.v,
-            1 => self.g[labels[0]],
-            2 => self.h[labels[0]][labels[1]],
-            _ => self.t3[labels[0]][labels[1]][labels[2]],
-        }
-    }
-
     /// Exact truncated (order ≤ 3) Leibniz product. The `v`/`g`/`h`/`t3`
     /// channels match [`Tower4::mul`] term-for-term.
-    ///
-    /// # Codegen
-    ///
-    /// Straight-line per-entry subset sums instead of the
-    /// `jet_algebra::leibniz_product` walker — the order-≤3 sibling of
-    /// [`Tower4::mul`] (no `t4`). Loop nest unchanged, no unroll over `K`, no
-    /// code bloat; auto-vectorises. BIT-IDENTICAL: terms in the walker's exact
-    /// subset order with an `acc = 0.0` accumulator start (load-bearing for the
-    /// signed-zero leading product on exact-`0.0` jet channels). Proven
-    /// `to_bits`-identical on `v`/`g`/`h`/`t3` across `K ∈ {2,3,4,9}`, 5000
-    /// zero/sign-stressed inputs each (these channel formulas are exactly the
-    /// `g`/`h`/`t3` of the [`Tower4::mul`] oracle, which passes that stress).
     pub fn mul(&self, o: &Self) -> Self {
         let a = self;
         let b = o;
@@ -864,19 +620,6 @@ impl<const K: usize> Tower3<K> {
     /// truncation, not an approximation. The full-order `[f64; 5]` derivative
     /// stacks the families already produce can be passed by slicing their first
     /// four entries.
-    ///
-    /// # Codegen
-    ///
-    /// Order-≤3 Faà di Bruno written as a compact closed form instead of the
-    /// recursive `jet_algebra::faa_di_bruno` walker — the order-≤2 sibling of
-    /// [`Tower4::compose_unary`], one tensor order shallower. The loop nest is
-    /// unchanged (no unroll over `K`, no code bloat: measured on a `Tower3<9>`
-    /// compose-and-read consumer the new form is faster and SMALLER — asm: 71
-    /// walker `bl` calls → 0, 39.5 KiB → 13.9 KiB, +197 NEON `.2d` ops).
-    /// BIT-IDENTICAL: terms in the walker's exact partition order, left-
-    /// associated block products, `acc = 0.0` accumulator start. Proven
-    /// `to_bits`-identical on `v`/`g`/`h`/`t3` across `K ∈ {2,3,4,9}`, 5000
-    /// random inputs each.
     pub fn compose_unary(&self, d: [f64; 4]) -> Self {
         let mut out = Self::zero();
         out.v = d[0];
@@ -896,7 +639,7 @@ impl<const K: usize> Tower3<K> {
         for i in 0..K {
             for j in 0..K {
                 for k in 0..K {
-                    // walker partitions: {ijk} {ij}{k} {ik}{j} {i}{jk} {i}{j}{k}
+                    // partitions: {ijk} {ij}{k} {ik}{j} {i}{jk} {i}{j}{k}
                     let mut acc = 0.0;
                     acc += d[1] * self.t3[i][j][k];
                     acc += d[2] * self.h[i][j] * self.g[k];
@@ -930,40 +673,6 @@ impl<const K: usize> Tower3<K> {
                 out.h[i][j] *= s;
                 for k in 0..K {
                     out.t3[i][j][k] *= s;
-                }
-            }
-        }
-        out
-    }
-}
-
-impl<const K: usize> jet_algebra::JetAlgebra<4> for Tower3<K> {
-    #[inline]
-    fn derivative(&self, labels: &[usize]) -> f64 {
-        self.deriv(labels)
-    }
-
-    fn map_derivatives<F>(&self, mut f: F) -> Self
-    where
-        F: FnMut(&[usize]) -> f64,
-    {
-        let mut out = Self::zero();
-        out.v = f(&[]);
-        for i in 0..K {
-            let labels = [i];
-            out.g[i] = f(&labels);
-        }
-        for i in 0..K {
-            for j in 0..K {
-                let labels = [i, j];
-                out.h[i][j] = f(&labels);
-            }
-        }
-        for i in 0..K {
-            for j in 0..K {
-                for k in 0..K {
-                    let labels = [i, j, k];
-                    out.t3[i][j][k] = f(&labels);
                 }
             }
         }
@@ -1027,515 +736,6 @@ pub(crate) fn sqrt_derivative_stack<const N: usize>(u: f64) -> [f64; N] {
         *derivative = value;
     }
     derivatives
-}
-
-pub(crate) fn ln_gamma_derivative_stack(x: f64) -> [f64; 5] {
-    let [digamma, trigamma, tetragamma, pentagamma, _] = polygamma_positive_stack(x, 4);
-    [
-        statrs::function::gamma::ln_gamma(x),
-        digamma,
-        trigamma,
-        tetragamma,
-        pentagamma,
-    ]
-}
-
-pub(crate) fn digamma_derivative_stack(x: f64) -> [f64; 5] {
-    polygamma_positive_stack(x, POLYGAMMA_STACK_ORDERS)
-}
-
-pub(crate) fn digamma_positive(x: f64) -> f64 {
-    polygamma_positive_stack(x, 1)[0]
-}
-
-pub(crate) fn polygamma_positive<const ORDER: usize>(x: f64) -> f64 {
-    polygamma_positive_stack(x, ORDER + 1)[ORDER]
-}
-
-/// Derivative orders the polygamma kernel carries: `ψ` through `ψ₄`.
-pub(crate) const POLYGAMMA_STACK_ORDERS: usize = 5;
-
-/// `[ψ(x), ψ₁(x), …]` through the first `orders` entries (at most five) from one
-/// walk of the recurrence, for `x > 0`; those entries are `NaN` otherwise, and the
-/// entries past `orders` are zero.
-///
-/// Every order reads the same reciprocal of each shifted argument, so a step of
-/// the recurrence costs one division whatever the number of orders, and the
-/// asymptotic tail is one division and a Horner polynomial in `x⁻²`. The
-/// arithmetic of entry `k` does not depend on `orders`, so the scalar
-/// [`digamma_positive`] and [`polygamma_positive`] are this kernel's entries,
-/// bit for bit, and so is every stack.
-#[inline(always)]
-pub(crate) fn polygamma_positive_stack(mut x: f64, orders: usize) -> [f64; POLYGAMMA_STACK_ORDERS] {
-    let orders = orders.min(POLYGAMMA_STACK_ORDERS);
-    let mut out = [0.0; POLYGAMMA_STACK_ORDERS];
-    if !(x.is_finite() && x > 0.0) {
-        out[..orders].fill(f64::NAN);
-        return out;
-    }
-    // ψ_k(x) = ψ_k(x + 1) − (−1)^k k! x^{−(k+1)}.
-    while x < POLYGAMMA_ASYMPTOTIC_MIN_X {
-        let inverse = 1.0 / x;
-        let mut power = inverse;
-        for (entry, coefficient) in out[..orders].iter_mut().zip(POLYGAMMA_RECURRENCE) {
-            *entry += coefficient * power;
-            power *= inverse;
-        }
-        x += 1.0;
-    }
-    let inverse = 1.0 / x;
-    let inverse_squared = inverse * inverse;
-    let mut power = 1.0;
-    for (order, entry) in out[..orders].iter_mut().enumerate() {
-        let mut tail = 0.0;
-        for coefficient in POLYGAMMA_ASYMPTOTIC_TAIL[order].iter().rev() {
-            tail = tail * inverse_squared + coefficient;
-        }
-        let series = if order == 0 {
-            x.ln() - 0.5 * inverse + inverse_squared * tail
-        } else {
-            let [leading, half_term] = POLYGAMMA_ASYMPTOTIC_LEADING[order];
-            power *= inverse;
-            power * (leading + half_term * inverse + inverse_squared * tail)
-        };
-        *entry += series;
-    }
-    out
-}
-
-/// `[ψ(x + ½) − ψ(x), ψ₁(x + ½) − ψ₁(x), …]`: [`polygamma_shift_gap_stack`] at
-/// the half shift the Student-t ν-score reads.
-pub(crate) fn polygamma_half_shift_gap_stack(
-    x: f64,
-    orders: usize,
-) -> [f64; POLYGAMMA_STACK_ORDERS] {
-    polygamma_shift_gap_stack(x, 0.5, orders)
-}
-
-/// `[ψ(x + s) − ψ(x), ψ₁(x + s) − ψ₁(x), …]` through the first `orders` entries
-/// (at most five), for `x > 0` and finite `s ≥ 0`; those entries are `NaN`
-/// otherwise, and the entries past `orders` are zero.
-///
-/// For `s ≪ x` the gap is `O(s·x^{−(k+1)})` while `ψ(x)` is `O(ln x)` and
-/// `ψ_k(x)` is `O(x^{−k})`, so subtracting two [`polygamma_positive_stack`]
-/// values loses about `log₂(x·ln x / s)` bits for `ψ` and `log₂(x/s)` bits for
-/// `ψ_k`: at `x = 2.5·10⁷, s = ½` the digamma difference keeps about seven
-/// significant digits. Here every term of the recurrence and of the asymptotic
-/// series is differenced in closed form instead,
-/// `c·[(x+s)^{−m} − x^{−m}] = c·x^{−m}·δ_m` with `δ_m = (1 + s/x)^{−m} − 1`, and
-/// the logarithm as `ln(1 + s/x)`. Every `δ_m` has the sign of
-/// `δ₁ = −s/(x + s)` and follows from `δ_m = ρ·δ_{m−1} + δ₁`, `ρ = x/(x + s)`, a
-/// sum of like-signed terms. The recurrence terms and the two leading asymptotic
-/// terms of one order share the gap's sign, and the alternating Bernoulli tail
-/// is below `x⁻² ≤ 1/400` of them, so the result is correct to a few ulps
-/// relative at every `x` and every shift. The two fractions use a bounded
-/// smaller-to-larger ratio, so `x+s` need not be representable. The half-shift
-/// kernel reads this same implementation at `s = ½`.
-pub(crate) fn polygamma_shift_gap_stack(
-    mut x: f64,
-    shift: f64,
-    orders: usize,
-) -> [f64; POLYGAMMA_STACK_ORDERS] {
-    const DELTA_ORDERS: usize = POLYGAMMA_STACK_ORDERS + 2 * BERNOULLI_EVEN.len();
-    let orders = orders.min(POLYGAMMA_STACK_ORDERS);
-    let mut out = [0.0; POLYGAMMA_STACK_ORDERS];
-    if !(x.is_finite() && x > 0.0 && shift.is_finite() && shift >= 0.0) {
-        out[..orders].fill(f64::NAN);
-        return out;
-    }
-    if shift == 0.0 {
-        return out;
-    }
-    // `δ[m] = (1 + s/x)^{−m} − 1` for `m = 0, …, DELTA_ORDERS`.
-    let deltas = |x: f64, top: usize| {
-        let mut delta = [0.0; DELTA_ORDERS + 1];
-        let (ratio, first) = positive_shift_fractions(x, shift);
-        for m in 1..=top {
-            delta[m] = ratio * delta[m - 1] + first;
-        }
-        delta
-    };
-    // gap_k(x) = gap_k(x + 1) + (−1)^{k+1} k! x^{−(k+1)} δ_{k+1}.
-    while x < POLYGAMMA_ASYMPTOTIC_MIN_X {
-        let delta = deltas(x, orders);
-        let inverse = 1.0 / x;
-        let mut power = inverse;
-        for (order, (entry, coefficient)) in
-            out[..orders].iter_mut().zip(POLYGAMMA_RECURRENCE).enumerate()
-        {
-            *entry += coefficient * power * delta[order + 1];
-            power *= inverse;
-        }
-        x += 1.0;
-    }
-    let delta = deltas(x, orders + 2 * BERNOULLI_EVEN.len());
-    let inverse = 1.0 / x;
-    let inverse_squared = inverse * inverse;
-    let mut power = 1.0;
-    for (order, entry) in out[..orders].iter_mut().enumerate() {
-        // The Bernoulli tail `x^{−k} Σ_j c_j x^{−2j}`, term by term against
-        // `δ_{k+2j}`, summed from the smallest term up.
-        let mut tail = 0.0;
-        for (index, coefficient) in POLYGAMMA_ASYMPTOTIC_TAIL[order].iter().enumerate().rev() {
-            tail = tail * inverse_squared + coefficient * delta[order + 2 * (index + 1)];
-        }
-        let series = if order == 0 {
-            (shift * inverse).ln_1p() - 0.5 * inverse * delta[1] + inverse_squared * tail
-        } else {
-            let [leading, half_term] = POLYGAMMA_ASYMPTOTIC_LEADING[order];
-            power *= inverse;
-            power
-                * (leading * delta[order]
-                    + half_term * inverse * delta[order + 1]
-                    + inverse_squared * tail)
-        };
-        *entry += series;
-    }
-    out
-}
-
-/// `ln Γ(x + s) − ln Γ(x)` for `x > 0` and finite `s ≥ 0`, `NaN` otherwise: the
-/// value slot above [`polygamma_shift_gap_stack`]'s digamma gap.
-///
-/// Two separate `ln Γ` values of size `x ln x` leave an absolute error of about
-/// `x ln x · ε` on an `s ln x` difference (`2·10⁻⁸` at `x = 10⁸, s = 3`). Here
-/// at `x ≥ 20` Stirling's series is differenced in closed form,
-/// `s ln x + (x + s − ½) ln(1 + s/x) − s + Σ_j B_{2j}/(2j(2j−1)) x^{1−2j} δ_{2j−1}`
-/// with the same `δ_m = (1 + s/x)^{−m} − 1`, which is within a few ulps of
-/// `max(|gap|, 1)`. Below 20 the recurrence removes `ln(1 + s/x_k)` per unit
-/// step: steps with `s/x_k < 1` are multiplied together as `Π(1 + t_k) − 1`
-/// and taken through one `ln_1p`, the rest are summed as `ln_1p(t_k)` (or
-/// `ln s − ln x_k` once `s/x_k` overflows). That subtraction can cancel against
-/// the Stirling part, so there the error is about `10⁻¹⁴ · max(|gap|, 1)`.
-pub(crate) fn ln_gamma_shift_gap(x: f64, shift: f64) -> f64 {
-    ln_gamma_shift_gap_with_error(x, shift).0
-}
-
-/// The same live evaluator with a first-omitted Stirling remainder and an
-/// arithmetic allowance based on the uncancelled terms. This is used when a
-/// root residual must account for its normalization rather than treating a
-/// log-gamma difference as one correctly rounded logarithm. The analytic
-/// remainder is the sum of the first omitted alternating Stirling terms,
-/// bounded at the smaller argument x. The arithmetic allowance uses the
-/// uncancelled magnitude and 256 roundings: at most 20 recurrence steps
-/// (five operations each), 20 two-operation delta updates, 10 three-operation
-/// tail updates, logarithms, products and compensated final assembly. libm 0.2.16
-/// log.rs and log1p.rs document errors below one ulp; two unit roundoffs per
-/// logarithm are included. This is a floating-point allowance, not interval
-/// arithmetic with directed rounding of the allowance itself.
-pub(crate) fn ln_gamma_shift_gap_with_error(mut x: f64, shift: f64) -> (f64, f64) {
-    if !(x.is_finite() && x > 0.0 && shift.is_finite() && shift >= 0.0) {
-        return (f64::NAN, f64::NAN);
-    }
-    if shift == 0.0 {
-        return (0.0, 0.0);
-    }
-    let mut recurrence = 0.0;
-    let mut small_product_minus_one: f64 = 0.0;
-    while x < POLYGAMMA_ASYMPTOTIC_MIN_X {
-        let t = shift / x;
-        if t < 1.0 {
-            small_product_minus_one += (1.0 + small_product_minus_one) * t;
-        } else if t.is_finite() {
-            recurrence += libm::log1p(t);
-        } else {
-            recurrence += libm::log(shift) - libm::log(x);
-        }
-        x += 1.0;
-    }
-    recurrence += libm::log1p(small_product_minus_one);
-    let mut delta = [0.0; 2 * BERNOULLI_EVEN.len()];
-    let (ratio, first) = positive_shift_fractions(x, shift);
-    for m in 1..delta.len() {
-        delta[m] = ratio * delta[m - 1] + first;
-    }
-    let inverse = 1.0 / x;
-    let inverse_squared = inverse * inverse;
-    let mut tail = 0.0;
-    for &(power, bernoulli) in BERNOULLI_EVEN.iter().rev() {
-        let coefficient = bernoulli / (power * (power - 1)) as f64;
-        tail = tail * inverse_squared + coefficient * delta[power - 1];
-    }
-    let terms = [
-        shift * libm::log(x),
-        // x+shift can overflow although the gap is finite (MAX, 1e292).
-        (x - 0.5) * libm::log1p(shift * inverse),
-        shift * libm::log1p(shift * inverse),
-        -shift,
-        inverse * tail,
-        -recurrence,
-    ];
-    let mut sum = crate::sparse_grid::CompensatedSum::default();
-    for term in terms {
-        sum.add(term);
-    }
-    let magnitude = terms.iter().map(|x| x.abs()).sum::<f64>();
-    let remainder = 2.0 * (854513.0 / 63756.0) * inverse.powi(21);
-    (
-        sum.value(),
-        remainder
-            + crate::roundoff::accumulation_growth(256) * magnitude
-            + 256.0 * crate::double_double::SMALLEST_SUBNORMAL,
-    )
-}
-
-// `(x/(x+s), -s/(x+s))` without forming a possibly overflowing sum.
-// The smaller-to-larger ratio is at most one, so both fractions stay resolved.
-#[inline]
-fn positive_shift_fractions(x: f64, shift: f64) -> (f64, f64) {
-    if shift <= x {
-        let ratio = shift / x;
-        let denominator = 1.0 + ratio;
-        (1.0 / denominator, -ratio / denominator)
-    } else {
-        let ratio = x / shift;
-        let denominator = 1.0 + ratio;
-        (ratio / denominator, -1.0 / denominator)
-    }
-}
-
-/// Binet's remainder `r(x) = lnΓ(x) − (x − ½) ln x + x − ½ ln 2π` of Stirling's
-/// formula, for `x > 0`; `NaN` otherwise.
-///
-/// `r` is positive and decreasing. Below the asymptotic switch it walks
-/// `r(x) = r(x + 1) + t(x)` with `t(x) = (x + ½) ln(1 + 1/x) − 1`, which is
-/// `atanh(u)/u − 1 = Σ_{k≥1} u^{2k}/(2k + 1)` for `u = 1/(2x + 1)`: a sum of
-/// positive terms, summed until the next one no longer changes it. That series
-/// converges at least as fast as `9^{−k}` for `x ≥ 1`. For `x < 1` the closed
-/// form `(x + ½)(ln(1 + x) − ln x) − 1` is used instead (finite down to the
-/// smallest subnormal `x`), and there `t > t(1) = 0.0397` against a minuend of
-/// `1 + t`, a loss under five bits. From the switch
-/// on it is the Bernoulli series `Σ_j B_{2j}/(2j(2j − 1)) x^{1−2j}` through `B₂₀`.
-/// Every piece is positive, so `r` is correct to a few ulps relative.
-pub(crate) fn ln_gamma_binet_remainder(mut x: f64) -> f64 {
-    if !(x.is_finite() && x > 0.0) {
-        return f64::NAN;
-    }
-    let mut remainder = 0.0;
-    while x < POLYGAMMA_ASYMPTOTIC_MIN_X {
-        remainder += binet_recurrence_step(x);
-        x += 1.0;
-    }
-    let inverse = 1.0 / x;
-    let inverse_squared = inverse * inverse;
-    let mut tail = 0.0;
-    for coefficient in BINET_ASYMPTOTIC_TAIL.iter().rev() {
-        tail = tail * inverse_squared + coefficient;
-    }
-    remainder + inverse * tail
-}
-
-/// `t(x) = r(x) − r(x + 1) = (x + ½) ln(1 + 1/x) − 1`; see
-/// [`ln_gamma_binet_remainder`].
-#[inline]
-fn binet_recurrence_step(x: f64) -> f64 {
-    if x < 1.0 {
-        return (x + 0.5) * (x.ln_1p() - x.ln()) - 1.0;
-    }
-    let u = 1.0 / (2.0 * x + 1.0);
-    let u_squared = u * u;
-    let mut power = u_squared;
-    let mut denominator = 3.0;
-    let mut sum = power / denominator;
-    loop {
-        power *= u_squared;
-        denominator += 2.0;
-        let next = sum + power / denominator;
-        if next == sum {
-            return next;
-        }
-        sum = next;
-    }
-}
-
-/// The Stirling gap `g(x) = x ln x − x − lnΓ(x) = ½ ln x − ½ ln 2π − r(x)`, for
-/// `x > 0`; `NaN` otherwise.
-///
-/// `g` is `O(ln x)`, while `x ln x − x` and `lnΓ(x)` are `O(x ln x)`: forming it
-/// from `lnΓ` keeps only about `log₂(1/(x·ε))` bits at large `x`. Here the three
-/// terms are each correct to a few ulps relative ([`ln_gamma_binet_remainder`]
-/// for `r`), so `g` is correct to a few ulps of `½|ln x| + ½ ln 2π + r(x)`; they
-/// cancel only where `g` crosses zero, near `x = 2π`.
-pub(crate) fn stirling_gap(x: f64) -> f64 {
-    0.5 * x.ln() - HALF_LN_TWO_PI - ln_gamma_binet_remainder(x)
-}
-
-/// `[g′(x), g″(x), …]` through the first `orders` entries (at most five) of the
-/// Stirling gap `g(x) = x ln x − x − lnΓ(x)`, for `x > 0`; those entries are
-/// `NaN` otherwise, and the entries past `orders` are zero. Entry `m` is
-/// `g⁽ᵐ⁺¹⁾(x) = D^m ln x − ψ_m(x)`, laid out as [`polygamma_positive_stack`]
-/// lays out `ψ_m`.
-///
-/// `g⁽ᵐ⁺¹⁾` is `O(x^{−m−1})`, while `D^m ln x` and `ψ_m` are `O(x^{−m})`: their
-/// difference keeps only about `log₂(1/(x·ε))` bits at large `x`. Here it is
-/// differenced in closed form:
-/// - `g′` walks `g′(x) = g′(x + 1) + (1/x − ln(1 + 1/x))`, the bracket from
-///   [`crate::special::log1p_minus_x`], up to the switch, then adds
-///   `ln x − ψ(x) = 1/(2x) − x^{−2}·Σ_j c_{0j} x^{−2j}`;
-/// - `g⁽ᵐ⁺¹⁾`, `m ≥ 1`, walks `g⁽ᵐ⁺¹⁾(x) = g⁽ᵐ⁺¹⁾(x + 1) + (−1)^m (m − 1)!
-///   x^{−m} e_m` with `e_m = (1 + v)^{−m} − 1 + m v`, `v = 1/x`, formed from
-///   `e_m = q (e_{m−1} + m v²)`, `q = x/(x + 1)`, a sum of positive terms, then
-///   adds the asymptotic `D^m ln x − ψ_m(x) = −x^{−m}·((−1)^{m+1} m!/(2x) +
-///   x^{−2}·Σ_j c_{mj} x^{−2j})`, whose leading `(−1)^{m+1}(m − 1)! x^{−m}`
-///   cancelled analytically.
-///
-/// Within one order the recurrence terms and the leading asymptotic term share
-/// the sign `(−1)^m`, and the alternating Bernoulli tail is below `x^{−2} ≤
-/// 1/400` of that leading term, so each entry is correct to a few ulps
-/// relative. The entry of order `m` does not depend on `orders`.
-pub(crate) fn stirling_gap_derivative_stack(
-    x: f64,
-    orders: usize,
-) -> [f64; POLYGAMMA_STACK_ORDERS] {
-    let orders = orders.min(POLYGAMMA_STACK_ORDERS);
-    let mut out = [0.0; POLYGAMMA_STACK_ORDERS];
-    if !(x.is_finite() && x > 0.0) {
-        out[..orders].fill(f64::NAN);
-        return out;
-    }
-    if orders == 0 {
-        return out;
-    }
-    let mut shifted = x;
-    while shifted < POLYGAMMA_ASYMPTOTIC_MIN_X {
-        let v = 1.0 / shifted;
-        out[0] -= crate::special::log1p_minus_x(v);
-        let q = shifted / (shifted + 1.0);
-        let v_squared = v * v;
-        let mut e = 0.0;
-        let mut power = 1.0;
-        for m in 1..orders {
-            e = q * (e + m as f64 * v_squared);
-            power *= v;
-            out[m] += STIRLING_GAP_RECURRENCE[m] * power * e;
-        }
-        shifted += 1.0;
-    }
-    let inverse = 1.0 / shifted;
-    let inverse_squared = inverse * inverse;
-    let mut power = 1.0;
-    for m in 0..orders {
-        let mut tail = 0.0;
-        for coefficient in POLYGAMMA_ASYMPTOTIC_TAIL[m].iter().rev() {
-            tail = tail * inverse_squared + coefficient;
-        }
-        out[m] += if m == 0 {
-            0.5 * inverse - inverse_squared * tail
-        } else {
-            let [_, half_term] = POLYGAMMA_ASYMPTOTIC_LEADING[m];
-            power *= inverse;
-            -power * (half_term * inverse + inverse_squared * tail)
-        };
-    }
-    out
-}
-
-/// `½ ln 2π`, the constant of Stirling's formula.
-const HALF_LN_TWO_PI: f64 = 0.918_938_533_204_672_8;
-
-/// `(−1)^m (m − 1)!`: the coefficient of `x^{−m} e_m` in one recurrence step of
-/// `g⁽ᵐ⁺¹⁾`, `m ≥ 1`; see [`stirling_gap_derivative_stack`]. The `m = 0` entry is
-/// unread.
-const STIRLING_GAP_RECURRENCE: [f64; POLYGAMMA_STACK_ORDERS] = {
-    let mut coefficients = [0.0; POLYGAMMA_STACK_ORDERS];
-    let mut m = 1;
-    while m < POLYGAMMA_STACK_ORDERS {
-        coefficients[m] = -polygamma_sign(m) * factorial(m - 1);
-        m += 1;
-    }
-    coefficients
-};
-
-/// `B_{2j}/(2j(2j − 1))`, `j = 1, …, 10`: Binet's remainder is
-/// `x^{−1} Σ_j b_j x^{−2(j−1)}` from the asymptotic switch on.
-const BINET_ASYMPTOTIC_TAIL: [f64; BERNOULLI_EVEN.len()] = {
-    let mut coefficients = [0.0; BERNOULLI_EVEN.len()];
-    let mut index = 0;
-    while index < BERNOULLI_EVEN.len() {
-        let (power, bernoulli) = BERNOULLI_EVEN[index];
-        coefficients[index] = bernoulli / (power as f64 * (power - 1) as f64);
-        index += 1;
-    }
-    coefficients
-};
-
-const POLYGAMMA_ASYMPTOTIC_MIN_X: f64 = 20.0;
-const BERNOULLI_EVEN: [(usize, f64); 10] = [
-    (2, 1.0 / 6.0),
-    (4, -1.0 / 30.0),
-    (6, 1.0 / 42.0),
-    (8, -1.0 / 30.0),
-    (10, 5.0 / 66.0),
-    (12, -691.0 / 2730.0),
-    (14, 7.0 / 6.0),
-    (16, -3617.0 / 510.0),
-    (18, 43867.0 / 798.0),
-    (20, -174611.0 / 330.0),
-];
-
-// The series' factorial products are built once at compile time, including in dev
-// builds: #2668's NB profile spent 13.53% of cycles in factorial alone.
-
-/// `(−1)^{k+1} k!`: the recurrence coefficient of `x^{−(k+1)}` in `ψ_k`.
-const POLYGAMMA_RECURRENCE: [f64; POLYGAMMA_STACK_ORDERS] = {
-    let mut coefficients = [0.0; POLYGAMMA_STACK_ORDERS];
-    let mut order = 0;
-    while order < POLYGAMMA_STACK_ORDERS {
-        coefficients[order] = polygamma_sign(order) * factorial(order);
-        order += 1;
-    }
-    coefficients
-};
-
-/// `[(−1)^{k+1} (k − 1)!, (−1)^{k+1} k!/2]`: the coefficients of `x^{−k}` and
-/// `x^{−(k+1)}` in the asymptotic `ψ_k`, `k ≥ 1`. `ψ` itself leads with
-/// `ln x − 1/(2x)`, so its row is unread.
-const POLYGAMMA_ASYMPTOTIC_LEADING: [[f64; 2]; POLYGAMMA_STACK_ORDERS] = {
-    let mut coefficients = [[0.0; 2]; POLYGAMMA_STACK_ORDERS];
-    let mut order = 1;
-    while order < POLYGAMMA_STACK_ORDERS {
-        let sign = polygamma_sign(order);
-        coefficients[order] = [sign * factorial(order - 1), sign * factorial(order) / 2.0];
-        order += 1;
-    }
-    coefficients
-};
-
-/// `(−1)^{k+1} B_{2j} (2j)(2j+1)⋯(2j+k−1)/(2j)`, `j = 1, …, 10`: the Bernoulli
-/// tail of the asymptotic `ψ_k` is `x^{−k} Σ_j c_j x^{−2j}`.
-const POLYGAMMA_ASYMPTOTIC_TAIL: [[f64; BERNOULLI_EVEN.len()]; POLYGAMMA_STACK_ORDERS] = {
-    let mut coefficients = [[0.0; BERNOULLI_EVEN.len()]; POLYGAMMA_STACK_ORDERS];
-    let mut order = 0;
-    while order < POLYGAMMA_STACK_ORDERS {
-        let mut index = 0;
-        while index < BERNOULLI_EVEN.len() {
-            let (power, bernoulli) = BERNOULLI_EVEN[index];
-            coefficients[order][index] = polygamma_sign(order) * bernoulli
-                * rising_factorial(power, order)
-                / power as f64;
-            index += 1;
-        }
-        order += 1;
-    }
-    coefficients
-};
-
-const fn polygamma_sign(order: usize) -> f64 {
-    if order % 2 == 1 { 1.0 } else { -1.0 }
-}
-
-const fn factorial(n: usize) -> f64 {
-    rising_factorial(1, n)
-}
-
-const fn rising_factorial(start: usize, len: usize) -> f64 {
-    let mut product = 1.0;
-    let mut offset = 0;
-    while offset < len {
-        product *= (start + offset) as f64;
-        offset += 1;
-    }
-    product
 }
 
 impl<const K: usize> std::ops::Add for Tower4<K> {
@@ -1609,29 +809,6 @@ impl<const K: usize> std::ops::Mul<f64> for Tower4<K> {
         self.scale(c)
     }
 }
-
-// ── Implicit-function and moving-boundary seams (#932 flex) ──────────
-//
-// The flexible survival marginal-slope row loss is NOT a free composition
-// of the primaries: it threads an IMPLICIT calibration intercept `a(θ)`
-// solving a constraint `F(a, θ) = 0`, and integrates a density over cells
-// whose edges `z_L(θ), z_R(θ)` MOVE with θ through that intercept. Plain
-// `Tower4` Faà di Bruno cannot express either — so the flex tower was the
-// last hand-written one in the codebase, and the genus of #736-class
-// drift bugs (the (g,w0) deviation-cross third was 3× short for exactly
-// this reason). These two combinators close that gap: once the constraint
-// `F` and the integrand/boundaries are themselves towers, the intercept's
-// derivative tower and the integral's derivative tower come out EXACTLY at
-// every order — there is no order left to hand-code and forget.
-
-// ── The program seam ─────────────────────────────────────────────────
-
-// ── The canonical single-source seam (#932 consolidation) ────────────
-//
-// `RowProgram<K>` is the ONE row-program interface #932 converges every family
-// onto. Its generic `eval<S: JetScalar<K>>` body is the go-forward derivation
-// surface for every calculus channel; `program_*` selects only the derivative
-// representation each consumer needs.
 
 /// The single source of truth #932 asks for: a family's row negative
 /// log-likelihood written ONCE over the generic [`crate::jet_scalar::JetScalar`]
@@ -2335,10 +1512,8 @@ mod tests {
     ///   z_u   = −(a_u + [u==g]·z) / b
     ///   z_uv  = −(a_uv + [u==g]·z_v + [v==g]·z_u) / b
     /// A hand-coded boundary jet once dropped `z_uv`; that channel is exactly
-    /// `∂²` of this tower. The live moving-edge witness in gam-models is
-    /// `moving_edge_leibniz_tracks_boundary_flux_932`. K=3 reduced frame:
-    /// slot 0 = a-axis carrier (an arbitrary smooth
-    /// a(θ) with nonzero a_u/a_uv), slot 1 = g (the slope), slot 2 unused.
+    /// `∂²` of this tower. K=3 reduced frame: slot 0 = a-axis carrier (an
+    /// arbitrary smooth a(θ) with nonzero a_u/a_uv), slot 1 = g (the slope), slot 2 unused.
     #[test]
     fn crossing_edge_tower_matches_handpath_velocity_formulas() {
         const TAU: f64 = 1.3; // the link-knot crossing threshold τ
@@ -2346,7 +1521,7 @@ mod tests {
         let g0 = 0.85_f64; // the slope value b (the g-primary IS the slope)
                            // Stand-in intercept tower a(θ): nonzero value, gradient, Hessian in the
                            // two live axes so a_u and a_uv are both exercised. (In production this
-                           // comes from `filtered_implicit_solve_scalar`; here we plant known derivatives.)
+                           // comes from `filtered_implicit_solve_runtime_scalar`; here we plant known derivatives.)
         let mut a = Tower4::<3>::constant(0.45);
         a.g[0] = 0.7;
         a.g[1] = -0.3;
@@ -2404,7 +1579,7 @@ mod tests {
     /// production base path drops (and only adds in the dir twins, causing the
     /// #932 desync). Here `a` is independent (NOT yet substituted with a(θ)),
     /// so `z_aa = 0` and there is no `a_uv` chain — the implicit intercept solve
-    /// (`filtered_implicit_solve_scalar`) introduces that later. Pins the
+    /// (`filtered_implicit_solve_runtime_scalar`) introduces that later. Pins the
     /// constant before the constraint-tower wiring.
     #[test]
     fn crossing_edge_constraint_frame_matches_bare_velocity_constants() {
@@ -2600,294 +1775,6 @@ mod derivative_stack_tests {
         assert_eq!(quadratic, [0.0, 0.0, 2.0, 0.0, 0.0]);
         let cubic: [f64; 5] = power_derivative_stack(0.0, 3.0);
         assert_eq!(cubic, [0.0, 0.0, 0.0, 6.0, 0.0]);
-    }
-
-    // ── ln_gamma_derivative_stack / digamma_derivative_stack ──
-
-    #[test]
-    fn ln_gamma_derivative_stack_known_values_at_1() {
-        let s = ln_gamma_derivative_stack(1.0);
-        // ln Γ(1) = 0; statrs uses Lanczos so the result is within ULP noise
-        assert!(s[0].abs() < 1e-14, "ln_gamma(1) must be ~0, got {}", s[0]);
-        // ψ₀(1) = -γ  (Euler–Mascheroni)
-        let euler_mascheroni = 0.577_215_664_901_532_9_f64;
-        assert!(
-            (s[1] + euler_mascheroni).abs() < 1e-10,
-            "digamma(1) ≈ -{euler_mascheroni:.6}, got {}",
-            s[1]
-        );
-        // ψ₁(1) = π²/6
-        let pi2_6 = std::f64::consts::PI * std::f64::consts::PI / 6.0;
-        assert!(
-            (s[2] - pi2_6).abs() < 1e-10,
-            "trigamma(1) ≈ {pi2_6:.6}, got {}",
-            s[2]
-        );
-    }
-
-    #[test]
-    fn ln_gamma_derivative_stack_known_values_at_2() {
-        let s = ln_gamma_derivative_stack(2.0);
-        // ln Γ(2) = ln(1) = 0 exactly
-        assert!(s[0].abs() < 1e-14, "ln_gamma(2) must be 0, got {}", s[0]);
-        // ψ₀(2) = 1 − γ (recurrence: ψ₀(x+1) = ψ₀(x) + 1/x)
-        let euler_mascheroni = 0.577_215_664_901_532_9_f64;
-        let digamma_2 = 1.0 - euler_mascheroni;
-        assert!(
-            (s[1] - digamma_2).abs() < 1e-10,
-            "digamma(2) ≈ {digamma_2:.6}, got {}",
-            s[1]
-        );
-    }
-
-    #[test]
-    fn digamma_derivative_stack_overlaps_ln_gamma_stack() {
-        // The two stacks share a run of four polygamma values:
-        // ln_gamma_stack[1..5] == digamma_stack[0..4]
-        for &x in &[0.5_f64, 1.0, 2.0, 7.0] {
-            let lg = ln_gamma_derivative_stack(x);
-            let dg = digamma_derivative_stack(x);
-            for i in 0..4 {
-                assert_eq!(
-                    lg[i + 1],
-                    dg[i],
-                    "ln_gamma_stack[{}] != digamma_stack[{}] at x={x}",
-                    i + 1,
-                    i
-                );
-            }
-        }
-    }
-
-    /// `ψ_k(x+½) − ψ_k(x)` against 400-digit `mpmath` values at the binary `x`
-    /// on both sides of the recurrence/asymptotic switch and deep in the
-    /// Student-t Gaussian limit (`x = ν/2` with `ln ν = 17.70` is `2.43·10⁷`).
-    /// There the difference of two digammas keeps seven digits; the gap kernel
-    /// must keep all of them.
-    #[test]
-    fn polygamma_half_shift_gap_matches_high_precision_references() {
-        const REFERENCES: [(f64, [f64; 5]); 12] = [
-            (0.03, [3.203962927515465354e1, -1.108216193141883652e3, 7.4062072095399956908e4, -7.4073358559239705465e6, 9.8765376546290203606e8]),
-            (0.5, [1.3862943611198906188, -3.2898681336964528729, 1.4424682837915131425e1, -9.0915151631735608087e1, 7.4658798370322634696e2]),
-            (1.0, [6.1370563888010938117e-1, -7.1013186630354712706e-1, 1.5753171620848685752, -5.0848483682643919127, 2.1412016296773653041e1]),
-            (3.7, [1.4418535192508819002e-1, -4.1372916938637520346e-2, 2.3630458175422828735e-2, -2.0153376495578495503e-2, 2.281893286763947146e-2]),
-            (19.75, [2.5636814596444142669e-2, -1.3142768926585609018e-3, 1.347313104225428014e-4, -2.0714308420636192681e-5, 4.245611132991352318e-6]),
-            (20.0, [2.5312402465497531231e-2, -1.2812305052421270327e-3, 1.296826299469204848e-4, -1.9686040254261824038e-5, 3.9838645959225312368e-6]),
-            (20.5, [2.4687597534502468769e-2, -1.2187694947578729673e-3, 1.203173700530795152e-4, -1.7813959745738175962e-5, 3.5161354040774687632e-6]),
-            (137.25, [3.6496228835637444387e-3, -2.6639405679585358511e-5, 3.8889254842790333176e-7, -8.5157817978979074043e-9, 2.4863182550889251633e-10]),
-            (2.5e7, [2.00000002e-8, -8.00000016e-16, 6.400000192e-23, -7.6800003072e-30, 1.22880006144e-36]),
-            (2.4411730862068e7, [2.0481956316231987033e-8, -8.3902106908007068881e-16, 6.8739171541185058233e-23, -8.4474762523231734664e-30, 1.3841667166599221186e-36]),
-            (1.0e12, [5.00000000000125e-13, -5.0000000000025e-25, 1.00000000000075e-36, -3.000000000003e-48, 1.2000000000015e-59]),
-            (1.0e100, [4.9999999999999999205e-101, -4.999999999999999841e-201, 9.9999999999999995229e-301, 0.0, 0.0]),
-        ];
-        let mut worst = 0.0_f64;
-        for (x, reference) in REFERENCES {
-            let gaps = polygamma_half_shift_gap_stack(x, POLYGAMMA_STACK_ORDERS);
-            for order in 0..POLYGAMMA_STACK_ORDERS {
-                if reference[order] == 0.0 {
-                    // Below the f64 range: the gap underflows with its reference.
-                    assert_eq!(gaps[order], 0.0, "x={x:e} order={order}");
-                    continue;
-                }
-                let relative = (gaps[order] - reference[order]).abs() / reference[order].abs();
-                worst = worst.max(relative);
-                assert!(
-                    relative <= 8.0 * f64::EPSILON,
-                    "x={x:e} order={order}: gap={:+.17e} reference={:+.17e} relative error {relative:e}",
-                    gaps[order],
-                    reference[order]
-                );
-            }
-            // Each entry is independent of how many orders are requested.
-            assert_eq!(polygamma_half_shift_gap_stack(x, 1)[0], gaps[0]);
-        }
-        eprintln!("half-shift polygamma gap: worst relative error {worst:e}");
-        // The cancelling difference this kernel replaces, at the Student-t limit.
-        let x = 2.4411730862068e7;
-        let naive = polygamma_positive_stack(x + 0.5, 1)[0] - polygamma_positive_stack(x, 1)[0];
-        let reference = 2.0481956316231987033e-8;
-        assert!(
-            ((naive - reference) / reference).abs() > 1.0e-9,
-            "the direct digamma difference was expected to cancel at x={x:e}: {naive:e}"
-        );
-        assert!(polygamma_half_shift_gap_stack(0.0, 2)[..2].iter().all(|g| g.is_nan()));
-        assert!(polygamma_half_shift_gap_stack(f64::INFINITY, 2)[..2].iter().all(|g| g.is_nan()));
-    }
-
-    /// `ψ_k(x+s) − ψ_k(x)` against 60-digit `mpmath` values across the
-    /// recurrence/asymptotic switch, for shifts below, near and far above `x`,
-    /// and deep in the negative-binomial Poisson limit (`x = θ = 10⁸` with a
-    /// count `s = y = 3`), where the difference of two digammas keeps about
-    /// eight digits.
-    #[test]
-    fn polygamma_shift_gap_matches_high_precision_references() {
-        const REFERENCES: [(f64, f64, [f64; 5]); 8] = [
-            (0.03, 1.0, [3.3333333333333334567e1, -1.1111111111111111933e3, 7.4074074074074082298e4, -7.4074074074074085039e6, 9.8765432098765450374e8]),
-            (1.0, 3.0, [1.8333333333333333333, -1.3611111111111111111, 2.3240740740740740741, -6.4490740740740740741, 2.4848765432098765432e1]),
-            (3.7, 17.0, [1.8386311354792204527, -2.6054300883356516719e-1, 9.2946067996035776598e-2, -5.803686711730261023e-2, 5.3002647722389986814e-2]),
-            (19.75, 2.0, [9.8825682476742412689e-2, -4.8862349008584845848e-3, 4.8347393507043446939e-4, -7.1800332361523576081e-5, 1.4225936548352248144e-5]),
-            (137.25, 40.0, [2.5658096912712086343e-1, -1.6548881373862945753e-3, 2.1464201686552508135e-5, -4.1985640675823273367e-7, 1.1008708911580509542e-8]),
-            (5.0, 1.0e6, [1.2309397389522390328e1, -2.2132195574161530519e-1, 4.8789732244114505725e-2, -2.1427828192755073022e-2, 1.4063191342112799854e-2]),
-            (1.0e8, 3.0, [2.9999999700000005e-8, -2.9999999400000015e-16, 5.999999820000006e-24, -1.799999928000003e-31, 7.199999640000018e-39]),
-            (1.0e12, 250.0, [2.4999999996887500001e-10, -2.4999999993775000002e-22, 4.9999999981325000006e-34, -1.4999999992530000003e-45, 5.9999999962650000019e-57]),
-        ];
-        let mut worst = 0.0_f64;
-        for (x, shift, reference) in REFERENCES {
-            let gaps = polygamma_shift_gap_stack(x, shift, POLYGAMMA_STACK_ORDERS);
-            for order in 0..POLYGAMMA_STACK_ORDERS {
-                let relative = (gaps[order] - reference[order]).abs() / reference[order].abs();
-                worst = worst.max(relative);
-                assert!(
-                    relative <= 8.0 * f64::EPSILON,
-                    "x={x:e} s={shift:e} order={order}: gap={:+.17e} reference={:+.17e} relative error {relative:e}",
-                    gaps[order],
-                    reference[order]
-                );
-            }
-            assert_eq!(polygamma_shift_gap_stack(x, shift, 1)[0], gaps[0]);
-        }
-        eprintln!("shift polygamma gap: worst relative error {worst:e}");
-        // A zero count is an exact zero gap at every order.
-        assert!(polygamma_shift_gap_stack(7.0, 0.0, POLYGAMMA_STACK_ORDERS).iter().all(|&g| g == 0.0));
-        // The half-shift kernel is this kernel at `s = ½`, bit for bit.
-        for x in [0.03, 1.0, 19.75, 20.0, 2.4411730862068e7] {
-            assert_eq!(
-                polygamma_shift_gap_stack(x, 0.5, POLYGAMMA_STACK_ORDERS),
-                polygamma_half_shift_gap_stack(x, POLYGAMMA_STACK_ORDERS)
-            );
-        }
-        // The cancelling difference this kernel replaces, at the NB Poisson limit.
-        let naive = polygamma_positive_stack(1.0e8 + 3.0, 1)[0] - polygamma_positive_stack(1.0e8, 1)[0];
-        assert!(
-            ((naive - 2.9999999700000005e-8) / 2.9999999700000005e-8).abs() > 1.0e-10,
-            "the direct digamma difference was expected to cancel: {naive:e}"
-        );
-        assert!(polygamma_shift_gap_stack(1.0, -1.0, 2)[..2].iter().all(|g| g.is_nan()));
-        assert!(polygamma_shift_gap_stack(1.0, f64::NAN, 2)[..2].iter().all(|g| g.is_nan()));
-        assert!(polygamma_shift_gap_stack(0.0, 1.0, 2)[..2].iter().all(|g| g.is_nan()));
-    }
-
-    /// `ln Γ(x + s) − ln Γ(x)` against 50-digit references (mpmath `loggamma`),
-    /// to a few ulps of `max(|gap|, 1)`, including the NB Poisson limit where two
-    /// separate `ln Γ` values of size `x ln x` would leave a `10⁻⁸`–`10⁻³` error.
-    #[test]
-    fn ln_gamma_shift_gap_preserves_finite_results_when_argument_sum_overflows() {
-        // mpmath at 400 digits and exact binary64 input arguments.
-        for (x, shift, expected) in [
-            (f64::MAX, 1.0e292, 7.09782712893384e294),
-            (f64::MAX, 0.5, 354.891356446692),
-            (f64::MAX, 1.0, 709.782712893384),
-            (1.0e300, 1.0e285, 6.907755278982137e287),
-        ] {
-            let (value, error) = ln_gamma_shift_gap_with_error(x, shift);
-            assert!((value-expected).abs() <= 8.0 * f64::EPSILON * expected.abs(),
-                "x={x}, shift={shift}: {value} vs {expected}");
-            assert!((value-expected).abs() <= error);
-            assert_eq!(ln_gamma_shift_gap(x, shift), value);
-        }
-    }
-
-    #[test]
-    fn ln_gamma_shift_gap_matches_high_precision_references() {
-        const REFERENCES: [(f64, f64, f64); 10] = [
-            (0.03, 1.0, -3.5065578973199817136),
-            (1.0, 3.0, 1.7917594692280550008),
-            (3.7, 17.0, 40.00359240394925555),
-            (19.75, 2.0, 6.01569973802383818),
-            (137.25, 40.0, 202.07709097510874743),
-            (5.0, 1.0e6, 12815570.468656571118),
-            (1.0e8, 3.0, 55.262042261857096166),
-            (1.0e12, 250.0, 6907.7552790132620521),
-            (1.0, 1.0, 0.0),
-            // `s/x` overflows on the first recurrence step.
-            (1.0e-300, 1.0e10, 220258508598.03505357),
-        ];
-        for (x, shift, reference) in REFERENCES {
-            let gap = ln_gamma_shift_gap(x, shift);
-            let error = (gap - reference).abs() / reference.abs().max(1.0);
-            assert!(
-                error <= 8.0 * f64::EPSILON,
-                "x={x:e} s={shift:e}: gap={gap:+.17e} reference={reference:+.17e} error {error:e}"
-            );
-        }
-        assert_eq!(ln_gamma_shift_gap(7.0, 0.0), 0.0);
-        assert!(ln_gamma_shift_gap(1.0, -1.0).is_nan());
-        assert!(ln_gamma_shift_gap(0.0, 1.0).is_nan());
-        assert!(ln_gamma_shift_gap(1.0, f64::INFINITY).is_nan());
-    }
-
-    /// `g(x) = x ln x − x − lnΓ(x)` and `g⁽ᵐ⁺¹⁾ = D^m ln x − ψ_m` against
-    /// 450-digit `mpmath` values, on both sides of the recurrence/asymptotic
-    /// switch and at the large shapes of the Gamma/Beta σ → 0 limit (#4252).
-    /// `g` itself is the sum `½ ln x − ½ ln 2π − r(x)`, which crosses zero near
-    /// `x = 2π`, so its error is bounded against the magnitudes of those three
-    /// terms; every derivative and Binet's remainder `r` are bounded relative.
-    #[test]
-    fn stirling_gap_matches_high_precision_references() {
-        const REFERENCES: [(f64, f64, [f64; 5], f64); 12] = [
-            (0.03, -3.6251677803620114007, [3.0355696523298783357e1, -1.079353402693146266e3, 7.2965182931559237228e4, -7.3333391325171916858e6, 9.802469351093043739e8], 9.5295029849734780211e-1),
-            (0.5, -1.4189385332046727418, [1.27036284546147817, -2.9348022005446793094, 1.2828796644234319996e1, -8.1409091034002437236e1, 6.7547424982666722519e2], 1.5342640972002734529e-1),
-            (1.0, -1.0, [5.7721566490153286061e-1, -6.4493406684822643647e-1, 1.4041138063191885708, -4.4939394022668291491, 1.8886266123440878232e1], 8.106146679532725822e-2),
-            (3.7, -2.872408939597264835e-1, [1.4117928028866736741e-1, -3.9767587399768044864e-2, 2.2349289736589102586e-2, -1.8794883366312302016e-2, 2.1024285764506951045e-2], 2.2468770580143145898e-2),
-            (19.75, 5.6841916349807022895e-1, [2.5530041968267203351e-2, -1.3034693146732710269e-3, 1.3309063195433357712e-4, -2.0382266546174915078e-5, 4.1616249281983902554e-6], 4.219048970822466934e-3),
-            (20.0, 5.7476128388032583248e-1, [2.5208281311841942558e-2, -1.2708229352031198315e-3, 1.2812240231465459343e-4, -1.9374221339638914594e-5, 3.9059777263966684707e-6], 4.1663196919969224575e-3),
-            (20.5, 5.8720919142863302644e-1, [2.4588491436715912341e-2, -1.2091046250829440184e-3, 1.1890378188587807055e-4, -1.753832835543991611e-5, 3.4489639504833312174e-6], 4.0647184388754790051e-3),
-            (137.25, 1.5413563435229264444, [3.6474110114281494126e-3, -2.6607174691048028222e-5, 3.8818805467203232613e-7, -8.4952504216075415771e-9, 2.4788388398388202731e-10], 6.0716346722082022302e-4),
-            (2.5e7, 7.5982546548782313515, [2.0000000133333333333e-8, -8.0000001066666666667e-16, 6.400000128e-23, -7.6800002048e-30, 1.22880004096e-36], 3.3333333333333331556e-9),
-            (1.0e10, 1.0593986931757222345e1, [5.0000000000833333333e-11, -5.0000000001666666667e-21, 1.00000000005e-30, -3.0000000002e-40, 1.2000000001e-49], 8.3333333333333333333e-12),
-            (1.0e12, 1.2896572024759518029e1, [5.0000000000008333333e-13, -5.0000000000016666667e-25, 1.0000000000005e-36, -3.000000000002e-48, 1.200000000001e-59], 8.3333333333333333333e-14),
-            (1.0e100, 1.1421031611649761147e2, [4.9999999999999999205e-101, -4.999999999999999841e-201, 9.9999999999999995229e-301, 0.0, 0.0], 8.3333333333333332008e-102),
-        ];
-        let mut worst = 0.0_f64;
-        for (x, gap, derivatives, binet) in REFERENCES {
-            let remainder = ln_gamma_binet_remainder(x);
-            let relative = ((remainder - binet) / binet).abs();
-            worst = worst.max(relative);
-            assert!(
-                relative <= 8.0 * f64::EPSILON,
-                "x={x:e}: Binet remainder {remainder:+.17e} reference {binet:+.17e}"
-            );
-            let value = stirling_gap(x);
-            let magnitude = 0.5 * x.ln().abs() + HALF_LN_TWO_PI + binet;
-            assert!(
-                (value - gap).abs() <= 8.0 * f64::EPSILON * magnitude,
-                "x={x:e}: g={value:+.17e} reference={gap:+.17e}"
-            );
-            let stack = stirling_gap_derivative_stack(x, POLYGAMMA_STACK_ORDERS);
-            for order in 0..POLYGAMMA_STACK_ORDERS {
-                if derivatives[order] == 0.0 {
-                    // Below the f64 range: the entry underflows with its reference.
-                    assert_eq!(stack[order], 0.0, "x={x:e} order={order}");
-                    continue;
-                }
-                let relative =
-                    (stack[order] - derivatives[order]).abs() / derivatives[order].abs();
-                worst = worst.max(relative);
-                assert!(
-                    relative <= 8.0 * f64::EPSILON,
-                    "x={x:e} order={order}: g={:+.17e} reference={:+.17e} relative error {relative:e}",
-                    stack[order],
-                    derivatives[order]
-                );
-            }
-            for orders in 1..POLYGAMMA_STACK_ORDERS {
-                let partial = stirling_gap_derivative_stack(x, orders);
-                assert_eq!(partial[..orders], stack[..orders], "x={x:e} orders={orders}");
-                assert!(partial[orders..].iter().all(|&entry| entry == 0.0));
-            }
-        }
-        eprintln!("Stirling gap: worst relative error {worst:e}");
-        // The cancelling forms this kernel replaces, at a Gamma shape of 1e10.
-        let x = 1.0e10_f64;
-        let naive_first = x.ln() - digamma_positive(x);
-        assert!(
-            ((naive_first - 5.0000000000833333333e-11) / 5.0000000000833333333e-11).abs() > 1.0e-9,
-            "ln x − ψ(x) was expected to cancel at x={x:e}: {naive_first:e}"
-        );
-        assert!(stirling_gap_derivative_stack(0.0, 2)[..2].iter().all(|g| g.is_nan()));
-        assert!(stirling_gap_derivative_stack(f64::INFINITY, 2)[..2].iter().all(|g| g.is_nan()));
-        assert!(stirling_gap(0.0).is_nan());
-        assert!(ln_gamma_binet_remainder(-1.0).is_nan());
     }
 }
 
@@ -3133,27 +2020,5 @@ mod contraction_symmetry_tests {
             "full_nest",
         );
         gate.finish();
-    }
-}
-
-#[cfg(test)]
-mod shift_gap_extreme_tests {
-    use super::*;
-
-    #[test]
-    fn finite_arguments_keep_the_gap_when_their_sum_overflows() {
-        let gap = polygamma_shift_gap_stack(1.0e308, 1.0e308, 2);
-        assert!((gap[0] - 2.0_f64.ln()).abs() < 1.0e-14);
-        // At this scale the asymptotic remainder is unrepresentably small:
-        // psi_1(2x)-psi_1(x) = -1/(2x) to f64 rounding.
-        assert!((gap[1] / -5.0e-309 - 1.0).abs() < 1.0e-14, "{gap:?}");
-    }
-
-    #[test]
-    fn zero_shift_is_exact_even_at_subnormal_arguments() {
-        for x in [f64::from_bits(1), f64::MIN_POSITIVE, 1.0, 1.0e308] {
-            assert_eq!(polygamma_shift_gap_stack(x, 0.0, 5), [0.0; 5]);
-            assert_eq!(ln_gamma_shift_gap(x, 0.0), 0.0);
-        }
     }
 }

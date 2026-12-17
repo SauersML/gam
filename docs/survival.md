@@ -18,6 +18,16 @@ print(prediction.survival_at([180, 365, 730]))   # one row per person, one colum
 More about the returned object is under
 [Survival predictions](predictions.md#survivalprediction).
 
+To see how well the model ranks people, compute the concordance on rows it has not
+seen. It is the share of comparable pairs in which the person with the higher
+predicted risk died first; 0.5 is chance.
+
+```python
+train, test = data[::2], data[1::2]
+weibull = gamfit.fit(train, "Surv(time, dead) ~ s(age) + sex", survival_likelihood="weibull")
+print(weibull.predict(test).concordance(test.time, test.dead))
+```
+
 ## The response
 
 | Response | Data |
@@ -64,11 +74,14 @@ model = gamfit.fit(
 )
 ```
 
-In a location-scale or marginal-slope model, `timewiggle(internal_knots=6)` in the
-formula does that for a baseline other than `"linear"`. The other models refuse it.
+In a marginal-slope model, `timewiggle(internal_knots=6)` in the formula does that
+for a baseline other than `"linear"`. The other models refuse it. A location-scale
+model bends log time by itself when a `noise_formula` lets the scale vary.
 
 `baseline_scale`, `baseline_shape`, `baseline_rate` and `baseline_makeham` set its
-parameters; without them gamfit picks values from the data.
+parameters; without them gamfit picks values from the data. One that the chosen
+baseline does not have is refused, and a `"weibull"` model refuses any baseline but
+its own.
 
 ## Competing risks
 
@@ -116,9 +129,13 @@ compete; use the cumulative incidence.
 ## Uncertainty
 
 With `predict(..., interval=0.95)`, `prediction.survival_interval_at(times)` returns
-the lower and upper limits of the survival curve, and competing risks have the
-standard error `cif_se`. Competing risks need `covariance_mode="conditional"`, because
-they have no correction for smoothing uncertainty yet.
+the lower and upper limits of the survival curve. The limits are computed for each
+row and each time, which can be slow; `time_grid=[1, 5, 10]` in `predict` asks for
+those times only.
+
+Competing risks have limits too: `prediction.cif_lower` and `prediction.cif_upper`,
+beside the standard error `cif_se`. They have no correction for smoothing
+uncertainty yet.
 
 ## Frailty
 

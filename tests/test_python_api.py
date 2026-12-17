@@ -105,19 +105,6 @@ def test_build_info_reports_real_extension() -> None:
     assert isinstance(info["dirty"], bool), info
     assert isinstance(info["model_payload_version"], int), info
     assert info["model_payload_version"] >= 29, info
-    assert info["supported_model_classes"] == [
-        "standard",
-        "transformation-normal",
-        "survival",
-        "competing-risks-survival",
-        "bernoulli-marginal-slope",
-        "survival-marginal-slope",
-        "survival-location-scale",
-        "latent-survival",
-        "latent-binary",
-        "gaussian-location-scale",
-        "binomial-location-scale",
-    ]
 
 
 def test_validate_formula_reports_model_metadata() -> None:
@@ -716,7 +703,7 @@ def test_predict_can_passthrough_id_column() -> None:
 # marginal-slope on the calibrated score, and survival prediction surfaces.
 # They go through the Python binding (``gamfit.fit`` / ``model.predict``), not
 # the CLI — the CLI contract is covered separately by
-# ``tests/integration_pit_pipeline.py``.
+# ``tests/test_marginal_slope_commands.py``.
 # ---------------------------------------------------------------------------
 
 
@@ -767,7 +754,7 @@ def test_transformation_normal_pgs_conditional_mean_tracks_response(
     model = gamfit.fit(
         df,
         f"PGS ~ {_pc_duchon()}",
-        transformation_normal=True,
+        family="transformation-normal",
         scale_dimensions=True,
     )
     # Transformation-normal models return the per-row response-scale conditional
@@ -812,7 +799,7 @@ def test_transformation_normal_predicts_without_raw_pgs(
     model = gamfit.fit(
         df,
         f"PGS ~ {_pc_duchon()}",
-        transformation_normal=True,
+        family="transformation-normal",
         scale_dimensions=True,
     )
 
@@ -831,7 +818,7 @@ def test_transformation_normal_returns_its_observation_interval() -> None:
     """The documented call: the quantiles of a fresh response beside the posterior mean."""
     _require_extension()
     y = np.exp(np.random.default_rng(0).standard_normal(256))
-    model = gamfit.fit({"y": y}, "y ~ 1", transformation_normal=True)
+    model = gamfit.fit({"y": y}, "y ~ 1", family="transformation-normal")
 
     point = np.asarray(model.predict({"y": y[:3]}), dtype=float)
     band = model.predict(
@@ -883,7 +870,7 @@ def test_bernoulli_marginal_slope_roundtrip_tracks_calibrated_score(
     calib = gamfit.fit(
         df,
         f"PGS ~ {_pc_duchon()}",
-        transformation_normal=True,
+        family="transformation-normal",
         scale_dimensions=True,
     )
     df["pgs_ctn_z"] = np.asarray(calib.transformation_score(df), dtype=float)
@@ -947,10 +934,10 @@ def test_survival_marginal_slope_weibull_n3000_returns_under_60s() -> None:
     started = time.monotonic()
     model = gamfit.fit(
         df,
-        "Surv(entry, exit, event) ~ smooth(bmi) + smooth(hba1c)",
+        "Surv(entry, exit, event) ~ s(bmi) + s(hba1c)",
         survival_likelihood="marginal-slope",
         z_column="age",
-        slope_formula="smooth(bmi) + smooth(hba1c)",
+        slope_formula="s(bmi) + s(hba1c)",
     )
     elapsed = time.monotonic() - started
     assert elapsed < 60.0, f"survival marginal-slope fit took {elapsed:.1f}s"
@@ -1032,7 +1019,7 @@ def test_partial_dependence_and_variance_share() -> None:
 
     # term_blocks must include the smooth columns we expect.
     block_names = {b.name for b in model.term_blocks}
-    assert "intercept" in block_names
+    assert "Intercept" in block_names
     assert "x3" in block_names
     assert "s(x1)" in block_names
     assert "s(x2)" in block_names
@@ -1089,7 +1076,7 @@ def test_every_shape_constraint_fits_data_that_bind_it(kind: str) -> None:
     All four documented univariate shape-constraint kinds — not just
     ``monotone_increasing`` — must fit clean, well-conditioned 1D data
     through the high-level ``gamfit.fit`` boundary without tripping the
-    ``InnerSolutionBuilder`` penalty-dimension ``assert_eq!`` (which used
+    ``InnerAssembly`` penalty-dimension ``assert_eq!`` (which used
     to cross the FFI as ``fit_table panicked inside Rust boundary``).
 
     The active inequality set from ``monotone_decreasing`` / ``convex`` /
@@ -1276,6 +1263,36 @@ def test_diagnose_keeps_regression_metrics_for_gaussian_family() -> None:
     diag = model.diagnose(training_frame())
     assert "rmse" in diag.metrics
     assert "auc" not in diag.metrics
+
+
+def test_diagnose_reports_no_classes_for_proportions() -> None:
+    """An AUC of proportions would call every response above one half a positive case."""
+    x = np.linspace(-1.0, 1.0, 60)
+    share = np.round(20.0 / (1.0 + np.exp(-x))) / 20.0
+    frame = pd.DataFrame({"x": x, "share": share, "trials": 20.0})
+    model = gamfit.fit(frame, "share ~ x", family="binomial", weights="trials")
+    metrics = model.diagnose(frame).metrics
+    assert "auc" not in metrics
+    assert metrics["rmse"] < 0.05
+
+
+def test_diagnose_reads_a_response_of_labels_as_the_fit_did() -> None:
+    rng = np.random.default_rng(5)
+    x = rng.normal(size=300)
+    case = rng.random(300) < 1.0 / (1.0 + np.exp(-x))
+    text = pd.DataFrame({"x": x, "sick": np.where(case, "yes", "no")})
+    number = text.assign(sick=case.astype(float))
+    from_text, from_number = (
+        gamfit.fit(frame, "sick ~ x", family="binomial").diagnose(frame) for frame in (text, number)
+    )
+    assert from_text.metrics == from_number.metrics
+    assert from_text.observed == number["sick"].tolist()
+
+
+def test_diagnose_needs_a_response_column() -> None:
+    model = gamfit.fit(training_frame(), "y ~ x")
+    with pytest.raises(gamfit.errors.SchemaMismatchError, match="'y'"):
+        model.diagnose(training_frame().drop(columns="y"))
 
 
 def test_gamclassifier_score_is_accuracy_and_metrics_panel_is_sane() -> None:

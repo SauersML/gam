@@ -3,9 +3,6 @@
 //! matches the trace of the full contracted third tensor seeded along every
 //! axis of the dense row program, for a non-symmetric, indefinite row gram, at
 //! link widths from the issue's `internal_knots = 2` to the eight-knot default.
-//!
-//! Ban-scanner-safe: a bare `#[cfg(test)] mod third_trace_2998_tests;` in
-//! `bms/mod.rs` with the allowed `*_tests` name.
 
 use super::family::*;
 use super::factored_link_block_3290_tests::{
@@ -31,21 +28,16 @@ fn check_link_knots(link_internal_knots: usize, slope: f64) {
 
     let started = std::time::Instant::now();
     let traced = family
-        .row_primary_third_trace_gradient_with_moments(row, &states, &cache, row_ctx, &gram)
+        .row_third_trace_gradient(row, &states, &cache, &gram)
         .expect("third trace");
     let traced_time = started.elapsed();
 
-    let point = family
-        .primary_point_from_block_states(row, &states, &primary)
-        .expect("primary point");
-    let (q, b, beta_h, beta_w) = family.primary_point_components(&point, &primary);
+    let (q, b) = (states[0].eta[row], states[1].eta[row]);
+    let (beta_h, beta_w) = (&states[2].beta, &states[3].beta);
     let row_grid = family
         .training_row_grid(row)
         .expect("row grid")
         .expect("global-empirical fixture reads its grid");
-    let axes: Vec<Array1<f64>> = (0..r)
-        .map(|c| Array1::from_shape_fn(r, |axis| f64::from(axis == c)))
-        .collect();
     let started = std::time::Instant::now();
     let plan = family
         .compile_empirical_bms_row_program(
@@ -53,8 +45,8 @@ fn check_link_knots(link_internal_knots: usize, slope: f64) {
             &primary,
             q,
             b,
-            beta_h.as_ref(),
-            beta_w.as_ref(),
+            Some(beta_h),
+            Some(beta_w),
             row_ctx.intercept,
             &row_grid,
         )
@@ -62,16 +54,21 @@ fn check_link_knots(link_internal_knots: usize, slope: f64) {
     let primary_point = BernoulliMarginalSlopeFamily::intercept_primary_point(
         q,
         b,
-        beta_h.as_ref(),
-        beta_w.as_ref(),
+        Some(beta_h),
+        Some(beta_w),
     );
-    let contracted = dense_third_contracted(&plan, &primary_point, &axes, r, axes.len())
-        .expect("per-axis dense third");
-    let per_axis_time = started.elapsed();
-    let expected: Vec<f64> = contracted
-        .iter()
-        .map(|m| m.iter().zip(&gram).map(|(third, weight)| third * weight).sum())
+    let expected: Vec<f64> = (0..r)
+        .map(|c| {
+            let axis = Array1::from_shape_fn(r, |other| f64::from(other == c));
+            dense_third_contracted(&plan, &primary_point, &axis)
+                .expect("per-axis dense third")
+                .iter()
+                .zip(&gram)
+                .map(|(third, weight)| third * weight)
+                .sum()
+        })
         .collect();
+    let per_axis_time = started.elapsed();
 
     // Both sides sum the grid node by node, at most K rounded operations per
     // node term, and then `r²` gram-weighted entries per output axis.

@@ -201,7 +201,8 @@ fn the_covariance_is_the_spread_between_the_nodes_plus_their_own() {
         })
     })
     .expect("a normal density has an average");
-    let mut covariance = got.covariance_of_means();
+    let between = got.root_of_the_means();
+    let mut covariance = between.dot(&between.t());
     for node in &got.nodes {
         covariance.scaled_add(node.weight, &node.point.carried);
     }

@@ -120,60 +120,6 @@ pub fn dense_block_xtwx(
     Ok(out)
 }
 
-/// Dense multi-output block right-hand side `X^T W Y`, using the same
-/// output-major coefficient ordering as [`dense_block_xtwx`].
-pub(crate) fn dense_block_xtwy(
-    design: ArrayView2<'_, f64>,
-    fisher_blocks: ArrayView3<'_, f64>,
-    response: ArrayView2<'_, f64>,
-    row_weights: Option<ArrayView1<'_, f64>>,
-) -> Result<Array1<f64>, EstimationError> {
-    let n = design.nrows();
-    let k = design.ncols();
-    let shape = fisher_blocks.shape();
-    if shape.len() != 3 || shape[0] != n || shape[1] != shape[2] {
-        crate::bail_invalid_estim!(
-            "dense block Fisher shape mismatch: expected ({n}, p, p), got {shape:?}"
-        );
-    }
-    let p_out = shape[1];
-    if response.dim() != (n, p_out) {
-        crate::bail_invalid_estim!(
-            "dense block response shape mismatch: expected ({n}, {p_out}), got {}x{}",
-            response.nrows(),
-            response.ncols()
-        );
-    }
-    if let Some(w) = row_weights.as_ref()
-        && w.len() != n
-    {
-        crate::bail_invalid_estim!(
-            "dense block row weight length mismatch: expected {n}, got {}",
-            w.len()
-        );
-    }
-    let mut out = Array1::<f64>::zeros(k * p_out);
-    for row in 0..n {
-        let rw = row_weights.as_ref().map(|w| w[row]).unwrap_or(1.0);
-        for a in 0..p_out {
-            let mut wy = 0.0_f64;
-            for b in 0..p_out {
-                let wab = rw * fisher_blocks[[row, a, b]];
-                if !wab.is_finite() {
-                    crate::bail_invalid_estim!(
-                        "dense block Fisher entry ({row},{a},{b}) is not finite"
-                    );
-                }
-                wy += wab * response[[row, b]];
-            }
-            for i in 0..k {
-                out[a * k + i] += design[[row, i]] * wy;
-            }
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod low_rank_weight_pirls_tests {
     use super::dense_block_xtwx;
