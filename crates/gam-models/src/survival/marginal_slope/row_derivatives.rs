@@ -415,10 +415,12 @@ fn anchored_index<const N: usize, const SLOTS: usize>(
     inputs: &RigidRowInputs,
 ) -> Taylor<N> {
     let mut index = [[0.0; N]; N];
-    for i in 0..N {
-        for k in 0..N - i {
-            index[i][k] = table[i][k] * inputs.probit_scale.powi(k as i32);
+    let mut scale = 1.0;
+    for k in 0..N {
+        for i in 0..N - k {
+            index[i][k] = table[i][k] * scale;
         }
+        scale *= inputs.probit_scale;
     }
     index[0][1] += inputs.probit_scale * inputs.z_sum;
     index
@@ -430,10 +432,12 @@ fn anchored_rate<const N: usize, const SLOTS: usize>(
     inputs: &RigidRowInputs,
 ) -> Taylor<N> {
     let mut rate = [[0.0; N]; N];
-    for i in 0..N {
-        for k in 0..N - i {
-            rate[i][k] = (i + 1) as f64 * table[i + 1][k] * inputs.probit_scale.powi(k as i32);
+    let mut scale = 1.0;
+    for k in 0..N {
+        for i in 0..N - k {
+            rate[i][k] = (i + 1) as f64 * table[i + 1][k] * scale;
         }
+        scale *= inputs.probit_scale;
     }
     rate
 }
@@ -479,9 +483,9 @@ pub(super) fn static_row_derivative<const N: usize>(
 }
 
 /// [`SlopeRowGeometry::row_derivative`] of the anchored frame. Orders through
-/// four read the tables the row's root slots hold; an event row's order five
-/// reads `log ∂_qα` through order five, which is `α` through order six, solved
-/// on demand at the slot's root (gam#2945).
+/// four read the law's order-five tables; an event row's order five reads
+/// `log ∂_qα` through order five, which is `α` through order six, solved on
+/// demand at the table's root (gam#2945).
 pub(super) fn anchored_row_derivative<const N: usize>(
     primaries: &[f64; STATIC_SLOPE_PRIMARIES],
     inputs: &RigidRowInputs,
