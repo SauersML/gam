@@ -74,17 +74,17 @@ fn joint_rho_domain_around(
     design: &DesignMatrix,
     penalties: &[gam_terms::smooth::BlockwisePenalty],
     rho_dim: usize,
-) -> (Array1<f64>, Array1<f64>) {
+) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
     let (mut lower, upper) = joint_rho_resolvability_domain(design, penalties, rho_dim);
     // A family without one dispersion has no variance that an energy could be added to.
-    if let Ok(variance) = incumbent.dispersion_phi() {
+    if let Some(variance) = incumbent.scalar_dispersion_phi()? {
         for (edge, penalty) in lower.iter_mut().zip(penalties) {
             let beta = incumbent.beta.slice(s![penalty.col_range.clone()]);
             let energy = beta.dot(&penalty.local.dot(&beta));
             *edge = gam_solve::estimate::rho_domain::lower_past_energy(*edge, variance, energy);
         }
     }
-    (lower, upper)
+    Ok((lower, upper))
 }
 
 /// The ρ domain of an exact-joint search over a custom family's blocks realized
@@ -617,7 +617,7 @@ fn exact_joint_spatial_seed(
     // where its search stopped (#2954).
     let rho_seed = best.fit.search_seed_log_lambdas();
     let (rho_lower, rho_upper) =
-        joint_rho_domain_around(&best.fit, &best.design.design, &best.design.penalties, rho_dim);
+        joint_rho_domain_around(&best.fit, &best.design.design, &best.design.penalties, rho_dim)?;
     let setup = ExactJointHyperSetup::new(
         rho_seed,
         rho_lower,

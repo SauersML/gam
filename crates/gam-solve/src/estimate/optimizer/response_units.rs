@@ -132,8 +132,11 @@ impl ResponseUnits {
             }
         }
         if let Some(inference) = fit.inference.as_mut() {
-            inference.dispersion = Dispersion::estimated(inference.dispersion.phi() * variance)
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+            // The square of the published deviation, to the last bit: every reader of the
+            // dispersion holds the two against each other.
+            inference.dispersion =
+                Dispersion::estimated(fit.standard_deviation * fit.standard_deviation)
+                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
             let covariances = [
                 &mut inference.smoothing_correction,
                 &mut inference.smoothing_correction_first_order,
@@ -303,6 +306,11 @@ mod tests {
                         close(got / (scale * scale), want, "covariance");
                     }
                 }
+                assert_eq!(
+                    fit.inference.as_ref().map(|inference| inference.dispersion.phi()),
+                    Some(fit.standard_deviation * fit.standard_deviation),
+                    "dispersion at {scale:e}·y + {mean:e}, bound {bound:?}"
+                );
                 let edf = |fit: &ExternalOptimResult| fit.inference.as_ref().map(|i| i.edf_total);
                 close(edf(&fit).expect("an EDF"), edf(reference).expect("an EDF"), "EDF");
                 close(fit.deviance / (scale * scale), reference.deviance, "deviance");
