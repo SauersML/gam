@@ -179,7 +179,7 @@ fn ctn_predictive_quantiles_invert_the_models_own_transform_2600() {
     )
     .expect("CTN quantile table");
 
-    let grid_y = grid.table.grid_y().to_owned();
+    let grid_y = grid.table.knots().to_owned();
     let g = grid_y.len();
     let (y_lo, y_hi) = (grid_y[0], grid_y[g - 1]);
     let latent = grid.table.latent();
@@ -232,25 +232,18 @@ fn ctn_predictive_quantiles_invert_the_models_own_transform_2600() {
     }
     eprintln!(
         "#2600 tails: max|h(h^-1(z)) - z| = {worst:.6e} at z={worst_at:+.3} \
-         (bar: 1% of the ladder step {ladder_step:.4})"
+         (ladder step {ladder_step:.4})"
     );
-    // The bar is a property of the reported object, not a chosen tolerance: a
-    // ladder whose nodes are `ladder_step` apart in the latent has to be
-    // resolved to well inside one step, or two adjacent reported quantiles are
-    // not distinguishable from each other's error. One percent of the step is
-    // the statement "resolved"; the two affine tails invert exactly and the
-    // interior is a cubic Hermite of a 257-node table, which lands an order
-    // below it. The chord that preceded the Hermite measured 2.1e-3 here, and
-    // the endpoint clamp measured 2.03 — the whole distance from z = -4 to
-    // L = -1.971548.
+    // The table holds the model's own polynomials, so its inverse is exact up to
+    // rounding, inside the support and past it. A cubic interpolant of 257 nodes
+    // was off by 1e-5 here, and the endpoint clamp by 2.03, the whole distance from
+    // z = -4 to L = -1.971548.
     assert!(
-        worst < 0.01 * ladder_step,
+        worst < 1.0e-10,
         "the reported predictive quantile is not the model's own quantile: \
-         max|h(h^-1(z)) - z| = {worst:.6e} at z={worst_at:+.3}, against 1% of the ladder \
-         step ({:.6e}). Under the endpoint clamp every ladder node past [L, U] returned a \
+         max|h(h^-1(z)) - z| = {worst:.6e} at z={worst_at:+.3}. Under the endpoint clamp every ladder node past [L, U] returned a \
          support endpoint, so this gap was the whole distance from the node to \
-         L={lower:+.6} / U={upper:+.6}.",
-        0.01 * ladder_step
+         L={lower:+.6} / U={upper:+.6}."
     );
 
     // Distinctness: a clamped ladder is CONSTANT past the support, which is how
@@ -280,7 +273,7 @@ fn ctn_transform_is_c1_across_the_fitted_support_boundary_2600() {
         &Array1::<f64>::zeros(N),
     )
     .expect("CTN quantile table");
-    let grid_y = grid.table.grid_y().to_owned();
+    let grid_y = grid.table.knots().to_owned();
     let g = grid_y.len();
     let (y_lo, y_hi) = (grid_y[0], grid_y[g - 1]);
     let width = y_hi - y_lo;
@@ -380,7 +373,7 @@ fn ctn_inverse_transform_draws_have_no_atoms_at_the_support_2600() {
         &zero,
     )
     .expect("CTN quantile table");
-    let grid_y = grid.table.grid_y().to_owned();
+    let grid_y = grid.table.knots().to_owned();
     let g = grid_y.len();
     let (y_lo, y_hi) = (grid_y[0], grid_y[g - 1]);
     let latent = grid.table.latent();

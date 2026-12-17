@@ -21,6 +21,11 @@
   the fit excludes, and then the mean survival rose. The fit now keeps its bounds, and the prediction
   stays inside them wherever its average reaches them. The refusal itself is as strict as before.
 
+- **Quantiles, means and draws of a transformation-normal model are exact.** They were read from a
+  table of the transformation with 28 steps between two knots, off by about 1e-5. They now come from
+  the transformation itself. In a gap of the response the uncertainty of the mean no longer loses
+  digits.
+
 <!--
 One line per change that a user can notice: what is different, not how it was done.
 Put it under Changed, Added or Fixed. Commit messages hold the rest.

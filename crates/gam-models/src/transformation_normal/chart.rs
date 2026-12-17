@@ -23,7 +23,7 @@ use super::{
     ispline_value_and_first_derivative, standard_normal_quantile,
 };
 use gam_terms::basis::{quantile_knot_support, quantile_knots};
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use ndarray::{Array1, Array2, ArrayView1};
 use serde::{Deserialize, Serialize};
 
 /// Number of leading response columns that carry the unconstrained location
@@ -38,11 +38,6 @@ const CTN_RESPONSE_SUPPORT_GUARD_FRACTION: f64 = 1.0e-3;
 /// How far the monotonicity floor rises over the width of the knots. It keeps a
 /// transformation increasing where its shape coordinates are zero up to rounding.
 const CTN_MONOTONICITY_FLOOR_RISE: f64 = 1.0e-8;
-
-/// Steps between neighbouring knots at which a transformation is tabulated. At the
-/// default degree it is a quartic there, and the cubic Hermite interpolant of this
-/// many steps stays within 7e-6 of the quartic's rise over the interval.
-const CELLS_PER_KNOT_INTERVAL: usize = 28;
 
 /// The transformation and its response derivative at one row.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -156,23 +151,49 @@ impl CtnResponseChart {
         [slope * (y - self.median), slope]
     }
 
-    /// The increasing responses a transformation is tabulated at, from one end of
-    /// the support to the other, in even steps between neighbouring knots. It is one
-    /// polynomial there, so the steps resolve a narrow interval as well as a wide one.
-    pub fn grid(&self) -> Result<Array1<f64>, String> {
-        let (left, right) = self.support()?;
-        let mut grid = vec![left];
-        for pair in self.knots.windows(2) {
-            let (from, to) = (pair[0], pair[1]);
-            if left <= from && from < to && to <= right {
-                let step = |k: usize| from + (to - from) * (k as f64 / CELLS_PER_KNOT_INTERVAL as f64);
-                grid.extend((1..CELLS_PER_KNOT_INTERVAL).map(step));
-                grid.push(to);
+    /// The distinct knots of the support, and what every response column adds to the
+    /// control steps of a transformation between them ([`super::CtnTransformTable`]).
+    ///
+    /// Row `cell·p + j`, `p = degree + 1`, is the step from the `j`-th to the next Bernstein
+    /// coefficient on the interval `[a, b]` of index `cell`. It is `(b − a)/p` times the
+    /// `j`-th Bernstein coefficient of the column's slope `p·N_k/(t_{k+p} − t_k)`, `N_k` the
+    /// B-spline of degree `p − 1` on the knots `t_k … t_{k+p}`. That coefficient is the
+    /// blossom of `N_k` at `p − 1 − j` copies of `a` and `j` copies of `b`. De Boor's
+    /// recurrence reaches it by averages with weights in `[0, 1]`, so no entry is negative.
+    pub(crate) fn control_steps(&self) -> Result<(Array1<f64>, Array2<f64>), String> {
+        self.support()?;
+        let order = self.degree + 1;
+        let t = &self.knots;
+        let mut knots = t.slice(ndarray::s![order..t.len() - order]).to_vec();
+        knots.dedup();
+        let mut steps = Array2::<f64>::zeros(((knots.len() - 1) * order, self.p_resp()));
+        let mut rows = steps.rows_mut().into_iter();
+        let mut blossom = vec![0.0_f64; order];
+        for last in order..t.len() - order - 1 {
+            let (from, to) = (t[last], t[last + 1]);
+            if from == to {
+                continue;
+            }
+            for (copies, mut row) in rows.by_ref().take(order).enumerate() {
+                blossom[0] = 1.0;
+                for level in 1..order {
+                    let at = if level <= copies { to } else { from };
+                    let mut carried = 0.0;
+                    for i in 0..level {
+                        let (low, high) = (t[last + 1 + i - level], t[last + 1 + i]);
+                        let share = blossom[i] / (high - low);
+                        blossom[i] = carried + (high - at) * share;
+                        carried = (at - low) * share;
+                    }
+                    blossom[level] = carried;
+                }
+                for (i, &weight) in blossom.iter().enumerate() {
+                    let k = last + 1 + i - order;
+                    row[k] = weight * (to - from) / (t[k + order] - t[k]);
+                }
             }
         }
-        // An interval of a few roundings has fewer numbers in it than steps.
-        grid.dedup();
-        Ok(Array1::from_vec(grid))
+        Ok((Array1::from_vec(knots), steps))
     }
 
     /// The value basis `[1, I_k(y)]` and slope basis `[0, M_k(y)]` at arbitrary
@@ -203,25 +224,6 @@ impl CtnResponseChart {
             self.with_location(value, 1.0)?,
             self.with_location(slope, 0.0)?,
         ))
-    }
-
-    /// The curvature basis `[0, M'_k(y)]`: zero in the affine tails, and the
-    /// interior one-sided value at the boundary knots, as for the slope basis.
-    pub fn curvature_basis_at(&self, response: ArrayView1<'_, f64>) -> Result<Array2<f64>, String> {
-        let (left, right) = self.support()?;
-        let mut curvature = gam_terms::basis::create_ispline_derivative_dense(
-            response,
-            &self.knots,
-            self.degree,
-            2,
-        )
-        .map_err(|error| format!("CTN response curvature basis failed: {error}"))?;
-        for (mut row, &y) in curvature.rows_mut().into_iter().zip(response) {
-            if y < left || y > right {
-                row.fill(0.0);
-            }
-        }
-        self.with_location(curvature, 0.0)
     }
 
     /// Prepend the location column to a shape basis.
@@ -294,32 +296,6 @@ pub(crate) fn ctn_response_knots(
     knots.extend(placed);
     knots.resize(knots.len() + repeats, max + last * CTN_RESPONSE_SUPPORT_GUARD_FRACTION);
     Ok(Array1::from_vec(knots))
-}
-
-/// The Laplace-order posterior-mean correction to one CTN quantile.
-///
-/// For fixed `z` the plug-in quantile `ŷ` solves `h(ŷ; α̂) = z`, with `h` affine in
-/// the covariate-side coordinates `α`. Differentiating that identity gives the
-/// implicit quantile's gradient `∇y = −a/h′` and Hessian
-/// `∇²y = (a′aᵀ + aa′ᵀ)/h′² − h″·aaᵀ/h′³`, where `a` and `a′` are the value and
-/// derivative bases at `ŷ` and `h′`, `h″` the transform's slope and curvature
-/// there. Under the Laplace posterior `α ~ N(α̂, Σ)`,
-/// `E[y] = ŷ + ½tr(Σ∇²y) + O(‖Σ‖²)`, and this returns
-/// `½tr(Σ∇²y) = a′ᵀΣa/h′² − ½·h″·aᵀΣa/h′³`.
-pub fn ctn_laplace_quantile_correction(
-    value: ArrayView1<'_, f64>,
-    derivative: ArrayView1<'_, f64>,
-    second_derivative: ArrayView1<'_, f64>,
-    alpha: ArrayView1<'_, f64>,
-    alpha_covariance: ArrayView2<'_, f64>,
-    h_prime: f64,
-) -> f64 {
-    let sigma_value = alpha_covariance.dot(&value);
-    let value_energy = value.dot(&sigma_value);
-    let cross_energy = derivative.dot(&sigma_value);
-    let curvature = second_derivative.dot(&alpha);
-    let slope_squared = h_prime * h_prime;
-    cross_energy / slope_squared - 0.5 * curvature * value_energy / (slope_squared * h_prime)
 }
 
 #[cfg(test)]
@@ -416,65 +392,70 @@ mod tests {
         assert_eq!(count(&[0.0, 0.3, 0.1 + 0.2, 1.0]), 1);
     }
 
+    fn table(chart: &CtnResponseChart, alpha: &Array1<f64>) -> super::super::CtnTransformTable {
+        let rows = alpha.view().insert_axis(ndarray::Axis(0)).to_owned();
+        super::super::CtnTransformTable::new(chart, &rows, aview1(&[0.25])).expect("table")
+    }
+
     #[test]
-    fn the_table_follows_the_transformation_where_the_rows_are() {
+    fn the_table_is_the_transformation() {
         // Student's t with 2 degrees of freedom. Half the rows lie within 2 % of the range.
-        let rows = 4000;
+        let rows = 400;
         let response = Array1::from_shape_fn(rows, |i| {
             let p = (i as f64 + 0.5) / rows as f64;
             (2.0 * p - 1.0) / (2.0 * p * (1.0 - p)).sqrt()
         });
-        let knots = ctn_response_knots(response.view(), 3, 10).expect("response knots");
-        let chart = CtnResponseChart::new(knots, 3, 0.0).expect("response chart");
-        // From -3 to 3 over the support, by the same rise in every shape function.
-        let mut alpha = Array1::from_elem(chart.p_resp(), 6.0 / (chart.p_resp() - 1) as f64);
-        alpha[0] = -3.0;
-        let grid = chart.grid().expect("grid");
-        let row = |basis: Array2<f64>| basis.dot(&alpha).insert_axis(ndarray::Axis(0));
-        let (value, slope) = chart.bases_at(grid.view()).expect("bases");
-        let table = super::super::CtnTransformTable::new(grid, row(value), row(slope)).expect("table");
-        let exact = chart.bases_at(response.view()).expect("bases").0.dot(&alpha);
-        for (&y, &h) in response.iter().zip(&exact) {
-            let gap = (table.evaluate(0, y) - h).abs();
-            assert!(gap < 1e-5, "{gap:e} at {y}");
+        // Where the table is read: at the responses and past both ends.
+        let mut at = response.clone();
+        (at[0], at[rows - 1]) = (-60.0, 60.0);
+        for degree in [1, 2, 3, 6] {
+            let knots = ctn_response_knots(response.view(), degree, 10).expect("response knots");
+            let chart = CtnResponseChart::new(knots, degree, 0.1).expect("response chart");
+            // Shapes of unequal height, one of them absent, from -3 on.
+            let alpha = Array1::from_shape_fn(chart.p_resp(), |k| match k {
+                0 => -3.0,
+                4 => 0.0,
+                k => 0.2 + 0.7 * (k % 3) as f64,
+            });
+            let table = table(&chart, &alpha);
+            let (value, slope) = chart.bases_at(at.view()).expect("bases");
+            for (i, &y) in at.iter().enumerate() {
+                let exact =
+                    ctn_row_geometry(alpha.view(), value.row(i), slope.row(i), 0.25, chart.floor(y));
+                let rounding = 1e-12 * (1.0 + exact.h.abs());
+                let gap = (table.evaluate(0, y) - exact.h).abs();
+                assert!(gap < rounding, "degree {degree}: h is off by {gap:e} at {y}");
+                let (inverse, rate) = table.invert_with_slope(0, exact.h);
+                let gap = (inverse - y).abs() * exact.h_prime;
+                assert!(gap < rounding, "degree {degree}: h⁻¹ is off by {gap:e} at {y}");
+                let gap = (rate * exact.h_prime - 1.0).abs();
+                assert!(gap < 1e-9, "degree {degree}: its slope is off by {gap:e} at {y}");
+            }
         }
     }
 
     #[test]
     fn a_transformation_never_falls_where_only_its_floor_rises() {
         // Three knots within a millionth of the range, beside two wide intervals. The
-        // floor rises by less than a rounding per step between them.
+        // floor rises by less than a rounding between them.
         let mut knots = vec![-1.0e6; 5];
         knots.extend([-0.3, 0.1, 0.4]);
         knots.resize(13, 1.0e6);
         let chart = chart(&knots, 3);
-        let grid = chart.grid().expect("grid");
-        let (value, slope) = chart.bases_at(grid.view()).expect("bases");
-        for (row, &y) in grid.iter().enumerate() {
-            for k in 1..chart.p_resp() {
-                assert!(y < knots[k + 4] || value[[row, k]] == 1.0, "shape {k} at {y}");
-            }
-        }
         // Every shape alone, and every pair with a gap of zeros between them.
         for first in 1..chart.p_resp() {
             for last in first..chart.p_resp() {
                 let mut alpha = Array1::<f64>::zeros(chart.p_resp());
                 (alpha[0], alpha[first], alpha[last]) = (-0.35, 0.7, 1.3);
-                let rows: Vec<CtnRowGeometry> = (0..grid.len())
-                    .map(|k| {
-                        let floor = chart.floor(grid[k]);
-                        ctn_row_geometry(alpha.view(), value.row(k), slope.row(k), 0.0, floor)
-                    })
-                    .collect();
-                let row = |of: fn(&CtnRowGeometry) -> f64| {
-                    Array2::from_shape_fn((1, rows.len()), |(_, k)| of(&rows[k]))
-                };
-                let table = super::super::CtnTransformTable::new(
-                    grid.clone(),
-                    row(|at| at.h),
-                    row(|at| at.h_prime),
-                );
-                assert!(table.is_ok(), "shapes {first} and {last}: {:?}", table.err());
+                let table = table(&chart, &alpha);
+                let latent = table.latent();
+                assert!(latent.row(0).windows(2).into_iter().all(|pair| pair[0] <= pair[1]));
+                let mut previous = f64::NEG_INFINITY;
+                for step in 0..=200 {
+                    let y = table.invert(0, -4.03 + 0.04 * step as f64);
+                    assert!(y > previous, "shapes {first} and {last}: {y} after {previous}");
+                    previous = y;
+                }
             }
         }
     }
@@ -682,134 +663,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// The curvature basis is the derivative of the slope basis: central differences
-    /// of [`CtnResponseChart::bases_at`]'s slope rows match it inside the modelling
-    /// interval, and past the knots, where the transform is affine, it is zero.
-    /// Finite differences are sanctioned in tests.
-    #[test]
-    fn response_second_derivative_basis_matches_differences_of_the_slope_basis() {
-        let chart = chart(&[0.0, 0.0, 0.0, 0.0, 0.3, 0.6, 1.0, 1.0, 1.0, 1.0], 2);
-        let at = |y: f64| Array1::from_vec(vec![y]);
-        let step = 1.0e-5;
-        for &y in &[0.12_f64, 0.45, 0.83] {
-            let second = chart.curvature_basis_at(at(y).view()).expect("curvature basis");
-            let (_, up) = chart.bases_at(at(y + step).view()).expect("slope basis above");
-            let (_, down) = chart.bases_at(at(y - step).view()).expect("slope basis below");
-            assert_eq!(second[[0, 0]], 0.0, "the location column carries no curvature");
-            for k in CTN_LOCATION_COLUMNS..second.ncols() {
-                let numeric = (up[[0, k]] - down[[0, k]]) / (2.0 * step);
-                assert!(
-                    (second[[0, k]] - numeric).abs() <= 1.0e-6 * numeric.abs().max(1.0),
-                    "curvature column {k} at y={y}: {} vs central difference {numeric}",
-                    second[[0, k]]
-                );
-            }
-        }
-        let exterior = chart
-            .curvature_basis_at(Array1::from_vec(vec![-0.4, 1.7]).view())
-            .expect("exterior curvature basis");
-        assert!(
-            exterior.iter().all(|&value| value == 0.0),
-            "the affine tails carry no curvature: {exterior:?}"
-        );
-    }
-
-    /// #2901 V20: the Laplace posterior-mean correction is `½tr(Σ∇²y)` of the implicit
-    /// quantile `y(α)` solving `h(y; α) = z`. It is checked against central second
-    /// differences of the plug-in quantile along the eigenvectors of `Σ` (finite
-    /// differences sanctioned in tests), and it is material, so the default
-    /// prediction differs from the plug-in.
-    #[test]
-    fn laplace_quantile_correction_is_half_the_trace_of_the_quantile_hessian() {
-        let chart = chart(&[0.0, 0.0, 0.0, 0.0, 0.3, 0.6, 1.0, 1.0, 1.0, 1.0], 2);
-        let bases = |y: f64| {
-            chart
-                .bases_at(Array1::from_vec(vec![y]).view())
-                .expect("response bases")
-        };
-        let p = chart.p_resp();
-        let alpha = Array1::from_shape_fn(p, |k| if k == 0 { -1.0 } else { 0.5 + 0.25 * k as f64 });
-        let transform = |y: f64, a: &Array1<f64>| -> (f64, f64) {
-            let (value, slope) = bases(y);
-            let row = ctn_row_geometry(a.view(), value.row(0), slope.row(0), 0.0, chart.floor(y));
-            (row.h, row.h_prime)
-        };
-        let y_hat = 0.45_f64;
-        let (z, h_prime) = transform(y_hat, &alpha);
-        let quantile = |a: &Array1<f64>| -> f64 {
-            let mut y = y_hat;
-            for _ in 0..100 {
-                let (h, slope) = transform(y, a);
-                let update = (h - z) / slope;
-                y -= update;
-                if update.abs() <= 1.0e-15 {
-                    break;
-                }
-            }
-            y
-        };
-        // Σ with a known eigenbasis: rotated pairs of coordinates with distinct
-        // eigenvalues, so the off-diagonal Hessian entries are exercised.
-        let half = std::f64::consts::FRAC_1_SQRT_2;
-        let mut eigen: Vec<(f64, Array1<f64>)> = Vec::new();
-        let mut k = 0;
-        while k + 1 < p {
-            let mut plus = Array1::<f64>::zeros(p);
-            plus[k] = half;
-            plus[k + 1] = half;
-            let mut minus = Array1::<f64>::zeros(p);
-            minus[k] = half;
-            minus[k + 1] = -half;
-            eigen.push((0.010 * (k + 1) as f64, plus));
-            eigen.push((0.004 * (k + 2) as f64, minus));
-            k += 2;
-        }
-        if k < p {
-            let mut last = Array1::<f64>::zeros(p);
-            last[k] = 1.0;
-            eigen.push((0.02, last));
-        }
-        let mut sigma = Array2::<f64>::zeros((p, p));
-        for (lambda, direction) in &eigen {
-            for i in 0..p {
-                for j in 0..p {
-                    sigma[[i, j]] += lambda * direction[i] * direction[j];
-                }
-            }
-        }
-        let (value, derivative) = bases(y_hat);
-        let second = chart
-            .curvature_basis_at(Array1::from_vec(vec![y_hat]).view())
-            .expect("curvature basis");
-        let analytic = ctn_laplace_quantile_correction(
-            value.row(0),
-            derivative.row(0),
-            second.row(0),
-            alpha.view(),
-            sigma.view(),
-            h_prime,
-        );
-        let base = quantile(&alpha);
-        assert!(
-            (base - y_hat).abs() <= 1.0e-12,
-            "the plug-in quantile must solve h(y) = z: {base} vs {y_hat}"
-        );
-        let step = 1.0e-4;
-        let mut numeric = 0.0_f64;
-        for (lambda, direction) in &eigen {
-            let up = quantile(&(&alpha + &(direction * step)));
-            let down = quantile(&(&alpha - &(direction * step)));
-            numeric += 0.5 * lambda * (up - 2.0 * base + down) / (step * step);
-        }
-        assert!(
-            analytic.abs() > 1.0e-4,
-            "the fixture's correction must be material, or the check is vacuous: {analytic:e}"
-        );
-        assert!(
-            (analytic - numeric).abs() <= 1.0e-4 * numeric.abs(),
-            "analytic ½tr(Σ∇²y) {analytic:e} vs central second differences {numeric:e}"
-        );
     }
 }
