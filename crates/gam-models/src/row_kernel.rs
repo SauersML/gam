@@ -25,7 +25,7 @@ use gam_runtime::loop_progress::LoopProgress;
 use gam_linalg::faer_ndarray::fast_ab;
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::{EvalMode, HyperOperator, ProjectedFactorCache, ProjectedFactorKey};
-use ndarray::{Array1, Array2, ArrayView2, s};
+use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, s};
 use rayon::prelude::*;
 use std::sync::{Arc, OnceLock};
 
@@ -597,21 +597,24 @@ pub(crate) fn row_kernel_design_jf_rows(
         return Array2::<f64>::zeros((b, 0));
     }
     let factor = factor_block.as_standard_layout().into_owned();
-    match design.as_dense_ref() {
-        Some(dense) => {
-            let block = dense.slice(s![start..end, ..]);
-            fast_ab(&block, &factor)
-        }
-        None => {
-            let mut out = Array2::<f64>::zeros((b, rank));
+    if let Some(dense) = design.as_dense_ref() {
+        return fast_ab(&dense.slice(s![start..end, ..]), &factor);
+    }
+    let mut out = Array2::<f64>::zeros((b, rank));
+    match design {
+        DesignMatrix::Sparse(_) => {
             for (i, row) in (start..end).enumerate() {
                 for c in 0..rank {
                     out[[i, c]] = design.dot_row_view(row, factor.column(c));
                 }
             }
-            out
         }
+        // An operator forms its rows once for all columns of the factor.
+        DesignMatrix::Dense(_) => design
+            .row_chunk_matmul_into(start..end, factor.view(), out.view_mut())
+            .expect("an operator-backed design forms its own rows"),
     }
+    out
 }
 
 /// Pack per-primary-axis `J_axis · F_axis` blocks into the row-kernel standard
@@ -1277,6 +1280,95 @@ fn row_set_jacobian_tile<const P: usize, R: RowKernel<P> + ?Sized>(
     tile
 }
 
+/// The lines of a row-major tile of `J·F`, one for each row and primary.
+fn tile_lines(values: &[f64], columns: usize) -> ArrayView2<'_, f64> {
+    ArrayView2::from_shape((values.len() / columns, columns), values)
+        .expect("a tile holds whole lines")
+}
+
+/// `Lᵀ·B·R` for `B = Σ_r w_r·J_rᵀ·T_r·J_r` over `rows`, where `matrix(r, steps)` is the symmetric
+/// `T_r` at the steps `steps[d] = J_r·directions[d]`. Without `left`, `L` is `R`.
+///
+/// A chunk of rows stacks its `J_r L` and its `w_r·T_r·J_r R`, a line for each row and primary, and
+/// adds one matrix product. The chunks run in parallel and are added over a fixed tree, so the
+/// result does not depend on the thread count, and no product with the whole design is held.
+fn row_kernel_projected_product<const K: usize, const D: usize>(
+    kern: &(impl RowKernel<K> + ?Sized),
+    rows: &RowSet,
+    left: Option<ArrayView2<'_, f64>>,
+    right: ArrayView2<'_, f64>,
+    directions: [&[f64]; D],
+    matrix: impl Fn(usize, &[[f64; K]; D]) -> Result<[[f64; K]; K], String> + Sync,
+) -> Result<Array2<f64>, String> {
+    let width = right.ncols();
+    let height = left.map_or(width, |left| left.ncols());
+    if height == 0 || width == 0 {
+        return Ok(Array2::zeros((height, width)));
+    }
+    let directions = directions.map(|direction| {
+        ArrayView2::from_shape((direction.len(), 1), direction).expect("a direction is one column")
+    });
+    let walk = rows.walk_len(kern.n_rows());
+    let product = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
+        arrow_row_chunk_count(walk),
+        ARROW_ROW_CHUNK,
+        |chunks| {
+            gam_problem::with_nested_parallel(|| -> Result<Array2<f64>, String> {
+                let mut sum = Array2::<f64>::zeros((height, width));
+                for chunk in chunks {
+                    let start = chunk * ARROW_ROW_CHUNK;
+                    let end = (start + ARROW_ROW_CHUNK).min(walk);
+                    let tile = |factor| row_set_jacobian_tile(kern, rows, factor, start, end);
+                    let right_tile = tile(right);
+                    let images = right_tile.as_slice().expect("a J·F tile is row-major");
+                    let step_tiles = directions.map(tile);
+                    let mut weighted = vec![0.0_f64; images.len()];
+                    let row_lines = images.chunks_exact(K * width);
+                    for (local, (image, weighted)) in
+                        row_lines.zip(weighted.chunks_exact_mut(K * width)).enumerate()
+                    {
+                        let (row, w) = rows.row_at(start + local);
+                        let steps = std::array::from_fn(|d| {
+                            std::array::from_fn(|primary| step_tiles[d][[local, primary]])
+                        });
+                        let row_matrix = matrix(row, &steps)?;
+                        for (entries, target) in row_matrix.iter().zip(weighted.chunks_exact_mut(width)) {
+                            for (entry, line) in entries.iter().zip(image.chunks_exact(width)) {
+                                let scale = w * entry;
+                                for (value, x) in target.iter_mut().zip(line) {
+                                    *value += scale * x;
+                                }
+                            }
+                        }
+                    }
+                    let left_tile = left.map(tile);
+                    let left_images = left_tile
+                        .as_ref()
+                        .map_or(images, |tile| tile.as_slice().expect("a J·F tile is row-major"));
+                    sum += &gam_linalg::faer_ndarray::fast_atb(
+                        &tile_lines(left_images, height),
+                        &tile_lines(&weighted, width),
+                    );
+                }
+                Ok(sum)
+            })
+        },
+        |mut left, right| {
+            left += &right;
+            Ok(left)
+        },
+    )?;
+    Ok(product.unwrap_or_else(|| Array2::zeros((height, width))))
+}
+
+/// `½(M + Mᵀ)`: a product rounds its two triangles in different orders, and a reader of the
+/// curvature needs them equal.
+fn symmetrized(matrix: &Array2<f64>) -> Array2<f64> {
+    let mut symmetric = matrix + &matrix.t();
+    symmetric *= 0.5;
+    symmetric
+}
+
 /// Why [`all_axes_symmetric_tensor_pullback`] refused its inputs.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum AllAxesPullbackError {
@@ -1878,181 +1970,18 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
         self.trace_projected_factor_with_jf(factor, jf.view())
     }
 
-    /// BLAS-3 override of `F^T · B · F` for row-decomposable kernels.
-    ///
-    /// The default `HyperOperator::projected_matrix` routes through
-    /// `mul_mat`, which does `rank` independent `mul_vec` calls each
-    /// firing its own `par_reduce_fold` over n rows and recomputing
-    /// `row_third_contracted(row, J_r·direction)` per row. At large-scale
-    /// shape (n ≈ 1e5, rank ≈ 80) that's `n × rank` jet evaluations =
-    /// ~8M per call — and `projected_matrix` is called multiple times
-    /// per outer eval. Measured 3 s/call at N=100K.
-    ///
-    /// **Algebraic reformulation.** Using the row decomposition
-    /// `B = Σ_r J_r^T T_r J_r`,
-    ///
-    /// ```text
-    ///   (Fᵀ B F)[c, d] = Σ_r Σ_{a,b} jf[r, a, c] · T_r[a, b] · jf[r, b, d]
-    ///                  = Σ_{a, b} (jf_a^T · diag(T_r[a, b]) · jf_b)[c, d]
-    /// ```
-    ///
-    /// where `jf_a = jf[:, a·rank..(a+1)·rank]` is the (n × rank) slice
-    /// for the a-th K-axis (already built by `compute_jf`'s BLAS-3 fast
-    /// path) and `T_r[a, b]` is a per-row scalar. T_r is symmetric, so
-    /// only `K·(K+1)/2` weighted matmuls are needed.
-    ///
-    /// **Cost.** Per (a, b) pair: one (n × rank) ← (n × rank) ⊙ weight
-    /// scale and one (rank × rank) ← (n × rank)ᵀ · (n × rank) BLAS-3
-    /// matmul. The per-row jet `row_third_contracted` is evaluated
-    /// once per row (`n` total) and stored in a (`n × K × K`) tensor,
-    /// not `n × rank` times like in the default mul_mat path.
-    ///
-    /// **Why this fires.** `compute_jf` is the same J·F build that the
-    /// trace path already optimised, so caching is consistent. For K=2
-    /// (bernoulli marginal-slope) this is 3 weighted matmuls + n
-    /// jet calls. For K=4 (survival marginal-slope) it's 10 weighted
-    /// matmuls; still dwarfed by the saved `rank × n` jet evaluations
-    /// the default path would have done.
+    fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
+        self.projected_product(Some(Array2::eye(self.p).view()), factor.view())
+    }
+
+    fn mul_basis_columns_into(&self, start: usize, mut out: ArrayViewMut2<'_, f64>) {
+        let identity = Array2::<f64>::eye(self.p);
+        let columns = identity.slice(s![.., start..start + out.ncols()]);
+        out.assign(&self.projected_product(Some(identity.view()), columns));
+    }
+
     fn projected_matrix(&self, factor: &Array2<f64>) -> Array2<f64> {
-        assert_eq!(factor.nrows(), self.p);
-        let rank = factor.ncols();
-        let n_rows = self.kern.n_rows();
-        if rank == 0 || n_rows == 0 {
-            return Array2::<f64>::zeros((rank, rank));
-        }
-
-        // BLAS-3 threshold gate.
-        //
-        // The override reorganises `Fᵀ B F` into K(K+1)/2 weighted
-        // matrix-matrix products + one per-row jet sweep, which is a
-        // big win at large scale (n ≥ 1e4, where the default
-        // mul_mat path's `rank × n` jet evaluations dominate). At
-        // small n the BLAS-3 setup cost (per-row T tensor allocation,
-        // axis-block copies for contiguous matmul layout, output
-        // symmetrization) overshadows the rank-many extra jet calls
-        // the per-column mul_mat path would do, and the override
-        // regresses N=200 from 5 s → 15 s. The threshold lets the
-        // override fire only where it materially wins.
-        //
-        // The gate is `n_rows * rank^2 > 2.5M` flop equivalence: at
-        // n=300, rank=81 (n·rank²≈2M) the per-column mul_mat path is
-        // ~1 ms cheaper than the BLAS-3 setup; at n=1000 the BLAS-3
-        // path overtakes; at n=20K it's 4× faster. The threshold
-        // matches that crossover. Below the threshold we fall through
-        // to the trait default which is implemented inline here to
-        // avoid a recursive call back into this method.
-        const BLAS3_PROJECTED_MATRIX_FLOP_THRESHOLD: usize = 2_500_000;
-        if n_rows.saturating_mul(rank).saturating_mul(rank) < BLAS3_PROJECTED_MATRIX_FLOP_THRESHOLD
-        {
-            let op_factor = self.mul_mat(factor);
-            return factor.t().dot(&op_factor);
-        }
-
-        // Build J·F once (BLAS-3 fast path when the kernel exposes one).
-        let jf = self.compute_jf(factor);
-        assert_eq!(jf.dim(), (n_rows, K * rank));
-
-        // Per-row T_r tensor: T[r, a, b] = row_third_contracted(r,
-        // J_r·direction)[a][b]. Layout flat (n × K × K) row-major so
-        // each weight vector `T[:, a, b]` is stride-K² contiguous in
-        // memory after a transpose — but for the BLAS-3 step we only
-        // need n-length slices, which we extract as owned vectors below.
-        let direction = self.direction.as_slice();
-        // A row outside the row set keeps weight 0 and its zero slot.
-        let mut row_weight = vec![0.0_f64; n_rows];
-        for position in 0..self.rows.walk_len(n_rows) {
-            let (row, w) = self.rows.row_at(position);
-            row_weight[row] = w;
-        }
-        let mut t_flat = vec![0.0_f64; n_rows * K * K];
-        t_flat
-            .par_chunks_mut(K * K)
-            .zip(&row_weight)
-            .enumerate()
-            .filter(|(_, (_, w))| **w != 0.0)
-            .for_each(|(row, (slot, w))| {
-                let dir_k = self.kern.jacobian_action(row, direction);
-                let third = self
-                    .kern
-                    .row_third_contracted(row, &dir_k)
-                    .expect("row-kernel third contraction should succeed for validated directions");
-                for (value, t) in slot.iter_mut().zip(third.as_flattened()) {
-                    *value = w * t;
-                }
-            });
-
-        // 3 (K=2) or 10 (K=4) BLAS-3 weighted matmuls. Each:
-        //   out += jf_a^T · diag(w_ab) · jf_b           (a == b)
-        //   out += jf_a^T · diag(w_ab) · jf_b + transpose  (a < b)
-        // Both use ndarray's `.dot(matrix)`; the elementwise scaling
-        // happens by multiplying the (n × rank) view by a (n × 1)
-        // broadcast column.
-        let mut out = Array2::<f64>::zeros((rank, rank));
-        // Owned (n × rank) blocks for cache-friendly BLAS-3 access.
-        // The strided view jf.slice([:, a·rank..]) has row-stride K·rank
-        // and would otherwise force BLAS into a slow per-row gemv.
-        let mut jf_axis_blocks: Vec<Array2<f64>> = Vec::with_capacity(K);
-        for a in 0..K {
-            jf_axis_blocks.push(
-                jf.slice(s![.., a * rank..(a + 1) * rank])
-                    .as_standard_layout()
-                    .into_owned(),
-            );
-        }
-        let mut w_col = Array1::<f64>::zeros(n_rows);
-        // Reusable (n × rank) working buffer for jf_a · diag(w_ab). Allocated
-        // once here and overwritten via `assign` on every (a, b) iteration,
-        // avoiding O(K²) Array2 allocations on the hot path.
-        let mut jf_a_weighted: Array2<f64> = Array2::<f64>::zeros((n_rows, rank));
-        for a in 0..K {
-            for b in a..K {
-                for r in 0..n_rows {
-                    w_col[r] = t_flat[r * (K * K) + a * K + b];
-                }
-                // jf_a_weighted = jf_a · diag(w)
-                jf_a_weighted.assign(&jf_axis_blocks[a]);
-                for r in 0..n_rows {
-                    let wr = w_col[r];
-                    if wr == 0.0 {
-                        for c in 0..rank {
-                            jf_a_weighted[[r, c]] = 0.0;
-                        }
-                    } else {
-                        for c in 0..rank {
-                            jf_a_weighted[[r, c]] *= wr;
-                        }
-                    }
-                }
-                let contrib = jf_a_weighted.t().dot(&jf_axis_blocks[b]);
-                if a == b {
-                    out += &contrib;
-                } else {
-                    // T_r is symmetric: the (b, a) coefficient equals
-                    // the (a, b) one, so the cross contribution lands
-                    // once with its transpose to cover both off-diag
-                    // blocks of the Σ_{a,b} T[a,b] outer-product sum.
-                    out += &contrib;
-                    out += &contrib.t();
-                }
-            }
-        }
-        // Force exact symmetry: `out = ½(out + outᵀ)`.
-        //
-        // Mathematically `out` is symmetric — every contribution is
-        // either `M^T M` (a==b case) or `M + M^T` (a<b case). BLAS-3
-        // GEMM rounds the (i, j) and (j, i) entries independently
-        // through different summation orders, so the realised matrix
-        // can carry sub-ulp asymmetry. The downstream ARC outer
-        // optimizer reads this as a non-Hermitian Hessian and shrinks
-        // its trust radius defensively — at the same ρ, v5 (which got
-        // the symmetric `factor.T @ (B · F)` matrix back from the
-        // default mul_mat path) accepted a unit-scale step where v6
-        // takes a 1e-3 step. Symmetrizing here costs O(rank²) and
-        // restores deterministic ARC steps.
-        let out_t = out.t().to_owned();
-        out += &out_t;
-        out.mapv_inplace(|v| 0.5 * v);
-        out
+        symmetrized(&self.projected_product(None, factor.view()))
     }
 
     fn to_dense(&self) -> Array2<f64> {
@@ -2066,6 +1995,23 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
 }
 
 impl<const K: usize, T: RowKernel<K>> RowKernelDirectionalDerivativeOperator<K, T> {
+    /// `Lᵀ·B·R` of this operator, see [`row_kernel_projected_product`].
+    fn projected_product(
+        &self,
+        left: Option<ArrayView2<'_, f64>>,
+        right: ArrayView2<'_, f64>,
+    ) -> Array2<f64> {
+        row_kernel_projected_product(
+            &*self.kern,
+            &self.rows,
+            left,
+            right,
+            [self.direction.as_slice()],
+            |row, [step]| self.kern.row_third_contracted(row, step),
+        )
+        .expect("row-kernel third contraction should succeed for validated directions")
+    }
+
     /// Build the jacobian-projected factor `J · F`: an `(n, K * rank)`
     /// row-major matrix with `jf[r, k * rank + col] = (J_r · F[:, col])[k]`.
     ///
@@ -2309,6 +2255,20 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
         self.trace_projected_factor_with_jf(factor, jf.view())
     }
 
+    fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
+        self.projected_product(Some(Array2::eye(self.p).view()), factor.view())
+    }
+
+    fn mul_basis_columns_into(&self, start: usize, mut out: ArrayViewMut2<'_, f64>) {
+        let identity = Array2::<f64>::eye(self.p);
+        let columns = identity.slice(s![.., start..start + out.ncols()]);
+        out.assign(&self.projected_product(Some(identity.view()), columns));
+    }
+
+    fn projected_matrix(&self, factor: &Array2<f64>) -> Array2<f64> {
+        symmetrized(&self.projected_product(None, factor.view()))
+    }
+
     fn to_dense(&self) -> Array2<f64> {
         row_kernel_second_directional_derivative(
             &*self.kern,
@@ -2325,6 +2285,23 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
 }
 
 impl<const K: usize, T: RowKernel<K>> RowKernelSecondDirectionalDerivativeOperator<K, T> {
+    /// `Lᵀ·B·R` of this operator, see [`row_kernel_projected_product`].
+    fn projected_product(
+        &self,
+        left: Option<ArrayView2<'_, f64>>,
+        right: ArrayView2<'_, f64>,
+    ) -> Array2<f64> {
+        row_kernel_projected_product(
+            &*self.kern,
+            &self.rows,
+            left,
+            right,
+            [self.direction_u.as_slice(), self.direction_v.as_slice()],
+            |row, [step_u, step_v]| self.kern.row_fourth_contracted(row, step_u, step_v),
+        )
+        .expect("row-kernel fourth contraction should succeed for validated directions")
+    }
+
     /// See `RowKernelDirectionalDerivativeOperator::compute_jf`.
     fn compute_jf(&self, factor: &Array2<f64>) -> Array2<f64> {
         let n_rows = self.kern.n_rows();
@@ -3235,6 +3212,55 @@ mod gram_inner_contraction_tests {
                     traces[index],
                 );
             }
+        }
+    }
+
+    /// The operators' products with matrices equal their dense forms, over all rows and over a
+    /// weighted subsample. The rows span two chunks.
+    #[test]
+    fn operator_products_with_matrices_match_the_dense_forms_4580() {
+        fn check(label: &str, operator: &dyn HyperOperator, factor: &Array2<f64>) {
+            let dense = operator.to_dense();
+            let scale = dense.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+            assert!(scale > 1e-9, "{label}: an empty operator checks nothing");
+            let mut columns = Array2::<f64>::zeros((dense.nrows(), 4));
+            operator.mul_basis_columns_into(3, columns.view_mut());
+            for (part, got, expected) in [
+                ("product", operator.mul_mat(factor), dense.dot(factor)),
+                ("projection", operator.projected_matrix(factor), factor.t().dot(&dense.dot(factor))),
+                ("columns", columns, dense.slice(s![.., 3..7]).to_owned()),
+            ] {
+                assert_eq!(got.dim(), expected.dim(), "{label} {part}");
+                for (got, expected) in got.iter().zip(&expected) {
+                    assert!(
+                        (got - expected).abs() <= 1e-10 * scale,
+                        "{label} {part}: {got} against the dense form's {expected}"
+                    );
+                }
+            }
+        }
+        let (n, p) = (300, 9);
+        let kern = Arc::new(SyntheticKernel::new(n, p, 0x4581));
+        let factor = Array2::from_shape_fn((p, 6), |(i, j)| ((i * 5 + j * 3 + 1) % 17) as f64 / 17.0 - 0.45);
+        let direction = |shift: usize| -> Vec<f64> {
+            (0..p).map(|i| ((i * 7 + shift) % 13) as f64 / 13.0 - 0.4).collect()
+        };
+        for rows in [RowSet::All, crate::test_support::row_set_overrides::weighted_subsample(n)] {
+            let first = RowKernelDirectionalDerivativeOperator {
+                kern: Arc::clone(&kern),
+                direction: direction(3),
+                p,
+                rows: rows.clone(),
+            };
+            check("first derivative", &first, &factor);
+            let second = RowKernelSecondDirectionalDerivativeOperator {
+                kern: Arc::clone(&kern),
+                direction_u: direction(5),
+                direction_v: direction(8),
+                p,
+                rows,
+            };
+            check("second derivative", &second, &factor);
         }
     }
 
