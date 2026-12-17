@@ -12,12 +12,14 @@ where
     acc.value()
 }
 
-/// Unpenalized columns centred and scaled for the solve, and the way back. The intercept takes up
-/// the means; without one the columns are only scaled.
+/// Columns centred and scaled for the solve, and the way back. The intercept takes up the means;
+/// without one the columns are only scaled.
 #[derive(Clone, Debug)]
 pub struct ParametricColumnConditioning {
     pub(crate) intercept_idx: Option<usize>,
     pub(crate) columns: Vec<(usize, f64, f64)>,
+    /// Those of `columns` that have a penalty, which is scaled with them.
+    pub(crate) penalized: Vec<usize>,
 }
 
 impl ParametricColumnConditioning {
@@ -26,20 +28,32 @@ impl ParametricColumnConditioning {
     /// Reads only the specified columns from `x` (via `extract_column`) to
     /// compute per-column mean/variance — no full-design densification.
     pub fn from_column_indices(x: &DesignMatrix, unpenalized_cols: &[usize]) -> Self {
+        Self::from_free_and_penalized(x, unpenalized_cols, Vec::new())
+    }
+
+    /// As [`Self::from_column_indices`], and `penalized` columns too. None of those can be the
+    /// intercept: it takes up the means, and a penalty on it would change with them.
+    fn from_free_and_penalized(
+        x: &DesignMatrix,
+        unpenalized_cols: &[usize],
+        mut penalized: Vec<usize>,
+    ) -> Self {
         let n = x.nrows();
         if n == 0 {
             return Self {
                 intercept_idx: None,
                 columns: Vec::new(),
+                penalized: Vec::new(),
             };
         }
+        let measured = [unpenalized_cols, penalized.as_slice()].concat();
         let mut intercept_idx = None;
         let mut columns = Vec::new();
         // Batched extract avoids per-column unit-vector dispatch when `x` is a
         // lazy operator (e.g. ReparamOperator): one GEMM versus
-        // `unpenalized_cols.len()` separate matvecs.
-        let block = x.extract_columns(unpenalized_cols);
-        for (k, &j) in unpenalized_cols.iter().enumerate() {
+        // `measured.len()` separate matvecs.
+        let block = x.extract_columns(&measured);
+        for (k, &j) in measured.iter().enumerate() {
             let col = block.column(k);
             let first = col[0];
             // A column read through a lazily transformed design is a combination
@@ -50,7 +64,10 @@ impl ParametricColumnConditioning {
             let spread_band = column_resolution * magnitude;
             let is_constant = col.iter().all(|&v| (v - first).abs() <= spread_band);
             if is_constant {
-                if (first - 1.0).abs() <= column_resolution && intercept_idx.is_none() {
+                if (first - 1.0).abs() <= column_resolution
+                    && intercept_idx.is_none()
+                    && k < unpenalized_cols.len()
+                {
                     intercept_idx = Some(j);
                 }
                 continue;
@@ -67,31 +84,72 @@ impl ParametricColumnConditioning {
             if !var.is_finite() || var.sqrt() <= spread_band {
                 continue;
             }
-            columns.push((j, mean, var.sqrt()));
+            let spread = var.sqrt();
+            // Dividing by a power of two rounds nothing, so a ridge and its strength come back to
+            // the last digit.
+            let scale = if k < unpenalized_cols.len() {
+                spread
+            } else {
+                2.0_f64.powi(spread.log2().round() as i32)
+            };
+            columns.push((j, mean, scale));
         }
-        if intercept_idx.is_none() {
+        // A shift fills a sparse design, which the sparse solver factors as it is. Unpenalized
+        // columns are worth that, a ridge is not.
+        let stays_sparse = x.as_sparse().is_some()
+            && columns.iter().all(|(column, ..)| penalized.contains(column));
+        if intercept_idx.is_none() || stays_sparse {
             for (_, mean, _) in &mut columns {
                 *mean = 0.0;
             }
         }
+        penalized.retain(|&column| columns.iter().any(|&(j, ..)| j == column));
         Self {
             intercept_idx,
             columns,
+            penalized,
         }
     }
 
-    /// Infer unpenalized columns from `PenaltySpec` slices.
-    pub(crate) fn infer_from_penalty_specs(x: &DesignMatrix, specs: &[PenaltySpec]) -> Self {
+    /// The columns of a fit, with the penalties of `specs` put in their scale.
+    ///
+    /// A fit factors matrices over all coefficients in the units of their columns, and a covariate
+    /// of size 1e8 makes them singular to rounding. So a column with penalties of its own is
+    /// scaled like one without: `λ·s·β²` is `λ·(s/scale²)·(scale·β)²`, and the model, `λ` and the
+    /// criterion stay what they are. A column that shares a penalty with others is left as given.
+    pub(crate) fn for_fit(x: &DesignMatrix, specs: &mut [PenaltySpec]) -> Self {
         let p = x.ncols();
-        let mut penalized = vec![false; p];
-        for spec in specs {
-            let range = spec.col_range(p);
-            for j in range {
-                penalized[j] = true;
+        let (mut shared, mut own) = (vec![false; p], vec![false; p]);
+        for spec in specs.iter() {
+            match spec {
+                PenaltySpec::Block { local, col_range, .. } if col_range.len() == 1 => {
+                    own[col_range.start] |= local[[0, 0]] != 0.0;
+                }
+                _ => shared[spec.col_range(p)].fill(true),
             }
         }
-        let unpenalized: Vec<usize> = (0..p).filter(|&j| !penalized[j]).collect();
-        Self::from_column_indices(x, &unpenalized)
+        let (penalized, free): (Vec<usize>, Vec<usize>) =
+            (0..p).filter(|&j| !shared[j]).partition(|&j| own[j]);
+        let conditioning = Self::from_free_and_penalized(x, &free, penalized);
+        conditioning.scale_penalties(specs);
+        conditioning
+    }
+
+    /// Put the penalties of the penalized columns in the scale of [`Self::apply_to_design`].
+    pub(crate) fn scale_penalties(&self, specs: &mut [PenaltySpec]) {
+        for spec in specs {
+            if let PenaltySpec::Block {
+                local,
+                col_range,
+                structure_hint,
+            } = spec
+                && col_range.len() == 1
+                && self.penalized.contains(&col_range.start)
+            {
+                *local /= self.scale_of(col_range.start).powi(2);
+                *structure_hint = None;
+            }
+        }
     }
 
     /// The divisor of `column`: 1 for a column that stays as it is.
@@ -101,9 +159,11 @@ impl ParametricColumnConditioning {
 
     /// What the criterion of the design as given has over the one on
     /// [`Self::apply_to_design`]'s. A criterion is minus the log of an integral
-    /// over the coefficients, and `β_orig = M·β_int` with `|M| = Π 1/scale_j`.
+    /// over the coefficients, and `β_orig = M·β_int` with `|M| = Π 1/scale_j`. The normal density
+    /// that is the penalty of a penalized column takes its factor up.
     pub(crate) fn criterion_shift(&self) -> f64 {
-        self.columns.iter().map(|&(_, _, scale)| scale.ln()).sum()
+        let free = self.columns.iter().filter(|(j, ..)| !self.penalized.contains(j));
+        free.map(|&(_, _, scale)| scale.ln()).sum()
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -121,17 +181,18 @@ impl ParametricColumnConditioning {
             .all(|&(j, mean, _)| !support.contains(&j) && (mean == 0.0 || !intercept_in_support))
     }
 
-    /// Return a lazily-conditioned design matrix (no materialization).
-    ///
-    /// Wraps `x` in a `ConditionedDesign` operator that applies per-column
-    /// centering and scaling through matvec algebra, avoiding densification.
+    /// The design in conditioned columns. A sparse one that is only scaled stays sparse. Any other
+    /// is wrapped in a `ConditionedDesign`, which centres and scales in its products and forms no
+    /// dense copy.
     pub(crate) fn apply_to_design(&self, x: &DesignMatrix) -> DesignMatrix {
-        let conditioned = if self.is_active() {
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(
+        let conditioned = match x.as_sparse() {
+            _ if !self.is_active() => x.clone(),
+            Some(sparse) if self.columns.iter().all(|&(_, mean, _)| mean == 0.0) => {
+                DesignMatrix::Sparse(sparse.with_columns_divided(&self.columns))
+            }
+            _ => DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(
                 gam_linalg::matrix::ConditionedDesign::new(x.clone(), self.columns.clone()),
-            )))
-        } else {
-            x.clone()
+            ))),
         };
         // Every row pass of the solve reads this design, so it is held in the
         // form whose weighted Gram is cheapest.
@@ -796,10 +857,12 @@ mod factorized_standard_errors_2960_tests {
         let unconditioned = ParametricColumnConditioning {
             intercept_idx: None,
             columns: Vec::new(),
+            penalized: Vec::new(),
         };
         let conditioned = ParametricColumnConditioning {
             intercept_idx: Some(0),
             columns: vec![(1, 2.5, 1.7), (3, -0.8, 0.6)],
+            penalized: Vec::new(),
         };
         let qs = householder(&array![0.3, -1.1, 0.7, 0.4, 0.9]);
         let b = array![

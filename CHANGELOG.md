@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A penalized slope is the same in any unit of its covariate.** A fit took a column with a penalty
+  of its own as it was given. On a covariate of size 1e8, such as a position in base pairs, a fit
+  with `linear(x, min=...)` was refused, or its estimates were wrong beside a smooth term. The column
+  and its penalty are now scaled for the solve, by a power of two.
 - **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
   the constraints one after another and used to subtract each from the covariance of the rest. With
   more constraints than free directions one of them can have next to no variance left, and the rule
