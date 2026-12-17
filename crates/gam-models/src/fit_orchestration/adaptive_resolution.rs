@@ -42,7 +42,8 @@ use gam_terms::smooth::{AdaptiveResolution, NeededSizes, ScoredSize};
 /// joins no other term: its margins are compared with each other, and the one
 /// with the best criterion is split. A smooth none of whose refinements is
 /// certified better or converges, or one of whose realized refinements is not
-/// nested, is closed and never proposed again; the levels of a `by=` factor
+/// nested, is closed and never proposed again. So is one whose sizes only refits
+/// compare, once a refit gained no more than the smooths may give up together; the levels of a `by=` factor
 /// that do nest are proposed again without the one that doesn't. A number of
 /// knots declined that way closes only itself and what lies above it: the
 /// working model may have asked for more than one level, and the best size
@@ -156,6 +157,8 @@ fn certified_refinement(
     };
     let term_count = current_standard.adaptive_bases.len();
     let spare_rank = spare_design_rank(current_standard, data);
+    let mode = current_standard.fit.artifacts.pirls.as_ref();
+    let allowance = mode.map_or(0.0, |mode| LOSS_PER_DEGREE_OF_FREEDOM * mode.edf);
 
     while !refinements.is_empty() {
         let smooths = refined_smooths(&refinements, spare_rank, |term_index| {
@@ -241,15 +244,21 @@ fn certified_refinement(
                         [single] if !single.last => Some(single.term_index),
                         _ => None,
                     };
+                    let unscored = attempt.iter().filter(|level| level.is_unscored());
+                    let unscored = unscored.map(|level| level.term_index).collect();
                     let fit = (candidate_config, candidate);
-                    best = Some(Larger { ceiling, one_margin, fit });
+                    best = Some(Larger { ceiling, one_margin, unscored, fit });
                 }
             } else if one_smooth {
                 attempt.iter().for_each(|level| open[level.term_index] = level.sizes_left());
             }
         }
-        if let Some(best) = best {
-            return Ok(Some(best.fit));
+        if let Some(Larger { ceiling, unscored, fit, .. }) = best {
+            let gain = current_bounds.floor - ceiling;
+            if gain <= allowance {
+                unscored.into_iter().for_each(|term_index| open[term_index] = 0);
+            }
+            return Ok(Some(fit));
         }
         refinements = adaptive_refinements(current_standard, data, open, &mut notes.advisories)?;
     }
@@ -261,6 +270,8 @@ struct Larger {
     ceiling: f64,
     /// The tensor term it splits one of several margins of.
     one_margin: Option<usize>,
+    /// The terms it grows whose sizes only refits compare.
+    unscored: Vec<usize>,
     fit: (FitConfig, FormulaFitResult),
 }
 
@@ -649,6 +660,13 @@ impl AdaptiveRefinement {
         }
     }
 
+    /// Whether only a refit says what this size gains. A tensor smooth has a test of its
+    /// residuals before each one, and one margin's small gain says nothing of another's.
+    fn is_unscored(&self) -> bool {
+        self.log_strength.is_none()
+            && !matches!(self.proposed, AdaptiveResolution::TensorIntervals(_))
+    }
+
     fn splits_several_margins(&self) -> bool {
         use AdaptiveResolution::TensorIntervals;
         let (TensorIntervals(from), TensorIntervals(to)) = (&self.current, &self.proposed) else {
@@ -916,6 +934,7 @@ fn adaptive_refinements(
 
 #[cfg(test)]
 mod adaptive_spatial_resolution_tests {
+    use super::{StandardFitResult, complete_fit, fit_at_certified_resolution};
     use super::{
         AdaptiveRefinement, AdaptiveResolution, FitConfig, OuterCriterionCertificate,
         OuterStationarityCertificate, ScoredSize, adaptive_refinements, chain_proposal,
@@ -1046,6 +1065,27 @@ mod adaptive_spatial_resolution_tests {
         assert_eq!(grown(&vec![sizes(&[0.24, 0.0]); 20]), 16);
         let one_signal = [sizes(&[0.3, 0.0]), sizes(&[9.0, 0.5, 0.0]), sizes(&[0.0])];
         assert_eq!(sizes_within(&one_signal, 1.0), [0, 1, 0]);
+    }
+
+    /// With next to no noise the evidence still rises at every larger size, by less and less. The
+    /// first refit that gains no more than a hundredth of the degrees of freedom is the last.
+    #[test]
+    fn a_smooth_without_a_size_score_stops_at_a_gain_nobody_sees() {
+        let rows = (0..2000).map(|i| {
+            let x = (f64::from(i) + 0.5) / 2000.0;
+            let turn = (0.618_033_988_749_895 * f64::from(i * i % 2003)).fract();
+            let noise = 0.01 * (-2.0 * (1.0 - turn).ln()).sqrt() * (37.0 * f64::from(i)).cos();
+            let y = (std::f64::consts::TAU * x).cos() + noise;
+            StringRecord::from(vec![y.to_string(), x.to_string()])
+        });
+        let headers = vec!["y".to_string(), "x".to_string()];
+        let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
+            .expect("encode the wave");
+        let config = FitConfig { family: Some("gaussian".to_string()), ..FitConfig::default() };
+        let formula = "y ~ cyclic(x, period=1, origin=0)";
+        let outcome = fit_at_certified_resolution(formula, &data, &config).expect("the wave fits");
+        let fit = standard_result(&outcome).expect("a standard fit");
+        assert!(fit.fit.beta.len() <= 28, "{} columns for one wave", fit.fit.beta.len());
     }
 
     /// The sizes that a fit of 1,500 rows of `surface` with `noise` at the size `start` gives a
