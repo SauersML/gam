@@ -5,7 +5,8 @@
   above 8, as in a group without events. Such a row now has no posterior mean and no band: they are
   NaN, `mean_plugin` and the linear predictor stay, and every other row is predicted. Python warns
   with `GamInferenceWarning` and keeps the reason in the table's `missing_mean_note`; `gam predict`
-  prints it as a note. Only a fit in which every row is like that is still refused.
+  prints it as a note. Only a fit in which every row is like that is still refused. The limit of 8
+  is where a mean counts as unknown. It promises no accuracy for the rows below it.
 - **A complementary log-log model with few events predicts.** The search for the posterior's centre
   ended with "saturated Bernoulli row inconsistent with response" where a row without an event could
   have a probability that rounds to one. It now reads the slope of the log likelihood itself.
