@@ -1616,14 +1616,15 @@ pub(crate) fn averaged_smoothing_correction(
         },
         None => NoiseVariance::Known(scale),
     };
-    Ok(QuadraticFit {
+    QuadraticFit {
         gram: &gram,
         response: &response,
         penalties: &penalties,
         strengths,
         noise,
     }
-    .averaged_correction(inverse, rho_covariance))
+    .averaged_correction(inverse, rho_covariance)
+    .map_err(failed)
 }
 
 /// `outer_gradient` is the outer loop's residual gradient at the certified ρ̂,
