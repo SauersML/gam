@@ -114,8 +114,7 @@ intervals include how much groups differ. Rows of the same new group share its e
 their errors are not independent. `mean_plugin` puts the effect at zero. In these cases the
 whole prediction still does, and the intervals of an unseen level are **too narrow**:
 location-scale, survival, marginal-slope, transformation-normal and multinomial models;
-fits with a shape constraint or a flexible link; `s(x, site, bs="re")` with `by=`; and
-`sample` and `sample_replicates`.
+fits with a shape constraint or a flexible link; and `sample` and `sample_replicates`.
 
 `s(x, by=site)` adds the level offsets for you. With a numeric `by=`, do not add
 `dose` as a separate term, because the curve already contains its constant part.
@@ -145,8 +144,8 @@ data set its size and its smoothness.
 
 ### Choosing `k` {#choosing-k}
 
-Leave it out. The fit starts small and adds basis functions for as long as they
-improve the model. An explicit `k` is a ceiling on flexibility, not the
+Leave it out. The fit starts small and adds basis functions until what is still to be
+gained is too small to matter: about what a 1% larger error would be worth. An explicit `k` is a ceiling on flexibility, not the
 flexibility itself: REML decides how much of it to use, so a `k` that is too large
 costs time, not accuracy. A `k` that is too small cannot be repaired by REML.
 `model.summary().basis_checks` tests for that:
@@ -163,7 +162,7 @@ for formula in ["y ~ s(x, k=12)", "y ~ s(x)"]:
 `te`, `cyclic`, `fs`, `sz` and `sphere` grow by themselves too, as do
 thin-plate and Duchon smooths of up to three variables. With `by=site`, each level
 gets the size that its own rows need. These do not grow: anything with an explicit
-size, `matern`, and larger radial smooths. Check those, and raise `k` when the
+size, `matern`, `mjs`, and larger radial smooths. Check those, and raise `k` when the
 p-value is small.
 
 ### Shape constraints {#shape-constrained-smooths}
