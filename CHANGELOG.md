@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **A multinomial smooth fit of completely separated classes returns a fit.** In 3 of 5 folds of the
+  penguin data the three species separate completely and the fit was refused with "no stationary
+  optimum". The smoothing criterion has no lower bound on such data, so the search ends without an
+  optimum, and the bias-reduced (Firth) fit that is meant for separation never started. It now starts
+  when the coefficients at the search's best point put every row on its own class's side, which
+  proves the separation. Any other refusal is unchanged.
+
 - **`gam-geometry` no longer has a trust region.** Nothing in gam minimized over a manifold with it
   any more. `RiemannianTrustRegion`, `RiemannianObjective`, `TrustRegionTermination` and the
   methods of `RiemannianManifold` that served only them (`retract`, `retraction_is_second_order`,
