@@ -314,10 +314,14 @@ fn significance_stars(p: Option<f64>) -> &'static str {
 }
 
 fn convergence_text(convergence: &SummaryConvergence) -> String {
-    let verdict = if convergence.certified {
-        "certified"
-    } else {
-        "NOT certified"
+    let error = convergence.outer.as_ref().and_then(|outer| outer.criterion_error);
+    let verdict = match (convergence.certified, error) {
+        (true, _) => "certified".to_string(),
+        (false, Some(error)) => format!(
+            "NOT certified: the smoothing criterion is known only to ±{}",
+            format_significant(error)
+        ),
+        (false, None) => "NOT certified".to_string(),
     };
     let mut text = format!(
         "{verdict}; inner P-IRLS: {} after {} iterations; {} outer iterations; \
@@ -460,6 +464,7 @@ mod tests {
                     gradient_norm: 2e-9,
                     projected_gradient_norm: 1.5e-9,
                     stationarity_bound: 1e-6,
+                    criterion_error: Some(3e-7),
                     hessian_psd: Some(true),
                     lambdas_railed: Vec::new(),
                 }),

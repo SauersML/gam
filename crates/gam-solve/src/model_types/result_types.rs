@@ -836,6 +836,11 @@ impl std::fmt::Display for CurvatureAdmissibility {
     }
 }
 
+/// The largest error of a criterion value at which its smoothing parameters still count as
+/// found. The criterion is a negative log density of them: one standard deviation of one of them
+/// away from the optimum it is higher by one half, so a value known no better places none of them.
+pub const LARGEST_SOUND_CRITERION_ERROR: f64 = 0.5;
+
 /// Analytic optimality certificate at the returned optimum (#934), from the analytic objective
 /// alone: whether the KKT-projected stationarity equation vanishes here
 /// ([`Self::is_stationary`]), whether the outer curvature is admissible for a minimum
@@ -945,6 +950,13 @@ pub struct NewtonPolishRail {
 }
 
 impl OuterCriterionCertificate {
+    /// The criterion's error at the returned point, where it is above
+    /// [`LARGEST_SOUND_CRITERION_ERROR`]. The search then stopped because it could not tell one
+    /// value from another any more, not because it had found the minimum.
+    pub fn unsound_criterion_error(&self) -> Option<f64> {
+        self.value_band.filter(|&error| error > LARGEST_SOUND_CRITERION_ERROR)
+    }
+
     /// First-order (KKT) stationarity: the projected analytic gradient or
     /// root-equivalent fixed-point residual clears its declared bound.
     pub fn is_stationary(&self) -> bool {
@@ -1073,9 +1085,13 @@ impl OuterCriterionCertificate {
     }
 
     /// Whether every audited fact is clean (stationary, PSD-or-untracked
-    /// curvature, no railed smoothing coordinate) — the report-level verdict.
+    /// curvature, no railed smoothing coordinate, a criterion resolved well
+    /// enough to place them) — the report-level verdict.
     pub fn is_clean(&self) -> bool {
-        self.certifies() && self.curvature.psd() != Some(false) && self.lambdas_railed.is_empty()
+        self.certifies()
+            && self.curvature.psd() != Some(false)
+            && self.lambdas_railed.is_empty()
+            && self.unsound_criterion_error().is_none()
     }
 
     /// One-line human-readable rendering for logs and reports.
@@ -1370,6 +1386,33 @@ impl FitConvergenceEvidence {
             FitOuterConvergenceEvidence::Fixed => None,
             FitOuterConvergenceEvidence::Analytic(certificate) => Some(certificate),
         }
+    }
+
+    fn unsound_criterion_error(&self) -> Option<f64> {
+        self.outer_certificate().and_then(OuterCriterionCertificate::unsound_criterion_error)
+    }
+
+    /// How the fit ended, for one line of a report: the status of the coefficient fit, unless
+    /// the criterion's error leaves the smoothing parameters open.
+    pub fn status(&self) -> &'static str {
+        match self.unsound_criterion_error() {
+            Some(_) => "NOT certified",
+            None => self.inner_status.label(),
+        }
+    }
+
+    /// What the reader of a fit has to know when its criterion is not resolved well enough to
+    /// place the smoothing parameters. `None` for every other fit.
+    pub fn unsound_criterion_note(&self) -> Option<String> {
+        self.unsound_criterion_error().map(|error| {
+            format!(
+                "The smoothing parameters of this fit are not certified: rounding leaves its \
+                 smoothing criterion known only to ±{error:.3}, and above \
+                 {LARGEST_SOUND_CRITERION_ERROR} that is too coarse to place them. They may be \
+                 off, and with them the effective degrees of freedom and the standard errors. The \
+                 fit is returned where its search stopped."
+            )
+        })
     }
 }
 

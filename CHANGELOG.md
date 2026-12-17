@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **A fit says when its smoothing parameters are not certified.** Where rounding leaves the smoothing
+  criterion with a large error, the search stops because it can no longer tell one value from
+  another. Such a fit was called certified, and only the log named the error. It reaches 24.9 in a
+  survival marginal-slope fit of 195,780 simulated rows. Above 0.5, `gam fit` and the report now
+  say "NOT certified", the fit prints a note (in Python, a warning), and
+  `summary().convergence["certified"]` is `False`. `convergence["outer"]["criterion_error"]` holds
+  the error of every fit that measured it. No fit is refused by this, and no number of a fit changes.
 - **A prediction refuses a matrix that is no covariance.** A negative variance of a coefficient was set
   to zero before the matrix was checked, so a row along that coefficient was predicted without any
   uncertainty. The check now reads the matrix as it was saved.

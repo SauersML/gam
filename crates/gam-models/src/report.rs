@@ -205,6 +205,8 @@ pub struct CriterionCertificateRow {
     /// box it met, and since #2462 the margin is per-coordinate.
     pub railed_facts: Vec<(usize, f64, f64, f64, f64)>,
     pub stationary: bool,
+    /// The criterion's error, where it is too large to place the smoothing parameters.
+    pub unsound_criterion_error: Option<f64>,
     pub clean: bool,
 }
 
@@ -539,9 +541,17 @@ pub fn render_html(input: &ReportInput) -> Result<String, String> {
         },
     ));
     summary_pairs.push(("Outer Iterations", format!("{}", input.iterations)));
+    let unsound = input
+        .criterion_certificate
+        .as_ref()
+        .and_then(|cert| cert.unsound_criterion_error);
     summary_pairs.push((
         "Convergence",
-        format!("<span class=\"conv-ok\">{}</span>", esc(&input.convergence_status)),
+        format!(
+            "<span class=\"{}\">{}</span>",
+            if unsound.is_some() { "conv-warn" } else { "conv-ok" },
+            esc(&input.convergence_status)
+        ),
     ));
     if let Some(g) = input.outer_gradient_norm {
         summary_pairs.push(("Outer Gradient Norm", format!("{g:.3e}")));
@@ -561,6 +571,12 @@ pub fn render_html(input: &ReportInput) -> Result<String, String> {
                 flags.push(format!(
                     "non-stationary ({})",
                     cert.stationarity.rendered_metrics(false)
+                ));
+            }
+            if let Some(error) = unsound {
+                flags.push(format!(
+                    "smoothing criterion known only to \u{B1}{}",
+                    format_significant(error)
                 ));
             }
             if cert.hessian_psd == Some(false) {
@@ -1554,6 +1570,7 @@ mod tests {
             lambdas_railed: vec![3],
             railed_facts: vec![(3, 29.994, -30.0, 30.0, 0.5)],
             stationary: true,
+            unsound_criterion_error: None,
             clean: false,
         });
         let html = render_html(&input).unwrap();
@@ -1583,6 +1600,7 @@ mod tests {
             lambdas_railed: Vec::new(),
             railed_facts: Vec::new(),
             stationary: true,
+            unsound_criterion_error: None,
             clean: true,
         });
         let html = render_html(&input).unwrap();
@@ -1605,6 +1623,7 @@ mod tests {
             lambdas_railed: Vec::new(),
             railed_facts: Vec::new(),
             stationary: true,
+            unsound_criterion_error: None,
             clean: true,
         });
         let html = render_html(&input).unwrap();

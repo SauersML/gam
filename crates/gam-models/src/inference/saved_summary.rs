@@ -651,6 +651,7 @@ fn summary_convergence(fit: &gam_solve::estimate::UnifiedFitResult) -> SummaryCo
         gradient_norm: certificate.stationarity.raw_norm(),
         projected_gradient_norm: certificate.stationarity.projected_norm(),
         stationarity_bound: certificate.stationarity.bound(),
+        criterion_error: certificate.value_band,
         hessian_psd: certificate.hessian_psd(),
         lambdas_railed: certificate.lambdas_railed.clone(),
     });
@@ -658,7 +659,9 @@ fn summary_convergence(fit: &gam_solve::estimate::UnifiedFitResult) -> SummaryCo
         // No outer coordinate was optimized in the `Fixed` arm, so there is no
         // outer equation that could fail: the converged inner mode is the
         // complete proof, and the fit's existence already attests to it.
-        certified: certificate.is_none_or(|certificate| certificate.certifies()),
+        certified: certificate.is_none_or(|certificate| {
+            certificate.certifies() && certificate.unsound_criterion_error().is_none()
+        }),
         inner_status: evidence.inner_status().label().to_string(),
         outer_iterations: evidence.outer_iterations(),
         inner_iterations: fit.inner_cycles,
@@ -1354,9 +1357,10 @@ fn summary_notes(model: &FittedModel) -> Vec<String> {
 /// verdict that allowed the fit to exist.
 #[derive(Serialize)]
 pub struct SummaryConvergence {
-    /// The verdict the mint gate used. A returned fit always carries a
-    /// certified evidence object, so this is `true` on any model that exists —
-    /// it is reported so consumers can assert on it rather than infer it.
+    /// Whether the smoothing parameters are certified. A returned fit always passed
+    /// the mint gate, but the gate admits a point at the criterion's own error.
+    /// Where that error ([`SummaryOuterCertificate::criterion_error`]) is above one
+    /// half, the fit is returned and this is `false`.
     pub certified: bool,
     /// Terminal status of the certified inner P-IRLS solve.
     pub inner_status: String,
@@ -1449,6 +1453,9 @@ pub struct SummaryOuterCertificate {
     pub projected_gradient_norm: f64,
     /// Bound the projected residual had to clear.
     pub stationarity_bound: f64,
+    /// How far rounding can have moved the criterion's value at the optimum. `None`
+    /// when the solver measured no such error.
+    pub criterion_error: Option<f64>,
     /// Whether the final outer Hessian was positive semidefinite. `None` when
     /// the solver tracked no final Hessian.
     pub hessian_psd: Option<bool>,
@@ -1505,11 +1512,11 @@ pub fn saved_model_report_input(
             lambdas: block.lambdas.to_vec(),
         })
         .collect();
-    let notes = vec![
+    let mut notes = vec![
         format!(
             "Outer iterations: {} (status: {})",
             fit.outer_iterations,
-            fit.convergence_evidence().inner_status().label()
+            fit.convergence_evidence().status()
         ),
         format!(
             "Log-likelihood: {:.4}, penalized objective: {}",
@@ -1521,6 +1528,7 @@ pub fn saved_model_report_input(
             crate::report::format_significant(fit.standard_deviation)
         ),
     ];
+    notes.extend(fit.convergence_evidence().unsound_criterion_note());
     let criterion_certificate = fit.artifacts.criterion_certificate.as_ref().map(|cert| {
         use gam_solve::model_types::OuterStationarityCertificate;
         let stationarity = match &cert.stationarity {
@@ -1580,6 +1588,7 @@ pub fn saved_model_report_input(
                 .map(|fact| (fact.index, fact.theta, fact.lower, fact.upper, fact.margin))
                 .collect(),
             stationary: cert.is_stationary(),
+            unsound_criterion_error: cert.unsound_criterion_error(),
             clean: cert.is_clean(),
         }
     });
@@ -1596,11 +1605,7 @@ pub fn saved_model_report_input(
             .map_err(|err| format!("failed to compute comparable REML score: {err}"))?,
         raw_reml_score: fit.reml_score(),
         iterations: fit.outer_iterations,
-        convergence_status: fit
-            .convergence_evidence()
-            .inner_status()
-            .label()
-            .to_string(),
+        convergence_status: fit.convergence_evidence().status().to_string(),
         outer_gradient_norm: fit.outer_gradient_norm,
         criterion_certificate,
         edf_total,
