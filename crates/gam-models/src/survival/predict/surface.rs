@@ -149,8 +149,7 @@ impl TimeDesign {
     pub(super) fn breaks(&self) -> impl Iterator<Item = f64> + '_ {
         let knots = match &self.basis {
             SurvivalTimeBasisConfig::None | SurvivalTimeBasisConfig::Linear => None,
-            SurvivalTimeBasisConfig::BSpline { knots, .. }
-            | SurvivalTimeBasisConfig::ISpline { knots, .. } => Some(knots),
+            SurvivalTimeBasisConfig::ISpline { knots, .. } => Some(knots),
         };
         knots.into_iter().flatten().map(|knot| knot.exp())
     }

@@ -1344,7 +1344,6 @@ dependencies = [
  "gam-data",
  "gam-geometry",
  "gam-linalg",
- "gam-linalg-test-support",
  "gam-math",
  "gam-problem",
  "gam-runtime",

@@ -575,9 +575,7 @@ fn add_smooths(
 /// The column of the one continuous axis a smooth is drawn over, or `None` for a surface.
 fn single_axis(basis: &SmoothBasisSpec) -> Option<usize> {
     let columns = match basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => return single_axis(inner),
-        SmoothBasisSpec::BySmooth { smooth, .. } => return single_axis(smooth),
+        SmoothBasisSpec::ByVariable { inner, .. } => return single_axis(inner),
         SmoothBasisSpec::BSpline1D { feature_col, .. } => return Some(*feature_col),
         SmoothBasisSpec::FactorSmooth { spec } => return Some(spec.feature_col),
         SmoothBasisSpec::ThinPlate { feature_cols, .. }
