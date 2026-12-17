@@ -96,15 +96,14 @@ pub(crate) fn compute_outer_hessian(
     let indices: Vec<(usize, usize)> = (0..total * (total + 1) / 2)
         .map(|index| upper_triangle_pair_from_index(index, total))
         .collect();
-    // `G = F·Fᵀ` for a spectral log-determinant and for the penalty subspace alike, so every trace
-    // is read through `F` and shares its products with the design.
+    // Where `G = F·Fᵀ` is known, every trace is read through `F` and shares its products with the
+    // design.
     let subspace_factor = subspace
         .map(|kernel| (penalty_subspace_trace_factor(kernel), ProjectedFactorCache::default()));
     let spectral = hop.as_exact_dense_spectral().filter(|_| subspace.is_none());
-    let factor = match (&subspace_factor, spectral) {
-        (Some((factor, cache)), _) => Some((factor, cache)),
-        (None, Some(ds)) => Some((ds.logdet_gradient_factor(), &ds.projected_factor_cache)),
-        (None, None) => None,
+    let factor = match &subspace_factor {
+        Some((factor, cache)) => Some((factor, cache)),
+        None => hop.trace_factor(),
     };
     let trace = |drift: &DriftDerivResult| match factor {
         _ if !incl_logdet_h => 0.0,
@@ -120,7 +119,7 @@ pub(crate) fn compute_outer_hessian(
     let pairs = outer_pairs(first, &coords, &indices, rho_pair, &trace)?;
 
     let logdet_h = if incl_logdet_h {
-        let cross = logdet_cross_traces(first, &coords, &indices, spectral)?;
+        let cross = logdet_cross_traces(first, &coords, &indices, spectral, factor)?;
         let slope = remainder.map(|(_, slope)| slope);
         let second =
             second_response_traces(first, &coords, &indices, &pairs, factor, slope, &trace)?;
@@ -131,7 +130,7 @@ pub(crate) fn compute_outer_hessian(
             .map(|((&(i, j), pair), (cross, second))| {
                 let explicit = match coords[i].penalty.filter(|_| i == j) {
                     None => pair.drift_trace,
-                    Some(root) => match (spectral, factor) {
+                    Some(root) => match (spectral, &subspace_factor) {
                         (Some(ds), _) => ds.fused_logdet_hessian_diagonal_block(i, &root),
                         (None, Some((factor, _))) => {
                             coords[i].frozen_drift.trace_projected_factor(factor)
@@ -292,7 +291,9 @@ fn logdet_cross_traces(
     coords: &[OuterCoordinate<'_>],
     indices: &[(usize, usize)],
     spectral: Option<&DenseSpectralOperator>,
+    factor: Option<(&Array2<f64>, &ProjectedFactorCache)>,
 ) -> Result<Vec<f64>, String> {
+    use gam_linalg::faer_ndarray::{fast_ab, fast_ata, fast_atb};
     let solution = first.solution;
     let hop = &*solution.hessian_op;
     if let Some(ds) = spectral {
@@ -329,6 +330,32 @@ fn logdet_cross_traces(
             }
         }
         return Ok(indices.iter().map(|&pair| cross[pair]).collect());
+    }
+    if let Some((factor, cache)) = factor.filter(|_| solution.penalty_subspace_trace.is_none()) {
+        // `−tr(H⁻¹ḢᵢH⁻¹Ḣⱼ) = −⟨FᵀḢᵢF, FᵀḢⱼF⟩`, one projection per coordinate.
+        let through = |drift: &DriftDerivResult| match drift {
+            DriftDerivResult::Dense(matrix) => fast_atb(factor, &fast_ab(matrix, factor)),
+            DriftDerivResult::Operator(operator) => operator.projected_matrix_cached(factor, cache),
+        };
+        let projected: Vec<Array2<f64>> = coords
+            .iter()
+            .enumerate()
+            .map(|(index, coord)| {
+                let Some(root) = coord.penalty else {
+                    return through(first.drift(index));
+                };
+                let mut drift = fast_ata(&DenseSpectralOperator::block_root_through(factor, &root));
+                drift *= root.scale;
+                if let Some(correction) = coord.correction {
+                    drift += &through(correction);
+                }
+                drift
+            })
+            .collect();
+        return Ok(indices
+            .iter()
+            .map(|&(i, j)| -dense::trace_product(&projected[i], &projected[j]))
+            .collect());
     }
     // Where `Ḣ` is a block-local penalty alone and the backend contracts roots, it is never formed.
     let roots: Vec<Option<BlockRootDrift<'_>>> = coords

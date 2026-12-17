@@ -7398,6 +7398,37 @@ fn second_mode_response_uses_stationarity_inverse_and_logdet_trace_979() {
     assert_relative_eq!(entry(1.0) - entry(0.0), expected, epsilon = 1e-13);
 }
 
+/// A row kernel that contracts `F` answers every pair in one pass. It is handed the factor of a
+/// Cholesky-priced Hessian as it is that of a spectrum, and no pair's drift is formed.
+#[test]
+fn a_cholesky_factor_reaches_the_row_kernel_that_contracts_it() {
+    struct RowKernel;
+    impl HessianDerivativeProvider for RowKernel {
+        fn hessian_derivative_correction(&self, v: &Array1<f64>) -> Result<Option<Array2<f64>>, String> {
+            Ok(Some(Array2::from_diag(v)))
+        }
+        fn hessian_second_derivative_correction(&self, v: &Array1<f64>, w: &Array1<f64>, u: &Array1<f64>) -> Result<Option<Array2<f64>>, String> {
+            Err(format!("a pair's drift was formed from {}, {} and {} coefficients", v.len(), w.len(), u.len()))
+        }
+        fn hessian_second_derivative_correction_traces(&self, factor: &Array2<f64>, triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)]) -> Result<Option<Vec<f64>>, String> {
+            let kernel = factor.dot(&factor.t());
+            Ok(Some(triples.iter().map(|(_, _, u)| kernel.diag().dot(u)).collect()))
+        }
+        fn has_hessian_second_derivative_correction_traces(&self) -> bool { true }
+        fn has_corrections(&self) -> bool { true }
+    }
+    let hessian = array![[3.0, 1.0], [1.0, 5.0]];
+    let entry = |operator: Arc<dyn HessianFactorization>| {
+        let mut solution = mode_response_solution(None, Box::new(RowKernel));
+        solution.hessian_op = operator;
+        solution.penalty_logdet.second = Some(Array2::zeros((1, 1)));
+        assembled_outer_hessian(&solution, &[1.3]).unwrap()[[0, 0]]
+    };
+    let spectral = DenseSpectralOperator::from_symmetric_with_mode(&hessian, PseudoLogdetMode::PositiveDefinite).unwrap();
+    let cholesky = DenseCholeskyOperator::from_positive_definite(&hessian).unwrap();
+    assert_relative_eq!(entry(Arc::new(cholesky)), entry(Arc::new(spectral)), max_relative = 1e-13);
+}
+
 /// gam#2765: **a constraint that holds with equality and carries a zero
 /// multiplier is a description of the mode, not a change of model — so the
 /// outer criterion may not move when it is listed in the active set.**

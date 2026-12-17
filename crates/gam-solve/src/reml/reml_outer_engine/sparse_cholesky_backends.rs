@@ -808,6 +808,7 @@ pub(crate) struct DenseCholeskyOperator {
     /// `H⁻¹ = F Fᵀ`. Operator traces use exact projected contractions through
     /// this factor instead of materializing each Hessian drift.
     pub(crate) inverse_root: Array2<f64>,
+    projected_factor_cache: ProjectedFactorCache,
 }
 
 impl DenseCholeskyOperator {
@@ -906,6 +907,7 @@ impl DenseCholeskyOperator {
             n_dim: n,
             matrix,
             inverse_root,
+            projected_factor_cache: ProjectedFactorCache::default(),
         })
     }
 }
@@ -950,8 +952,12 @@ impl HessianFactorization for DenseCholeskyOperator {
             .sum()
     }
 
+    fn trace_factor(&self) -> Option<(&Array2<f64>, &ProjectedFactorCache)> {
+        Some((&self.inverse_root, &self.projected_factor_cache))
+    }
+
     fn trace_hinv_operator(&self, op: &dyn HyperOperator) -> f64 {
-        op.trace_projected_factor(&self.inverse_root)
+        op.trace_projected_factor_cached(&self.inverse_root, &self.projected_factor_cache)
     }
 
     fn trace_logdet_operator(&self, op: &dyn HyperOperator) -> f64 {

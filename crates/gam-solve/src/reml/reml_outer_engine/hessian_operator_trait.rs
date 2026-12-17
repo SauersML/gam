@@ -64,6 +64,13 @@ pub trait HessianFactorization: Send + Sync {
         None
     }
 
+    /// `F` with `G = F·Fᵀ` for the kernel `G` of `∂log|H| = tr(G·∂H)`, and the products with it that
+    /// are kept. A row kernel that is given `F` answers every pair's trace in one pass over the rows.
+    fn trace_factor(&self) -> Option<(&Array2<f64>, &ProjectedFactorCache)> {
+        self.as_exact_dense_spectral()
+            .map(|spectral| (spectral.logdet_gradient_factor(), &spectral.projected_factor_cache))
+    }
+
     /// The orthonormal basis and the eigenvalues this backend's `solve` divides by on it
     /// (gam#2765), read from an exact dense spectral view. A backend whose `solve` lifts through a
     /// projection, or that holds its dense matrix, names its own. The default never densifies: a
