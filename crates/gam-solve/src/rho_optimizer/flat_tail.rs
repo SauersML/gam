@@ -30,8 +30,9 @@ pub(super) enum FlatTail {
     /// The criterion does not fall along the coordinates that walked, or by no more than its
     /// values can be trusted to.
     Minimum,
-    /// The lowest state on either way; its value is lower than the point's own by more than
-    /// the dominance band and the errors both values were computed with.
+    /// A state whose value is lower than the point's own by more than the dominance band and the
+    /// errors both values were computed with: the first one that shows a slope, or the lowest
+    /// where none does.
     Falls { rho: Array1<f64>, value: f64 },
 }
 
@@ -44,10 +45,12 @@ pub(super) enum FlatTail {
 /// search reaches by itself however steep the slope is (#2454). All of them move together
 /// and each is judged by its own slope, so the number of evaluations does not grow with
 /// their number. One leaves once the criterion rises by more than `b` per e-fold, or at the
-/// end of its interval; the next trial has it back where it was. The walk ends when all have
-/// left, not where the criterion stops falling: a coordinate that gains a little at once must
-/// not hide another that falls by hundreds further out. The lowest state of both ways is where
-/// a search can start near the lower basin.
+/// end of its interval; the next trial has it back where it was.
+///
+/// The walk ends at the first lower state where a walking coordinate has a slope above `b`: a
+/// search sees that slope, reaches the minimum with its curvature, and is walked from there
+/// again. A lower state without a slope ends nothing: a coordinate that gains a little at once
+/// must not hide another that falls by hundreds further out.
 ///
 /// Every term of the criterion is a transition in `ρ_k` whose slope grows at most like `e^s`
 /// over `s` e-folds. The largest slope `g` among the walking coordinates is therefore below
@@ -56,7 +59,8 @@ pub(super) enum FlatTail {
 ///
 /// A trial the criterion refuses says nothing about the point. Where several coordinates
 /// moved, each half of them then walks by itself, and so on, so one that leads to a refusal
-/// does not hide the others; a coordinate refused alone ends that way. That holds for a trial
+/// does not hide the others; a coordinate refused alone ends that way. A half goes on from the
+/// last trial that all of them got through, where none of its slopes showed. That holds for a trial
 /// that ends in an error too: the point is certified without it. Each group starts from
 /// the baseline the point itself was evaluated from: where the inner problem has two modes, the
 /// last trial can have left it in the worse one, which would hide a fall.
@@ -93,18 +97,16 @@ pub(super) fn walk_tails(
                 room >= 1.0 && (way * gradient[k]).max(0.0) + 0.5 * curvature <= level
             })
             .collect();
-        let mut groups = vec![walking];
-        while let Some(mut walking) = groups.pop() {
+        let mut groups = vec![(walking, 0.0, gradient.clone())];
+        while let Some((mut walking, mut passed, mut slopes)) = groups.pop() {
             if !walking.is_empty() && terminal_state_is_reset(obj, config) {
                 obj.reset();
             }
-            let mut slopes = gradient.clone();
-            let mut reach = 0.0;
             while !walking.is_empty() {
                 walked = true;
                 let steepest =
                     walking.iter().map(|&(k, _)| slopes[k].abs()).fold(rounding, f64::max);
-                reach += (0.5 * level.ln() - steepest.min(level).ln()).max(1.0);
+                let reach = passed + (0.5 * level.ln() - steepest.min(level).ln()).max(1.0);
                 let mut trial = rho.clone();
                 for &(k, way) in &walking {
                     trial[k] = (rho[k] + way * reach).clamp(lower[k], upper[k]);
@@ -117,7 +119,11 @@ pub(super) fn walk_tails(
                     _ => {
                         if walking.len() > 1 {
                             let half = walking.len().div_ceil(2);
-                            groups.extend(walking.chunks(half).map(<[_]>::to_vec));
+                            groups.extend(
+                                walking
+                                    .chunks(half)
+                                    .map(|half| (half.to_vec(), passed, slopes.clone())),
+                            );
                         }
                         log::info!(
                             "[CERTIFICATE] {context}: the walk along the smoothing parameters \
@@ -132,7 +138,8 @@ pub(super) fn walk_tails(
                      changes by {:.6e}",
                     eval.cost - value
                 );
-                slopes = eval.gradient;
+                (passed, slopes) = (reach, eval.gradient);
+                let slope_shows = walking.iter().any(|&(k, _)| slopes[k].abs() > level);
                 walking.retain(|&(k, way)| {
                     trial[k] > lower[k] && trial[k] < upper[k] && way * slopes[k] <= level
                 });
@@ -142,6 +149,9 @@ pub(super) fn walk_tails(
                 let (fall, errors) = (floor - eval.cost, floor_error + error);
                 let band = outer_dominance_band(config, floor, eval.cost);
                 if fall > band + errors {
+                    if slope_shows {
+                        return FlatTail::Falls { rho: trial, value: eval.cost };
+                    }
                     lowest = Some((trial, eval.cost, error));
                 } else if fall > band {
                     log::info!(

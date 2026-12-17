@@ -101,7 +101,9 @@ class PartialEffect:
     @classmethod
     def _from_rust(cls, record: dict[str, Any]) -> "PartialEffect":
         swept = record["axis_values"]
-        fields = {name: np.array(record[name], dtype=float) for name in ("grid", *_SERIES)}
+        fields: dict[str, Any] = {
+            name: np.array(record[name], dtype=float) for name in ("grid", *_SERIES)
+        }
         fields["axes"] = tuple(record["axes"])
         fields["axis_values"] = None if swept is None else tuple(map(np.array, swept))
         fields["axis_levels"] = tuple(

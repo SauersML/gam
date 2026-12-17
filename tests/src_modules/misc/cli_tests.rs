@@ -7,7 +7,7 @@ use super::{
     compact_fit_result_for_batch,
     covariance_from_model,
     fit_required_columns, formula_columns, load_prediction_id_values, parse_formula,
-    parse_surv_response, parse_survival_time_basis_config,
+    parse_survival_time_basis_config,
     prepend_id_column_to_prediction_csv,
     validate_cli_firth_configuration, validate_fit_args_preflight,
     write_estimand_explicit_prediction_csv, write_prediction_csv,
@@ -22,7 +22,7 @@ use crate::config_resolve::{
     SurvivalInverseLinkInput, parse_survival_inverse_link as parse_config_survival_inverse_link,
 };
 use clap::Parser;
-use gam::inference::formula_dsl::parse_matching_auxiliary_formula;
+use gam::inference::formula_dsl::{parse_matching_auxiliary_formula, parse_surv_response};
 use gam::term_builder::build_termspec;
 use gam::families::fit_orchestration::route_marginal_slope_deviation_blocks;
 use gam::smooth::collect_smooth_structure_warnings;
@@ -1833,6 +1833,7 @@ fn cli_request_document_latent_measure_reaches_the_marginal_slope_fit_2926() {
 /// the kind it received, so the refusal shows which frailty arrived.
 /// The document names a Weibull baseline because the latent route refuses a
 /// linear one before it looks at the frailty.
+/// An interval-censored response takes the same route.
 #[test]
 fn cli_request_document_frailty_reaches_the_latent_survival_route() {
     let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
@@ -1851,12 +1852,12 @@ fn cli_request_document_frailty_reaches_the_latent_survival_route() {
     )
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "write survival csv", e));
 
-    let refusal = |frailty_fields: &str| -> String {
+    let refusal = |response: &str, frailty_fields: &str| -> String {
         fs::write(
             &request_path,
             format!(
                 r#"{{"schema":"gam.fit-request","schema_version":1,
-                     "formula":"Surv(entry, exit, event) ~ x",
+                     "formula":"{response}(entry, exit, event) ~ x",
                      "config":{{"survival_likelihood":"latent","baseline_target":"weibull","baseline_scale":15.0,"baseline_shape":1.3{frailty_fields}}}}}"#
             ),
         )
@@ -1879,18 +1880,22 @@ fn cli_request_document_frailty_reaches_the_latent_survival_route() {
             .to_string()
     };
 
-    // Control: with no frailty in the document the route reports a missing specification.
-    let without = refusal("");
-    assert!(
-        without.contains("requires a HazardMultiplier frailty specification"),
-        "unexpected refusal without a document frailty: {without}"
-    );
-    // The document's GaussianShift frailty must be the one the route receives.
-    let with_shift = refusal(r#","frailty_kind":"gaussian-shift","frailty_sd":0.3"#);
-    assert!(
-        with_shift.contains("not GaussianShift"),
-        "a --request document's frailty must reach the latent survival route: {with_shift}"
-    );
+    for response in ["Surv", "SurvInterval"] {
+        // Control: with no frailty in the document the route reports a missing specification.
+        let without = refusal(response, "");
+        assert!(
+            without.contains("requires a HazardMultiplier frailty specification"),
+            "{response}: unexpected refusal without a document frailty: {without}"
+        );
+        // The document's GaussianShift frailty must be the one the route receives.
+        let with_shift =
+            refusal(response, r#","frailty_kind":"gaussian-shift","frailty_sd":0.3"#);
+        assert!(
+            with_shift.contains("not GaussianShift"),
+            "{response}: a --request document's frailty must reach the latent survival route: \
+             {with_shift}"
+        );
+    }
 }
 
 /// The fit routes must read the resolved configuration, not the flags. The
@@ -2040,7 +2045,7 @@ fn cli_request_document_survival_only_settings_need_a_surv_response() {
         .expect_err("a survival baseline on an ordinary response must be refused")
         .to_string();
     assert!(
-        from_flags.contains("survival-only options require a Surv(entry, exit, event) response"),
+        from_flags.contains("survival-only options require a Surv(...) or SurvInterval(...) response"),
         "unexpected refusal from flags: {from_flags}"
     );
 
@@ -2058,7 +2063,7 @@ fn cli_request_document_survival_only_settings_need_a_surv_response() {
         .expect_err("a request document's survival baseline on an ordinary response must be refused")
         .to_string();
     assert!(
-        from_request.contains("survival-only options require a Surv(entry, exit, event) response"),
+        from_request.contains("survival-only options require a Surv(...) or SurvInterval(...) response"),
         "a --request document's survival-only settings must meet the refusal: {from_request}"
     );
 }

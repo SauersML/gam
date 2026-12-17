@@ -971,7 +971,7 @@ pub enum LatentLawConsumed {
         certificate: Option<MovingLawCertificate>,
         /// What no certificate covers. Without one, the anchor is one the
         /// certificate does not evaluate, and `arm` is the arm the default fits
-        /// first; beside one, a score's shape moves and no arm follows it.
+        /// first; beside one, a score still moves in a way no arm follows.
         uncertified: Option<String>,
     },
     /// `latent_measure = "global-empirical"`: the pooled law of the score,

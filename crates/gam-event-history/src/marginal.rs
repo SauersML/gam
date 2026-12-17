@@ -59,7 +59,7 @@
 use super::chain::{
     AtomTransition, BackwardKernel, FactorMark, ForwardKernel, GaussHermite, Grid, LogFactor, Readings,
     SourceGivenTarget, SplitDensity, axis_order, covariance_factor, log_standard_prior, log_sum_exp,
-    predicted_covariance, product, transposed,
+    log_sums_exp, predicted_covariance, product, transposed,
 };
 use super::cohort::{EventHistoryError, SubjectNodes};
 use super::scalar::{Jet, add_real, exp, ln, recip, sqrt, square};
@@ -1415,19 +1415,27 @@ pub(crate) fn subject_marginal<S: Jet>(
         let propagate = |from: &Grid<S>, density: &SplitDensity<S>, values: &[S], target: &Grid<S>| -> Vec<S> {
             let kernel = ForwardKernel::new(inputs.gh, from, density, target, transitions);
             let mut propagated = nothing_on(target.size());
-            for (j, row) in kernel.rows().enumerate() {
-                let transfer = row.transfer();
-                for (q, values) in values.chunks_exact(from.size()).enumerate() {
-                    propagated[q * target.size() + j] = dot(&transfer, values);
+            for rows in kernel.rows() {
+                let batch = rows.targets.len();
+                let transfer = rows.transfer();
+                for (values, to) in
+                    values.chunks_exact(from.size()).zip(propagated.chunks_exact_mut(target.size()))
+                {
+                    for (value, shares) in values.iter().zip(transfer.chunks_exact(batch)) {
+                        for (to, share) in to[rows.targets.clone()].iter_mut().zip(shares) {
+                            *to = to.add(&share.mul(value));
+                        }
+                    }
                 }
                 for ((k, slot, _), (t, _)) in rated.iter().zip(&polys) {
-                    let expected = row
-                        .weights
-                        .iter()
-                        .zip(kernel.innovations(j, *k))
-                        .fold(zero.clone(), |sum, (w, (u, z))| sum.add(&w.mul(&t.quadratic(&z, &u))));
-                    let to = &mut propagated[slot * target.size() + j];
-                    *to = to.add(&expected);
+                    let (innovations, states) = kernel.innovations(&rows.targets, *k);
+                    let mut expected = vec![zero.clone(); batch];
+                    for (at, (w, (u, z))) in rows.weights.iter().zip(innovations.iter().zip(&states)).enumerate() {
+                        let sum = &mut expected[at % batch];
+                        *sum = sum.add(&w.mul(&t.quadratic(z, u)));
+                    }
+                    let to = &mut propagated[slot * target.size()..][rows.targets.clone()];
+                    to.iter_mut().zip(&expected).for_each(|(to, expected)| *to = to.add(expected));
                 }
             }
             propagated
@@ -1711,31 +1719,40 @@ fn backward_smoother<S: Jet>(
         let kernel = BackwardKernel::new(gh, next, transitions, arriving.read.as_ref().map(|(readings, _)| readings));
         let factor =
             kernel.around(&normalised_factor(arriving, &filtered[n + 1].log_normaliser));
-        let mut log_beta_n = vec![zero.clone(); size];
+        let mut log_beta_n = Vec::with_capacity(size);
         let mut moments: Vec<(&Vec<u8>, Vec<f64>, Vec<S>)> = innovation_exponents
             .iter()
             .map(|e| (e, kernel.innovation_power(e), vec![zero.clone(); size]))
             .collect();
-        for i in 0..size {
-            let terms = kernel.terms(&grid.state(i), &factor, &log_beta[n + 1]);
-            let log_total = log_sum_exp(&terms);
+        let starts: Vec<Vec<S>> = (0..size).map(|i| grid.state(i)).collect();
+        for starts in starts.chunks(kernel.batch()) {
+            let batch = starts.len();
+            let terms = kernel.terms(starts, &factor, &log_beta[n + 1]);
+            let log_totals = log_sums_exp(&terms, batch);
             if !moments.is_empty() {
                 let weights: Vec<S> = terms
                     .iter()
-                    .map(|term| exp(&term.sub(&log_total)))
+                    .enumerate()
+                    .map(|(at, term)| exp(&term.sub(&log_totals[at % batch])))
                     .collect();
-                let innovations = kernel.innovations(&grid.state(i));
+                let innovations: Vec<Option<Vec<Vec<S>>>> = starts.iter().map(|start| kernel.innovations(start)).collect();
                 for (e, powers, moment) in &mut moments {
-                    moment[i] = match &innovations {
-                        None => weights.iter().zip(powers.iter()).fold(zero.clone(), |acc, (w, u)| acc.add(&w.scale(*u))),
-                        Some(by_atom) => weights.iter().enumerate().fold(zero.clone(), |acc, (p, w)| {
-                            let powers = e.iter().zip(by_atom).flat_map(|(&e, u)| std::iter::repeat_n(&u[p], usize::from(e)));
-                            acc.add(&powers.fold(w.clone(), |product, u| product.mul(u)))
-                        }),
-                    };
+                    let moment = &mut moment[log_beta_n.len()..][..batch];
+                    for (p, (weights, power)) in weights.chunks_exact(batch).zip(powers.iter()).enumerate() {
+                        for ((moment, w), innovations) in moment.iter_mut().zip(weights).zip(&innovations) {
+                            *moment = moment.add(&match innovations {
+                                None => w.scale(*power),
+                                Some(by_atom) => {
+                                    let powers =
+                                        e.iter().zip(by_atom).flat_map(|(&e, u)| std::iter::repeat_n(&u[p], usize::from(e)));
+                                    powers.fold(w.clone(), |product, u| product.mul(u))
+                                }
+                            });
+                        }
+                    }
                 }
             }
-            log_beta_n[i] = log_total;
+            log_beta_n.extend(log_totals);
         }
         marginals[n] =
             smoothed_marginal(&grid, &log_raw, &log_beta_n, gh, operators, tolerance, &label)?;

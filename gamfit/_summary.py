@@ -14,235 +14,98 @@ from numpy.typing import NDArray
 class Summary:
     """What a fitted model reports about itself, from :meth:`gamfit.Model.summary`.
 
+    ``print(summary)`` shows the report. Every field is an attribute. Where
+    ``deviance_explained``, ``log_likelihood``, ``reml_score``, ``aic_corrected``,
+    ``parametric_terms`` or ``smooth_terms`` cannot be given, the field with the same name plus
+    ``_unavailable`` says why.
+
     Attributes
     ----------
-    formula : str
-        The Wilkinson formula string the model was fitted with.
-    family_name : str
-        Human-readable family + link label, e.g. ``"Gaussian Identity"``;
-        an expectile fit reports its estimator, e.g. ``"Expectile(tau=0.9)"``.
-    link : str
-        The link function's name, e.g. ``"identity"`` or ``"logit"``.
-    model_class : str
-        Internal model class, e.g. ``"standard"`` / ``"marginal-slope"``.
+    formula, family_name, link, model_class : str
+        The formula, a readable name of family and link, the link, and the kind of model.
     n_obs : int
-        Number of rows the model was fitted on.
-    deviance : float
-        Model deviance at the converged fit.
-    null_deviance : float or None
-        Deviance of the intercept-only model on the training data, recorded at
-        fit time. ``None`` for a fit with no single intercept, with an offset,
-        or saved before it was recorded.
+        Number of training rows.
+    deviance, null_deviance : float or None
+        Deviance of the fit, and of a model with only an intercept. The second is ``None``
+        for a fit with an offset or without a single intercept.
     deviance_explained : float or None
-        The proportion of null deviance explained, :math:`1 - D/D_0`,
-        unclamped.
+        ``1 - deviance / null_deviance``. It can be negative.
     adjusted_r_squared : float or None
-        :math:`1 - (D/(n - \\mathrm{edf})) / (D_0/(n - 1))` for a Gaussian
-        response; ``None`` for every other family.
-    deviance_explained_unavailable : str or None
-        Why :attr:`deviance_explained` is ``None``. Present exactly when it is.
+        Adjusted R squared, for a Gaussian response only.
     scale : float or None
-        Estimated dispersion :math:`\\hat\\varphi` of the fitted family:
-        Gaussian :math:`\\hat\\sigma^2 = \\mathrm{RSS}_w / (n - \\mathrm{edf})`
-        (mgcv's ``gam.scale``), Gamma ``1 / shape``, ``1`` for fixed-scale
-        families (Poisson, binomial). ``None`` exactly when the family's scale
-        contract has no scalar dispersion: a custom family that declares none,
-        or Royston-Parmar survival.
+        Estimated dispersion: the residual variance for Gaussian, ``1 / shape`` for gamma,
+        and 1 where the family fixes it.
     log_likelihood : float or None
-        Ordinary reported log-likelihood at the converged fit.
-    log_likelihood_unavailable : str or None
-        Why :attr:`log_likelihood` is ``None``. Present exactly when it is.
+        Log-likelihood of the fit.
     reml_score : float or None
-        Comparable REML / LAML cost at convergence, including the
-        rank-aware Tierney-Kadane null-space normalizer. ``None`` in two cases,
-        each named by :attr:`reml_score_unavailable`, and never replaced by a
-        stand-in value:
-
-        - the fit has **no** criterion at all (:attr:`raw_reml_score` is
-          ``None`` too), which is not the same as one that was not recorded: an
-          exactly-interpolating Gaussian fit has :math:`\\hat\\varphi = 0`, so
-          its restricted likelihood is unbounded and every score derived from
-          it is undefined;
-        - the fit has a raw criterion but no penalty null-space metadata, so
-          the normalizer cannot be formed and no score comparable across fits
-          exists.
-    raw_reml_score : float or None
-        Raw outer-loop REML / LAML cost before the null-space normalizer.
-        ``None`` exactly when the fit has no criterion at all.
-    reml_score_unavailable : str or None
-        Why :attr:`reml_score` is ``None``. Present exactly when
-        :attr:`reml_score` is ``None``, so an absence is never reported without
-        its reason.
-    null_space_logdet : float or None
-        Log-determinant of the null-space penalty Gram block; used by the
-        evidence calculation.
-    null_dim : float or None
-        Dimension of the penalty null space.
+        REML or LAML criterion at the optimum, normalized so that fits can be compared.
+    raw_reml_score, null_space_logdet, null_dim : float or None
+        The criterion before that normalization, and the two terms of the normalization.
     edf_total : float or None
-        Total effective degrees of freedom across all blocks.
-    aic_conditional : float or None
-        Conditional AIC ``-2*log_likelihood + 2*(edf_total + scale_dof)``. It
-        treats the smoothing parameters as known and so favours over-flexible
-        models; reported for reference, never ranked on.
+        Effective degrees of freedom of the whole model.
     edf_corrected : float or None
-        Effective degrees of freedom with the Wood-Pya-Saefken correction for
-        the smoothing-parameter uncertainty added to ``edf_total``.
+        The same with the uncertainty in the smoothing parameters added.
     aic_corrected : float or None
-        Smoothing-corrected AIC ``-2*log_likelihood + 2*(edf_corrected +
-        scale_dof)``, the criterion ``gamfit.compare_models`` and
-        ``gam compare`` rank on.
+        AIC from ``edf_corrected``. :func:`gamfit.compare_models` ranks on it.
+    aic_conditional : float or None
+        AIC from ``edf_total``. It favours models that are too flexible.
     scale_dof : float or None
-        Parameters counted for the dispersion: 1 when the scale was estimated,
-        0 when the family fixes it.
-    aic_corrected_unavailable : str or None
-        Why ``aic_corrected`` is ``None``; absent when it is available.
+        1 when the dispersion was estimated and counts in the AIC, otherwise 0.
     lambdas : list of float
-        Fitted smoothing / precision parameters in penalty-block order.
+        Smoothing parameters, one per penalty.
     coefficients : list of dict
-        One record per fitted coefficient with keys ``index``, ``name``,
-        ``estimate`` and ``std_error``. The names are ``Intercept``, ``x`` for a
-        linear term, ``g[a]`` for the level ``a`` of a group and ``s(x)[0]`` for a
-        smooth, after ``marginal.`` or ``slope.`` in a marginal-slope model. A
-        coefficient that no term owns has the name of its part of the model, such
-        as ``time[0]``.
-    parametric_statistic : str or None
-        The reference of :attr:`parametric_terms`: ``"t"`` (Student-t on the
-        residual degrees of freedom) when the scale is estimated, ``"z"`` when
-        it is known.
+        ``index``, ``name``, ``estimate`` and ``std_error`` of each coefficient. The names are
+        ``Intercept``, ``x`` for a linear term, ``g[a]`` for the level ``a`` of a group and
+        ``s(x)[0]`` for a smooth, after ``marginal.`` or ``slope.`` in a marginal-slope model.
     parametric_terms : list of dict
-        The intercept and linear-term coefficients, one record per coefficient
-        with ``name``, ``estimate``, ``std_error``, ``statistic``, ``p_value``
-        and ``test``. ``test`` is ``"wald"`` when ``statistic`` is
-        ``estimate / std_error``, or ``"variance_component_score"`` for a
-        linear term under its null-recovery ridge, whose ``statistic`` is the
-        signed root of the score test at coefficient 0 (same ``"t"``/``"z"``
-        law) because the ridge shrinks estimate and standard error together.
-        Such a row whose test could not be computed carries
-        ``p_value_unavailable``, the reason's label.
-    parametric_terms_unavailable : str or None
-        Why :attr:`parametric_terms` could not be built; the same causes as
-        :attr:`smooth_terms_unavailable`.
+        Intercept and linear terms: ``name``, ``estimate``, ``std_error``, ``statistic``,
+        ``p_value`` and ``test``. The test is ``"wald"``, or ``"variance_component_score"`` for
+        a slope that is shrunk toward zero. ``p_value_unavailable`` is the reason where there
+        is no test.
+    parametric_statistic : str or None
+        ``"t"`` when the scale is estimated, ``"z"`` when it is known.
     smooth_terms : list of dict
-        The mgcv-style per-smooth significance table: one record per
-        smooth / random-effect term with keys ``name``, ``edf``, ``ref_df``,
-        ``lambdas`` (the term's smoothing parameters) and — for penalized
-        smooths — ``chi_sq`` and ``p_value`` from the
-        variance-component score test of ``f = 0`` (Lin 1997; Zhang & Lin 2003).
-        A row has ``edf_rank_bound``, the reason in words, when the fit could not
-        certify that ``edf`` lies between 0 and the rank of its penalty; ``edf`` and
-        :attr:`edf_total` are then the computed values, whatever they are.
-        The score fits the other terms only and weights the term's directions by
-        its fixed structural penalties, one variance component per penalty on
-        its own null scale, so it never reads the term's own fitted
-        smoothing parameter, and its reference law (a weighted
-        :math:`\\chi^2_1` sum, over :math:`\\chi^2_\\nu/\\nu` when the scale is
-        estimated, with the scale taken from the residual of the full model fit
-        unpenalized on :math:`\\nu = n^+ - \\mathrm{rank}(X^\\top W X)`) is
-        the null law at the fitted smoothing parameters of the other terms;
-        ``chi_sq`` is scaled so its null mean is ``ref_df``.
-        Random-effect blocks carry the score test of their variance component
-        against its exact boundary null law, or a ``"random_effect_*"``
-        reason when it could not be scored. A smooth with no valid
-        p-value has ``None`` for ``chi_sq`` and ``p_value`` and carries a
-        ``p_value_unavailable`` reason: ``"shape_constrained"`` (the
-        null is the apex of the constraint cone), ``"unpenalized_direction"``
-        (a direction no penalty shrinks is a fixed effect the variance-component
-        null does not remove), ``"fit_curvature_unavailable"`` (the model kept no
-        exact penalized Hessian and weighted Gram), ``"dispersion_unavailable"``
-        (the coefficient covariance scale cannot be resolved),
-        ``"not_identified"``, ``"indefinite_curvature"`` (a custom family's
-        observed information leaves the term's score no covariance), or
-        ``"residual_df_unavailable"``.
-        A model with more than one linear predictor (the Bernoulli
-        marginal-slope family) tags each record with ``predictor`` —
-        ``"marginal"`` or ``"slope"`` — naming the formula the smooth belongs
-        to; each row is tested against its own predictor's block.
-        Empty when the model has no smooth or random-effect terms; every
-        other absence is labeled by :attr:`smooth_terms_unavailable`.
-    smooth_terms_unavailable : str or None
-        Why :attr:`smooth_terms` could not be built (a model saved without its
-        frozen term spec or training ranges, or a frozen-basis design replay
-        that failed). Present exactly when the table was omitted for such a
-        reason, so an absence is never reported without its reason — the same
-        contract as :attr:`reml_score_unavailable`.
-
-        This ``p_value`` needs only the saved model. For the **second-order-accurate**, Bartlett-corrected
-        likelihood-ratio p-value (the exact Lawley factor auto-applied whenever the
-        family carries closed-form cumulant jets) call
-        :meth:`Model.smooth_significance(data) <gamfit.Model.smooth_significance>`,
-        which runs the per-term constrained refits the saved-model summary cannot.
-    covariance_kind : str or None
-        ``"smoothing-corrected"`` or ``"conditional"`` depending on which
-        posterior covariance variant was returned. The kind, the ``std_error``
-        column, and ``covariance`` always come from the SAME covariance
-        definition; see ``coefficient_se_source``.
-    covariance : numpy.ndarray or None
-        The ``(p, p)`` float64 coefficient covariance matrix, in coefficient
-        order.
-    group_metadata : dict or None
-        Saved group-level metadata for grouped fits.
-    deployment_extensions : list of dict
-        Post-fit deployment extensions attached via :meth:`Model.extend_with_group`.
-    basis_checks : list of dict
-        Per-smooth basis-adequacy evidence measured at fit time: one
-        record per smooth term with ``name``, ``term_idx``, ``basis_dim`` (the
-        realized ``k'``), ``nullspace_dim``, ``edf``, ``enrichment_dim``,
-        ``enrichment_rank``, ``statistic``, ``p_value`` and ``provenance``. A
-        field the check did not measure is ``None``, as ``p_value`` is in a row
-        whose ``provenance`` is not ``"radial_enrichment"``. A
-        small ``p_value`` says the fit's residuals still carry structure in that
-        smooth's covariates which its realized basis cannot represent. See
-        :meth:`gamfit.Model.basis_check` for the construction and its limits.
-        Empty when the fit recorded none.
-    convergence : dict
-        How the optimization that produced this fit terminated, read from the
-        certificate the fit carries rather than recomputed.
-
-        **``certified`` is a statement about the OPTIMIZER, not about the
-        model.** It says the inner P-IRLS solve and the outer smoothing-parameter
-        search reached a certified stationary point at the tolerances the mint
-        gate applies. It makes no claim that the basis those iterations
-        converged on is rich enough to represent the function it was asked to
-        model, that the family is right, or that the fitted adjustment removes
-        the confounding it was given. :attr:`basis_checks` answers the
-        first of those; nothing here answers any of them.
-
-        ``certified`` is the
-        verdict the mint gate used; ``inner_status`` is the terminal P-IRLS
-        status; ``outer_iterations`` is the iteration count the proof covers;
-        ``inner_iterations`` is the P-IRLS iteration count of the final
-        coefficient solve; ``outer_cost_evals`` and ``inner_pirls_solves``
-        count the outer criterion evaluations and full-data inner solves of the
-        whole fit (seeding, screening and every restart included), which is
-        the fit's real outer work;
-        ``outer`` is ``None`` when no smoothing coordinate was optimized (there
-        is no outer stationarity equation, which is *not* the same as a zero
-        gradient), else a mapping carrying ``kind``, ``gradient_norm``,
-        ``projected_gradient_norm``, ``stationarity_bound``, ``hessian_psd`` and
-        ``lambdas_railed``. The projected norm and the bound are in the same
-        gauge, so a caller can impose a tolerance of their own without reading a
-        log. ``None`` for a multiresolution residual cascade, which is solved exactly.
-    notes : list of str
-        The notes the fit recorded, as in :attr:`gamfit.Model.notes`:
-        advisories (the model differs from the literal request, also raised as
-        :class:`gamfit.errors.GamInferenceWarning`) first, then informational notes
-        on defaults the engine chose (e.g. the knot count of a default
-        B-spline smooth). Empty when the fit recorded none.
+        Smooths and group effects: ``name``, ``edf``, ``ref_df``, ``lambdas``, and ``chi_sq`` and
+        ``p_value`` of a score test that the term is zero. Without a test both are ``None`` and
+        ``p_value_unavailable`` gives the reason. ``edf_rank_bound`` is there when ``edf`` could
+        not be certified to lie between 0 and the rank of the penalty. Marginal-slope models
+        add ``predictor``, ``"marginal"`` or ``"slope"``. ``docs/pvalues.md`` describes the
+        test; :meth:`gamfit.Model.smooth_significance` has a more accurate one that needs the
+        training data.
     curvature_estimands : list of dict
-        One record for each ``curv(...)`` smooth with ``name``, ``term_idx``, the
-        estimate ``kappa_hat`` and its ``geometry``, the sign in words. Its
-        interval and the test of a flat space need refits:
-        :meth:`gamfit.Model.curvature`.
+        For each ``curv(...)`` smooth: ``name``, ``term_idx``, the estimate ``kappa_hat`` and its
+        ``geometry``, the sign in words. :meth:`gamfit.Model.curvature` adds an interval and a
+        test.
+    covariance : numpy.ndarray or None
+        Covariance matrix of the coefficients. The standard errors come from it.
+    covariance_kind : str or None
+        ``"smoothing-corrected"`` when it includes the uncertainty in the smoothing
+        parameters, otherwise ``"conditional"``.
+    coefficient_se_source : str or None
+        The covariance that the reported standard errors come from.
+    basis_checks : list of dict
+        For each smooth, whether its basis is large enough: a small ``p_value`` says that the
+        residuals still have a pattern in its variables. The other keys are ``name``,
+        ``term_idx``, ``basis_dim``, ``nullspace_dim``, ``edf``, ``enrichment_dim``,
+        ``enrichment_rank``, ``statistic`` and ``provenance``. Rows whose ``provenance`` is
+        not ``"radial_enrichment"`` were not tested. ``docs/diagnostics.md`` explains the
+        check.
+    convergence : dict or None
+        How the fit ended. ``certified`` says that the optimizer reached a stationary point;
+        it says nothing about the basis, the family or confounding. ``inner_status``,
+        ``outer_iterations``, ``inner_iterations``, ``outer_cost_evals`` and
+        ``inner_pirls_solves`` describe the work done. ``outer`` is ``None`` when there was no
+        smoothing parameter to choose. Otherwise it has ``kind``, ``gradient_norm``,
+        ``projected_gradient_norm``, the ``stationarity_bound`` that this norm was compared
+        with, ``hessian_psd`` and ``lambdas_railed``.
+    group_metadata : dict or None
+        The mapping given to the fit in ``config={"group_metadata": ...}``.
+    deployment_extensions : list of dict
+        Groups added after the fit with :meth:`gamfit.Model.extend_with_group`.
+    notes : list of str
+        What the fit changed in the request, then the defaults it chose.
     text : str
-        The rendered report that ``print(summary)`` shows: the same string
-        ``gam summary MODEL`` prints.
-
-    Examples
-    --------
-    >>> summary = model.summary()
-    >>> summary.family_name
-    'Gaussian Identity'
-    >>> summary.coefficients_frame().head()
+        The report that ``print(summary)`` and ``gam summary`` show.
     """
 
     formula: str
