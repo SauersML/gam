@@ -1,16 +1,8 @@
 #![cfg(test)]
-//! Gates for the row-tiled whole-projection `J · F` of the rigid survival
-//! kernel (gnomon#2337).
-//!
-//! The tiled build forms every channel of a row tile through the design's
-//! `row_chunk_matmul_into`, where the former build formed each channel over all
-//! rows (a GEMM on a dense design or its memo, one full matvec per factor column
-//! on an operator-backed one) and packed the blocks afterwards. On a dense or
-//! memoized design each entry is the same k-ordered GEMM sum, so the two agree
-//! bit for bit. On a sparse design the tile's GEMM replaces the sparse matvec,
-//! and a gauged operator forms `X·(T·F)` with compensated products, so the gate
-//! there is accuracy against a double-double reference of `J · F`. Tiles write
-//! disjoint rows, so the result is pinned bitwise at 1, 4 and 12 workers.
+//! The rigid survival kernel's row tiles of `J · F` against a double-double
+//! reference, on every storage a design can have. A sparse design forms each entry by
+//! a row product and a gauged operator forms `X·(T·F)`, so the gate is accuracy, not
+//! equal bits.
 
 use super::*;
 use crate::row_kernel::RowKernel;
@@ -185,28 +177,15 @@ fn fixture(time_storage: Storage, covariate_storage: Storage) -> Fixture {
     }
 }
 
-/// The former whole-projection build: each channel over all rows, then packed.
-fn former_jf(fixture: &Fixture) -> Array2<f64> {
-    fixture.kernel.assemble_jf(fixture.factor.view(), N_ROWS, |design, block| {
-        let block = block.as_standard_layout().into_owned();
-        if let Some(dense) = design.as_dense_ref() {
-            return gam_linalg::faer_ndarray::fast_ab(dense, &block);
-        }
-        let mut product = Array2::zeros((N_ROWS, block.ncols()));
-        for (mut product, column) in product.columns_mut().into_iter().zip(block.columns()) {
-            product.assign(&design.dot(&column.to_owned()));
-        }
-        product
-    })
-}
-
-fn tiled_jf(fixture: &Fixture, workers: usize) -> Array2<f64> {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(workers)
-        .build()
-        .expect("test worker pool")
-        .install(|| RowKernel::jacobian_action_matrix(&fixture.kernel, fixture.factor.view()))
-        .expect("tiled J·F")
+/// `J · F` over all rows, one tile of 256 rows after the other.
+fn tiled_jf(fixture: &Fixture) -> Array2<f64> {
+    let mut jf = Array2::<f64>::zeros((N_ROWS, STATIC_SLOPE_PRIMARIES * FACTOR_RANK));
+    for start in (0..N_ROWS).step_by(256) {
+        let end = (start + 256).min(N_ROWS);
+        let tile = fixture.kernel.jacobian_action_matrix_rows(fixture.factor.view(), start, end);
+        jf.slice_mut(s![start..end, ..]).assign(&tile);
+    }
+    jf
 }
 
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
@@ -288,158 +267,7 @@ fn worst_scaled_error(jf: &Array2<f64>, exact: &Array2<f64>, mass: &Array2<f64>)
     worst
 }
 
-fn assert_width_invariant(fixture: &Fixture, label: &str) -> Array2<f64> {
-    let one = tiled_jf(fixture, 1);
-    for workers in [4, 12] {
-        let wide = tiled_jf(fixture, workers);
-        for (index, (a, b)) in one.iter().zip(wide.iter()).enumerate() {
-            assert_eq!(
-                a.to_bits(),
-                b.to_bits(),
-                "{label} J·F entry {index}: 1 worker {a:e} vs {workers} workers {b:e}"
-            );
-        }
-    }
-    one
-}
-
-#[test]
-fn tiled_jf_matches_the_former_build_bitwise_on_dense_designs_2337() {
-    let fixture = fixture(Storage::Dense, Storage::Dense);
-    let tiled = assert_width_invariant(&fixture, "dense");
-    let former = former_jf(&fixture);
-    assert_eq!(tiled.dim(), former.dim());
-    for (index, (a, b)) in tiled.iter().zip(former.iter()).enumerate() {
-        assert_eq!(a.to_bits(), b.to_bits(), "dense J·F entry {index}: tiled {a:e} vs former {b:e}");
-    }
-}
-
-/// A gauged design memoized to dense, as fit entry memoizes it whenever the
-/// governor admits the copy, is read from its memo: the tiled J·F equals the
-/// former build bit for bit, as on a dense design.
-#[test]
-fn tiled_jf_reads_a_memoized_operator_design_bitwise_2337() {
-    let fixture = fixture(Storage::Dense, Storage::Gauged);
-    fixture.kernel.family.memoize_operator_backed_designs();
-    assert!(
-        fixture.kernel.family.marginal_design.as_dense_ref().is_some(),
-        "the gauged marginal design is memoized"
-    );
-    let tiled = assert_width_invariant(&fixture, "memoized gauged");
-    let former = former_jf(&fixture);
-    for (index, (a, b)) in tiled.iter().zip(former.iter()).enumerate() {
-        assert_eq!(
-            a.to_bits(),
-            b.to_bits(),
-            "memoized gauged J·F entry {index}: tiled {a:e} vs former {b:e}"
-        );
-    }
-}
-
-fn rms_scaled_error(jf: &Array2<f64>, exact: &Array2<f64>, mass: &Array2<f64>) -> (f64, usize) {
-    let (mut sum, mut count) = (0.0_f64, 0_usize);
-    for ((value, reference), scale) in jf.iter().zip(exact.iter()).zip(mass.iter()) {
-        if *scale > 0.0 {
-            let error = (value - reference) / scale;
-            sum += error * error;
-            count += 1;
-        }
-    }
-    ((sum / count.max(1) as f64).sqrt(), count)
-}
-
-/// Accuracy on sparse and operator-backed designs, where the tiled GEMM replaces
-/// the design's own product. Each entry's error against the double-double
-/// reference is scaled by its term mass, and per storage mix:
-///
-/// 1. The largest scaled error is at most the former build's plus `u = 2⁻⁵³`.
-///    On its worst entry each build carries one final rounding of the entry, at
-///    most `u·|entry|/mass ≤ u` once scaled, so two builds with equal method
-///    error can differ there by up to `2u`; allowing `u` is the stricter bound.
-/// 2. The RMS scaled error over the mix's N entries is at most the former
-///    build's plus `u/√N`. It measures the method error rather than one entry's
-///    rounding: with equal method error, which way each entry's final rounding
-///    (at most `u` scaled) falls is a chance reshuffle that moves the RMS by
-///    order `u/√N`. A systematic error of `2u` on every entry of one channel
-///    raises the RMS by order `u`, far above that margin.
-/// 3. The largest scaled error is inside the `γ_m` bound of the longest sum.
-#[test]
-fn tiled_jf_is_no_less_accurate_on_sparse_and_operator_designs_2337() {
-    let unit_roundoff = f64::EPSILON / 2.0;
-    for (time_storage, covariate_storage) in [
-        (Storage::Sparse, Storage::Gauged),
-        (Storage::Dense, Storage::Gauged),
-        (Storage::Sparse, Storage::Sparse),
-    ] {
-        let fixture = fixture(time_storage, covariate_storage);
-        let label = format!("time {time_storage:?}, covariates {covariate_storage:?}");
-        let tiled = assert_width_invariant(&fixture, &label);
-        let former = former_jf(&fixture);
-        let (exact, mass) = reference_jf(&fixture);
-        let (tiled_worst, former_worst) = (
-            worst_scaled_error(&tiled, &exact, &mass),
-            worst_scaled_error(&former, &exact, &mass),
-        );
-        let ((tiled_rms, entries), (former_rms, _)) = (
-            rms_scaled_error(&tiled, &exact, &mass),
-            rms_scaled_error(&former, &exact, &mass),
-        );
-        let rms_margin = unit_roundoff / (entries as f64).sqrt();
-        // Longest sum: a gauged entry's (1 + GAUGE_RANK)·cols products per design,
-        // two designs, each product of three doubles.
-        let terms = (3 + 2 * (1 + GAUGE_RANK) * MARGINAL_COLS) as f64;
-        let gamma_bound = terms * unit_roundoff / (1.0 - terms * unit_roundoff);
-        eprintln!(
-            "[2337 J·F] {label}: scaled error worst tiled {tiled_worst:e} former {former_worst:e}, \
-             rms tiled {tiled_rms:e} former {former_rms:e}, gamma_m bound {gamma_bound:e}"
-        );
-        assert!(
-            tiled_worst <= former_worst + unit_roundoff,
-            "{label}: tiled J·F worst scaled error {tiled_worst:e} exceeds the former build's \
-             {former_worst:e} by more than one final rounding"
-        );
-        assert!(
-            tiled_rms <= former_rms + rms_margin,
-            "{label}: tiled J·F RMS scaled error {tiled_rms:e} exceeds the former build's \
-             {former_rms:e} by more than u/√N = {rms_margin:e}"
-        );
-        assert!(
-            tiled_worst <= gamma_bound,
-            "{label}: tiled J·F worst scaled error {tiled_worst:e} exceeds the gamma_m bound \
-             {gamma_bound:e}"
-        );
-    }
-}
-
-/// The build under a byte limit: every reservation above `limit` is refused.
-/// Also returns the byte requests that were admitted.
-fn limited_jf(fixture: &Fixture, workers: usize, limit: usize) -> (Option<Array2<f64>>, Vec<usize>) {
-    let governor = gam_runtime::resource::MemoryGovernor::global();
-    let admitted = std::sync::Mutex::new(Vec::new());
-    let jf = rayon::ThreadPoolBuilder::new()
-        .num_threads(workers)
-        .build()
-        .expect("test worker pool")
-        .install(|| {
-            fixture.kernel.tiled_jacobian_action_matrix_within(
-                fixture.factor.view(),
-                &|bytes| {
-                    let reservation = (bytes <= limit)
-                        .then(|| governor.try_reserve(bytes, "J·F refusal test").ok())
-                        .flatten();
-                    if reservation.is_some() {
-                        admitted.lock().expect("admitted requests").push(bytes);
-                    }
-                    reservation
-                },
-                &|| limit,
-            )
-        });
-    (jf, admitted.into_inner().expect("admitted requests"))
-}
-
-/// The per-row route the caller takes when the tiled build declines: one
-/// `jacobian_action` per row and factor column.
+/// The per-row product: one `jacobian_action` per row and factor column.
 fn per_row_jf(fixture: &Fixture) -> Array2<f64> {
     let mut jf = Array2::<f64>::zeros((N_ROWS, STATIC_SLOPE_PRIMARIES * FACTOR_RANK));
     for row in 0..N_ROWS {
@@ -454,69 +282,29 @@ fn per_row_jf(fixture: &Fixture) -> Array2<f64> {
     jf
 }
 
-/// A refused reservation walks the ladder: fewer tiles in flight, then tile
-/// heights halved from 256 to 32 rows. At this shape a tile row's buffers take
-/// (2 · 7 design columns + 3 · rank 6) · 8 = 256 bytes, and the 1,000 rows split
-/// into near-equal slices, so each limit below admits exactly one tile of one
-/// rung: 334 rows (slices 333, 333, 334), 143 (142 and 143), 67 (66 and 67) or
-/// 33 (32 and 33). On a dense design every rung, at 1 and at 12 workers, gives
-/// the unconstrained build's bits, which pins that no slice height moves a
-/// GEMM entry's k-order; on an operator-backed design every rung keeps the
-/// accuracy bound. With no budget at all the build declines, and the per-row
-/// route it hands over to meets the same bound.
+/// Each entry's error, scaled by its term mass, is inside the `γ_m` bound of the longest
+/// sum: a gauged entry's `(1 + GAUGE_RANK)·cols` products per design, two designs, each
+/// product of three doubles.
 #[test]
-fn refused_jf_tiles_degrade_to_the_same_result_and_decline_to_the_per_row_route_2337() {
-    // (limit, the one admitted request: tile rows · 256 bytes)
-    let rungs = [(100_000, 334 * 256), (50_000, 143 * 256), (25_000, 67 * 256), (12_000, 33 * 256)];
+fn row_tiles_and_single_rows_are_accurate_on_every_storage_2337() {
+    let terms = (3 + 2 * (1 + GAUGE_RANK) * MARGINAL_COLS) as f64;
+    let unit = terms * f64::EPSILON / 2.0;
+    let gamma_bound = unit / (1.0 - unit);
     for (time_storage, covariate_storage) in [
         (Storage::Dense, Storage::Dense),
         (Storage::Sparse, Storage::Gauged),
+        (Storage::Dense, Storage::Gauged),
+        (Storage::Sparse, Storage::Sparse),
     ] {
         let fixture = fixture(time_storage, covariate_storage);
-        let label = format!("time {time_storage:?}, covariates {covariate_storage:?}");
-        let dense = matches!((time_storage, covariate_storage), (Storage::Dense, Storage::Dense));
-        let unconstrained = tiled_jf(&fixture, 12);
         let (exact, mass) = reference_jf(&fixture);
-        let terms = (3 + 2 * (1 + GAUGE_RANK) * MARGINAL_COLS) as f64;
-        let gamma_bound = terms * f64::EPSILON / 2.0 / (1.0 - terms * f64::EPSILON / 2.0);
-        for (limit, admitted_request) in rungs {
-            for workers in [1, 12] {
-                let (degraded, admitted) = limited_jf(&fixture, workers, limit);
-                let degraded = degraded.expect("one tile of this rung fits the limit");
-                assert_eq!(
-                    admitted,
-                    vec![admitted_request],
-                    "{label}: limit {limit} at {workers} workers admitted {admitted:?}"
-                );
-                if dense {
-                    for (index, (a, b)) in degraded.iter().zip(unconstrained.iter()).enumerate() {
-                        assert_eq!(
-                            a.to_bits(),
-                            b.to_bits(),
-                            "{label} J·F entry {index}: limit {limit} at {workers} workers {a:e} \
-                             vs unconstrained {b:e}"
-                        );
-                    }
-                }
-                let degraded_error = worst_scaled_error(&degraded, &exact, &mass);
-                assert!(
-                    degraded_error <= gamma_bound,
-                    "{label}: J·F at limit {limit} has worst scaled error {degraded_error:e}, \
-                     above {gamma_bound:e}"
-                );
-            }
-        }
-        for workers in [1, 12] {
+        for (route, jf) in [("tile", tiled_jf(&fixture)), ("single row", per_row_jf(&fixture))] {
+            let worst = worst_scaled_error(&jf, &exact, &mass);
             assert!(
-                limited_jf(&fixture, workers, 0).0.is_none(),
-                "{label}: the build must decline when no tile is admitted"
+                worst <= gamma_bound,
+                "time {time_storage:?}, covariates {covariate_storage:?}, {route}: worst scaled \
+                 error {worst:e} exceeds {gamma_bound:e}"
             );
         }
-        let per_row_error = worst_scaled_error(&per_row_jf(&fixture), &exact, &mass);
-        eprintln!("[2337 J·F] {label}: per-row route worst scaled error {per_row_error:e}");
-        assert!(
-            per_row_error <= gamma_bound,
-            "{label}: per-row J·F worst scaled error {per_row_error:e} exceeds {gamma_bound:e}"
-        );
     }
 }

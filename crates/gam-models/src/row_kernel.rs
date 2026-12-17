@@ -43,51 +43,6 @@ const ROW_KERNEL_CACHE_PROGRESS_MIN_ROWS: usize = 100_000;
 pub use crate::outer_subsample::RowSet;
 use crate::outer_subsample::{ARROW_ROW_CHUNK, arrow_row_chunk_count};
 
-/// Byte budget above which the full dense `J·F` projection (`n × K·rank` f64)
-/// is no longer materialized-and-cached whole. Aligned with `ResourcePolicy`'s
-/// default single-materialization budget (1 GiB). Below it, the cached fast
-/// path builds the whole projection once and reuses it across the many trace
-/// calls that share one factor within an outer iteration (the cross-call
-/// amortization the cache exists for). Above it, the trace switches to the
-/// block-tiled path — same BLAS-3 GEMM, but produced and consumed one row-tile
-/// at a time so peak memory is one tile, not the whole `n × K·rank` (a 320K-row
-/// fit at rank ~1000 would otherwise pin ~10 GiB and OOM the host).
-const JF_MATERIALIZATION_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
-
-/// Working-set budget for a single `J·F` row-tile in the block-tiled trace.
-/// 256 MiB matches `ResourcePolicy::analytic_operator_required`'s strict
-/// single-materialization budget: large enough that each tile's GEMM amortizes
-/// well and the reused factor stays hot, small enough to bound peak resident
-/// memory regardless of `n`.
-const JF_TILE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
-
-/// Whether the dense `n_rows × K·rank` f64 `J·F` projection would exceed
-/// [`JF_MATERIALIZATION_BUDGET_BYTES`]. Saturating so the product can never
-/// wrap on pathological dimensions (a wrap would falsely report "fits").
-fn jf_projection_exceeds_budget<const K: usize>(n_rows: usize, rank: usize) -> bool {
-    jf_projection_bytes::<K>(n_rows, rank) > JF_MATERIALIZATION_BUDGET_BYTES
-}
-
-/// Bytes of a dense `n_rows × K·rank` f64 projection (saturating).
-#[inline]
-fn jf_projection_bytes<const K: usize>(n_rows: usize, rank: usize) -> usize {
-    n_rows
-        .saturating_mul(K)
-        .saturating_mul(rank)
-        .saturating_mul(std::mem::size_of::<f64>())
-}
-
-/// Row-tile height for the block-tiled trace: the largest multiple of
-/// [`ARROW_ROW_CHUNK`] whose `tile × K·rank` f64 projection fits
-/// [`JF_TILE_BUDGET_BYTES`] (floored at one chunk so progress is always made).
-/// A multiple of the chunk keeps the per-tile deterministic sub-chunk
-/// summation associatively identical to the whole-projection path.
-fn jf_tile_rows<const K: usize>(rank: usize) -> usize {
-    let per_row = (K.saturating_mul(rank)).max(1) * std::mem::size_of::<f64>();
-    let max_rows = (JF_TILE_BUDGET_BYTES / per_row).max(1);
-    (max_rows / ARROW_ROW_CHUNK).max(1) * ARROW_ROW_CHUNK
-}
-
 /// Row-block size for the parallel per-row **cache build** (`build_row_kernel_cache`).
 ///
 /// Unlike the trace/Gram folds, the cache build writes per-row scalars into
@@ -304,22 +259,11 @@ pub trait RowKernel<const K: usize>: gam_math::jet_tower::RowProgram<K> + Send +
         None
     }
 
-    /// Optional BLAS-3 Jacobian-action fast path: returns `Jᵢ · F` as an
-    /// `(n_rows × stride)` dense matrix when the kernel can produce one
-    /// (typically when the underlying design exposes a contiguous dense
-    /// `Array2`). The default is the exact generic per-row implementation;
-    /// implementations may override when a structured batched path is cheaper.
-    fn jacobian_action_matrix(&self, factor: ArrayView2<'_, f64>) -> Option<Array2<f64>> {
-        Some(row_kernel_jacobian_action_matrix_generic(self, factor))
-    }
-
-    /// Row-range analogue of [`Self::jacobian_action_matrix`]: `Jᵢ · F` for the
-    /// half-open row range `[start, end)`, returned as an `((end-start) ×
-    /// stride)` dense block. Used by the block-tiled trace to bound peak memory
-    /// to one tile while keeping the structured BLAS-3 path: a kernel that
-    /// overrides `jacobian_action_matrix` with a GEMM should override this with
-    /// the same GEMM restricted to a contiguous slice of its design rows. The
-    /// default is the exact generic per-row build over the range.
+    /// `Jᵢ · F` for the half-open row range `[start, end)`, one row-major line of
+    /// `K` segments per row. A caller walks the rows a tile at a time, so the
+    /// product with all rows is never held. A kernel whose designs give their rows
+    /// overrides this with one matrix product per design; the default forms every
+    /// row by itself.
     fn jacobian_action_matrix_rows(
         &self,
         factor: ArrayView2<'_, f64>,
@@ -505,45 +449,8 @@ pub trait RowKernel<const K: usize>: gam_math::jet_tower::RowProgram<K> + Send +
     }
 }
 
-fn row_kernel_jacobian_action_matrix_generic<const K: usize>(
-    kern: &(impl RowKernel<K> + ?Sized),
-    factor: ArrayView2<'_, f64>,
-) -> Array2<f64> {
-    assert_eq!(
-        factor.nrows(),
-        kern.n_coefficients(),
-        "row-kernel JF factor row count must match coefficient dimension"
-    );
-    let n_rows = kern.n_rows();
-    let rank = factor.ncols();
-    let stride = K * rank;
-    let mut jf = Array2::<f64>::zeros((n_rows, stride));
-    if n_rows == 0 || rank == 0 {
-        return jf;
-    }
-    let f_t: Array2<f64> = factor.t().as_standard_layout().into_owned();
-    jf.as_slice_mut()
-        .expect("row-major JF matrix must be contiguous")
-        .par_chunks_mut(stride)
-        .enumerate()
-        .for_each(|(row, jf_row)| {
-            for k_col in 0..rank {
-                let f_slice = f_t
-                    .row(k_col)
-                    .to_slice()
-                    .expect("standard-layout row must be contiguous");
-                let vec_k = kern.jacobian_action(row, f_slice);
-                for k in 0..K {
-                    jf_row[k * rank + k_col] = vec_k[k];
-                }
-            }
-        });
-    jf
-}
-
 /// Generic per-row `Jᵢ · F` over the half-open row range `[start, end)`.
-/// Identical math to [`row_kernel_jacobian_action_matrix_generic`] restricted
-/// to a row slice; `jf_row[local]` corresponds to global row `start + local`.
+/// `jf_row[local]` corresponds to global row `start + local`.
 pub(crate) fn row_kernel_jacobian_action_matrix_generic_rows<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
     factor: ArrayView2<'_, f64>,
@@ -1608,6 +1515,69 @@ pub(crate) fn row_kernel_contracted_trace_hessian<const K: usize>(
     )
 }
 
+/// `w_r·(J_r F)(J_r F)ᵀ` for the walk positions `[start, end)` of `rows`.
+fn row_chunk_grams<const K: usize>(
+    kern: &(impl RowKernel<K> + ?Sized),
+    rows: &RowSet,
+    factor: ArrayView2<'_, f64>,
+    start: usize,
+    end: usize,
+) -> Vec<[[f64; K]; K]> {
+    let rank = factor.ncols();
+    let tile = row_set_jacobian_tile(kern, rows, factor, start, end);
+    (0..end - start)
+        .map(|local| {
+            let image = tile.row(local);
+            let image = image.to_slice().expect("a J·F tile is row-major");
+            let axes: [&[f64]; K] = std::array::from_fn(|a| &image[a * rank..][..rank]);
+            let weight = rows.row_at(start + local).1;
+            let mut gram = [[0.0_f64; K]; K];
+            for a in 0..K {
+                for b in 0..=a {
+                    let sum: f64 = axes[a].iter().zip(axes[b]).map(|(x, y)| x * y).sum();
+                    gram[a][b] = weight * sum;
+                    gram[b][a] = gram[a][b];
+                }
+            }
+            gram
+        })
+        .collect()
+}
+
+/// `Σ_r w_r·J_rᵀ T3_r[(J_r F)(J_r F)ᵀ]`, as one column. The third derivative is symmetric, so
+/// `tr(Fᵀ·D_β H[d]·F)` is the product of this vector with `d`: one pass over the rows answers every
+/// direction. The rows are summed by chunk in index order.
+fn row_kernel_third_trace_gradient<const K: usize>(
+    kern: &(impl RowKernel<K> + ?Sized),
+    rows: &RowSet,
+    factor: ArrayView2<'_, f64>,
+) -> Result<Array2<f64>, String> {
+    let p = kern.n_coefficients();
+    let walk = rows.walk_len(kern.n_rows());
+    let partials = (0..arrow_row_chunk_count(walk))
+        .into_par_iter()
+        .map(|chunk| {
+            let start = chunk * ARROW_ROW_CHUNK;
+            let end = (start + ARROW_ROW_CHUNK).min(walk);
+            gam_problem::with_nested_parallel(|| -> Result<_, String> {
+                let mut slope = vec![0.0_f64; p];
+                for (local, gram) in row_chunk_grams(kern, rows, factor, start, end).iter().enumerate() {
+                    let row = rows.row_at(start + local).0;
+                    kern.jacobian_transpose_action(row, &row_third_trace(kern, row, gram)?, &mut slope);
+                }
+                Ok(slope)
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut gradient = Array2::<f64>::zeros((p, 1));
+    for partial in &partials {
+        for (total, value) in gradient.iter_mut().zip(partial) {
+            *total += value;
+        }
+    }
+    Ok(gradient)
+}
+
 /// `T3ᵢ[W]`: the row's third derivative contracted with a K×K weight on two of its slots,
 /// `Σ_{a,b} W[a][b]·∂³ℓᵢ/(∂p_a ∂p_b ∂p_c)` for each primary `c`.
 fn row_third_trace<const K: usize>(
@@ -1678,7 +1648,7 @@ pub(crate) fn row_kernel_second_correction_traces<const K: usize>(
     pairs: &[(usize, usize)],
 ) -> Result<Array1<f64>, String> {
     let p = kern.n_coefficients();
-    let (rank, width) = (factor.ncols(), directions.ncols());
+    let width = directions.ncols();
     if factor.nrows() != p || second_modes.nrows() != p || directions.nrows() != p {
         return Err(format!(
             "row-kernel second correction traces: factor, modes and directions have {}, {} and {} \
@@ -1704,26 +1674,15 @@ pub(crate) fn row_kernel_second_correction_traces<const K: usize>(
             let start = chunk * ARROW_ROW_CHUNK;
             let end = (start + ARROW_ROW_CHUNK).min(walk);
             gam_problem::with_nested_parallel(|| -> Result<_, String> {
-                let projected = row_set_jacobian_tile(kern, rows, factor.view(), start, end);
+                let grams = row_chunk_grams(kern, rows, factor.view(), start, end);
                 let moved = row_set_jacobian_tile(kern, rows, directions.view(), start, end);
                 let mut slope = vec![0.0_f64; p];
                 let mut curvature = Array2::<f64>::zeros((width, width));
-                for local in 0..end - start {
-                    let (row, w) = rows.row_at(start + local);
-                    let image = projected.row(local);
-                    let image = image.to_slice().expect("a J·F tile is row-major");
-                    let axes: [&[f64]; K] = std::array::from_fn(|a| &image[a * rank..][..rank]);
-                    let mut gram = [[0.0_f64; K]; K];
-                    for a in 0..K {
-                        for b in 0..=a {
-                            let sum: f64 = axes[a].iter().zip(axes[b]).map(|(x, y)| x * y).sum();
-                            gram[a][b] = w * sum;
-                            gram[b][a] = gram[a][b];
-                        }
-                    }
-                    let third = row_third_trace(kern, row, &gram)?;
+                for (local, gram) in grams.iter().enumerate() {
+                    let row = rows.row_at(start + local).0;
+                    let third = row_third_trace(kern, row, gram)?;
                     kern.jacobian_transpose_action(row, &third, &mut slope);
-                    let fourth = row_fourth_trace(kern, row, &gram)?;
+                    let fourth = row_fourth_trace(kern, row, gram)?;
                     let step = moved.row(local);
                     for b in 0..width {
                         let applied: [f64; K] = std::array::from_fn(|x| {
@@ -1898,75 +1857,25 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
         Array1::from_vec(out)
     }
 
-    /// Override: compute `tr(Fᵀ B F)` in a single row pass that amortises the
-    /// (very expensive) `row_third_contracted` jet across all rank columns
-    /// of `F`.
-    ///
-    /// **Why this matters:** the default trait route is `mul_mat` (per-column
-    /// `mul_vec` over `rank` columns of `F`), and each `mul_vec` fires its own
-    /// `into_par_iter` over the n rows that recomputes
-    /// `T_r = row_third_contracted(row, J_r · self.direction)` per row. The
-    /// `T_r` matrix only depends on `self.direction` — which is fixed for the
-    /// operator — so the rank-many recomputations are pure waste. On the
-    /// large-scale margslope-aniso-duchon16d shard the
-    /// `BernoulliRigidRowKernel::row_third_contracted` evaluation (the closed-form
-    /// IFT third-derivative tensor, which re-solves the per-row intercept and
-    /// sweeps the grid moments) dominates the per-axis trace, with `rank≈p≈95`
-    /// so the redundancy factor lands near the observed ~95×.
-    ///
-    /// Algebra: the operator action is
-    /// ```text
-    ///   B v = Σ_r Jᵣᵀ (Tᵣ · Jᵣ v),     Tᵣ = row_third_contracted(r, Jᵣ·direction)
-    /// ```
-    /// so for `F ∈ ℝ^{p × rank}`,
-    /// ```text
-    ///   tr(Fᵀ B F) = Σ_r Σ_k (Jᵣ F[:, k])ᵀ Tᵣ (Jᵣ F[:, k]).
-    /// ```
-    /// `Jᵣ · direction` and `Tᵣ` are computed once per row; the inner k-loop
-    /// is `rank` cheap K×K bilinear forms (K=2 or 4 in practice — fully
-    /// unrolled by the compiler).
+    /// `tr(Fᵀ·B·F)`, which is linear in the direction, see [`row_kernel_third_trace_gradient`].
     fn trace_projected_factor(&self, factor: &Array2<f64>) -> f64 {
-        assert_eq!(factor.nrows(), self.p);
-        let rank = factor.ncols();
-        let n_rows = self.kern.n_rows();
-        if rank == 0 || n_rows == 0 {
-            return 0.0;
-        }
-        // A subsample walks only its stored rows, weighted, through the tiled
-        // walk; the whole-projection path is the full-data `RowSet::All` form.
-        if !matches!(self.rows, RowSet::All) || jf_projection_exceeds_budget::<K>(n_rows, rank) {
-            return self.trace_projected_factor_tiled(factor);
-        }
-        let jf = self.compute_jf(factor);
-        self.trace_projected_factor_with_jf(factor, jf.view())
+        self.trace_along(&self.trace_gradient(factor))
     }
 
-    /// Cached variant — large-scale hot path. Within one outer iter
-    /// `factor = g_factor` (or `w_factor`) is fixed and ~2000 trace calls
-    /// against operators sharing the same kernel `Arc` recompute the same
-    /// `n × rank` projection `J · F` redundantly. Caching keyed on
-    /// `(Arc::as_ptr(kern), factor)` collapses all of those to a single
-    /// row-streamed `J · F` build per outer iter; with `p_block = 24` at
-    /// large-scale shape this is ~24× per trace, turning the ~30 min trace
-    /// pile into ~1.5 min.
+    /// The trace's gradient does not depend on the direction. The operators of one kernel and row
+    /// set therefore share it through the cache, and only the first of them walks the rows.
     fn trace_projected_factor_cached(
         &self,
         factor: &Array2<f64>,
         cache: &ProjectedFactorCache,
     ) -> f64 {
-        assert_eq!(factor.nrows(), self.p);
-        let rank = factor.ncols();
-        let n_rows = self.kern.n_rows();
-        if rank == 0 || n_rows == 0 {
-            return 0.0;
-        }
-        // A subsample walks only its stored rows, weighted, through the tiled
-        // walk; the whole-projection path is the full-data `RowSet::All` form.
-        if !matches!(self.rows, RowSet::All) || jf_projection_exceeds_budget::<K>(n_rows, rank) {
-            return self.trace_projected_factor_tiled(factor);
-        }
-        let jf = self.cached_jf(factor, cache);
-        self.trace_projected_factor_with_jf(factor, jf.view())
+        let kernel = Arc::as_ptr(&self.kern) as *const () as usize;
+        let rows = match &self.rows {
+            RowSet::All => 0,
+            RowSet::Subsample { rows, .. } => Arc::as_ptr(rows) as *const () as usize,
+        };
+        let key = ProjectedFactorKey::from_factor_view(kernel ^ rows.rotate_left(32), factor.view());
+        self.trace_along(&cache.get_or_insert_with(key, || self.trace_gradient(factor)))
     }
 
     fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
@@ -2011,149 +1920,13 @@ impl<const K: usize, T: RowKernel<K>> RowKernelDirectionalDerivativeOperator<K, 
         .expect("row-kernel third contraction should succeed for validated directions")
     }
 
-    /// Build the jacobian-projected factor `J · F`: an `(n, K * rank)`
-    /// row-major matrix with `jf[r, k * rank + col] = (J_r · F[:, col])[k]`.
-    ///
-    /// The same per-row `jacobian_action(row, F[:, col])` calls the trace
-    /// inner loop already performs — just stored in row-major (n × K·rank)
-    /// layout so a single matrix covers every (row, col) pair.
-    fn compute_jf(&self, factor: &Array2<f64>) -> Array2<f64> {
-        let n_rows = self.kern.n_rows();
-        let rank = factor.ncols();
-        let stride = K * rank;
-        if n_rows == 0 || rank == 0 {
-            return Array2::<f64>::zeros((n_rows, stride));
-        }
-        let jf = self
-            .kern
-            .jacobian_action_matrix(factor.view())
-            .unwrap_or_else(|| {
-                row_kernel_jacobian_action_matrix_generic(&*self.kern, factor.view())
-            });
-        assert_eq!(jf.dim(), (n_rows, stride));
-        jf
+    fn trace_gradient(&self, factor: &Array2<f64>) -> Array2<f64> {
+        row_kernel_third_trace_gradient(&*self.kern, &self.rows, factor.view())
+            .expect("row-kernel third contraction should succeed for the unit directions")
     }
 
-    /// Look up `J · F` from the cache (compute-on-miss). Identity is the
-    /// kernel `Arc` pointer (every `directional_derivative_operator` built
-    /// from the same workspace shares one `Arc<T>` and thus consults the
-    /// same cache slot per `factor`) plus the factor's value fingerprint.
-    fn cached_jf(&self, factor: &Array2<f64>, cache: &ProjectedFactorCache) -> Arc<Array2<f64>> {
-        let design_id = Arc::as_ptr(&self.kern) as *const () as usize;
-        let key = ProjectedFactorKey::from_factor_view(design_id, factor.view());
-        cache.get_or_insert_with(key, || self.compute_jf(factor))
-    }
-
-    /// Evaluate `tr(F^T B F)` given a precomputed `J · F`. Identical inner
-    /// math to `trace_projected_factor`, but the per-(row, col)
-    /// `jacobian_action(row, F[:, col])` is replaced by a strided read out
-    /// of `jf`.
-    fn trace_projected_factor_with_jf(&self, factor: &Array2<f64>, jf: ArrayView2<'_, f64>) -> f64 {
-        let rank = factor.ncols();
-        let n_rows = self.kern.n_rows();
-        assert_eq!(jf.dim(), (n_rows, K * rank));
-        let direction = self.direction.as_slice();
-
-        deterministic_chunked_sum(n_rows, |chunk_idx| -> f64 {
-            let start = chunk_idx * ARROW_ROW_CHUNK;
-            let end = (start + ARROW_ROW_CHUNK).min(n_rows);
-            let mut chunk_total = 0.0_f64;
-            for row in start..end {
-                let dir_k = self.kern.jacobian_action(row, direction);
-                let third = self
-                    .kern
-                    .row_third_contracted(row, &dir_k)
-                    .expect("row-kernel third contraction should succeed for validated directions");
-                let jf_row = jf.row(row);
-                let jf_slice = jf_row
-                    .to_slice()
-                    .expect("J·F is built standard-layout (row-major)");
-                let mut row_total = 0.0_f64;
-                for k_col in 0..rank {
-                    let mut vec_k = [0.0_f64; K];
-                    for k in 0..K {
-                        vec_k[k] = jf_slice[k * rank + k_col];
-                    }
-                    // (T_r vec_k)^T vec_k — K is a const-generic small int.
-                    let mut quad = 0.0_f64;
-                    for a in 0..K {
-                        let mut t_dot = 0.0_f64;
-                        for b in 0..K {
-                            t_dot += third[a][b] * vec_k[b];
-                        }
-                        quad += vec_k[a] * t_dot;
-                    }
-                    row_total += quad;
-                }
-                chunk_total += row_total;
-            }
-            chunk_total
-        })
-    }
-
-    /// Memory-bounded trace over the operator's [`RowSet`] — the block-tiled
-    /// form of `tr(FᵀBF) = Σ_r w_r Σ_k (Jᵣ·F[:,k])ᵀ Tᵣ (Jᵣ·F[:,k])`, summed over
-    /// the walk positions of `self.rows` with each row's Horvitz–Thompson
-    /// weight `w_r` (1 under `RowSet::All`). Rather than build and cache the
-    /// whole `n × K·rank` projection, it walks contiguous position tiles: each
-    /// tile's `J·F` slice is produced by the same structured BLAS-3 GEMM
-    /// ([`row_set_jacobian_tile`]), consumed immediately by the per-row jet
-    /// contraction, then dropped — so peak memory is one tile
-    /// (≤ [`JF_TILE_BUDGET_BYTES`]) regardless of `n`. Tiles are a multiple of
-    /// [`ARROW_ROW_CHUNK`] and summed in order, so under `RowSet::All` the
-    /// result is associatively identical to the whole-projection
-    /// [`Self::trace_projected_factor_with_jf`].
-    fn trace_projected_factor_tiled(&self, factor: &Array2<f64>) -> f64 {
-        let rank = factor.ncols();
-        let n_walk = self.rows.walk_len(self.kern.n_rows());
-        let direction = self.direction.as_slice();
-        let tile = jf_tile_rows::<K>(rank);
-
-        let mut total = 0.0_f64;
-        let mut tile_start = 0;
-        while tile_start < n_walk {
-            let tile_end = (tile_start + tile).min(n_walk);
-            let b = tile_end - tile_start;
-            let jf =
-                row_set_jacobian_tile(&*self.kern, &self.rows, factor.view(), tile_start, tile_end);
-            assert_eq!(jf.dim(), (b, K * rank), "row-kernel J·F tile shape");
-            total += deterministic_chunked_sum(b, |chunk_idx| -> f64 {
-                let start = chunk_idx * ARROW_ROW_CHUNK;
-                let end = (start + ARROW_ROW_CHUNK).min(b);
-                let mut chunk_total = 0.0_f64;
-                for local in start..end {
-                    let (row, weight) = self.rows.row_at(tile_start + local);
-                    let dir_k = self.kern.jacobian_action(row, direction);
-                    let third = self.kern.row_third_contracted(row, &dir_k).expect(
-                        "row-kernel third contraction should succeed for validated directions",
-                    );
-                    let jf_slice = jf
-                        .row(local)
-                        .to_slice()
-                        .expect("J·F tile is built standard-layout (row-major)");
-                    let mut row_total = 0.0_f64;
-                    for k_col in 0..rank {
-                        let mut vec_k = [0.0_f64; K];
-                        for k in 0..K {
-                            vec_k[k] = jf_slice[k * rank + k_col];
-                        }
-                        let mut quad = 0.0_f64;
-                        for a in 0..K {
-                            let mut t_dot = 0.0_f64;
-                            for b2 in 0..K {
-                                t_dot += third[a][b2] * vec_k[b2];
-                            }
-                            quad += vec_k[a] * t_dot;
-                        }
-                        row_total += quad;
-                    }
-                    chunk_total += weight * row_total;
-                }
-                chunk_total
-            });
-            tile_start = tile_end;
-        }
-        total
+    fn trace_along(&self, gradient: &Array2<f64>) -> f64 {
+        self.direction.iter().zip(gradient).map(|(step, slope)| step * slope).sum()
     }
 }
 
@@ -2207,51 +1980,34 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
         Array1::from_vec(out)
     }
 
-    /// Override: same shape as the first-derivative operator's
-    /// `trace_projected_factor` — amortise the `row_fourth_contracted` jet
-    /// across all rank columns of `F`. See that override for the full rationale;
-    /// the only change is the per-row matrix:
-    /// ```text
-    ///   Tᵣ = row_fourth_contracted(r, Jᵣ·direction_u, Jᵣ·direction_v)
-    /// ```
-    /// computed once per row instead of `rank` times.
+    /// `tr(Fᵀ·B·F) = Σ_r w_r·⟨T_r, (J_r F)(J_r F)ᵀ⟩`: one contraction of the row's fourth
+    /// derivative for all columns of `F`.
     fn trace_projected_factor(&self, factor: &Array2<f64>) -> f64 {
-        assert_eq!(factor.nrows(), self.p);
-        let rank = factor.ncols();
-        let n_rows = self.kern.n_rows();
-        if rank == 0 || n_rows == 0 {
-            return 0.0;
-        }
-        // A subsample walks only its stored rows, weighted, through the tiled
-        // walk; the whole-projection path is the full-data `RowSet::All` form.
-        if !matches!(self.rows, RowSet::All) || jf_projection_exceeds_budget::<K>(n_rows, rank) {
-            return self.trace_projected_factor_tiled(factor);
-        }
-        let jf = self.compute_jf(factor);
-        self.trace_projected_factor_with_jf(factor, jf.view())
-    }
-
-    /// Cached variant — see `RowKernelDirectionalDerivativeOperator::
-    /// trace_projected_factor_cached` for the rationale. Same `J · F`
-    /// projection, same per-(kernel, factor) cache key.
-    fn trace_projected_factor_cached(
-        &self,
-        factor: &Array2<f64>,
-        cache: &ProjectedFactorCache,
-    ) -> f64 {
-        assert_eq!(factor.nrows(), self.p);
-        let rank = factor.ncols();
-        let n_rows = self.kern.n_rows();
-        if rank == 0 || n_rows == 0 {
-            return 0.0;
-        }
-        // A subsample walks only its stored rows, weighted, through the tiled
-        // walk; the whole-projection path is the full-data `RowSet::All` form.
-        if !matches!(self.rows, RowSet::All) || jf_projection_exceeds_budget::<K>(n_rows, rank) {
-            return self.trace_projected_factor_tiled(factor);
-        }
-        let jf = self.cached_jf(factor, cache);
-        self.trace_projected_factor_with_jf(factor, jf.view())
+        let (kern, rows) = (&*self.kern, &self.rows);
+        let directions = Array2::from_shape_fn((self.p, 2), |(i, side)| {
+            if side == 0 { self.direction_u[i] } else { self.direction_v[i] }
+        });
+        let walk = rows.walk_len(kern.n_rows());
+        deterministic_chunked_sum(walk, |chunk| {
+            let start = chunk * ARROW_ROW_CHUNK;
+            let end = (start + ARROW_ROW_CHUNK).min(walk);
+            gam_problem::with_nested_parallel(|| {
+                let grams = row_chunk_grams(kern, rows, factor.view(), start, end);
+                let moved = row_set_jacobian_tile(kern, rows, directions.view(), start, end);
+                let mut sum = 0.0_f64;
+                for (local, gram) in grams.iter().enumerate() {
+                    let step_u: [f64; K] = std::array::from_fn(|a| moved[[local, 2 * a]]);
+                    let step_v: [f64; K] = std::array::from_fn(|a| moved[[local, 2 * a + 1]]);
+                    let fourth = kern
+                        .row_fourth_contracted(rows.row_at(start + local).0, &step_u, &step_v)
+                        .expect("row-kernel fourth contraction should succeed for validated directions");
+                    for (entry, weight) in fourth.as_flattened().iter().zip(gram.as_flattened()) {
+                        sum += entry * weight;
+                    }
+                }
+                sum
+            })
+        })
     }
 
     fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
@@ -2299,139 +2055,6 @@ impl<const K: usize, T: RowKernel<K>> RowKernelSecondDirectionalDerivativeOperat
             |row, [step_u, step_v]| self.kern.row_fourth_contracted(row, step_u, step_v),
         )
         .expect("row-kernel fourth contraction should succeed for validated directions")
-    }
-
-    /// See `RowKernelDirectionalDerivativeOperator::compute_jf`.
-    fn compute_jf(&self, factor: &Array2<f64>) -> Array2<f64> {
-        let n_rows = self.kern.n_rows();
-        let rank = factor.ncols();
-        let stride = K * rank;
-        if n_rows == 0 || rank == 0 {
-            return Array2::<f64>::zeros((n_rows, stride));
-        }
-        let jf = self
-            .kern
-            .jacobian_action_matrix(factor.view())
-            .unwrap_or_else(|| {
-                row_kernel_jacobian_action_matrix_generic(&*self.kern, factor.view())
-            });
-        assert_eq!(jf.dim(), (n_rows, stride));
-        jf
-    }
-
-    fn cached_jf(&self, factor: &Array2<f64>, cache: &ProjectedFactorCache) -> Arc<Array2<f64>> {
-        let design_id = Arc::as_ptr(&self.kern) as *const () as usize;
-        let key = ProjectedFactorKey::from_factor_view(design_id, factor.view());
-        cache.get_or_insert_with(key, || self.compute_jf(factor))
-    }
-
-    fn trace_projected_factor_with_jf(&self, factor: &Array2<f64>, jf: ArrayView2<'_, f64>) -> f64 {
-        let rank = factor.ncols();
-        let n_rows = self.kern.n_rows();
-        assert_eq!(jf.dim(), (n_rows, K * rank));
-        let direction_u = self.direction_u.as_slice();
-        let direction_v = self.direction_v.as_slice();
-
-        deterministic_chunked_sum(n_rows, |chunk_idx| -> f64 {
-            let start = chunk_idx * ARROW_ROW_CHUNK;
-            let end = (start + ARROW_ROW_CHUNK).min(n_rows);
-            let mut chunk_total = 0.0_f64;
-            for row in start..end {
-                let dir_u = self.kern.jacobian_action(row, direction_u);
-                let dir_v = self.kern.jacobian_action(row, direction_v);
-                let fourth = self.kern.row_fourth_contracted(row, &dir_u, &dir_v).expect(
-                    "row-kernel fourth contraction should succeed for validated directions",
-                );
-                let jf_row = jf.row(row);
-                let jf_slice = jf_row
-                    .to_slice()
-                    .expect("J·F is built standard-layout (row-major)");
-                let mut row_total = 0.0_f64;
-                for k_col in 0..rank {
-                    let mut vec_k = [0.0_f64; K];
-                    for k in 0..K {
-                        vec_k[k] = jf_slice[k * rank + k_col];
-                    }
-                    let mut quad = 0.0_f64;
-                    for a in 0..K {
-                        let mut t_dot = 0.0_f64;
-                        for b in 0..K {
-                            t_dot += fourth[a][b] * vec_k[b];
-                        }
-                        quad += vec_k[a] * t_dot;
-                    }
-                    row_total += quad;
-                }
-                chunk_total += row_total;
-            }
-            chunk_total
-        })
-    }
-
-    /// Memory-bounded trace over the operator's [`RowSet`] — second-derivative
-    /// analogue of
-    /// [`RowKernelDirectionalDerivativeOperator::trace_projected_factor_tiled`].
-    /// Walks contiguous position tiles of `self.rows`, producing each tile's
-    /// `J·F` slice by the structured BLAS-3 GEMM ([`row_set_jacobian_tile`])
-    /// and consuming it with the per-row `row_fourth_contracted` jet, scaled by
-    /// the row's Horvitz–Thompson weight, before dropping it. Peak memory one
-    /// tile (≤ [`JF_TILE_BUDGET_BYTES`]); tiles are a multiple of
-    /// [`ARROW_ROW_CHUNK`] and summed in order, so under `RowSet::All` the
-    /// result is associatively identical to the whole-projection
-    /// [`Self::trace_projected_factor_with_jf`].
-    fn trace_projected_factor_tiled(&self, factor: &Array2<f64>) -> f64 {
-        let rank = factor.ncols();
-        let n_walk = self.rows.walk_len(self.kern.n_rows());
-        let direction_u = self.direction_u.as_slice();
-        let direction_v = self.direction_v.as_slice();
-        let tile = jf_tile_rows::<K>(rank);
-
-        let mut total = 0.0_f64;
-        let mut tile_start = 0;
-        while tile_start < n_walk {
-            let tile_end = (tile_start + tile).min(n_walk);
-            let b = tile_end - tile_start;
-            let jf =
-                row_set_jacobian_tile(&*self.kern, &self.rows, factor.view(), tile_start, tile_end);
-            assert_eq!(jf.dim(), (b, K * rank), "row-kernel J·F tile shape");
-            total += deterministic_chunked_sum(b, |chunk_idx| -> f64 {
-                let start = chunk_idx * ARROW_ROW_CHUNK;
-                let end = (start + ARROW_ROW_CHUNK).min(b);
-                let mut chunk_total = 0.0_f64;
-                for local in start..end {
-                    let (row, weight) = self.rows.row_at(tile_start + local);
-                    let dir_u = self.kern.jacobian_action(row, direction_u);
-                    let dir_v = self.kern.jacobian_action(row, direction_v);
-                    let fourth = self.kern.row_fourth_contracted(row, &dir_u, &dir_v).expect(
-                        "row-kernel fourth contraction should succeed for validated directions",
-                    );
-                    let jf_slice = jf
-                        .row(local)
-                        .to_slice()
-                        .expect("J·F tile is built standard-layout (row-major)");
-                    let mut row_total = 0.0_f64;
-                    for k_col in 0..rank {
-                        let mut vec_k = [0.0_f64; K];
-                        for k in 0..K {
-                            vec_k[k] = jf_slice[k * rank + k_col];
-                        }
-                        let mut quad = 0.0_f64;
-                        for a in 0..K {
-                            let mut t_dot = 0.0_f64;
-                            for b2 in 0..K {
-                                t_dot += fourth[a][b2] * vec_k[b2];
-                            }
-                            quad += vec_k[a] * t_dot;
-                        }
-                        row_total += quad;
-                    }
-                    chunk_total += weight * row_total;
-                }
-                chunk_total
-            });
-            tile_start = tile_end;
-        }
-        total
     }
 }
 
@@ -2716,8 +2339,8 @@ mod gram_inner_contraction_tests {
     /// Synthetic K=4 row kernel: dense `(n × p)` design `X` per primary scalar
     /// (so each row's Jacobian is a sparse-style stack of K row vectors) and one
     /// quartic [`gam_math::jet_tower::RowProgram`] supplying every calculus
-    /// channel. Used only to exercise `trace_projected_factor_with_jf` against
-    /// an independent reference contraction loop.
+    /// channel. The operators' traces are compared with an independent contraction
+    /// loop over it.
     struct SyntheticKernel {
         n: usize,
         p: usize,
@@ -2936,8 +2559,7 @@ mod gram_inner_contraction_tests {
     }
 
     /// Independent reference: per-row, per-column bilinear-of-K-vector form,
-    /// matching the pre-Gram code path. Locks the optimised
-    /// `trace_projected_factor_with_jf` against the original contraction.
+    /// without a gram or a chunk. Locks the operators' traces to the plain contraction.
     fn reference_trace_first<const K: usize>(
         kern: &impl RowKernel<K>,
         direction: &[f64],
@@ -3132,6 +2754,34 @@ mod gram_inner_contraction_tests {
                     rel < 1e-10,
                     "{order}-derivative {path} subsample trace drifted from its dense form: \
                      rel={rel:.3e} got={got} dense={reference}",
+                );
+            }
+        }
+    }
+
+    /// The operators of one kernel read their traces from one cached vector. Every direction gets
+    /// its own trace from it, and a weighted subsample does not read the vector of all rows.
+    #[test]
+    fn first_order_traces_share_one_vector_across_directions_4580() {
+        let (n, p) = (300, 9);
+        let kern = Arc::new(SyntheticKernel::new(n, p, 0x4582));
+        let factor = Array2::from_shape_fn((p, 5), |(i, j)| ((i * 3 + j * 7 + 2) % 19) as f64 / 19.0 - 0.4);
+        let cache = ProjectedFactorCache::default();
+        for rows in [RowSet::All, crate::test_support::row_set_overrides::weighted_subsample(n)] {
+            for shift in 0..3 {
+                let operator = RowKernelDirectionalDerivativeOperator {
+                    kern: Arc::clone(&kern),
+                    direction: (0..p).map(|i| ((i * 5 + shift) % 11) as f64 / 11.0 - 0.3).collect(),
+                    p,
+                    rows: rows.clone(),
+                };
+                let dense = HyperOperator::to_dense(&operator);
+                let expected = factor.t().dot(&dense.dot(&factor)).diag().sum();
+                let got = operator.trace_projected_factor_cached(&factor, &cache);
+                assert!(expected.abs() > 1e-9, "an empty trace checks nothing");
+                assert!(
+                    (got - expected).abs() <= 1e-10 * expected.abs(),
+                    "direction {shift}: {got} against the dense form's {expected}"
                 );
             }
         }

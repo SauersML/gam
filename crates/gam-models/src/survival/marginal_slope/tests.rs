@@ -5352,9 +5352,7 @@ fn rigid_survival_all_axes_tensor_pullback_is_accurate_and_width_invariant_2337(
     // The ten-Gram assembly this pullback replaced, per axis a:
     // Σ_{α≤β} sym_{αβ}(J_αᵀ diag(Σ_γ T[α][β][γ] J_γ[:,a]) J_β).
     let identity = Array2::<f64>::eye(p);
-    let packed = kernel
-        .jacobian_action_matrix(identity.view())
-        .expect("dense J·I projection");
+    let packed = kernel.jacobian_action_matrix_rows(identity.view(), 0, n);
     let blocks: [Array2<f64>; 4] =
         std::array::from_fn(|primary| packed.slice(s![.., primary * p..(primary + 1) * p]).to_owned());
     let former: Vec<Array2<f64>> = (0..p)
