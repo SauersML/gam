@@ -174,7 +174,7 @@ impl<'a> DrawReplay<'a> {
                 "posterior draw {draw} coefficient {coefficient} is non-finite: {value}"
             ));
         }
-        require_feasible(fit, draws)?;
+        require_feasible(model, fit, draws)?;
         let inputs = RowInputs::new(model, table, col_map, &PredictOptions::default())?;
         // The predictor is rebuilt for every draw from the coefficient blocks alone, so a replica
         // drops the matrices of the fit, and the penalty record that `model` is checked against here.
@@ -255,18 +255,25 @@ fn set_coefficients(fit: &mut UnifiedFitResult, draw: ArrayView1<'_, f64>) {
     }
 }
 
-/// Refuses a draw outside the fitted cone, whose curve the model cannot produce. A monotone link
-/// warp's `β_w ≥ 0` is part of the model, so it holds for a fit that kept no constrained posterior
-/// too (gam#2536).
-fn require_feasible(fit: &UnifiedFitResult, draws: ArrayView2<'_, f64>) -> Result<(), String> {
+/// Refuses a draw outside the fitted cone, whose curve the model cannot produce. That a learned link
+/// never falls is part of the model, so it holds for a fit that kept no constrained posterior too
+/// (gam#2536).
+fn require_feasible(
+    model: &FittedModel,
+    fit: &UnifiedFitResult,
+    draws: ArrayView2<'_, f64>,
+) -> Result<(), String> {
     let mut start = 0;
     for block in &fit.blocks {
         let end = start + block.beta.len();
         if block.role == BlockRole::LinkWiggle {
-            require_nonnegative(
-                draws.slice(s![.., start..end]),
-                ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
-            )?;
+            let link = model
+                .saved_link_wiggle()
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "the fit has a link block, but the model saved no link".to_string())?;
+            let cone = link.never_falling().map_err(|error| error.to_string())?.canonicalized()?;
+            let slack = draws.slice(s![.., start..end]).dot(&cone.a.t()) - &cone.b;
+            require_nonnegative(slack.view(), ACTIVE_SET_PRIMAL_FEASIBILITY_TOL)?;
         }
         start = end;
     }
@@ -347,6 +354,7 @@ mod tests {
     use gam_models::inference::model_payload_builders::fit_formula_to_payload;
     use gam_problem::LinearInequalityConstraints;
     use gam_solve::constrained_posterior::ConstrainedPosteriorGeometry;
+    use gam_terms::basis::BasisOptions;
     use ndarray::{Array1, array};
 
     fn table(rows: usize, response: impl Fn(f64, usize) -> f64) -> EncodedDataset {
@@ -437,6 +445,57 @@ mod tests {
             let error = predict_posterior_draws(&model, table, short).expect_err("short draws");
             assert!(error.contains("draws must come from the fitted model"), "{error}");
         }
+    }
+
+    /// gam#4630: a learned link may have negative coefficients, and every draw reads it at its own
+    /// index. Only a draw whose link would fall is refused.
+    #[test]
+    fn a_learned_link_is_read_at_each_draws_own_index() {
+        init_parallelism();
+        let table = table(120, |x, row| {
+            f64::from(4.0 * x - 2.0 + 1.5 * (2.3 * row as f64).sin() > 0.0)
+        });
+        let config = FitConfig {
+            family: Some("binomial".to_string()),
+            link: Some("flexible(logit)".to_string()),
+            ..FitConfig::default()
+        };
+        let payload =
+            fit_formula_to_payload("y ~ x".to_string(), &table, &config).expect("flexible fit");
+        let model = FittedModel::from_payload(payload);
+        let fit = saved_fit_result(&model).expect("fit");
+        let link = model.saved_link_wiggle().expect("a saved link").expect("a learned link");
+        let cone = link.never_falling().expect("rows").canonicalized().expect("unit rows");
+        let room = cone.b.iter().fold(f64::INFINITY, |room, &bound| room.min(-bound));
+        assert!(room > 0.0, "the uncorrected link is not inside its own cone");
+        let (index_width, width) = (fit.blocks[0].beta.len(), link.beta.len());
+        // Half as long as the way to the nearest wall, with both signs.
+        let bend = Array1::from_shape_fn(width, |column| {
+            [-0.5, 0.5][column % 2] * room / (width as f64).sqrt()
+        });
+        let mut draws = Array2::<f64>::zeros((4, fit.beta.len()));
+        for (draw, mut row) in draws.outer_iter_mut().enumerate() {
+            let stretch = [1.0, 1.4][draw / 2];
+            row.slice_mut(s![..index_width]).assign(&(&fit.blocks[0].beta * stretch));
+            if draw % 2 == 1 {
+                row.slice_mut(s![index_width..]).assign(&bend);
+            }
+        }
+        let eta = predict_posterior_draws(&model, &table, draws.view()).expect("draws").eta;
+        for draw in [0, 2] {
+            let index = eta.row(draw).to_owned();
+            let basis = link.constrained_basis(&index, BasisOptions::value()).expect("a basis");
+            let wanted = &index + &basis.dot(&bend);
+            assert!(wanted != index, "the correction changes nothing, so the test shows nothing");
+            for (row, (found, wanted)) in eta.row(draw + 1).iter().zip(&wanted).enumerate() {
+                let error = (found - wanted).abs();
+                assert!(error <= 1.0e-12 * wanted.abs().max(1.0), "draw {draw} row {row}: {error:.3e}");
+            }
+        }
+        let falling = &cone.a.row(0) * (4.0 * cone.b[0]);
+        draws.slice_mut(s![3, index_width..]).assign(&falling);
+        let error = predict_posterior_draws(&model, &table, draws.view()).expect_err("a falling link");
+        assert!(error.contains("violates fitted inequality row 0"), "{error}");
     }
 
     #[test]
