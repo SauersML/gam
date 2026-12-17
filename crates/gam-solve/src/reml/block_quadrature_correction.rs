@@ -15,15 +15,6 @@
 use super::*;
 use ndarray::ShapeBuilder;
 
-/// The move of a curve below which two fits are the same fit: a share of the
-/// mean posterior variance of the curve. A fit that stays short of another by
-/// this move adds it to its mean squared error: `√1.02 − 1 = 1 %` in root mean
-/// square, and `1.96·φ(1.96)·0.02 = 0.23` points of a 95 % interval's coverage.
-/// Where a shift of the strengths makes the move, it also changes the posterior
-/// variance itself, to first order in the shift where the move is second: by
-/// 5 to 7 % for one smooth at its optimum, 0.6 to 0.8 points of coverage.
-const NEGLIGIBLE_MOVE: f64 = 0.02;
-
 impl<'a> RemlState<'a> {
     /// Adaptive, block-local Laplace-to-sampling fallback for the inner
     /// marginalization loop (issue #784).
@@ -227,14 +218,8 @@ impl<'a> RemlState<'a> {
     /// verdict and, when it engages, the order search that latches the block,
     /// exactly as a first admission does (#2748).
     ///
-    /// An engaged correction is then admitted only if it moves the curve by more
-    /// than [`NEGLIGIBLE_MOVE`] ([`Self::block_correction_move`]). Below that the
-    /// corrected search would return the curve it starts from, so only the
-    /// published criterion adds it ([`Self::negligible_block_correction`]): the
-    /// criteria of two models compare whichever way each was decided.
-    ///
-    /// `optimum` is the search's result at `rho`. Its certificate gives the
-    /// value resolution there — `band_f`, the error the evaluated `V` already carries
+    /// `certified_value_band` is the certificate's own value resolution at
+    /// `rho` — `band_f`, the error the evaluated `V` already carries there
     /// ([`CriterionErrorBound::value_band`](crate::model_types::CriterionErrorBound)).
     /// It is the ORDER TARGET the block's Gauss–Hermite rules are selected
     /// against (#3004): resolving `Δ_b` finer than the value the certificate can
@@ -250,7 +235,7 @@ impl<'a> RemlState<'a> {
     pub(crate) fn decide_block_correction_admission(
         &self,
         rho: &Array1<f64>,
-        optimum: &crate::rho_optimizer::OuterResult,
+        certified_value_band: Option<f64>,
     ) -> Result<bool, EstimationError> {
         // A family the correction never applies to has its decision without an
         // evaluation: the verdict below would only reach the same decline, after
@@ -265,12 +250,7 @@ impl<'a> RemlState<'a> {
             .block_correction_value_band
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            optimum
-                .criterion_certificate
-                .as_ref()
-                .and_then(|certificate| certificate.criterion_error)
-                .map(|error| error.value_band)
-                .filter(|band| band.is_finite() && *band > 0.0);
+            certified_value_band.filter(|band| band.is_finite() && *band > 0.0);
         *self.block_correction_decision_guard() = BlockCorrectionDecision::DecidingAtOptimum;
         // Every cached evaluation priced the Laplace criterion, and the decision
         // is taken at the terminal inner mode, not a capped screening one.
@@ -282,99 +262,7 @@ impl<'a> RemlState<'a> {
         if *decision == BlockCorrectionDecision::DecidingAtOptimum {
             *decision = BlockCorrectionDecision::DeclinedAtOptimum;
         }
-        let engaged = *decision == BlockCorrectionDecision::AdmittedAtOptimum;
-        drop(decision);
-        if !engaged {
-            return Ok(false);
-        }
-        let effect = self.block_correction_move(rho, optimum)?;
-        log::debug!(
-            "[#784] the block-local correction moves the curve by {:.4e} of its posterior variance",
-            effect.map_or(f64::NAN, |(moved, _)| moved),
-        );
-        let Some((_, negligible)) = effect.filter(|(moved, _)| *moved <= NEGLIGIBLE_MOVE) else {
-            return Ok(true);
-        };
-        self.block_correction_admission
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        *self
-            .block_correction_axis_orders
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self.block_correction_decision_guard() =
-            BlockCorrectionDecision::NegligibleAtOptimum(negligible);
-        self.reset_outer_seed_state();
-        Ok(false)
-    }
-
-    /// The correction the search did not have to follow, which the published
-    /// criterion adds.
-    pub(crate) fn negligible_block_correction(&self) -> Option<NegligibleBlockCorrection> {
-        if let BlockCorrectionDecision::NegligibleAtOptimum(correction) =
-            *self.block_correction_decision_guard()
-        {
-            Some(correction)
-        } else {
-            None
-        }
-    }
-
-    /// How far the engaged correction moves the curve from the Laplace
-    /// `optimum` at `rho`, as a share of its posterior variance:
-    /// `δβᵀHδβ / edf`, with `δβ = −H⁻¹ Σ_k δρ_k λ_k S_k β̂` for the first-order
-    /// shift `δρ` of the optimum, `V_ρρ δρ = −∂_ρ(−Δ_b)`, off the coordinates the
-    /// certificate railed. With it, what the criterion carries if that is
-    /// negligible. `None` where a curvature is not positive definite, so it
-    /// resolves no shift.
-    fn block_correction_move(
-        &self,
-        rho: &Array1<f64>,
-        optimum: &crate::rho_optimizer::OuterResult,
-    ) -> Result<Option<(f64, NegligibleBlockCorrection)>, EstimationError> {
-        let railed = optimum
-            .criterion_certificate
-            .as_ref()
-            .map_or(&[][..], |certificate| &certificate.lambdas_railed);
-        let free: Vec<usize> = (0..rho.len()).filter(|k| !railed.contains(k)).collect();
-        let Some(entry) =
-            super::rho_key::sanitized_rhokey(rho).and_then(|key| self.block_corrections.at(&key))
-        else {
-            return Ok(None);
-        };
-        let mut correction = NegligibleBlockCorrection {
-            cost: entry.terms.value,
-            decrease_left: 0.0,
-            error: entry.quadrature_error,
-        };
-        if free.is_empty() {
-            return Ok(Some((0.0, correction)));
-        }
-        let (Some(gradient), Some(curvature)) =
-            (entry.terms.gradient.as_ref(), optimum.final_hessian.as_ref())
-        else {
-            return Ok(None);
-        };
-        let gradient = gradient.select(Axis(0), &free);
-        let curvature = curvature.select(Axis(0), &free).select(Axis(1), &free);
-        let Ok(curvature) = curvature.cholesky(Side::Lower) else {
-            return Ok(None);
-        };
-        let shift = curvature.solvevec(&gradient);
-        correction.decrease_left = gradient.dot(&shift);
-
-        let bundle = self.obtain_eval_bundle(rho)?;
-        let mode = bundle.pirls_result.as_ref();
-        let Ok(hessian) = self.objective_innerhessian(rho)?.cholesky(Side::Lower) else {
-            return Ok(None);
-        };
-        let scores =
-            bundle.canonical_penalty_scores_at_mode(&mode.reparam_result.canonical_transformed)?;
-        let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
-        let mut force = Array1::<f64>::zeros(mode.beta_transformed.len());
-        for (&k, shift) in free.iter().zip(&shift) {
-            force.scaled_add(lambdas[k] * shift, &scores[k]);
-        }
-        Ok(Some((force.dot(&hessian.solvevec(&force)) / mode.edf, correction)))
+        Ok(*decision == BlockCorrectionDecision::AdmittedAtOptimum)
     }
 
     /// Why the correction never applies to this fit's likelihood, if it never
@@ -447,12 +335,10 @@ impl<'a> RemlState<'a> {
         };
 
         // A search deciding at its optimum prices the Laplace criterion until
-        // then, and a correction left out there stays out for the fit.
+        // then, and a correction declined there stays declined for the fit.
         if matches!(
             *self.block_correction_decision_guard(),
-            BlockCorrectionDecision::DeferredToOptimum
-                | BlockCorrectionDecision::DeclinedAtOptimum
-                | BlockCorrectionDecision::NegligibleAtOptimum(_)
+            BlockCorrectionDecision::DeferredToOptimum | BlockCorrectionDecision::DeclinedAtOptimum
         ) {
             return Ok((zero(), 0.0));
         }
@@ -2554,12 +2440,6 @@ impl BlockCorrectionStore {
                     && entry.laplace.agrees_with(laplace)
             })
             .cloned()
-    }
-
-    /// The correction last held at `rho`.
-    fn at(&self, rho: &[u64]) -> Option<BlockCorrectionEntry> {
-        let held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        held.as_ref()?.1.get(rho).cloned()
     }
 
     fn insert(&self, problem: InnerProblemIdentity, rho: Vec<u64>, entry: BlockCorrectionEntry) {

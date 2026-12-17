@@ -110,12 +110,6 @@
   a row at a linear predictor of -326 has a probability of 1e-142, and its derivatives were formed
   through the cube of its inverse variance, which overflows. They are now divided without that cube.
 
-- **Fits of yes/no and count data no longer search twice for the same curve** (gam#784, gam#4595).
-  Where few rows make the posterior skewed, the smoothing search used to be repeated under a
-  corrected criterion. That second search now runs only if the correction moves the curve by more
-  than 2 % of its posterior variance. Otherwise the correction is added once to the reported
-  criterion.
-
 - **A Gaussian fit with rows of weight zero is judged on the rows that count.** Two proofs about the
   ends of the smoothing range counted every row, while the criterion counts only those with a
   positive weight. A fit could be certified at no smoothing although the criterion falls away from
