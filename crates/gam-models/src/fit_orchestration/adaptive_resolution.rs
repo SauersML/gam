@@ -71,15 +71,25 @@ pub(super) fn fit_at_certified_resolution(
     });
     let mut notes = FitNotes::default();
     let mut smaller: Vec<(FitConfig, FormulaFitResult)> = Vec::new();
-    while let Some(larger) =
-        certified_refinement(formula, data, &config, &current, &mut open, &mut notes)?
-    {
+    loop {
+        if standard_result(&current).is_some_and(grows_by_degree) {
+            current.check_bases(data);
+        }
+        let larger = certified_refinement(formula, data, &config, &current, &mut open, &mut notes)?;
+        let Some(larger) = larger else {
+            break;
+        };
         smaller.push((config, current));
         (config, current) = larger;
     }
     loop {
         match complete_fit(formula, data, &config, current) {
             Ok(mut fitted) => {
+                fitted.check_bases(data);
+                let coarse = standard_result(&fitted).map_or_else(Vec::new, |standard| {
+                    crate::fit_orchestration::drivers::basis_adequacy_notes(&standard.basis_adequacy)
+                });
+                fitted.inference_notes.advisories.extend(coarse);
                 // Advisories, because the basis returned is smaller than the
                 // one the loop proposed.
                 fitted.inference_notes.advisories.append(&mut notes.advisories);
@@ -98,6 +108,14 @@ pub(super) fn fit_at_certified_resolution(
             }
         }
     }
+}
+
+/// Whether a smooth of `fit` is sized by its harmonic degree. It grows by as many directions as
+/// the basis check finds in its residuals.
+fn grows_by_degree(fit: &StandardFitResult) -> bool {
+    let sizes = fit.adaptive_bases.iter().flatten();
+    let mut sizes = sizes.filter_map(gam_terms::smooth::adaptive_resolution_of);
+    sizes.any(|size| matches!(size, AdaptiveResolution::HarmonicDegree(_)))
 }
 
 /// The complete fit at the size and strengths `evidence` settled on, which is
