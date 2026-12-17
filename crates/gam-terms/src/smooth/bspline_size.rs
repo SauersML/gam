@@ -49,6 +49,9 @@ pub struct NeededSize {
     pub internal_knots: usize,
     /// `ln λ` of the penalty `λ∫(f″)²`, not finite where no size has an evidence.
     pub log_strength: f64,
+    /// Whether the data or the evidence of the sizes decide it. They do not where
+    /// rounding moves that evidence by a whole degree of freedom.
+    pub certified: bool,
 }
 
 /// The internal knots `basis` needs for `data`, at least those it has: the
@@ -107,17 +110,39 @@ pub fn needed_internal_knots(
             let knots = automatic_knot_vector(x.view(), size, *placement, spec.degree)?;
             let model = SizeModel::new(&x, &data, &knots, spec.degree, &ends)?;
             let best = model.best_evidence();
-            Ok(best.map(|best| (best, model.resolution(), data.is_met_by(best.misfit))))
+            let scored = |best: Evidence| {
+                let clear = model.rounding(best.rho) < 1.0;
+                (best, model.resolution(), data.is_met_by(best.misfit), clear)
+            };
+            Ok(best.map(scored))
         })
-        .collect::<Result<Vec<_>, BasisError>>()?;
-    // The first size without a finite evidence ends the chain.
-    let scored = || optima.iter().map_while(|&optimum| optimum);
-    let bars = scored().map(|(best, resolution, _)| best.value + resolution);
+        .collect::<Vec<Result<_, BasisError>>>();
+    let mut scored = Vec::with_capacity(sizes.len());
+    let mut all_compared = true;
+    for optimum in optima {
+        match optimum {
+            Ok(Some(optimum)) => scored.push(optimum),
+            // Without a finite evidence the larger sizes are not known to be no better.
+            Ok(None) => {
+                all_compared = false;
+                break;
+            }
+            Err(error) if scored.is_empty() => return Err(error),
+            // The chain ends with the largest size these rows can carry.
+            Err(_) => break,
+        }
+    }
+    let bars = scored.iter().map(|(best, resolution, ..)| best.value + resolution);
     let bar = bars.fold(f64::INFINITY, f64::min);
-    let enough = scored().zip(&sizes).find(|((best, _, met), _)| *met || best.value <= bar);
-    let (internal_knots, log_strength) =
-        enough.map_or((sizes[0], f64::NAN), |((best, ..), &size)| (size, best.rho));
-    Ok(Some(NeededSize { internal_knots, log_strength }))
+    let enough = |(best, _, met, _): &(Evidence, f64, bool, bool)| *met || best.value <= bar;
+    Ok(Some(match scored.iter().position(enough) {
+        Some(at) => NeededSize {
+            internal_knots: sizes[at],
+            log_strength: scored[at].0.rho,
+            certified: scored[at].2 || (all_compared && scored[at].3),
+        },
+        None => NeededSize { internal_knots: sizes[0], log_strength: f64::NAN, certified: false },
+    }))
 }
 
 /// What the conditions at the ends leave of the coefficients. On knots repeated
@@ -298,6 +323,8 @@ struct SizeModel {
     domain: (f64, f64),
     /// The `ρ` at which the rounding of the data's rows is as large as the penalty.
     hidden: f64,
+    /// What that rounding is beside the least that the rows say about a straight line.
+    loose: f64,
     /// `ln|ZᵀZ| − ln|S|₊` for the coefficients `Z` of the straight lines the ends
     /// allow: a flat prior on the line itself, whatever basis carries it, which
     /// makes sizes comparable. With `S₋` the penalty without as many of its last
@@ -378,7 +405,16 @@ impl SizeModel {
         // The rotations keep each row up to its own rounding. That of a heavy row reaches
         // directions which only the penalty holds, and moves the penalty's trace by up to
         // `2γ exp(½(outweighed − ρ))`. At `hidden` this is one.
-        let hidden = outweighed + 2.0 * (2.0 * accumulation_growth(size)).ln();
+        let grown = 2.0 * accumulation_growth(size);
+        let hidden = outweighed + 2.0 * grown.ln();
+        let mean = data.weights.dot(x) / data.weights.sum();
+        let spread: f64 =
+            x.iter().zip(data.weights).map(|(x, weight)| weight * (x - mean).powi(2)).sum();
+        let loose = if ends.lines == 2 {
+            grown * range * (data.weights.sum() / spread).sqrt()
+        } else {
+            0.0
+        };
         let last_step = (knots[free + degree - 1] - knots[free - 1]) / degree as f64;
         let lines = if ends.lines == 2 { 2.0 * last_step.ln() } else { 0.0 };
         Ok(Self {
@@ -391,6 +427,7 @@ impl SizeModel {
                 outweighed - log_gradient_resolution(),
             ),
             hidden,
+            loose,
             normalizer: lines - bending.log_det(size - ends.lines),
             bending,
         })
@@ -451,7 +488,7 @@ impl SizeModel {
 
     /// The most by which rounding moves [`Evidence::penalized`] at `rho`.
     fn rounding(&self, rho: f64) -> f64 {
-        (0.5 * (self.hidden - rho)).exp()
+        (0.5 * (self.hidden - rho)).exp() + self.loose
     }
 
     /// The evidence at its least value over `ρ`, to within the resolution.
@@ -691,6 +728,44 @@ mod tests {
                 assert!(found <= least + model.resolution(), "{found} above {least}");
             }
         }
+    }
+
+    /// One far row stretches the range, and nine tenths of the functions see nothing. The
+    /// more rows, the finer the resolution: what keeps the search short is that the bounds
+    /// follow the slope, not that they are finite.
+    #[test]
+    fn the_search_stays_short_beside_many_empty_functions() {
+        for rows in [6_000, 100_000] {
+            let mut x = covariate(rows);
+            x[rows - 1] = 10.0;
+            let response = Array1::from_shape_fn(rows, |i| tone(20.0 * x[i]) + noise(i));
+            let weights = Array1::ones(rows);
+            let data =
+                WorkingData { response: response.view(), weights: weights.view(), scale: None };
+            for size in [79, 639] {
+                let (points, _) = model(&x, &data, size).search().expect("an evidence");
+                eprintln!("{rows} rows, {size} knots: {} places", points.len());
+                assert!(points.len() < 2000, "{rows} rows, {size} knots: {}", points.len());
+            }
+        }
+    }
+
+    /// Rows that all weigh nothing but one do not even place a straight line. No size is
+    /// certified then, and with a second such row far away every size is.
+    #[test]
+    fn a_size_is_certified_only_where_the_rows_place_a_line() {
+        let x = covariate(50);
+        let response = x.mapv(|x| 1.0 + x);
+        let certified = |heavy: &[usize]| {
+            let weights = Array1::from_shape_fn(50, |i| f64::from(heavy.contains(&i)));
+            let data =
+                WorkingData { response: response.view(), weights: weights.view(), scale: Some(1.0) };
+            let values = x.view().insert_axis(Axis(1));
+            let needed = needed_internal_knots(&uniform_basis(), values, 40, &data);
+            needed.expect("a valid basis").expect("a basis it covers").certified
+        };
+        assert!(!certified(&[25]));
+        assert!(certified(&[5, 40]));
     }
 
     fn uniform_basis() -> SmoothBasisSpec {
