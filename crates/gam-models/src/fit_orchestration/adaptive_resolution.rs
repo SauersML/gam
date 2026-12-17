@@ -342,6 +342,23 @@ fn partial_response(result: &StandardFitResult, term: usize) -> Option<(Array1<f
     Some((result.design.design.apply(&own) + missed, misfit))
 }
 
+/// The scale that the working weights leave out.
+///
+/// An estimated one still holds the signal that this basis is too small for, so every size
+/// profiles its own. The weights' own estimate is a constant factor. Counts often vary more than
+/// a Poisson law says. Held at one, larger sizes would follow that excess as if it were the curve.
+fn working_scale(result: &StandardFitResult) -> gam_terms::smooth::Scale {
+    use gam_terms::smooth::Scale;
+    let family = result.fit.likelihood_family.as_ref().map(|family| &family.response);
+    if result.fit.likelihood_scale.wald_scale_is_estimated() {
+        Scale::PROFILED
+    } else if matches!(family, Some(ResponseFamily::Poisson)) {
+        Scale::at_least(1.0)
+    } else {
+        Scale::known(1.0)
+    }
+}
+
 fn working_data<'a>(
     result: &'a StandardFitResult,
     response: &'a Array1<f64>,
@@ -350,9 +367,7 @@ fn working_data<'a>(
     Some(gam_terms::smooth::WorkingData {
         response: response.view(),
         weights: mode.solveweights.view(),
-        // An estimated scale still holds the signal that this basis is too small for, so
-        // every size profiles its own. The weights' own estimate is a constant factor.
-        scale: (!result.fit.likelihood_scale.wald_scale_is_estimated()).then_some(1.0),
+        scale: working_scale(result),
     })
 }
 
@@ -1213,6 +1228,39 @@ mod adaptive_spatial_resolution_tests {
         let start = refit_start(fit, &[refinement]).expect("strengths");
         assert_eq!((start.len(), start[0]), (3, strength), "{start:?}");
         assert!(start[1..].iter().all(|&spread| spread != strength), "{start:?}");
+    }
+
+    /// Counts that vary more than a Poisson law says ask for no larger basis, and a wave that the
+    /// first one misses still gets the size that carries it.
+    #[test]
+    fn extra_variance_of_counts_asks_for_no_refit() {
+        let asked = |waves: f64| {
+            let rows = (0..1500).map(|i| {
+                let x = (f64::from(i) + 0.5) / 1500.0;
+                let mean = (1.5 + (std::f64::consts::TAU * waves * x).sin()).exp();
+                let turn = (0.618_033_988_749_895 * f64::from(i * i)).fract();
+                // The factor has mean one, and the counts about four times the Poisson variance.
+                let y = (mean * 3.0 * turn * turn).round();
+                StringRecord::from(vec![y.to_string(), x.to_string()])
+            });
+            let headers = ["y", "x"].map(String::from).to_vec();
+            let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
+                .expect("encode the counts");
+            let config = FitConfig {
+                family: Some("poisson".to_string()),
+                adaptive_resolution: Some(Vec::new()),
+                evidence_only: true,
+                ..FitConfig::default()
+            };
+            let outcome = fit_once("y ~ s(x)", &data, &config).expect("the counts fit");
+            let fit = standard_result(&outcome).expect("a standard fit");
+            let found = adaptive_refinements(fit, &data, &mut [usize::MAX], &mut Vec::new());
+            let found = found.expect("a matching term list");
+            found.first().and_then(|refinement| refinement.proposed.scalar())
+        };
+        assert_eq!(asked(1.0), None);
+        let size = asked(12.0);
+        assert!(size.is_some_and(|size| (20..=140).contains(&size)), "{size:?}");
     }
 
     /// The ridge of a harmonic sphere holds every coefficient, so it shapes the curve. The score

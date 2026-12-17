@@ -21,6 +21,10 @@
   those of B-splines were, and the model is refitted at the size that wins. A smooth whose ridge
   shapes the curve too, such as the harmonic sphere, is still refitted at each size, and so is an
   `sz` smooth.
+- **Counts that vary more than a Poisson law says ask for no larger smooth.** The score that sizes a
+  default smooth held the variance of counts at their mean, so what they vary beyond that looked like
+  curve and the largest size won. Each size now estimates it, and never takes less than the mean. The
+  fit itself still is a Poisson fit: `family="negative-binomial"` models the extra variance.
 - **The p-values in a fit with `noise_formula` are read from the expected information.** The test of a
   smooth read the observed curvature of the mean and the noise together. Without its penalties that
   need not be a covariance, and such a row had no p-value (`indefinite_curvature`). The mean and the
