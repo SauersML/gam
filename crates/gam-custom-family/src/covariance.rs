@@ -1429,8 +1429,9 @@ mod required_covariance_tests {
             (reported[0] - mean).abs() <= 1e-9 && (reported[1] - 0.5).abs() <= 1e-14,
             "E[β] = ({mean}, 0.5), got {reported:?}"
         );
-        // The multiplier alone: an exponential of mean and spread 1/100.
-        assert!((mean - 0.01).abs() <= 1e-5 && (variance.sqrt() - 0.01).abs() <= 1.1e-5, "{mean}, {variance:e}");
+        // The multiplier alone is an exponential of mean and spread 1/100. The raised curvature is a
+        // thousandth of 100², a third of the moments' accuracy, and moves them by 0.2 % and 0.3 %.
+        assert!((mean - 0.01).abs() <= 2e-5 && (variance.sqrt() - 0.01).abs() <= 3e-5, "{mean}, {variance:e}");
         let covariance = assembly
             .covariance_conditional
             .as_ref()
