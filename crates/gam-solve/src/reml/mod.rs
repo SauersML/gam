@@ -5178,7 +5178,6 @@ pub(crate) struct RemlArena {
     /// observability: it never feeds back into the optimization and changes no
     /// fitted value.
     pub(crate) inner_pirls_solve_count: AtomicU64,
-    pub(crate) lastgradient_used_stochastic_fallback: AtomicBool,
 }
 
 impl RemlArena {
@@ -5186,7 +5185,6 @@ impl RemlArena {
         Self {
             cost_eval_count: RwLock::new(0),
             inner_pirls_solve_count: AtomicU64::new(0),
-            lastgradient_used_stochastic_fallback: AtomicBool::new(false),
         }
     }
 }

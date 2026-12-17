@@ -100,7 +100,7 @@ class PosteriorSamples:
     @property
     def shape(self) -> tuple[int, int]: return (self.n_draws, self.n_coeffs)
     def __len__(self) -> int: return self.n_draws
-    def __iter__(self) -> Iterator[Any]: return iter(self.samples)
+    def __iter__(self) -> Iterator[Any]: yield from self.samples
 
     def __getitem__(self, key: Any) -> Any:
         try:

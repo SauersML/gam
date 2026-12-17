@@ -842,7 +842,7 @@ impl<'a> RemlState<'a> {
             // The partition is adapted once, at admission, and latched: every later ρ
             // integrates on the same cells in the oriented standardized axis, so the
             // criterion is one rule's value and its channels are that rule's gradient.
-            // A truncated axis (a positive-domain link) keeps the Gauss–Hermite rule,
+            // A truncated axis (a link defined on one side of zero) keeps the Gauss–Hermite rule,
             // whose truncated-normal transport integrates exactly to the cut; the
             // composite rule would meet the cut as infeasible nodes.
             let latched_piece = latched_quadrature.as_ref().map(|latch| &latch.pieces[k]);
