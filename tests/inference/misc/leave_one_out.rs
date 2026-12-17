@@ -14,7 +14,7 @@ use gam::smooth::build_term_collection_design;
 use gam::test_support::rng::{Distributions, TestRng};
 use gam::types::LikelihoodScaleMetadata as Scale;
 use gam_math::special::logistic;
-use ndarray::{Array1, s};
+use ndarray::{Array1, Array2, s};
 use statrs::function::gamma::ln_gamma;
 use std::f64::consts::TAU;
 
@@ -23,13 +23,32 @@ fn design(model: &FittedModel, data: &EncodedDataset) -> DesignMatrix {
     build_term_collection_design(data.values.view(), terms).expect("the design").design
 }
 
-/// The first linear predictor of `model` at every row of `data`.
-fn leading(model: &FittedModel, data: &EncodedDataset) -> Array1<f64> {
+/// What each linear predictor of `model` adds to the index of a row, one column per predictor. The
+/// index is the first one, or the value of a transformation at the row's response. The responses
+/// place the knots of a transformation, so its linear predictors mean something else in every fit,
+/// and only their sum can be compared.
+fn shares(model: &FittedModel, data: &EncodedDataset) -> Array2<f64> {
+    match &model.transformation_chart {
+        Some(chart) => {
+            let response = data.values.column(data.column_map()["y"]);
+            chart.bases_at(response).expect("the basis at the responses").0
+        }
+        None => Array2::ones((data.values.nrows(), 1)),
+    }
+}
+
+/// The index of `model` at every row of `data`.
+fn index(model: &FittedModel, data: &EncodedDataset) -> Array1<f64> {
     let design = design(model, data);
     let beta = &model.fit_result.as_ref().expect("a saved fit").beta;
-    let eta = design.dot(&beta.slice(s![..design.ncols()]).to_owned());
     // Only a marginal-slope model has a baseline.
-    eta + model.marginal_baseline.unwrap_or(0.0)
+    let baseline = model.marginal_baseline.unwrap_or(0.0);
+    let mut index = Array1::from_elem(data.values.nrows(), baseline);
+    for (k, share) in shares(model, data).columns().into_iter().enumerate() {
+        let block = s![k * design.ncols()..(k + 1) * design.ncols()];
+        index += &(&design.dot(&beta.slice(block).to_owned()) * &share);
+    }
+    index
 }
 
 /// The shortcut for the rows of `data`, read as `gam diagnose` reads them.
@@ -42,8 +61,7 @@ fn shortcut(model: &FittedModel, data: &EncodedDataset) -> SavedModelAloDiagnost
 /// Leaves out each of the `folds` rows with the greatest leverage in turn and fits again. The
 /// program once refused every model with several linear predictors (#2301).
 ///
-/// The shortcut must explain how the first linear predictor of that row moves, but for
-/// `share` of the mean square.
+/// The shortcut must explain how the index of that row moves, but for `share` of the mean square.
 #[track_caller]
 fn assert_shortcut(
     class: PredictModelClass,
@@ -67,13 +85,14 @@ fn assert_shortcut(
     let found = shortcut(&model, &data);
     assert_eq!((model.predict_model_class(), found.model_class), (class, class));
 
-    let (fitted, leverage) = (leading(&model, &data), &found.diagnostics.leverage);
+    let (fitted, leverage) = (index(&model, &data), &found.diagnostics.leverage);
+    let shares = shares(&model, &data);
     let mut rows: Vec<usize> = (0..leverage.len()).collect();
     rows.sort_by(|&a, &b| leverage[b].total_cmp(&leverage[a]));
     let (mut moved, mut missed, mut seen) = (0.0, 0.0, Vec::new());
     for &row in &rows[..folds] {
-        let refit = leading(&saved(formula, &without(Some(row)), config), &data)[row];
-        let guess = found.diagnostics.eta_tilde[row][0];
+        let refit = index(&saved(formula, &without(Some(row)), config), &data)[row];
+        let guess = shares.row(row).dot(&found.diagnostics.eta_tilde[row]);
         moved += (refit - fitted[row]).powi(2);
         missed += (refit - guess).powi(2);
         seen.push((row, fitted[row], guess, refit));
@@ -220,7 +239,7 @@ fn the_criteria_are_log_densities_at_the_fitted_scale() {
             assert!((fitted / scale).ln().abs() < 0.4, "{name}: the scale {fitted} is not {scale}");
         }
 
-        let fitted_eta = leading(&model, &data);
+        let fitted_eta = index(&model, &data);
         let left_out: Array1<f64> =
             shortcut(&model, &data).diagnostics.eta_tilde.iter().map(|eta| eta[0]).collect();
         let ones = Array1::ones(y.len());

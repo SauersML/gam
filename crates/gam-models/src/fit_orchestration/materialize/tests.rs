@@ -4803,12 +4803,15 @@ fn multinomial_family_names_are_one_predicate() {
             "{name}"
         );
     }
-    for name in ["categorical", "softmax", "binomial", "gaussian", "ordinal", "auto"] {
+    for name in ["binomial", "gaussian", "auto"] {
+        assert!(!is_multinomial_family_name(name), "{name}");
+    }
+    for name in ["categorical", "softmax", "ordinal"] {
         assert!(!is_multinomial_family_name(name), "{name}");
         let error = scalar_family_from_name(name, FamilyNuisanceOverrides::default())
             .expect_err("no family of this name");
-        let error = error.to_string();
-        assert!(error.contains("unknown family") && error.contains("multinomial;"), "{error}");
+        let expected = format!("unknown family '{name}'; expected auto, multinomial, or one of");
+        assert!(error.contains(&expected), "{error}");
     }
 }
 

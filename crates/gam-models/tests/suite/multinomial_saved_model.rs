@@ -95,16 +95,13 @@ fn a_smooth_follows_probabilities_that_change_2612() {
 }
 
 /// `F = I − H⁻¹S`. The covariance is saved in the units of the data, the other two in those of the
-/// fit; for these formulas that makes no difference.
+/// fit; for these formulas that makes no difference. A smoothing parameter can run up to 1e12, so
+/// each entry is held to the rounding of the products it is the sum of.
 #[test]
 fn the_saved_penalty_is_the_one_of_the_saved_influence_2612() {
-    for (formula, penalized, band) in [
-        (
-            "three ~ linear(x1, double_penalty=false) + linear(x2, double_penalty=false)",
-            false,
-            1e-10,
-        ),
-        ("three ~ s(x1, k=6) + s(x2, k=6)", true, 1e-8),
+    for (formula, penalized) in [
+        ("three ~ linear(x1, double_penalty=false) + linear(x2, double_penalty=false)", false),
+        ("three ~ s(x1, k=6) + s(x2, k=6)", true),
     ] {
         let model = fit(formula);
         let penalty = model.joint_penalty().expect("the penalty");
@@ -113,7 +110,9 @@ fn the_saved_penalty_is_the_one_of_the_saved_influence_2612() {
         let influence = model.coefficient_influence().expect("the influence");
         let covariance = model.coefficient_covariance().expect("the covariance");
         let gap = covariance.dot(&penalty) + influence - Array2::<f64>::eye(penalty.nrows());
-        assert!(gap.iter().all(|value| value.abs() <= band), "`{formula}`: {gap:.2e}");
+        let size = covariance.mapv(f64::abs).dot(&penalty.mapv(f64::abs));
+        let rounding = gap.iter().zip(&size).all(|(gap, size)| gap.abs() <= 1e-10 + 1e-14 * size);
+        assert!(rounding, "`{formula}`: {gap:.2e}");
         let predicted = predict_multinomial_formula(&model, &cohort()).expect("a prediction");
         assert!(predicted.iter().all(|p| (0.0..=1.0).contains(p)), "`{formula}`");
         for row in predicted.rows() {

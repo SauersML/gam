@@ -1521,9 +1521,6 @@ pub struct WorkingModelSurvival {
     monotonicity: SurvivalMonotonicityPenalty,
     structurally_monotonic: bool,
     structural_time_columns: usize,
-    /// `κ` of the term `½κ(Σθ − 1)²` over the structural time coefficients, for
-    /// a model made by [`Self::with_rise_held`].
-    rise_stiffness: Option<f64>,
     workspace: std::sync::Mutex<SurvivalWorkspace>,
 }
 
@@ -1548,7 +1545,6 @@ impl Clone for WorkingModelSurvival {
             monotonicity: self.monotonicity,
             structurally_monotonic: self.structurally_monotonic,
             structural_time_columns: self.structural_time_columns,
-            rise_stiffness: self.rise_stiffness,
             workspace: std::sync::Mutex::new(workspace),
         }
     }
@@ -1576,7 +1572,7 @@ impl WorkingModelSurvival {
         Ok(base.signum() * log_abs.exp())
     }
 
-    pub(crate) fn coefficient_dim(&self) -> usize {
+    fn coefficient_dim(&self) -> usize {
         self.design.p_total()
     }
 
@@ -2001,7 +1997,6 @@ impl WorkingModelSurvival {
             monotonicity,
             structurally_monotonic: false,
             structural_time_columns: 0,
-            rise_stiffness: None,
             workspace: std::sync::Mutex::new(SurvivalWorkspace::new(n)),
         }
     }
@@ -2237,70 +2232,6 @@ impl WorkingModelSurvival {
         model
     }
 
-    /// Whether every weighted row enters after the time origin.
-    ///
-    /// The likelihood then has only differences of the cumulative hazard. A
-    /// baseline that hardly rises, at a level that makes up for it, fits the rows
-    /// about as well as any other, and the total rise can run to zero with the
-    /// level to infinity (#4593).
-    pub(crate) fn every_row_enters_late(&self) -> bool {
-        self.entry_at_origin
-            .iter()
-            .zip(self.sampleweight.iter())
-            .all(|(&at_origin, &w)| w <= 0.0 || !at_origin)
-    }
-
-    /// The weighted number of events.
-    pub(crate) fn weighted_events(&self) -> f64 {
-        self.sampleweight
-            .iter()
-            .zip(self.event_target.iter())
-            .map(|(&w, &event)| w.max(0.0) * f64::from(event))
-            .sum()
-    }
-
-    /// The number of leading time coefficients the monotonicity cone is over.
-    pub(crate) fn structural_time_columns(&self) -> usize {
-        self.structural_time_columns
-    }
-
-    /// This model with the total rise of its baseline held near `rise` (#4593).
-    ///
-    /// The total rise is the sum of the structural time coefficients `γ`. The new
-    /// model's time coefficients are `θ = γ/rise`: its time columns are multiplied
-    /// by `rise` and the penalties on them by its square, so it has the same
-    /// likelihood and the same penalties at `γ = rise·θ`, and it is as well
-    /// conditioned for a baseline that hardly rises as for any other. Its
-    /// objective has the term `½·stiffness·(Σθ − 1)²` on top. It is quadratic, so
-    /// the Hessian's derivatives do not change.
-    pub(crate) fn with_rise_held(&self, rise: f64, stiffness: f64) -> Self {
-        let mut held = self.clone();
-        let columns = self.structural_time_columns;
-        let designs = match &mut held.design {
-            SurvivalDesign::Flat {
-                x_entry,
-                x_exit,
-                x_derivative,
-            } => [x_entry, x_exit, x_derivative],
-            SurvivalDesign::TimeCovariateShared {
-                time_entry,
-                time_exit,
-                time_derivative,
-                ..
-            } => [time_entry, time_exit, time_derivative],
-        };
-        for design in designs {
-            design.slice_mut(ndarray::s![.., ..columns]).mapv_inplace(|value| value * rise);
-        }
-        for block in &mut held.penalties.blocks {
-            let shared = columns.saturating_sub(block.range.start).min(block.range.len());
-            block.matrix.slice_mut(ndarray::s![..shared, ..]).mapv_inplace(|value| value * rise);
-            block.matrix.slice_mut(ndarray::s![.., ..shared]).mapv_inplace(|value| value * rise);
-        }
-        held.rise_stiffness = Some(stiffness);
-        held
-    }
-
     /// Whether any weighted row enters after the time origin (left truncation).
     /// Such a row adds `−w·exp(η_entry)·x_entry x_entryᵀ` to the Hessian, so
     /// the inner penalized objective need not be convex and can have more than
@@ -2326,7 +2257,10 @@ impl WorkingModelSurvival {
     /// sense.
     ///
     /// `intercept_column` must be a column of ones in the entry and exit
-    /// designs. It takes [`Self::stationary_level`] at `a` alone.
+    /// designs. It takes the level `c` at which the likelihood is stationary in
+    /// the constant, `exp(c) = Σ w δ / Σ w (exp(u_exit) − exp(u_entry))`: the
+    /// events over the exposure, with `u` the predictor at `a` alone and the
+    /// entry term on the delayed-entry rows only.
     ///
     /// `None` when the block has no such start: it is not structurally
     /// monotone, the structural columns are not the time block, the
@@ -2383,17 +2317,8 @@ impl WorkingModelSurvival {
         }
         let mut start = Array1::<f64>::zeros(p);
         start.slice_mut(ndarray::s![..p_time]).assign(&direction);
-        start[intercept_column] = self.stationary_level(&start)?;
-        Some(start)
-    }
-
-    /// The constant that, added to the predictor at `beta`, makes the likelihood
-    /// stationary in it: `exp(c) = Σ w δ / Σ w (exp(u_exit) − exp(u_entry))`, the
-    /// events over the exposure, with the entry term on the delayed-entry rows only.
-    /// `None` without an event or without exposure.
-    pub(crate) fn stationary_level(&self, beta: &Array1<f64>) -> Option<f64> {
-        let eta_exit = self.exit_dot(beta) + &self.offset_eta_exit;
-        let eta_entry = self.entry_dot(beta) + &self.offset_eta_entry;
+        let eta_exit = self.exit_dot(&start) + &self.offset_eta_exit;
+        let eta_entry = self.entry_dot(&start) + &self.offset_eta_entry;
         // The exposure is taken relative to the largest exit predictor, so a
         // large common offset neither overflows nor underflows the exponentials.
         let reference = (0..self.nrows())
@@ -2415,7 +2340,11 @@ impl WorkingModelSurvival {
             };
         }
         let level = events.ln() - exposure.ln() - reference;
-        level.is_finite().then_some(level)
+        if !level.is_finite() {
+            return None;
+        }
+        start[intercept_column] = level;
+        Some(start)
     }
 
     /// The λ-selection domain of the active penalty blocks (#2812): per block,
@@ -2659,22 +2588,8 @@ impl WorkingModelSurvival {
                 .slice_mut(ndarray::s![p_time..])
                 .assign(&fast_atv(design, &workspace.exit_score));
         }
-        let (penalty_energy, penalty_gradient) = self.penalty_energy_and_gradient(beta);
-        *gradient -= &penalty_gradient;
-        Ok(-nll - penalty_energy)
-    }
-
-    /// `½βᵀSβ` and `Sβ`, with the term that holds the total rise where there is one.
-    fn penalty_energy_and_gradient(&self, beta: &Array1<f64>) -> (f64, Array1<f64>) {
-        let mut energy = self.penalties.deviance(beta);
-        let mut gradient = self.penalties.gradient(beta);
-        if let Some(stiffness) = self.rise_stiffness {
-            let time = ndarray::s![..self.structural_time_columns];
-            let excess = beta.slice(time).sum() - 1.0;
-            energy += 0.5 * stiffness * excess * excess;
-            gradient.slice_mut(time).mapv_inplace(|value| value + stiffness * excess);
-        }
-        (energy, gradient)
+        *gradient -= &self.penalties.gradient(beta);
+        Ok(-nll - self.penalties.deviance(beta))
     }
 
     pub fn update_state(&self, beta: &Array1<f64>) -> Result<WorkingState, EstimationError> {
@@ -2793,28 +2708,24 @@ impl WorkingModelSurvival {
         // certificate (||interval||_2 + ||event||_2 + ||S*beta||_2).
         let score_operand_norm = array1_l2_norm(&interval_score) + array1_l2_norm(&event_score);
 
-        let (penalty_energy, penaltygrad) = self.penalty_energy_and_gradient(beta);
+        let penaltygrad = self.penalties.gradient(beta);
         // The WorkingState contract (`gam_solve::pirls::WorkingState`) defines
         // `penalty_term` as the FULL quadratic form βᵀSβ: the shared LM objective
         // is `½(deviance + penalty_term)` (reweight.rs), so the penalty ENERGY is
-        // `½·penalty_term`. `penalty_energy_and_gradient` returns the energy, so
+        // `½·penalty_term`. `PenaltyBlocks::deviance` returns the energy `½βᵀSβ`, so
         // the full quadratic is twice it. Storing the energy directly here (as this
         // path historically did) made the LM's accept/reject objective read
         // `½·deviance + ¼βᵀSβ` — under-penalized by 2× against the `Sβ` step gradient
         // in `gradient` below — desyncing objective and step into a non-convergent
         // Levenberg–Marquardt crawl at large λ (#2301 defect B). Downstream survival
         // consumers that want the energy read `½·penalty_term`.
-        let penalty_quadratic_form = 2.0 * penalty_energy;
+        let penalty_quadratic_form = 2.0 * self.penalties.deviance(beta);
         let penaltygrad_norm = array1_l2_norm(&penaltygrad);
 
         let mut totalgrad = grad;
         totalgrad += &penaltygrad;
 
         self.penalties.addhessian_inplace(&mut h);
-        if let Some(stiffness) = self.rise_stiffness {
-            let time = ..self.structural_time_columns;
-            h.slice_mut(ndarray::s![time, time]).mapv_inplace(|value| value + stiffness);
-        }
         // No coefficient ridge is fused into this objective. Indefinite or
         // rank-deficient curvature along the Newton path is the SOLVER's
         // problem: the working-model driver applies Levenberg–Marquardt
@@ -3291,11 +3202,6 @@ impl WorkingModelSurvival {
     /// the magnitudes of its four additive terms (#2812). The ρ-Hessian is the
     /// evaluator's analytic one when `mode` requests it, assembled from the
     /// provider's second-order drift (#2912).
-    ///
-    /// A model with its total rise held (#4593) is priced on the monotonicity
-    /// cone, by the constrained Laplace term (#2765): along the line of rises the
-    /// shares of the time coefficients come to their bounds and leave them, and a
-    /// bound may hold a direction of negative curvature.
     pub(crate) fn unified_lamlobjective_and_rhogradient(
         &self,
         beta: &Array1<f64>,
@@ -3306,8 +3212,7 @@ impl WorkingModelSurvival {
         use gam_problem::PseudoLogdetMode;
         use gam_solve::estimate::reml::assembly::InnerAssembly;
         use gam_solve::estimate::reml::reml_outer_engine::{
-            ConeGradientMotion, ConeNormalizerInput, DenseSpectralOperator, DispersionHandling,
-            HessianFactorization,
+            DenseSpectralOperator, DispersionHandling, HessianFactorization,
         };
         use gam_solve::estimate::reml::reparameterized_inner::{
             RawInnerReparamContext, assemble_reparameterized_inner,
@@ -3470,6 +3375,7 @@ impl WorkingModelSurvival {
         // exact positive spectrum is also the full IFT system for beta_rho, so
         // value, trace, and mode response now use one Hessian (#2491).
         let h_dense = state.hessian.to_dense();
+        let hessian_logdet_mode = PseudoLogdetMode::PositiveDefinite;
 
         // --- Raw per-block penalties, embedded p×p, in ρ order --------------
         // Feeds the joint pseudo-logdet `log|Σ_k λ_k S_k|₊` (frame-invariant,
@@ -3591,28 +3497,6 @@ impl WorkingModelSurvival {
             None => None,
         };
 
-        let cone_normalizer = monotonicity_constraints
-            .as_ref()
-            .filter(|_| self.rise_stiffness.is_some())
-            .map(|inequalities| {
-                std::sync::Arc::new(ConeNormalizerInput {
-                    rows: inequalities.a.dot(&reparam_inner.qs),
-                    bounds: inequalities.b.clone(),
-                    gradient: reparam_inner.qs.t().dot(&state.gradient),
-                    // The evaluator reads the motion off the binding face.
-                    gradient_motion: ConeGradientMotion::Stationary,
-                    constraint_motion: None,
-                    profiled_scale: None,
-                })
-            });
-        // The constrained term certifies the curvature on the cone itself, and `H′` is then
-        // only the system the mode moves by along the binding face.
-        let hessian_logdet_mode = if cone_normalizer.is_some() && active_constraints.is_some() {
-            PseudoLogdetMode::Smooth
-        } else {
-            PseudoLogdetMode::PositiveDefinite
-        };
-
         // Hessian operator on the transformed H′. Orthogonal similarity
         // preserves strict positive definiteness and the exact spectrum.
         // An indefinite inner Hessian here is a property of THIS rho, not of the
@@ -3666,7 +3550,7 @@ impl WorkingModelSurvival {
         let penalty_quadratic = state.penalty_term;
 
         let mut result = InnerAssembly {
-            cone_normalizer,
+            cone_normalizer: None,
             log_likelihood: state.log_likelihood,
             penalty_quadratic,
             beta: reparam_inner.beta_transformed,
