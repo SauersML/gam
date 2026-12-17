@@ -21,7 +21,7 @@
 
 use super::*;
 use crate::constrained_posterior::{
-    ConeLaplaceFirstOrder, ConeLaplaceMotion, ConeLaplacePairMotion, ConeLaplaceRefusal,
+    ConeLaplaceFirstOrder, ConeLaplaceMotion, ConeLaplacePairMotion,
 };
 
 /// One coordinate's motion of the term, which its pairs read again.
@@ -52,10 +52,6 @@ struct ConePair {
     fixed_beta: Option<HyperCoordPair>,
     rhs: Array1<f64>,
     second_response: Array1<f64>,
-}
-
-fn row_motion_refusal(reason: String) -> RemlLamlError {
-    RemlLamlError::ConeNormalizer(ConeLaplaceRefusal::RowMotion { reason })
 }
 
 impl<'a> ConeDerivatives<'a> {
@@ -259,7 +255,7 @@ impl<'a> ConeDerivatives<'a> {
     }
 
     /// Every pair `i ≤ j`, with the fixed-β object the family supplies for all but the `ρρ` ones.
-    fn pairs(&self) -> Result<Vec<ConePair>, String> {
+    fn pairs(&self) -> Result<Vec<ConePair>, RemlLamlError> {
         let first = self.first;
         let solution = first.solution;
         let k = first.lambdas.len();
@@ -345,7 +341,7 @@ impl<'a> ConeDerivatives<'a> {
         &self,
         pair: &ConePair,
         profile: &ProfiledGaussianScale,
-    ) -> Result<f64, String> {
+    ) -> Result<f64, RemlLamlError> {
         let first = self.first;
         let fixed_beta = match &pair.fixed_beta {
             Some(fixed_beta) => fixed_beta.a,

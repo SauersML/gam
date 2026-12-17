@@ -4,7 +4,7 @@
 
 use super::tests::richardson;
 use super::*;
-use crate::constrained_posterior::ConeRowMotion;
+use crate::constrained_posterior::{ConeLaplaceRefusal, ConeRowMotion};
 use crate::estimate::reml::assembly::InnerAssembly;
 use ndarray::{Axis, array};
 
@@ -27,8 +27,14 @@ const STEP: f64 = 1e-2;
 struct MovingRows {
     rows: [Array2<f64>; 4],
     bounds: [Array1<f64>; 4],
-    /// The rows the mode is held to.
+    /// The rows the mode is on.
     active: Vec<usize>,
+    /// Independent ones among them, which fix it.
+    held: Vec<usize>,
+    /// Whether the active rows come with their places.
+    numbered: bool,
+    /// What the solve leaves on `β₁`.
+    dust: f64,
 }
 
 fn data() -> Array2<f64> {
@@ -141,7 +147,10 @@ impl MovingRows {
                 array![-0.4, 0.3, 0.2],
                 array![0.2, 0.35, -0.3],
             ],
+            held: active.clone(),
             active,
+            numbered: true,
+            dust: 0.0,
         };
         let mut free = Array1::<f64>::zeros(3);
         for _ in 0..40 {
@@ -156,6 +165,36 @@ impl MovingRows {
         system
     }
 
+    /// Rows `−β₀ − xβ₁ ≥ 0` at three `x`, all active: they hold both coefficients at zero, and any
+    /// two of them fix the mode while every `x` moves its own way.
+    fn at_zero(dust: f64) -> Self {
+        let turned = |weight: f64, power: i32| {
+            let mut rows = Array2::<f64>::zeros((3, 3));
+            rows.column_mut(1).assign(&array![0.2_f64, 1.0, 2.0].mapv(|x| weight * x.powi(power)));
+            rows
+        };
+        let mut start = turned(-1.0, 1);
+        start.column_mut(0).fill(-1.0);
+        Self {
+            rows: [start, turned(-0.5, 2), turned(-0.2, 3), turned(0.3, 3)],
+            bounds: std::array::from_fn(|_| Array1::zeros(3)),
+            active: vec![0, 1, 2],
+            held: vec![0, 1],
+            numbered: true,
+            dust,
+        }
+    }
+
+    /// Row 1 becomes a copy of row 0 at [`POINT`] that moves its own way.
+    fn with_a_copy_of_the_first_row(mut self) -> Self {
+        let (rows, bounds) = self.at([POINT[1], POINT[2]]);
+        let turn = &rows.row(0) - &rows.row(1);
+        self.rows[0].row_mut(1).scaled_add(1.0, &turn);
+        self.bounds[0][1] += bounds[0] - bounds[1];
+        self.active = vec![0, 1];
+        self
+    }
+
     fn at(&self, [p, q]: [f64; 2]) -> (Array2<f64>, Array1<f64>) {
         let (a, b) = (&self.rows, &self.bounds);
         (
@@ -165,12 +204,21 @@ impl MovingRows {
     }
 
     fn evaluate(&self, theta: &[f64; 3], request: EvalMode) -> RemlLamlResult {
+        self.try_evaluate(theta, request)
+            .unwrap_or_else(|error| panic!("the fixture evaluates at {theta:?}: {error}"))
+    }
+
+    fn try_evaluate(
+        &self,
+        theta: &[f64; 3],
+        request: EvalMode,
+    ) -> Result<RemlLamlResult, RemlLamlError> {
         let psi = [theta[1], theta[2]];
         let (rows, bounds) = self.at(psi);
-        let face = rows.select(Axis(0), &self.active);
-        let target = bounds.select(Axis(0), &self.active);
+        let face = rows.select(Axis(0), &self.held);
+        let target = bounds.select(Axis(0), &self.held);
         let mut beta = Array1::<f64>::zeros(3);
-        let mut multipliers = Array1::<f64>::zeros(self.active.len());
+        let mut multipliers = Array1::<f64>::zeros(self.held.len());
         for _ in 0..40 {
             let operator = factor(&precision(theta, &beta));
             let gradient = objective_gradient(theta, &beta);
@@ -180,6 +228,7 @@ impl MovingRows {
             beta = beta - operator.solve(&gradient) + normals.dot(&multipliers);
         }
         assert!(multipliers.iter().all(|&multiplier| multiplier > 0.0), "{multipliers}");
+        beta[1] += self.dust;
         let slack = rows.dot(&beta) - &bounds;
         let free = (0..3).filter(|row| !self.active.contains(row));
         assert!(free.into_iter().all(|row| slack[row] > 0.05), "{slack}");
@@ -217,8 +266,8 @@ impl MovingRows {
             nullspace_dim: None,
             kkt_residual: None,
             active_constraints: Some(Arc::new(ActiveLinearConstraintBlock {
-                a: face,
-                sources: Some(self.active.clone()),
+                a: rows.select(Axis(0), &self.active),
+                sources: self.numbered.then(|| self.active.clone()),
             })),
             cone_normalizer: Some(Arc::new(ConeNormalizerInput {
                 rows,
@@ -251,9 +300,7 @@ impl MovingRows {
             contracted_psi_second_order: None,
             beta,
         };
-        assembly
-            .evaluate(&theta[..1], request, None)
-            .unwrap_or_else(|error| panic!("the fixture evaluates at {theta:?}: {error}"))
+        assembly.evaluate(&theta[..1], request, None)
     }
 }
 
@@ -272,61 +319,85 @@ fn no_second_order() -> HyperCoordPair {
     }
 }
 
+/// Every slope and every curvature of the criterion at [`POINT`] against central differences.
+fn assert_derivatives_match(name: &str, system: &MovingRows) {
+    let base = system.evaluate(&POINT, EvalMode::ValueGradientHessian);
+    let gradient = base.gradient.expect("a gradient");
+    let gam_problem::HessianValue::Dense(hessian) = base.hessian else {
+        panic!("{name}: no dense outer Hessian")
+    };
+    for axis in 0..POINT.len() {
+        let moved = |step: f64| {
+            let mut theta = POINT;
+            theta[axis] += step;
+            theta
+        };
+        let cost = |step| system.evaluate(&moved(step), EvalMode::ValueOnly).cost;
+        let (slope, bar) = richardson(&cost, STEP);
+        assert!(
+            (gradient[axis] - slope).abs() <= bar + 1e-8,
+            "{name}, slope {axis}: {} against {slope} (bar {bar:e})",
+            gradient[axis]
+        );
+        for row in 0..POINT.len() {
+            let slope_at = |step| {
+                let at = system.evaluate(&moved(step), EvalMode::ValueAndGradient);
+                at.gradient.expect("a gradient")[row]
+            };
+            let (curvature, bar) = richardson(&slope_at, STEP);
+            assert!(
+                (hessian[[row, axis]] - curvature).abs() <= bar + 1e-8,
+                "{name}, curvature [{row}, {axis}]: {} against {curvature} (bar {bar:e})",
+                hessian[[row, axis]]
+            );
+        }
+    }
+}
+
 #[test]
 fn the_criterion_differentiates_a_mode_whose_active_rows_move() {
     for (active, rows_move) in
         [(vec![0], false), (vec![0], true), (vec![0, 1], true), (vec![0, 1, 2], true)]
     {
         let name = format!("active rows {active:?}, moving normals {rows_move}");
-        let system = MovingRows::new(active, rows_move);
-        let base = system.evaluate(&POINT, EvalMode::ValueGradientHessian);
-        let gradient = base.gradient.expect("a gradient");
-        let gam_problem::HessianValue::Dense(hessian) = base.hessian else {
-            panic!("{name}: no dense outer Hessian")
-        };
-        for axis in 0..POINT.len() {
-            let moved = |step: f64| {
-                let mut theta = POINT;
-                theta[axis] += step;
-                theta
-            };
-            let cost = |step| system.evaluate(&moved(step), EvalMode::ValueOnly).cost;
-            let (slope, bar) = richardson(&cost, STEP);
-            assert!(
-                (gradient[axis] - slope).abs() <= bar + 1e-8,
-                "{name}, slope {axis}: {} against {slope} (bar {bar:e})",
-                gradient[axis]
-            );
-            for row in 0..POINT.len() {
-                let slope_at = |step| {
-                    let at = system.evaluate(&moved(step), EvalMode::ValueAndGradient);
-                    at.gradient.expect("a gradient")[row]
-                };
-                let (curvature, bar) = richardson(&slope_at, STEP);
-                assert!(
-                    (hessian[[row, axis]] - curvature).abs() <= bar + 1e-8,
-                    "{name}, curvature [{row}, {axis}]: {} against {curvature} (bar {bar:e})",
-                    hessian[[row, axis]]
-                );
-            }
-        }
+        assert_derivatives_match(&name, &MovingRows::new(active, rows_move));
     }
 }
 
-/// Two copies of one row share its multiplier, and have a common motion only while they move
-/// alike.
+/// Dependent rows that hold coefficients at zero move together, though the rounding a solve leaves
+/// on those coefficients doesn't look like it.
 #[test]
-fn dependent_active_rows_have_no_mode_response_once_they_move_apart() {
-    let rows = array![[3.0, 0.0, 4.0], [3.0, 0.0, 4.0]];
-    let face = ActiveFace {
-        geometry: active_constraint_face_geometry(&rows).expect("a face"),
-        sources: Some(vec![0, 1]),
-        stationarity: Array2::eye(3),
-    };
-    let multipliers = face.geometry.multipliers(&array![6.0, 1.0, 8.0]);
+fn the_criterion_differentiates_dependent_rows_that_hold_coefficients_at_zero() {
+    for dust in [1e-17, 1e-12] {
+        assert_derivatives_match(&format!("{dust:e} off the face"), &MovingRows::at_zero(dust));
+    }
+}
+
+/// A mode without a derivative refuses the trial point, as the constrained term's own refusals do,
+/// and not the fit.
+#[test]
+fn a_face_that_cannot_be_followed_refuses_the_point() {
+    let apart = MovingRows::new(vec![0], true).with_a_copy_of_the_first_row();
+    let unnumbered = MovingRows { numbered: false, ..MovingRows::new(vec![0], true) };
+    for (system, why) in [(apart, "move apart"), (unnumbered, "without their places")] {
+        system.evaluate(&POINT, EvalMode::ValueOnly);
+        let refusal = system
+            .try_evaluate(&POINT, EvalMode::ValueAndGradient)
+            .err()
+            .expect("the mode has no derivative");
+        let RemlLamlError::ConeNormalizer(ConeLaplaceRefusal::RowMotion { reason }) = &refusal
+        else {
+            panic!("not a refusal of the point: {refusal}")
+        };
+        assert!(reason.contains(why), "{reason}");
+    }
+}
+
+/// Two copies of one row share its multiplier.
+#[test]
+fn dependent_active_rows_share_their_multiplier() {
+    let face = active_constraint_face_geometry(&array![[3.0, 0.0, 4.0], [3.0, 0.0, 4.0]])
+        .expect("a face");
+    let multipliers = face.multipliers(&array![6.0, 1.0, 8.0]);
     assert!(multipliers.iter().all(|share| (share - 1.0).abs() < 1e-14), "{multipliers}");
-    let along = face.follow(&array![5.0, 5.0]).expect("the rows move alike");
-    assert!((along - array![0.6, 0.0, 0.8]).iter().all(|gap| gap.abs() < 1e-14));
-    let refusal = face.follow(&array![5.0, 6.0]).expect_err("the rows move apart");
-    assert!(refusal.contains("move apart"), "{refusal}");
 }

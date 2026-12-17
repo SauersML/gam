@@ -2272,7 +2272,7 @@ fn sparse_operator(h: &Array2<f64>, with_hessian: bool) -> SparseCholeskyOperato
 fn assembled_outer_hessian(
     solution: &InnerSolution<'_>,
     lambdas: &[f64],
-) -> Result<Array2<f64>, String> {
+) -> Result<Array2<f64>, RemlLamlError> {
     let curvature_lambdas: Vec<f64> =
         lambdas.iter().map(|&lambda| rho_curvature_lambda(solution, lambda)).collect();
     let profiled = solution.profiled_scale()?;
@@ -3488,7 +3488,7 @@ pub(crate) fn outer_hessian_with_operator_drifts_and_glm_corrections_matches_its
         Err(format!("pair-workspace-refusal ({ii}, {jj})"))
     }));
     assert_eq!(
-        assembled_outer_hessian(&solution, &lambdas).unwrap_err(),
+        assembled_outer_hessian(&solution, &lambdas).unwrap_err().to_string(),
         "pair-workspace-refusal (0, 0)"
     );
 }

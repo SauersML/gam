@@ -43,7 +43,7 @@ impl<'a> OuterFirstOrder<'a> {
         lambdas: &'a [f64],
         curvature_lambdas: &'a [f64],
         profiled: Option<&'a ProfiledGaussianScale>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RemlLamlError> {
         let PenaltyEnergies { rho_rates: mut cost_rates, mut scores } =
             PenaltyEnergies::new(lambdas, &solution.penalty_coords, &solution.beta)?;
         let face = FaceMotion::new(solution)?;

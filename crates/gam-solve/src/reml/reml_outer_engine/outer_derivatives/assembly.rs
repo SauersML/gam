@@ -73,7 +73,7 @@ impl OuterPair {
 pub(crate) fn compute_outer_hessian(
     first: &OuterFirstOrder<'_>,
     remainder: Option<(&Array2<f64>, &Array1<f64>)>,
-) -> Result<Array2<f64>, String> {
+) -> Result<Array2<f64>, RemlLamlError> {
     let solution = first.solution;
     let hop = &*solution.hessian_op;
     let subspace = solution.penalty_subspace_trace.as_deref();
@@ -173,7 +173,7 @@ pub(crate) fn compute_outer_hessian(
         if !entry.is_finite() {
             let parts = format!("data_fit={data_fit} logdet_h={logdet_h} logdet_s={logdet_s}");
             log::debug!("[OUTER non-finite] hessian[{i},{j}] {parts}");
-            return Err(format!("outer Hessian entry ({i}, {j}) is not finite: {parts}"));
+            return Err(format!("outer Hessian entry ({i}, {j}) is not finite: {parts}").into());
         }
         hessian[[i, j]] = entry;
         hessian[[j, i]] = entry;
@@ -478,7 +478,7 @@ fn second_response_traces(
     factor: Option<(&Array2<f64>, &ProjectedFactorCache)>,
     slope: Option<&Array1<f64>>,
     trace: &(impl Fn(&DriftDerivResult) -> f64 + Sync),
-) -> Result<Vec<f64>, String> {
+) -> Result<Vec<f64>, RemlLamlError> {
     let solution = first.solution;
     let deriv = &*solution.deriv_provider;
     // The adjoint below answers for `β̈ = K·rhs` alone.
@@ -486,7 +486,8 @@ fn second_response_traces(
     if slope.is_some() && ingredients.is_none() {
         return Err(
             "a criterion remainder needs a single-predictor family with fixed constraint rows"
-                .to_string(),
+                .to_string()
+                .into(),
         );
     }
     if !deriv.has_corrections() {
@@ -548,7 +549,8 @@ fn second_response_traces(
                 "outer Hessian correction traces: {} for {} pairs",
                 traces.len(),
                 indices.len()
-            ));
+            )
+            .into());
         }
         return Ok(traces);
     }

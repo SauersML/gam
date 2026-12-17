@@ -1063,15 +1063,24 @@ impl ActiveConstraintFaceGeometry {
         // factor the rank floor above uses, and — like it — scale-covariant
         // with no absolute floor, so a face stated in tiny units is not
         // declared inconsistent for being small.
-        let residual_tolerance = 100.0
-            * f64::EPSILON
-            * (rows.max(cols).max(1) as f64)
-            * ((rows as f64).sqrt() * delta_norm + rhs_norm);
+        let residual_tolerance =
+            self.rounding() * ((rows as f64).sqrt() * delta_norm + rhs_norm);
         Ok(ParticularFaceSolution {
             delta,
             residual_inf,
             residual_tolerance,
         })
+    }
+
+    /// The rounding of a solve on this face, relative to what enters it.
+    pub fn rounding(&self) -> f64 {
+        100.0 * f64::EPSILON * (self.normalized.nrows().max(self.normalized.ncols()) as f64)
+    }
+
+    /// The Euclidean length of one slack per ORIGINAL row, in scaled-slack units.
+    pub fn scaled_norm(&self, slack: &Array1<f64>) -> f64 {
+        let scaled = slack / &self.row_norms;
+        scaled.dot(&scaled).sqrt()
     }
 
     /// The multipliers `μ` of the ORIGINAL rows with `Aᵀμ = gradient`, up to the part of
