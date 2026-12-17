@@ -573,8 +573,6 @@ pub(crate) fn bessel_k1_small_series(x: f64) -> f64 {
 
 pub(crate) const DUCHON_DERIVATIVE_R_FLOOR_REL: f64 = 1e-5;
 
-pub(crate) const DUCHON_COLLISION_TAYLOR_REL: f64 = 1e-4;
-
 /// Minimum `(row, center)` pair count before a radial design sweep builds a
 /// certified [`radial_profile::RadialProfile`] instead of evaluating every
 /// pair exactly. The profile build costs a few hundred exact jet
@@ -1002,10 +1000,8 @@ pub(crate) fn duchon_matern_block(
             return Ok(c * 2.0_f64.powf(nu - 1.0) * gamma_lanczos(nu) * kappa.powf(-nu));
         }
         // ν ≤ 0: c·r^ν·K_|ν|(κr) is divergent at r=0 (logarithmically for ν=0,
-        // power-law for ν<0). The hybrid-kernel diagonal must be evaluated via
-        // duchon_hybrid_kernel_collision_value, which sums the divergent
-        // Matérn and polyharmonic blocks so the singularities cancel exactly
-        // (guaranteed by the PFD identity when 2(p+s) > d).
+        // power-law for ν<0). Where the whole kernel is finite,
+        // `duchon_center_expansion` has its value.
         crate::bail_invalid_basis!(
             "Duchon Matérn block at r=0 with ν={nu} ≤ 0 is divergent; \
              evaluate the hybrid kernel diagonal via the collision routine"
@@ -1878,10 +1874,16 @@ pub(crate) fn duchon_matern_kernel_general_from_distance(
     // ~1e-13 kernel value, destroying every significant digit and the PSD
     // property of the Gram matrix). Evaluate those orders with the
     // cancellation-free single-integral form instead — it also handles the
-    // `r = 0` diagonal in closed form, so it short-circuits before the
-    // near-collision Taylor branch.
+    // `r = 0` diagonal in closed form.
     if duchon_hybrid_stable_integral_applies(p_order, s_order, k_dim) {
         return duchon_hybrid_kernel_stable_integral(r, kappa, p_order, s_order, k_dim);
+    }
+    // The blocks grow like negative powers of `r` and cancel. A kernel that is
+    // infinite at its center has no expansion there and keeps the sum.
+    if kappa * r <= 1.0 && 2 * (p_order + s_order) > k_dim {
+        let mut value = [0.0];
+        duchon_center_expansion(r, kappa, p_order, s_order, k_dim, &mut value);
+        return Ok(value[0]);
     }
 
     let coeffs_local;
@@ -1891,27 +1893,6 @@ pub(crate) fn duchon_matern_kernel_general_from_distance(
         coeffs_local = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
         &coeffs_local
     };
-    // `length_scale` was refused above unless finite and positive, so the
-    // collision radius is proportional to the validated scale itself.
-    let collision_taylor_radius = DUCHON_COLLISION_TAYLOR_REL * length_scale;
-    // The near-collision Taylor expansion uses phi(0) plus even-order
-    // derivative collision limits. Those limits only exist when the kernel
-    // is finite at the origin, i.e. when 2(p+s) > d. Below that threshold
-    // the partial-fraction blocks individually diverge at r=0 but their
-    // sum is still a well-defined function for any r > 0 (each Bessel-K
-    // and r^{2m-d}-type block is finite away from origin). Fall through
-    // to the direct sum in that regime; r=0 itself remains an error.
-    let kernel_finite_at_origin = 2 * (p_order + s_order) > k_dim;
-    if r <= collision_taylor_radius && kernel_finite_at_origin {
-        return duchon_hybrid_kernel_near_collision_value(
-            r,
-            length_scale,
-            p_order,
-            s_order,
-            k_dim,
-            coeffs_ref,
-        );
-    }
     let mut val = CompensatedSum::default();
     for (m, coeff) in coeffs_ref.a.iter().enumerate().skip(1) {
         if *coeff == 0.0 {
@@ -1928,131 +1909,108 @@ pub(crate) fn duchon_matern_kernel_general_from_distance(
     Ok(val.value())
 }
 
-pub(crate) fn duchon_hybrid_kernel_collision_value(
-    length_scale: f64,
-    p_order: usize,
-    s_order: usize,
-    k_dim: usize,
-    coeffs: &DuchonPartialFractionCoeffs,
-) -> Result<f64, BasisError> {
-    let spectral_order = 2 * (p_order + s_order);
-    if spectral_order <= k_dim {
-        return Err(BasisError::duchon_smoothness_insufficient(
-            "hybrid diagonal",
-            0,
-            k_dim,
-            p_order,
-            s_order as f64,
-        ));
-    }
-
-    let kappa = duchon_inverse_length_scale(length_scale, "Duchon hybrid collision value")?;
-    let mut pure = CompensatedSum::default();
-    let mut log_part = CompensatedSum::default();
-    // The magnitude sum of exactly the terms `log_part` accumulates: the
-    // quantity that bands its forward error below.
-    // The band of the `ln r` residue, summand by summand.
-    let mut log_cancel_band = 0.0_f64;
-    for (m, &a_m) in coeffs.a.iter().enumerate().skip(1) {
-        if a_m == 0.0 {
-            continue;
-        }
-        let (block_pure, block_log) = duchon_polyharmonic_block_taylor_r2j(m, k_dim, 0);
-        pure.add(a_m * block_pure);
-        log_part.add(a_m * block_log);
-        if block_log != 0.0 {
-            log_cancel_band += gam_linalg::roundoff::compensated_band(
-                polyharmonic_log_summand_roundings(m, k_dim),
-                (a_m * block_log).abs(),
-            );
-        }
-    }
-    for (n, &b_n) in coeffs.b.iter().enumerate().skip(1) {
-        if b_n == 0.0 {
-            continue;
-        }
-        let (block_pure, block_log) = duchon_matern_block_taylor_r2j(kappa, n, k_dim, 0);
-        pure.add(b_n * block_pure);
-        log_part.add(b_n * block_log);
-        if block_log != 0.0 {
-            log_cancel_band += gam_linalg::roundoff::compensated_band(
-                matern_log_summand_roundings(n, k_dim, 0),
-                (b_n * block_log).abs(),
-            );
-        }
-    }
-    let value = pure.value();
-    let log_value = log_part.value();
-    // The partial-fraction identity cancels the `ln r` coefficients in exact
-    // arithmetic, so `log_part` sums to a real zero and holds nothing but the
-    // roundings of its summands and of their sum. `CompensatedSum` is a
-    // Kahan-Babuska-Neumaier sum, whose forward error is `(2 + k)·u·Σ|terms|`
-    // with NO dependence on the term count (Higham, *ASNA* 2nd ed., §4.3), where
-    // `k` counts the roundings that formed each summand, per block above. The
-    // band is denominated in the log terms' own magnitudes: the pure part is a
-    // different quantity and is free to be zero where the log terms are not.
-    if log_value.abs() > log_cancel_band {
-        crate::bail_invalid_basis!(
-            "Duchon hybrid diagonal log terms did not cancel: log={log_value:.6e}, band={log_cancel_band:.6e}, value={value:.6e}; p={p_order}, s={s_order}, d={k_dim}"
-        );
-    }
-    if !value.is_finite() {
-        crate::bail_invalid_basis!(
-            "non-finite Duchon hybrid diagonal value for p={p_order}, s={s_order}, d={k_dim}"
-        );
-    }
-    Ok(value)
-}
-
-pub(crate) fn duchon_hybrid_kernel_near_collision_value(
+/// `φ` and its derivatives `(1/r · d/dr)^k φ`, one for each slot of `out`, near a center.
+///
+/// `φ` has the transform `ρ^{−2p} (κ² + ρ²)^{−s}`. With `b = p + s − d/2 > 0` it is
+///
+/// ```text
+/// φ(r) = Σ_j A_j r^{2j} + Σ_i B_i r^{2b+2i},
+/// A_j = (−1)^j κ^{2j−2b} Γ(d/2+j−p) Γ(b−j) / (2^d π^{d/2} 4^j j! Γ(d/2+j) Γ(s)),
+/// B_i = C(−s, i) κ^{2i} Γ(−b−i) / (4^{p+s+i} π^{d/2} Γ(p+s+i)).
+/// ```
+///
+/// Every coefficient is a single product, so no digits are lost, unlike in the sum of the
+/// partial fractions. In even dimensions some `Γ` have a pole. Then `(−1)^n/n!` takes the
+/// place of `Γ(−n)`, and `A_j` gets one of two factors, with `ψ` for the digamma function:
+///
+/// ```text
+/// j ≥ b:        ψ(j−b+1) + ψ(j+1) + ψ(d/2+j) − ψ(d/2+j−p) − 2 ln(κr/2),   with all of B in it
+/// j ≤ p − d/2:  ψ(p−d/2−j+1) − ψ(b−j) − ψ(j+1) − ψ(d/2+j) + 2 ln(κ/2).
+/// ```
+///
+/// The second one belongs to partial fractions `r^{2n} ln r` without a term `r^{2n}`. `r` may
+/// be 0 for the orders `k < b`; the others have no value there, and what `out` then holds for
+/// them is not finite. The series is made for `κr ≤ 1`.
+pub(crate) fn duchon_center_expansion(
     r: f64,
-    length_scale: f64,
+    kappa: f64,
     p_order: usize,
     s_order: usize,
     k_dim: usize,
-    coeffs: &DuchonPartialFractionCoeffs,
-) -> Result<f64, BasisError> {
-    let mut value =
-        duchon_hybrid_kernel_collision_value(length_scale, p_order, s_order, k_dim, coeffs)?;
-    if r == 0.0 {
-        return Ok(value);
+    out: &mut [f64],
+) {
+    let half_d = 0.5 * k_dim as f64;
+    let (p, s) = (p_order as f64, s_order as f64);
+    let b = p + s - half_d;
+    assert!(b > 0.0, "a kernel with 2(p+s) <= d has no value at its center");
+    let (first_power, logarithm) = polyharmonic_constant(p + s, k_dim);
+    // Without a Matérn factor the kernel is its first power alone, in any unit of length.
+    let unit = if s_order == 0 { 1.0 } else { kappa };
+    let z = unit * r;
+    out.fill(0.0);
+    // Adds `z^e (log · ln z + pure)`.
+    let add = |out: &mut [f64], exponent: f64, log: f64, pure: f64| {
+        let mut term = (exponent as i32, log, pure);
+        for sum in out.iter_mut() {
+            if term.1 == 0.0 && term.2 == 0.0 {
+                break;
+            }
+            *sum += log_power_family_value(z, 1.0, term.0, term.1, term.2);
+            let (exponent, log, pure) = log_power_family_derivative(term.0, term.1, term.2);
+            term = (exponent - 1, log, pure);
+        }
+    };
+    if s_order == 0 {
+        let (log, pure) = if logarithm { (first_power, 0.0) } else { (0.0, first_power) };
+        add(out, 2.0 * b, log, pure);
+        return;
     }
-
-    // Radial Taylor expansion about the center collision:
-    //
-    //   phi(r) = phi(0)
-    //          + phi''(0) r^2 / 2
-    //          + phi''''(0) r^4 / 24
-    //          + phi''''''(0) r^6 / 720 + ...
-    //
-    // Odd terms vanish for an isotropic radial kernel. A finite 2q-th
-    // derivative at zero requires spectral smoothness 2(p+s) > d + 2q.
-    // Terms whose collision derivative does not exist are omitted; this is
-    // still strictly better than evaluating the raw partial-fraction sum at a
-    // tiny nonzero radius, where large singular components cancel only after
-    // losing many digits.
-    let smoothness_order = 2 * (p_order + s_order);
-    let r2 = r * r;
-    if smoothness_order > k_dim + 2 {
-        let (phi_rr, _, _) =
-            duchonphi_rr_collision_psi_triplet(length_scale, p_order, s_order, k_dim, coeffs)?;
-        value += 0.5 * phi_rr * r2;
+    let low = half_d - p;
+    let gamma_low = if logarithm && low <= 0.0 {
+        let n = (-low) as usize;
+        (if n.is_multiple_of(2) { 1.0 } else { -1.0 }) / factorial_f64(n)
+    } else {
+        gamma_lanczos(low)
+    };
+    let mut even = gamma_low * gamma_lanczos(b)
+        / ((4.0 * std::f64::consts::PI).powf(half_d) * gamma_lanczos(half_d) * gamma_lanczos(s));
+    let mut odd = first_power;
+    let digamma = |x: f64| digamma_pos_int(x as usize);
+    let mut before = [f64::NAN; 5];
+    for step in 0.. {
+        let j = step as f64;
+        let (from_pole, to_pole) = (low + j, b - j);
+        if !logarithm {
+            add(out, 2.0 * j, 0.0, even);
+            add(out, 2.0 * (b + j), 0.0, odd);
+        } else if to_pole <= 0.0 {
+            let digammas = digamma(1.0 - to_pole) + digamma(j + 1.0) + digamma(half_d + j)
+                - digamma(from_pole);
+            add(out, 2.0 * j, -2.0 * even, even * (digammas + 2.0 * std::f64::consts::LN_2));
+        } else if from_pole <= 0.0 {
+            let digammas = digamma(1.0 - from_pole)
+                - digamma(to_pole)
+                - digamma(j + 1.0)
+                - digamma(half_d + j);
+            add(out, 2.0 * j, 0.0, even * (digammas + 2.0 * (0.5 * kappa).ln()));
+        } else {
+            add(out, 2.0 * j, 0.0, even);
+        }
+        // Past `p + s` the terms fall like those of an exponential series. An order without a
+        // value at the center adds up infinities of both signs, and `NaN` equals nothing.
+        let settled = out.iter().zip(&before).all(|(now, then)| now == then || !now.is_finite());
+        if step > p_order + s_order && settled {
+            break;
+        }
+        before[..out.len()].copy_from_slice(out);
+        let or_one = |factor: f64| if factor == 0.0 { 1.0 } else { factor };
+        even *= -or_one(from_pole)
+            / (4.0 * (j + 1.0) * (half_d + j) * or_one(to_pole - 1.0));
+        odd *= (s + j) / (4.0 * (j + 1.0) * (p + s + j) * (b + j + 1.0));
     }
-    if smoothness_order > k_dim + 4 {
-        let phi_rrrr = duchon_phi_rrrr_collision(length_scale, p_order, s_order, k_dim, coeffs)?;
-        value += (1.0 / 24.0) * phi_rrrr * r2 * r2;
+    for (order, sum) in out.iter_mut().enumerate() {
+        *sum *= kappa.powf(2.0 * (order as f64 - b));
     }
-    if smoothness_order > k_dim + 6 {
-        let phi_rrrrrr =
-            duchon_phi_rrrrrr_collision(length_scale, p_order, s_order, k_dim, coeffs)?;
-        value += (1.0 / 720.0) * phi_rrrrrr * r2 * r2 * r2;
-    }
-    if !value.is_finite() {
-        crate::bail_invalid_basis!(
-            "non-finite Duchon hybrid near-collision value at r={r}, p={p_order}, s={s_order}, d={k_dim}"
-        );
-    }
-    Ok(value)
 }
 
 /// One `r^k` Taylor coefficient of the hybrid Duchon–Matérn kernel, assembled
@@ -2073,8 +2031,7 @@ struct DuchonHybridTaylorTerm {
 }
 
 /// Assemble [`DuchonHybridTaylorTerm`] at order `k` from the partial-fraction
-/// blocks. This is the general-order form of the sum
-/// [`duchon_hybrid_kernel_collision_value`] takes at `k = 0`.
+/// blocks.
 fn duchon_hybrid_taylor_rk(
     kappa: f64,
     k_dim: usize,
@@ -3549,7 +3506,7 @@ mod duchon_hybrid_psd_tests {
 
     /// gam#1604 — the collision (r = 0) diagonal of the hybrid Duchon–Matérn
     /// kernel must equal the independent closed form above. The half-integer-ν
-    /// Taylor coefficients that feed `duchon_hybrid_kernel_collision_value`
+    /// Taylor coefficients of the blocks
     /// previously miscounted the K_{l+½} polynomial degree (`l = 2|ν| − 1`
     /// instead of `|ν| − ½`), zeroing the r⁰ term of every |ν| ≥ 3/2 block and
     /// silently dropping their contribution to φ(0).
@@ -3564,10 +3521,9 @@ mod duchon_hybrid_psd_tests {
                         continue;
                     }
                     for &kappa in &[0.5f64, 1.0, 2.5] {
-                        let coeffs = duchon_partial_fraction_coeffs(p, s, kappa);
-                        let got =
-                            duchon_hybrid_kernel_collision_value(1.0 / kappa, p, s, d, &coeffs)
-                                .expect("collision diagonal");
+                        let mut got = [0.0];
+                        duchon_center_expansion(0.0, kappa, p, s, d, &mut got);
+                        let got = got[0];
                         let want = phi0_closed_form(p, s, d, kappa);
                         let rel = (got - want).abs() / want.abs().max(1e-300);
                         assert!(
@@ -3580,37 +3536,19 @@ mod duchon_hybrid_psd_tests {
         }
     }
 
-    /// gam#1604 — the near-collision Taylor branch must be continuous with the
-    /// direct partial-fraction sum: assembling φ(r) from φ(0), φ″(0), φ⁗(0),
-    /// φ⁽⁶⁾(0) (all built from the same half-integer-ν Taylor coefficients) must
-    /// match the cancellation-free direct block sum at a small radius where both
-    /// are individually accurate. This exercises the j ≥ 1 coefficients (the
-    /// diagonal test only pins j = 0).
+    /// gam#1604 — the expansion at a center is the sum of the partial fractions, at a
+    /// radius where both are accurate.
     #[test]
     fn hybrid_near_collision_continuous_with_direct_1604() {
         for &d in &[1usize, 3] {
             for &p in &[1usize, 2] {
                 for &s in &[2usize, 3] {
-                    if 2 * (p + s) <= d + 6 {
-                        // Need φ⁽⁶⁾(0) to exist for the full 6th-order Taylor.
-                        continue;
-                    }
                     for &kappa in &[0.5f64, 1.0, 2.0] {
-                        let length_scale = 1.0 / kappa;
                         let coeffs = duchon_partial_fraction_coeffs(p, s, kappa);
-                        // r small enough that the truncated 6th-order Taylor is
-                        // accurate to ~r⁸, yet large enough that the direct block
-                        // sum has not lost precision (d = 1/3, moderate κ).
-                        let r = 0.02 * length_scale;
-                        let taylor = duchon_hybrid_kernel_near_collision_value(
-                            r,
-                            length_scale,
-                            p,
-                            s,
-                            d,
-                            &coeffs,
-                        )
-                        .expect("near-collision value");
+                        let r = 0.02 / kappa;
+                        let mut taylor = [0.0];
+                        duchon_center_expansion(r, kappa, p, s, d, &mut taylor);
+                        let taylor = taylor[0];
                         // Direct partial-fraction sum (real Bessel-K, no Taylor).
                         let mut direct = 0.0f64;
                         for (m, &a_m) in coeffs.a.iter().enumerate().skip(1) {
