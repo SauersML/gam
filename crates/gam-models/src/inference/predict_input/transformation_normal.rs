@@ -9,7 +9,7 @@ use crate::inference::model::{FittedModel, PredictModelClass};
 use crate::inference::predict_io::PredictInput;
 use crate::transformation_normal::{
     CTN_LOCATION_COLUMNS, CtnPredictiveQuadrature, CtnResponseChart, CtnRowGeometry, CtnTransformTable,
-    ctn_laplace_quantile_correction, ctn_row_geometry, ctn_scores,
+    ctn_row_geometry, ctn_scores,
 };
 use gam_linalg::faer_ndarray::fast_abt;
 use gam_linalg::matrix::DesignMatrix;
@@ -161,25 +161,10 @@ impl<'a> CtnRows<'a> {
         )
     }
 
-    /// Each row's transformation on one grid over the response support. The end
-    /// nodes are the support's own ends, where the affine tails start. The table
-    /// holds `h`, not the clipped score: a clipped curve has no inverse.
+    /// Each row's transformation. The table holds `h`, not the clipped score: a clipped
+    /// curve has no inverse.
     fn transform_table(&self) -> Result<CtnTransformTable, PredictInputError> {
-        let grid = self.bases_at(self.chart.grid().map_err(invalid)?)?;
-        let mut h = Array2::<f64>::zeros((self.n(), grid.y.len()));
-        let mut h_prime = Array2::<f64>::zeros(h.dim());
-        h.axis_iter_mut(Axis(0))
-            .into_par_iter()
-            .zip(h_prime.axis_iter_mut(Axis(0)))
-            .enumerate()
-            .for_each(|(i, (mut h_row, mut slope_row))| {
-                for k in 0..grid.y.len() {
-                    let row = self.geometry(i, &grid, k);
-                    h_row[k] = row.h;
-                    slope_row[k] = row.h_prime;
-                }
-            });
-        CtnTransformTable::new(grid.y, h, h_prime).map_err(invalid)
+        CtnTransformTable::new(self.chart, &self.alpha, self.offset).map_err(invalid)
     }
 
     /// The latent score of one observed response per row, clipped as the fit
@@ -198,12 +183,9 @@ impl<'a> CtnRows<'a> {
         covariance: &Array2<f64>,
         quadrature: &CtnPredictiveQuadrature<'_>,
     ) -> Result<(Array1<f64>, Array2<f64>), PredictInputError> {
-        let grid = self.bases_at(quadrature.table().grid_y().to_owned())?;
         let nodes = self.bases_at(quadrature.nodes().to_owned())?;
-        let curvature = self
-            .chart
-            .curvature_basis_at(nodes.y.view())
-            .map_err(invalid)?;
+        let (lower, upper) = self.chart.support().map_err(invalid)?;
+        let ends = self.bases_at(Array1::from_vec(vec![lower, upper]))?;
         let z_nodes = transformation_normal_band_z_nodes();
         let mut correction = Array1::<f64>::zeros(self.n());
         let mut ladder = Array2::<f64>::zeros((self.n(), 2 * z_nodes.len()));
@@ -223,8 +205,7 @@ impl<'a> CtnRows<'a> {
                     &alpha_covariance,
                     quadrature,
                     &nodes,
-                    &curvature,
-                    &grid,
+                    &ends,
                 ));
                 self.quantile_ladder(
                     i,
@@ -249,14 +230,10 @@ impl<'a> CtnRows<'a> {
     /// `h(y|x; α) = a(y)ᵀα + offset + ε·(y − median)` with `α = ψ(x)ᵀA`, so the
     /// coefficient posterior `vec(A) ~ N(Â, V)` induces `α ~ N(α̂, Σ_α)` with
     /// `Σ_α[k, l] = ψᵀ V[(k, ·), (l, ·)] ψ`. The response-scale posterior mean is
-    /// `E_Z E_α[h⁻¹(Z|x; α)]`. To the order of the Laplace approximation itself each
-    /// quantile moves by `½tr(Σ_α∇²y)` (see [`ctn_laplace_quantile_correction`]),
-    /// and `E_Z[c(h⁻¹(Z))] = ∫ c dF`, so the correction `c(y)` is integrated against
-    /// the same predictive measure as the plug-in mean: the quadrature's interior
-    /// nodes, plus the two affine tails in closed form. On a tail `h″ = 0` and the
-    /// value basis continues linearly, `a(y) = a_b + (y − y_b)·a′_b`, so
-    /// `c(y) = a′_bᵀΣ_α a(y)/γ_b²` is affine in `y − y_b` with level `a′_bᵀΣ_α a_b/γ_b²`
-    /// and slope `a′_bᵀΣ_α a′_b/γ_b²`, `γ_b` the tail slope.
+    /// `E_Z E_α[h⁻¹(Z|x; α)]`. To the order of the Laplace approximation itself it differs
+    /// from the plug-in mean by [`CtnPredictiveQuadrature::mean_correction`] with the
+    /// variance `v(y) = a(y)ᵀΣ_α a(y)` of `h(y|x; α)`. On a tail the value basis continues
+    /// linearly, `a(y) = a_b + (y − y_b)·a′_b`, so `v` is quadratic there.
     ///
     /// The exact expectation under that Gaussian does not exist. Its predictive CDF
     /// has the closed form `F(t|x) = Φ(ĥ(t)/√(1 + s²(t)))`, `s²(t) = a(t)ᵀΣ_α a(t)`,
@@ -274,41 +251,16 @@ impl<'a> CtnRows<'a> {
         alpha_covariance: &Array2<f64>,
         quadrature: &CtnPredictiveQuadrature<'_>,
         nodes: &ResponseRows,
-        curvature: &Array2<f64>,
-        grid: &ResponseRows,
+        ends: &ResponseRows,
     ) -> f64 {
-        let alpha = self.alpha.row(i);
-        let measure = quadrature.row_measure(i);
-        let interior: f64 = measure
-            .interior
-            .iter()
-            .enumerate()
-            .filter(|(_, weight)| **weight != 0.0)
-            .map(|(j, weight)| {
-                weight
-                    * ctn_laplace_quantile_correction(
-                        nodes.value.row(j),
-                        nodes.slope.row(j),
-                        curvature.row(j),
-                        alpha,
-                        alpha_covariance.view(),
-                        self.geometry(i, nodes, j).h_prime,
-                    )
-            })
-            .sum();
-        let tail = |k: usize| {
-            let (a, a_prime) = (grid.value.row(k), grid.slope.row(k));
-            let sigma_slope = alpha_covariance.dot(&a_prime);
-            let gamma_squared = self.geometry(i, grid, k).h_prime.powi(2);
-            (
-                a.dot(&sigma_slope) / gamma_squared,
-                a_prime.dot(&sigma_slope) / gamma_squared,
-            )
+        let spread = nodes.value.dot(alpha_covariance);
+        let variance = (&spread * &nodes.value).sum_axis(Axis(1));
+        let end = |k: usize| {
+            let (a, a_prime) = (ends.value.row(k), ends.slope.row(k));
+            let (spread, spread_slope) = (alpha_covariance.dot(&a), alpha_covariance.dot(&a_prime));
+            [a.dot(&spread), a.dot(&spread_slope), a_prime.dot(&spread_slope)]
         };
-        let (lower, upper) = (tail(0), tail(grid.y.len() - 1));
-        interior
-            + measure.lower.expectation(lower.0, lower.1)
-            + measure.upper.expectation(upper.0, upper.1)
+        quadrature.mean_correction(i, variance.view(), [end(0), end(1)])
     }
 
     /// The response-scale posterior-predictive quantile ladder (SPEC rule 3).
@@ -448,8 +400,10 @@ pub(super) fn predict_input(
     let mut mean = Array1::<f64>::zeros(n);
     let mut correction = Array1::<f64>::zeros(n);
     let mut ladder = Array2::<f64>::zeros((n, 2 * TRANSFORMATION_NORMAL_BAND_Z_NODES));
-    let grid = response_chart(model)?.grid().map_err(invalid)?;
-    let chunk = rows_for_target_bytes(LIBRARY_ROW_CHUNK_TARGET_BYTES, 2 * grid.len());
+    let chart = response_chart(model)?;
+    // A row of the covariate basis, and at most `degree + 1` control steps per column.
+    let per_row = design.design.ncols() + chart.p_resp() * (chart.degree() + 1);
+    let chunk = rows_for_target_bytes(LIBRARY_ROW_CHUNK_TARGET_BYTES, per_row);
     for start in (0..n).step_by(chunk) {
         let range = start..(start + chunk).min(n);
         let rows = CtnRows::new(model, design, &offset, range.clone())?;
@@ -461,7 +415,7 @@ pub(super) fn predict_input(
             )));
         }
         let table = rows.transform_table()?;
-        let quadrature = table.predictive_quadrature().map_err(invalid)?;
+        let quadrature = table.predictive_quadrature();
         let (chunk_correction, chunk_ladder) = rows.posterior(covariance, &quadrature)?;
         mean.slice_mut(s![range.clone()])
             .assign(&conditional_mean(&quadrature)?);
@@ -495,7 +449,7 @@ pub struct TransformationNormalQuantileGrid {
     pub conditional_mean: Array1<f64>,
 }
 
-/// Tabulate the fitted transformation at the supplied covariates.
+/// The fitted transformation at the supplied covariates.
 pub fn build_transformation_normal_quantile_grid(
     model: &FittedModel,
     data: ndarray::ArrayView2<'_, f64>,
@@ -509,7 +463,7 @@ pub fn build_transformation_normal_quantile_grid(
         .compose_offset(offset.view(), "transformation-normal generation")
         .map_err(invalid)?;
     let table = CtnRows::new(model, &design, &offset, 0..offset.len())?.transform_table()?;
-    let conditional_mean = conditional_mean(&table.predictive_quadrature()?)?;
+    let conditional_mean = conditional_mean(&table.predictive_quadrature())?;
     Ok(TransformationNormalQuantileGrid {
         table,
         conditional_mean,

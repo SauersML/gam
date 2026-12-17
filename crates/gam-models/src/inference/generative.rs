@@ -204,9 +204,8 @@ pub enum NoiseModel {
     /// samples from the genuine conditional law `F(·|x)`.
     ///
     /// Both this sampler and the response-scale conditional mean `E[Y|x]` used by
-    /// `predict` (#1612) invert the SAME object — a [`CtnTransformTable`], which
-    /// carries the tabulated transform together with the slopes of the two
-    /// affine tails it has outside the tabulated range — so the two paths cannot
+    /// `predict` (#1612) read the SAME object — a [`CtnTransformTable`], which holds
+    /// the transform's own polynomials and its affine tails — so the two paths cannot
     /// disagree on the underlying transform, and neither of them can truncate
     /// the predictive law at the training range.
     ///

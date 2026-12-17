@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Quantiles, means and draws of a transformation-normal model are exact.** They were read from a
+  table of the transformation with 28 steps between two knots, off by about 1e-5. They now come from
+  the transformation itself. In a gap of the response the uncertainty of the mean no longer loses
+  digits.
+
 - **A learned link beside smooths of default size takes one fit less.** The size of the smooths is
   chosen by fitting the model at several sizes. The fit at the chosen size was then done once more,
   although it was already complete.
