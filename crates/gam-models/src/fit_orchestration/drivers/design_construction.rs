@@ -3169,6 +3169,18 @@ fn fit_bounded_term_collection_with_design(
     // the strengths, on one criterion. At a dispersion of 1 the choice of λ would change with the
     // units of y.
     let log_dispersion = match resolved_likelihood_scale {
+        // The interval of the dispersion is measured on the residuals of an identity link.
+        gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
+            if !matches!(
+                glm_likelihood.spec.link,
+                InverseLink::Standard(StandardLink::Identity)
+            ) =>
+        {
+            crate::bail_invalid_estim!(
+                "a Gaussian fit with bounded() terms needs the identity link, got {}",
+                glm_likelihood.spec.link.link_function().name()
+            );
+        }
         gam_problem::ResolvedLikelihoodScale::ProfiledGaussian => bounded_log_dispersion_domain(
             y,
             weights,
