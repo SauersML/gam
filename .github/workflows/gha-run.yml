@@ -3,7 +3,8 @@ name: gha-run
 # Run COMMAND at commit SHA on a free runner of this public repository, starting
 # from the target directory main last built, so `cargo check -p`, `cargo clippy
 # -p` and `cargo test -p` compile only what the commit changed. OUT is a
-# directory uploaded as artifact NAME (7 days).
+# directory uploaded as artifact NAME (7 days). A command is stopped after 30 minutes unless MINUTES says
+# otherwise: the runners are shared, and a check of main or a release waits for every hour spent here.
 #
 # The repository is public, and so are this workflow's logs and artifacts: commands and inputs come
 # only from public sources (the commit and its diff), never keys, credentials or private data.
@@ -27,6 +28,9 @@ on:
       os:
         description: "Runner: ubuntu-24.04 (default) or macos-15 (Apple silicon, with sccache instead of the warm target)"
         default: ""
+      minutes:
+        description: "Time limit of the command in minutes"
+        default: "30"
 
 run-name: gha-run ${{ inputs.name }}
 
@@ -63,6 +67,7 @@ jobs:
           kinds: ${{ env.KINDS }}
 
       - name: Command
+        timeout-minutes: ${{ fromJSON(inputs.minutes || '30') }}
         run: |
           mkdir -p out
           export OUT=$PWD/out
