@@ -663,9 +663,7 @@ mod adaptive_bounded_duchon_tests {
         let model = |coefficient_geometry: LinearCoefficientGeometry| TermCollectionSpec {
             linear_terms: vec![LinearTermSpec {
                 name: "x".to_string(),
-                feature_col: 0,
                 feature_cols: vec![0],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry,
                 coefficient_min: None,
@@ -881,9 +879,7 @@ mod adaptive_bounded_duchon_tests {
     fn rows_of_weight_zero_change_nothing_in_a_bounded_fit() {
         let column = |name: &str, feature: usize, ridge: bool, geometry| LinearTermSpec {
             name: name.to_string(),
-            feature_col: feature,
             feature_cols: vec![feature],
-            categorical_levels: vec![],
             double_penalty: ridge,
             coefficient_geometry: geometry,
             coefficient_min: None,

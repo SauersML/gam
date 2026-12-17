@@ -579,7 +579,7 @@ fn single_axis(basis: &SmoothBasisSpec) -> Option<usize> {
         | SmoothBasisSpec::FactorSumToZero { inner, .. } => return single_axis(inner),
         SmoothBasisSpec::BySmooth { smooth, .. } => return single_axis(smooth),
         SmoothBasisSpec::BSpline1D { feature_col, .. } => return Some(*feature_col),
-        SmoothBasisSpec::FactorSmooth { spec } => &spec.continuous_cols,
+        SmoothBasisSpec::FactorSmooth { spec } => return Some(spec.feature_col),
         SmoothBasisSpec::ThinPlate { feature_cols, .. }
         | SmoothBasisSpec::Sphere { feature_cols, .. }
         | SmoothBasisSpec::ConstantCurvature { feature_cols, .. }

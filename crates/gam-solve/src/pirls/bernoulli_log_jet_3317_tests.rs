@@ -322,8 +322,8 @@ fn flexible_links_have_information_where_their_tail_underflows() {
 
     let state = |epsilon: f64, log_delta: f64| SasLinkState { epsilon, log_delta, delta: log_delta.exp() };
     let relative = |got: f64, want: f64| (got / want - 1.0).abs();
-    let log_jet = |link: &InverseLink, eta: f64| {
-        crate::mixture_link::bernoulli_log_jet6_for_inverse_link(link, eta).expect("log jets")
+    let log_jet = |link: &InverseLink, eta: f64, side: BernoulliSide| {
+        bernoulli_log_jet6_for_inverse_link(link, eta, side).expect("log jets")
     };
 
     let (epsilon, log_shape) = (0.35_f64, 0.6_f64);
@@ -331,8 +331,8 @@ fn flexible_links_have_information_where_their_tail_underflows() {
     let trigamma = gam_math::special::trigamma;
     let scale = ((trigamma(a) + trigamma(b)) / (2.0 * trigamma(1.0))).sqrt();
     let beta_logistic = InverseLink::BetaLogistic(state(epsilon, log_shape));
-    let upper = log_jet(&beta_logistic, 763.9829375030872).log_complement;
-    let lower = log_jet(&beta_logistic, -763.9829375030872).log_mu;
+    let upper = log_jet(&beta_logistic, 763.9829375030872, BernoulliSide::Failure);
+    let lower = log_jet(&beta_logistic, -763.9829375030872, BernoulliSide::Success);
     assert!(relative(upper[0], -b * scale) < 1e-11, "upper slope {}", upper[0]);
     assert!(relative(lower[0], a * scale) < 1e-11, "lower slope {}", lower[0]);
     for bend in upper[1..].iter().chain(&lower[1..]) {
@@ -344,7 +344,7 @@ fn flexible_links_have_information_where_their_tail_underflows() {
     let latent = 0.3_f64.exp() * eta.asinh() + 0.2;
     let z = latent.sinh();
     let slope = latent.cosh() * 0.3_f64.exp() / eta.hypot(1.0);
-    let complement = log_jet(&sas, eta).log_complement;
+    let complement = log_jet(&sas, eta, BernoulliSide::Failure);
     assert_eq!(gam_math::probability::normal_cdf(-z), 0.0, "z = {z} is past the underflow");
     let mills = z + 1.0 / z - 2.0 / z.powi(3);
     assert!(relative(complement[0], -slope * mills) < 1e-9, "SAS slope {}", complement[0]);

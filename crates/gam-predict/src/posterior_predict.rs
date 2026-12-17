@@ -13,7 +13,7 @@ use gam_problem::{BlockRole, Gauge};
 use gam_runtime::resource::{ResourcePolicy, rows_for_target_bytes};
 use gam_solve::model_types::{FitGeometry, UnifiedFitResult};
 use gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
+use ndarray::{Array2, ArrayView1, ArrayView2, Axis, s};
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator,
 };
@@ -143,9 +143,6 @@ fn column_bands(
 struct DrawReplay<'a> {
     inputs: RowInputs<'a>,
     draws: ArrayView2<'a, f64>,
-    /// The coefficients of the index a standard model's link warp was fitted at. Its basis stays
-    /// there at every draw.
-    warp_index: Option<Array1<f64>>,
     /// One copy of the model per worker.
     replicas: Vec<FittedModel>,
 }
@@ -192,11 +189,9 @@ impl<'a> DrawReplay<'a> {
             fit.inference = None;
             fit.geometry = None;
         }
-        let shift = model.link_wiggle_index_shift.as_ref();
         Ok(Self {
             inputs,
             draws,
-            warp_index: shift.map(|shift| &fit.blocks[0].beta + &ArrayView1::from(shift)),
             replicas: vec![replica; rayon::current_num_threads().min(draws.nrows())],
         })
     }
@@ -206,7 +201,7 @@ impl<'a> DrawReplay<'a> {
         let shape = (self.draws.nrows(), rows.len());
         let mut eta = Array2::<f64>::zeros(shape);
         let mut mean = Array2::<f64>::zeros(shape);
-        let (inputs, warp_index) = (&self.inputs, &self.warp_index);
+        let inputs = &self.inputs;
         // A transformation-normal input is the predicted law itself, so it is built per draw.
         let shared = match self.replicas[0].predict_model_class() {
             PredictModelClass::TransformationNormal => None,
@@ -226,10 +221,6 @@ impl<'a> DrawReplay<'a> {
                 {
                     if let Some(fit) = replica.fit_result.as_mut() {
                         set_coefficients(fit, draw);
-                    }
-                    if let Some(index) = warp_index {
-                        let shift = index - &draw.slice(s![..index.len()]);
-                        replica.link_wiggle_index_shift = Some(shift.to_vec());
                     }
                     match &shared {
                         Some(input) => {
@@ -356,7 +347,7 @@ mod tests {
     use gam_models::inference::model_payload_builders::fit_formula_to_payload;
     use gam_problem::LinearInequalityConstraints;
     use gam_solve::constrained_posterior::ConstrainedPosteriorGeometry;
-    use ndarray::array;
+    use ndarray::{Array1, array};
 
     fn table(rows: usize, response: impl Fn(f64, usize) -> f64) -> EncodedDataset {
         let records = (0..rows)
@@ -445,36 +436,6 @@ mod tests {
             let short = draws.slice(s![.., 1..]);
             let error = predict_posterior_draws(&model, table, short).expect_err("short draws");
             assert!(error.contains("draws must come from the fitted model"), "{error}");
-        }
-    }
-
-    /// The warp basis of a flexible link is evaluated at the fitted index, so the linear predictor
-    /// is linear in the coefficients: at the mean of two draws it is the mean of their two.
-    #[test]
-    fn a_flexible_link_keeps_its_fitted_index_at_every_draw() {
-        init_parallelism();
-        let table = table(120, |x, row| {
-            f64::from(4.0 * x - 2.0 + 1.5 * (2.3 * row as f64).sin() > 0.0)
-        });
-        let config = FitConfig {
-            family: Some("binomial".to_string()),
-            link: Some("flexible(logit)".to_string()),
-            ..FitConfig::default()
-        };
-        let payload =
-            fit_formula_to_payload("y ~ x".to_string(), &table, &config).expect("flexible fit");
-        let model = FittedModel::from_payload(payload);
-        assert!(model.link_wiggle_index_shift.is_some());
-        let mode = saved_fit_result(&model).expect("fit").beta.clone();
-        let mut draws = Array2::from_shape_fn((3, mode.len()), |(draw, coefficient)| {
-            mode[coefficient] * [1.0, 1.4, 0.0][draw]
-        });
-        let middle = (&draws.row(0) + &draws.row(1)) / 2.0;
-        draws.row_mut(2).assign(&middle);
-        let eta = predict_posterior_draws(&model, &table, draws.view()).expect("draws").eta;
-        for (row, eta) in eta.columns().into_iter().enumerate() {
-            let middle = 0.5 * (eta[0] + eta[1]);
-            assert!((eta[2] - middle).abs() <= 1.0e-10 * middle.abs().max(1.0), "row {row}: {eta}");
         }
     }
 

@@ -136,7 +136,6 @@ fn inference(coefficients: usize) -> FitInference {
         smoothing_correction_first_order: None,
         smoothing_correction_absence: None,
         penalized_hessian: Array2::<f64>::eye(coefficients).into(),
-        reparam_qs: None,
         dispersion: gam_problem::Dispersion::UNIT,
         factorized_standard_errors: None,
         smoothing_correction_factorized: None,
@@ -144,7 +143,6 @@ fn inference(coefficients: usize) -> FitInference {
         coefficient_influence: None,
         weighted_gram: None,
         identified_subspace: None,
-        working_residual: None,
     }
 }
 

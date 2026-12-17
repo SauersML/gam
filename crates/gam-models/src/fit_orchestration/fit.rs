@@ -2503,7 +2503,6 @@ fn survival_canonical_penalties(
                         local: block.matrix.clone(),
                         col_range: block.range.clone(),
                         structure_hint: None,
-                        op: None,
                     },
                     p,
                     index,
@@ -2519,7 +2518,6 @@ fn survival_canonical_penalties(
                 nullity: width,
                 local: Array2::zeros((width, width)).into_shared(),
                 positive_eigenvalues: Vec::new(),
-                op: None,
             }))
         })
         .collect()

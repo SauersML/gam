@@ -915,7 +915,6 @@ fn residual_cascade_summary(
         reml_score_unavailable: Some(
             gam_solve::estimate::NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE,
         ),
-        null_space_logdet: None,
         null_dim: None,
         edf_total: None,
         information_criteria: SummaryInformationCriteria::unavailable(

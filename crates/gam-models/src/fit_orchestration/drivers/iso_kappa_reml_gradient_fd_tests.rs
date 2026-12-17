@@ -784,8 +784,6 @@ fn spatial_value_trials_do_not_compute_or_cache_a_gradient_2735() {
             setup.offset.view(), &setup.frozen_design.penalties, &options,
             "spatial value-only acceptance #2735",
         ).expect("joint evaluator"),
-        value_realization_failures: 0,
-        value_evaluation_failures: 0,
     };
     let mut theta = Array1::zeros(setup.rho_dim + setup.psi_dim);
     theta[setup.rho_dim] = 0.4;

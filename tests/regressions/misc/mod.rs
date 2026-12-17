@@ -10,7 +10,6 @@ mod bms_estimated_latent_law_2926;
 mod bms_moving_law_certificate_2926;
 mod bug_hunt_1680_near_collinear_additive_recovery;
 mod corrected_covariance_saturated_direction_2728;
-mod latent_criterion_response_units;
 mod owed_1376;
 mod regression_2644_outer_criterion_conditioning;
 pub(crate) mod regression_2726_joint_psi_seed_shares_theta0;

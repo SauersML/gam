@@ -3252,7 +3252,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                     None,
                     None,
                     None,
-                    None,
                     robust_jeffreys_hphi.clone(),
                     None,
                 )?;
@@ -3713,7 +3712,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                         compute_dh_many.as_deref(),
                         compute_d2h.as_ref(),
                         compute_d2h_many.as_deref(),
-                        None,
                         None,
                         None,
                         None,

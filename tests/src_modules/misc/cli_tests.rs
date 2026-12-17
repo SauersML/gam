@@ -71,7 +71,7 @@ use gam::types::{
 };
 use gam_predict::{
     FittedModelPredictExt, PredictOptions, Predictor,
-    generative_spec_for_saved_model, predict_gam, predict_table,
+    generative_spec_for_saved_model, predict_table,
 };
 use ndarray::{Array1, Array2, ArrayView1, array, s};
 use rand::SeedableRng;

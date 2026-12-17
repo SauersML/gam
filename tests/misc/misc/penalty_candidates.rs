@@ -30,8 +30,6 @@ fn a_dropped_candidate_does_not_move_the_others_2315() {
                 },
                 source: name(i),
                 normalization_scale: scale(i),
-                kronecker_factors: None,
-                op: None,
             })
             .collect();
         let found = filter_penalty_candidates(candidates).expect("a partition");

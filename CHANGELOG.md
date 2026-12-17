@@ -186,8 +186,7 @@
     beta-logistic mean is right when the link is close to probit.
   - *`reml_score`* is in the units of the response for every Gaussian fit, and the score that
     compares models charges the unpenalized directions once, so a difference between two models
-    no longer changes with the units of the response or of a covariate. A fit with latent
-    coordinates follows the same rule.
+    no longer changes with the units of the response or of a covariate.
   - *The corrected AIC* is there for a fit that pins a coefficient, such as a survival
     location-scale fit with a fixed log-scale constant. It was reported as unavailable.
   - *Stacking weights* no longer end in `NumericalFailure` next to their optimum.

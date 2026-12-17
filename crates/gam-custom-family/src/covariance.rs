@@ -2276,7 +2276,6 @@ impl OuterOptimum<'_> {
                 nullity: end - start - root.nrows(),
                 root: root.into_shared(),
                 positive_eigenvalues: Vec::new(),
-                op: None,
             })
         };
         let penalties = tied.iter().map(penalty).collect::<Result<_, _>>()?;
