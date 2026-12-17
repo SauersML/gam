@@ -137,8 +137,8 @@ pub(crate) fn reml_laml_evaluate(
     let total = first.scores.len();
     let logdet_rates = first.logdet_rates();
     let mut gradient = Array1::from_shape_fn(total, |idx| {
-        let (logdet_h, logdet_s) = logdet_rates[idx];
-        first.data_fit_rate(idx) + 0.5 * logdet_h - 0.5 * logdet_s
+        let rates = &logdet_rates[idx];
+        first.data_fit_rate(idx) + 0.5 * rates.curvature - 0.5 * rates.penalty
     });
     let firth_laplace = solution
         .firth
@@ -390,7 +390,10 @@ fn record_certificate_inputs(
         None => operator_error,
     };
     if let Some(logdet_forward_error) = forward_error {
-        record_certificate_inner_factor(InnerFactorCondition { logdet_forward_error });
+        record_certificate_inner_factor(InnerFactorCondition {
+            logdet_forward_error,
+            penalty_forward_error: solution.penalty_logdet.value_error,
+        });
     }
     let handed = take_certificate_band_residual();
     let source =

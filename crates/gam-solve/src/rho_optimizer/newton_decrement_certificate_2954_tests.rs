@@ -93,6 +93,7 @@ fn certify_beside_a_parent_2954(
                             lambda: rho[0].exp(),
                             block_quadratic: 0.0,
                             rank: 1,
+                            penalty_share: None,
                             dim: 1,
                             fixed_beta: n * rho[0],
                             logdet_h: 0.0,
@@ -333,6 +334,7 @@ fn a_cancelling_gradient_is_charged_on_its_channels_not_its_sum_2954() {
         lambda: 1.0,
         block_quadratic: 0.0,
         rank: 1,
+        penalty_share: None,
         dim: 1,
         fixed_beta,
         logdet_h,
@@ -443,6 +445,7 @@ fn certify_scripted_beside_a_parent_2954(
                 lambda: rho.exp(),
                 block_quadratic: 0.0,
                 rank: 1,
+                penalty_share: None,
                 dim: 1,
                 fixed_beta: n * gradient,
                 logdet_h: 0.0,
@@ -987,6 +990,7 @@ fn the_objective_band_charges_the_channels_and_the_inner_factor_2954() {
                 lambda: 1.0,
                 block_quadratic: 0.0,
                 rank: 1,
+                penalty_share: None,
                 dim: 1,
                 fixed_beta: gradient[0],
                 logdet_h: 0.0,
@@ -1020,6 +1024,7 @@ fn the_objective_band_charges_the_channels_and_the_inner_factor_2954() {
     // A factor whose own forward error is negligible, so only the channels decide.
     let exact = Some(crate::estimate::outer_eval_capture::InnerFactorCondition {
         logdet_forward_error: 0.0,
+        penalty_forward_error: 0.0,
     });
     let tau_stat = 0.5 / 1_000.0;
     let control = verdict(4.0e-4, None, None).expect("the parts cover the coordinate");
@@ -1047,6 +1052,7 @@ fn the_objective_band_charges_the_channels_and_the_inner_factor_2954() {
     let plain = Some((0.5, 0.5));
     let factor = crate::estimate::outer_eval_capture::InnerFactorCondition {
         logdet_forward_error: 4.0e-4,
+        penalty_forward_error: 0.0,
     };
     let channels_only = verdict(4.0e-4, plain, exact).expect("the parts cover the coordinate");
     assert!(
@@ -1069,6 +1075,7 @@ fn the_objective_band_charges_the_channels_and_the_inner_factor_2954() {
     // noise: no verdict is taken, and nothing is certified.
     let vacuous = crate::estimate::outer_eval_capture::InnerFactorCondition {
         logdet_forward_error: 1.0,
+        penalty_forward_error: 0.0,
     };
     let refused =
         verdict(4.0e-4, plain, Some(vacuous)).expect_err("a vacuous band takes no verdict");
@@ -1134,6 +1141,7 @@ fn a_coupled_tail_is_railed_as_one_face_2954() {
                         lambda: rho[k].exp(),
                         block_quadratic: 0.0,
                         rank: 1,
+                        penalty_share: None,
                         dim: 1,
                         fixed_beta: gradient[k],
                         logdet_h: 0.0,
@@ -1271,6 +1279,7 @@ fn projected_newton_path_rails_the_tail_and_leaves_the_interior_free_2954() {
                         lambda: rho[k].exp(),
                         block_quadratic: 0.0,
                         rank: 1,
+                        penalty_share: None,
                         dim: 1,
                         fixed_beta: gradient[k],
                         logdet_h: 0.0,
@@ -1447,6 +1456,7 @@ fn certify_two_route_walk_2954(
                         lambda: rho[0].exp(),
                         block_quadratic: 0.0,
                         rank: 1,
+                        penalty_share: None,
                         dim: 1,
                         fixed_beta: n * gradient,
                         logdet_h: 0.0,
@@ -1573,6 +1583,7 @@ fn an_inner_mode_without_a_residual_takes_no_decrement_verdict_2954() {
             lambda: 1.0,
             block_quadratic: 0.0,
             rank: 1,
+            penalty_share: None,
             dim: 1,
             fixed_beta: 1.0e-6,
             logdet_h: 0.0,
@@ -1929,6 +1940,7 @@ fn the_decrement_verdict_is_invariant_to_an_additive_cost_shift_c3() {
                         lambda: 1.0,
                         block_quadratic: 0.0,
                         rank: 1,
+                        penalty_share: None,
                         dim: 1,
                         fixed_beta: gradient[0],
                         logdet_h: 0.0,
