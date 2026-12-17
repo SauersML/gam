@@ -169,11 +169,6 @@ pub struct StandardFitResult {
     /// Exact canonical function-penalty semantics and smoothing-parameter
     /// order used by the fitted link-wiggle block.
     pub wiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
-    /// Frozen-index mean-coordinate shift for the predict runtime (#2141),
-    /// persisted into the payload's `link_wiggle_index_shift`. Lets predict
-    /// evaluate the warp basis at the frozen index `η̂` the fit pinned it at,
-    /// rather than at the de-aliased base predictor.
-    pub wiggle_saved_index_shift: Option<Vec<f64>>,
 }
 
 impl StandardFitResult {
@@ -262,12 +257,12 @@ pub enum FitResult {
 impl FitResult {
     /// What the fit itself found to differ from the request, for the reader of its notes.
     pub(crate) fn advisories(&self) -> Vec<String> {
-        match self {
-            Self::BernoulliMarginalSlope(result) => {
-                result.cross_block_warnings.iter().map(|warning| warning.advisory()).collect()
-            }
-            _ => Vec::new(),
-        }
+        let dropped = match self {
+            Self::BernoulliMarginalSlope(result) => &result.cross_block_warnings,
+            Self::SurvivalMarginalSlope(result) => &result.cross_block_warnings,
+            _ => return Vec::new(),
+        };
+        dropped.iter().map(|warning| warning.advisory()).collect()
     }
 }
 

@@ -1,26 +1,13 @@
 //! Operator-form penalty interface.
 //!
 //! Defines the `PenaltyOp` trait that abstracts a square symmetric PSD penalty
-//! operator. Two concrete implementations live alongside:
-//!   * `Array2<f64>` (via blanket `impl PenaltyOp for Array2<f64>`) — adapts a
-//!     materialized dense penalty into the operator interface.
-//!   * `ClosedFormPenaltyOperator` — implements the trait with analytic,
-//!     streaming pair-kernel matvecs and only materializes when `as_dense()` is
-//!     explicitly requested.
-//!
-//! See `matrix_free_penalty_integration_assessment.md` for why the operator
-//! does not have a "true matrix-free" backing implementation in our K range
-//! and why this trait is still worth threading through PIRLS/REML: the
-//! wallclock win lives at the *Hessian* level (PCG-against-implicit-H). The
-//! closed-form Duchon operator is also matrix-free so large K paths avoid
-//! accidental dense Gram construction in matvec/log-det probes.
+//! operator, and implements it for a materialized `Array2<f64>`.
 
 use std::sync::Arc;
 
 use faer::Side;
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1};
 
-use crate::basis::closed_form_operator::ClosedFormPenaltyOperator;
 use gam_linalg::faer_ndarray::{FaerEigh, fast_av_view_into};
 
 /// Square symmetric PSD penalty operator.
@@ -117,32 +104,6 @@ impl PenaltyOp for Array2<f64> {
 
     fn as_dense(&self) -> Array2<f64> {
         self.clone()
-    }
-}
-
-impl PenaltyOp for ClosedFormPenaltyOperator {
-    fn dim(&self) -> usize {
-        self.dim()
-    }
-
-    fn matvec(&self, w: ArrayView1<'_, f64>, out: ArrayViewMut1<'_, f64>) {
-        self.matvec(w, out)
-    }
-
-    fn diag(&self) -> Array1<f64> {
-        self.diag()
-    }
-
-    fn trace(&self) -> f64 {
-        self.trace()
-    }
-
-    fn log_det_plus_lambda_i(&self, lambda: f64) -> Result<f64, String> {
-        self.log_det_plus_lambda_i(lambda)
-    }
-
-    fn as_dense(&self) -> Array2<f64> {
-        self.dense_form()
     }
 }
 

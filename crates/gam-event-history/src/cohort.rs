@@ -21,6 +21,11 @@
 //! the training likelihood, the forecasts and the calibration diagnostics
 //! all read them from the cohort.
 //!
+//! A measured mark never fires. Its readings, a value at a time, are noisy
+//! observations of its own predictor and of the latent state it shares with every
+//! other mark, so a laboratory value moves the risks it goes together with. A
+//! reading that was not taken is simply absent.
+//!
 //! Covariates are predictable: at an event node the row in force is the one
 //! from the left limit `X(t⁻)`, so a covariate that changes at the instant of
 //! an event never explains the event that changed it.
@@ -82,6 +87,8 @@ pub enum MarkKind {
     Once,
     /// Fires at most once and ends follow-up (an absorbing state).
     Terminal,
+    /// Never fires: a quantity read with noise at times of its own ([`Reading`]).
+    Measured,
 }
 
 impl MarkKind {
@@ -90,8 +97,9 @@ impl MarkKind {
             "recurrent" => Ok(Self::Recurrent),
             "once" => Ok(Self::Once),
             "terminal" => Ok(Self::Terminal),
+            "measured" => Ok(Self::Measured),
             other => Err(invalid(format!(
-                "unknown mark kind {other:?}; expected recurrent, once or terminal"
+                "unknown mark kind {other:?}; expected recurrent, once, terminal or measured"
             ))),
         }
     }
@@ -101,6 +109,7 @@ impl MarkKind {
             Self::Recurrent => "recurrent",
             Self::Once => "once",
             Self::Terminal => "terminal",
+            Self::Measured => "measured",
         }
     }
 }
@@ -236,6 +245,24 @@ pub struct Event {
     pub mark: usize,
 }
 
+/// One reading of a measured mark, in that mark's own unit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reading {
+    pub time: f64,
+    pub mark: usize,
+    pub value: f64,
+}
+
+/// How a measured mark's values enter the model: as `(value − centre) / scale`, the
+/// mean and the standard deviation of the training cohort's readings. Its loadings
+/// then share one prior with the other marks' whatever unit it came in.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MeasuredUnit {
+    pub mark: usize,
+    pub centre: f64,
+    pub scale: f64,
+}
+
 /// A piece of the follow-up during which the subject's covariate row is
 /// constant: from `start` until the next segment's `start` (or exit).
 #[derive(Clone, Debug, PartialEq)]
@@ -263,9 +290,35 @@ pub struct SubjectHistory {
     /// Covariate segments; the first must start at or before `entry`, every
     /// later one strictly inside `(entry, exit)`, with distinct starts.
     pub segments: Vec<CovariateSegment>,
+    /// Readings of the measured marks from entry to exit, in any order (sorted
+    /// during validation).
+    pub readings: Vec<Reading>,
 }
 
 impl SubjectHistory {
+    /// Add one row of an events table: an event of a mark that fires, or the reading
+    /// `value` of a measured one.
+    pub fn record(
+        &mut self,
+        kinds: &[MarkKind],
+        time: f64,
+        mark: usize,
+        value: Option<f64>,
+    ) -> Result<(), EventHistoryError> {
+        match (kinds.get(mark) == Some(&MarkKind::Measured), value) {
+            (false, None) => self.events.push(Event { time, mark }),
+            (true, Some(value)) => self.readings.push(Reading { time, mark, value }),
+            (measured, _) => {
+                return Err(invalid(format!(
+                    "subject {:?} at {time}: {}",
+                    self.id,
+                    if measured { "a measured mark needs a value" } else { "only a measured mark takes a value" }
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The terminal event that ended this subject's follow-up, if any.
     pub(crate) fn terminal_event(&self, kinds: &[MarkKind]) -> Option<&Event> {
         self.events
@@ -292,18 +345,19 @@ impl SubjectHistory {
 
     /// Whether the subject is still at risk for mark `d` at time `t` (after
     /// its events before `t`): a once-only mark that has fired leaves the risk
-    /// set.
+    /// set, and a measured mark is never in one.
     pub fn at_risk(&self, d: usize, t: f64, kinds: &[MarkKind]) -> bool {
         match kinds[d] {
             MarkKind::Recurrent => true,
+            MarkKind::Measured => false,
             MarkKind::Once | MarkKind::Terminal => {
                 !self.events.iter().any(|e| e.mark == d && e.time < t)
             }
         }
     }
 
-    /// The history as it was known at `cutoff`: the events at or before the
-    /// cutoff, the covariate segments that had started before it, and
+    /// The history as it was known at `cutoff`: the events and readings at or before
+    /// the cutoff, the covariate segments that had started before it, and
     /// follow-up ending there. Nothing recorded later enters — not a later
     /// event, not a later covariate change — so a forecast made from the
     /// prefix is a forecast made at the cutoff, and appending records after
@@ -353,6 +407,7 @@ impl SubjectHistory {
                 .filter(|segment| segment.start < cutoff)
                 .cloned()
                 .collect(),
+            readings: self.readings.iter().filter(|reading| reading.time <= cutoff).cloned().collect(),
         })
     }
 }
@@ -529,6 +584,27 @@ impl EventHistoryCohort {
                         subject.id, event.mark, marks
                     )));
                 }
+                if kinds[event.mark] == MarkKind::Measured {
+                    return Err(invalid(format!(
+                        "subject {:?} has an event of the measured mark {:?}, which is read and never fires",
+                        subject.id, self.mark_names[event.mark]
+                    )));
+                }
+            }
+            subject.readings.sort_by(|a, b| a.time.total_cmp(&b.time));
+            for reading in &subject.readings {
+                if kinds.get(reading.mark) != Some(&MarkKind::Measured) {
+                    return Err(invalid(format!(
+                        "subject {:?} has a reading of mark {}, which is not a measured mark",
+                        subject.id, reading.mark
+                    )));
+                }
+                if !(reading.value.is_finite() && reading.time >= subject.entry && reading.time <= subject.exit) {
+                    return Err(invalid(format!(
+                        "subject {:?} has the reading {} of {:?} at {}; a reading is finite and lies between entry {} and exit {}",
+                        subject.id, reading.value, self.mark_names[reading.mark], reading.time, subject.entry, subject.exit
+                    )));
+                }
             }
             for d in 0..marks {
                 if kinds[d] == MarkKind::Recurrent {
@@ -575,6 +651,31 @@ impl EventHistoryCohort {
             }
         }
         Ok(())
+    }
+
+    /// The unit of every measured mark, in mark order, from this cohort's readings.
+    pub(crate) fn measured_units(&self) -> Result<Vec<MeasuredUnit>, EventHistoryError> {
+        (0..self.marks())
+            .filter(|&d| self.mark_kinds[d] == MarkKind::Measured)
+            .map(|mark| {
+                let (mut n, mut centre, mut squares) = (0.0, 0.0, 0.0);
+                for reading in self.subjects.iter().flat_map(|s| &s.readings).filter(|r| r.mark == mark) {
+                    n += 1.0;
+                    let step = reading.value - centre;
+                    centre += step / n;
+                    squares += step * (reading.value - centre);
+                }
+                let scale = (squares / n).sqrt();
+                if scale.is_finite() && scale > 0.0 {
+                    Ok(MeasuredUnit { mark, centre, scale })
+                } else {
+                    Err(invalid(format!(
+                        "the measured mark {:?} needs readings of at least two different values in the training cohort",
+                        self.mark_names[mark]
+                    )))
+                }
+            })
+            .collect()
     }
 
     /// Mean follow-up length across subjects: the cohort's own time scale.
@@ -633,6 +734,8 @@ pub struct SubjectNodes {
     pub counts: Array2<f64>,
     /// Covariate row in force at each node (the left limit at an event).
     pub covariate_rows: Vec<usize>,
+    /// Per node, the measured marks read there and their values in the model's units.
+    pub readings: Vec<Vec<(usize, f64)>>,
 }
 
 impl SubjectNodes {
@@ -647,6 +750,11 @@ impl SubjectNodes {
     /// Whether node `n` carries an event of any mark.
     pub(crate) fn is_event(&self, n: usize) -> bool {
         self.counts.row(n).iter().any(|&c| c > 0.0)
+    }
+
+    /// Whether node `n` is there for its readings alone.
+    pub(crate) fn only_reads(&self, n: usize) -> bool {
+        !self.readings[n].is_empty() && self.weights[n] == 0.0 && !self.is_event(n)
     }
 
     /// The exposures of node `n` to every mark.
@@ -673,6 +781,8 @@ pub struct CohortNodes {
     /// quadrature order and mesh refinement. `None` when no subject has two
     /// distinct breakpoints.
     pub rate_band: Option<(f64, f64)>,
+    /// The unit of every measured mark, in mark order.
+    pub units: Vec<MeasuredUnit>,
 }
 
 impl CohortNodes {
@@ -695,7 +805,7 @@ pub(crate) fn quadrature_order_for_degree(degree: usize) -> usize {
 }
 
 /// Mesh cells of one subject: the breakpoints (entry, exit, covariate
-/// changes and, when `with_events`, event times), each interval between
+/// changes and, when `with_events`, event and reading times), each interval between
 /// consecutive breakpoints split into `2^refinement` equal cells.
 pub(crate) fn mesh_cells(
     subject: &SubjectHistory,
@@ -716,6 +826,7 @@ pub(crate) fn mesh_cells(
                 .events
                 .iter()
                 .map(|e| e.time)
+                .chain(subject.readings.iter().map(|r| r.time))
                 .filter(|&t| t > subject.entry && t < subject.exit),
         );
     }
@@ -755,10 +866,21 @@ pub(crate) fn cell_rule<'a>(
         .map(move |(&x, &w)| (mid + half * x, half * w))
 }
 
-/// Expand every subject into quadrature and event nodes at mesh refinement
-/// `refinement`.
+/// The nodes of a training cohort, whose own readings give the measured marks'
+/// units ([`expand_nodes_in`]).
 pub(crate) fn expand_nodes(
     cohort: &EventHistoryCohort,
+    quadrature_order: usize,
+    refinement: usize,
+) -> Result<CohortNodes, EventHistoryError> {
+    expand_nodes_in(cohort, cohort.measured_units()?, quadrature_order, refinement)
+}
+
+/// Expand every subject into quadrature, event and reading nodes at mesh refinement
+/// `refinement`, the measured marks in `units`.
+pub(crate) fn expand_nodes_in(
+    cohort: &EventHistoryCohort,
+    units: Vec<MeasuredUnit>,
     quadrature_order: usize,
     refinement: usize,
 ) -> Result<CohortNodes, EventHistoryError> {
@@ -791,6 +913,7 @@ pub(crate) fn expand_nodes(
         for event in subject.events.iter().filter(|e| e.time > subject.entry) {
             raw.push((event.time, 0.0, Some(event.mark)));
         }
+        raw.extend(subject.readings.iter().map(|reading| (reading.time, 0.0, None)));
         raw.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut times: Vec<f64> = Vec::new();
         let mut weights: Vec<f64> = Vec::new();
@@ -824,6 +947,14 @@ pub(crate) fn expand_nodes(
             });
         }
         let n = times.len();
+        let mut readings = vec![Vec::new(); n];
+        for reading in &subject.readings {
+            let node = times.partition_point(|&t| t < reading.time);
+            let unit = units.iter().find(|unit| unit.mark == reading.mark).ok_or_else(|| {
+                invalid(format!("the model holds no unit for the measured mark {}", reading.mark))
+            })?;
+            readings[node].push((reading.mark, (reading.value - unit.centre) / unit.scale));
+        }
         let mut covariate_rows = Vec::with_capacity(n);
         let mut exposures = Array2::<f64>::zeros((n, marks));
         let mut count_matrix = Array2::<f64>::zeros((n, marks));
@@ -850,6 +981,7 @@ pub(crate) fn expand_nodes(
             exposures,
             counts: count_matrix,
             covariate_rows,
+            readings,
         });
         first_row += n;
     }
@@ -883,6 +1015,7 @@ pub(crate) fn expand_nodes(
         total_nodes,
         refinement,
         rate_band,
+        units,
     })
 }
 

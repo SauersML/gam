@@ -177,6 +177,10 @@ model = gamfit.fit(trial, "y ~ s(dose, shape=[monotone_increasing, concave])")
 surface. Shapes need a B-spline basis, so `cyclic`, `bs=cr`, `ti` and the radial
 smooths refuse them. A constrained term has no p-value.
 
+Shapes, bounds on a slope and `bounded` hold in standard fits only. A fit with
+`noise_formula`, a survival response, a marginal slope, a transformation or a link
+wiggle refuses a constrained term.
+
 ### Fixed ends {#boundary-conditioned-1d-smooths}
 
 `bc=clamped` makes the curve flat at both ends. `bc=anchored` makes it flat there

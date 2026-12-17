@@ -79,6 +79,7 @@ pub fn canonical_standard_fit_options(
         // no formula fit consults ambient process state.
         persistent_warm_start_store: config.persistent_warm_start_store.clone(),
         start_log_strengths: None,
+        preliminary: false,
     }
 }
 
@@ -1561,7 +1562,6 @@ fn deterministic_gaussian_standard_fit(
             // finite smoothing-coordinate proxies stored for serialization.
             stable_penalty_term: penalty_quadratic,
             penalized_objective: None,
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -1604,7 +1604,6 @@ fn deterministic_gaussian_standard_fit(
         wiggle_knots: None,
         wiggle_degree: None,
         wiggle_penalty_metadata: None,
-        wiggle_saved_index_shift: None,
     }))
 }
 
@@ -1788,6 +1787,59 @@ fn exact_gaussian_coefficients(
     Some(beta)
 }
 
+/// Whether some row lies so far from the least-squares fit that no exact fit
+/// exists. It reads the design in chunks of rows, and noise shows in the first.
+///
+/// `false` decides nothing: [`exact_gaussian_coefficients`] does. So a row counts
+/// only when the rounding of the solve cannot explain it. The certified solve
+/// needs `κ(X)² ≲ 1/ε`, and the error it leaves in a fitted value is at most about
+/// `ε·κ(X)·‖W^{1/2}X‖·‖β‖/√w ≤ √ε·‖W^{1/2}X‖·‖β‖/√w`.
+fn a_row_refutes_an_exact_fit(
+    design: &gam_linalg::matrix::DesignMatrix,
+    adjusted_response: &Array1<f64>,
+    weights: &Array1<f64>,
+) -> bool {
+    let Ok(gram) = design.diag_xtw_x(weights) else {
+        return false;
+    };
+    let Ok(rhs) = design.compute_xtwy(weights, adjusted_response) else {
+        return false;
+    };
+    let Ok(solution) = gam_linalg::utils::certified_symmetric_solve(
+        &gram,
+        gam_linalg::roundoff::SymmetricAssembly::Mirrored,
+        &rhs,
+        "Gaussian normal equations before the exact-fit test",
+    ) else {
+        return false;
+    };
+    let beta = solution.into_solution();
+    let (n, p) = (design.nrows(), design.ncols());
+    let gamma = gam_linalg::roundoff::accumulation_growth(p + 1);
+    let solve_error = (f64::EPSILON * gram.diag().sum() * beta.dot(&beta)).sqrt();
+    let chunk = gam_linalg::utils::row_chunk_for_byte_budget(n, p);
+    for start in (0..n).step_by(chunk) {
+        let Ok(rows) = design.try_row_chunk(start..(start + chunk).min(n)) else {
+            return false;
+        };
+        for (row, x) in (start..).zip(rows.rows()) {
+            let (y, weight) = (adjusted_response[row], weights[row]);
+            if weight == 0.0 {
+                continue;
+            }
+            let (mut fitted, mut operands) = (0.0, y.abs());
+            for (&value, &coefficient) in x.iter().zip(&beta) {
+                fitted += value * coefficient;
+                operands += (value * coefficient).abs();
+            }
+            if (y - fitted).abs() > gamma * operands + solve_error / weight.sqrt() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod exact_gaussian_boundary_tests {
     use super::exact_gaussian_coefficients;
@@ -1843,16 +1895,42 @@ mod exact_gaussian_boundary_design_reuse_tests {
     }
 
     fn standard_request<'a>(data: &'a Dataset) -> StandardFitRequest<'a> {
+        request_for("y ~ te(x0, x1)", data)
+    }
+
+    fn request_for<'a>(formula: &str, data: &'a Dataset) -> StandardFitRequest<'a> {
         let config = FitConfig {
             family: Some("gaussian".to_string()),
             ..FitConfig::default()
         };
-        match materialize("y ~ te(x0, x1)", data, &config)
+        match materialize(formula, data, &config)
             .expect("materialize")
             .request
         {
             FitRequest::Standard(request) => request,
-            _ => panic!("a Gaussian te() formula materializes a standard request"),
+            _ => panic!("a Gaussian formula materializes a standard request"),
+        }
+    }
+
+    /// Noise is seen in the rows, so the design of two smooths stays in blocks. A
+    /// line in the same covariates passes the row test and still reaches the
+    /// boundary.
+    #[test]
+    fn only_an_exact_response_makes_a_dense_copy_of_the_design() {
+        let mut data = noisy_surface();
+        let formula = "y ~ s(x0) + s(x1)";
+        match exact_gaussian_boundary(&request_for(formula, &data)).expect("boundary check") {
+            ExactGaussianVerdict::Interior(design) => assert!(design.design.as_dense().is_none()),
+            _ => panic!("a noisy response has no exact fit"),
+        }
+        for mut row in data.values.rows_mut() {
+            row[2] = 1.5 - 2.0 * row[0] + 0.25 * row[1];
+        }
+        match exact_gaussian_boundary(&request_for(formula, &data)).expect("boundary check") {
+            ExactGaussianVerdict::Boundary(boundary) => {
+                assert!(boundary.design.design.as_dense().is_some());
+            }
+            _ => panic!("a line is an exact fit of two smooths"),
         }
     }
 
@@ -2064,6 +2142,12 @@ fn exact_gaussian_boundary(
             .weights
             .iter()
             .any(|weight| !weight.is_finite() || *weight < 0.0)
+    {
+        return Ok(ExactGaussianVerdict::Interior(design));
+    }
+    // The design keeps a dense copy once it has one, as long as the fit itself.
+    if design.design.as_dense().is_none()
+        && a_row_refutes_an_exact_fit(&design.design, &adjusted_response, request.weights.as_ref())
     {
         return Ok(ExactGaussianVerdict::Interior(design));
     }
@@ -2616,38 +2700,25 @@ fn finish_adaptive_spatial_fit(
 /// working model, the other terms held where the fit left them
 /// ([`gam_terms::smooth::needed_internal_knots`]). For a tensor smooth the
 /// residuals have to follow the columns that `proposed` adds. A term that
-/// neither question covers is always worth a refit.
+/// neither question covers is always worth a refit, and so is one whose larger
+/// basis cannot be built: the refit then says why and `result` stands. None is
+/// worth one where `result` meets the data already
+/// ([`gam_terms::smooth::WorkingData::is_met_by`]).
 fn wants_refinement(
     result: &StandardFitResult,
     basis: &gam_terms::smooth::SmoothBasisSpec,
     term: usize,
     data: &Dataset,
     proposed: &AdaptiveResolution,
-) -> Result<bool, WorkflowError> {
-    let next = match proposed {
-        AdaptiveResolution::InternalKnots(next) => *next,
-        AdaptiveResolution::TensorIntervals(_) => {
-            let finer = finer_design(result, basis, term, data, proposed)?;
-            let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
-                &result.design.design,
-                &finer.design,
-                &result.fit,
-            );
-            let level = crate::fit_orchestration::drivers::BASIS_ADEQUACY_NOTE_LEVEL;
-            return Ok(p_value.is_none_or(|p_value| p_value < level));
-        }
-        AdaptiveResolution::Centers(_)
-        | AdaptiveResolution::PeriodicBasis(_)
-        | AdaptiveResolution::HarmonicDegree(_) => return Ok(true),
-    };
+) -> bool {
     let Some(mode) = result.fit.artifacts.pirls.as_ref() else {
-        return Ok(true);
+        return true;
     };
     let columns = result.design.column_layout().smooth_ranges[term].1.clone();
     let mut own = Array1::<f64>::zeros(result.fit.beta.len());
     own.slice_mut(s![columns.clone()]).assign(&result.fit.beta.slice(s![columns]));
-    let response =
-        result.design.design.apply(&own) + &mode.solveworking_response - &mode.final_eta;
+    let missed = &mode.solveworking_response - &mode.final_eta;
+    let response = result.design.design.apply(&own) + &missed;
     let working = gam_terms::smooth::WorkingData {
         response: response.view(),
         weights: mode.solveweights.view(),
@@ -2655,24 +2726,43 @@ fn wants_refinement(
         // every size profiles its own. The weights' own estimate is a constant factor.
         scale: (!result.fit.likelihood_scale.wald_scale_is_estimated()).then_some(1.0),
     };
-    gam_terms::smooth::needed_internal_knots(basis, data.values.view(), next, &working)
-        .map(|needed| needed.is_none_or(|needed| needed == next))
-        .map_err(|error| raised_fit_failure(FailureCategory::Invariant, error.to_string()))
+    if working.is_met_by((&missed * &missed).dot(&mode.solveweights)) {
+        return false;
+    }
+    let next = match proposed {
+        AdaptiveResolution::InternalKnots(next) => *next,
+        AdaptiveResolution::TensorIntervals(_) => {
+            let Some(finer) = finer_design(result, basis, term, data, proposed) else {
+                return true;
+            };
+            let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
+                &result.design.design,
+                &finer.design,
+                &result.fit,
+            );
+            let level = crate::fit_orchestration::drivers::BASIS_ADEQUACY_NOTE_LEVEL;
+            return p_value.is_none_or(|p_value| p_value < level);
+        }
+        AdaptiveResolution::Centers(_)
+        | AdaptiveResolution::PeriodicBasis(_)
+        | AdaptiveResolution::HarmonicDegree(_) => return true,
+    };
+    let needed =
+        gam_terms::smooth::needed_internal_knots(basis, data.values.view(), next, &working);
+    !matches!(needed, Ok(Some(needed)) if needed != next)
 }
 
-/// Smooth `term` alone, built at the size `proposed`.
+/// Smooth `term` alone, built at the size `proposed`, or `None` where that fails.
 fn finer_design(
     result: &StandardFitResult,
     basis: &gam_terms::smooth::SmoothBasisSpec,
     term: usize,
     data: &Dataset,
     proposed: &AdaptiveResolution,
-) -> Result<TermCollectionDesign, WorkflowError> {
-    let invariant = |reason: String| raised_fit_failure(FailureCategory::Invariant, reason);
+) -> Option<TermCollectionDesign> {
     let values = data.values.view();
     let mut basis = basis.clone();
-    gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, proposed, proposed)
-        .map_err(invariant)?;
+    gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, proposed, proposed).ok()?;
     let finer = TermCollectionSpec {
         linear_terms: Vec::new(),
         random_effect_terms: Vec::new(),
@@ -2684,7 +2774,7 @@ fn finer_design(
         }],
         level: result.resolvedspec.level.clone(),
     };
-    build_term_collection_design(values, &finer).map_err(|error| invariant(error.to_string()))
+    build_term_collection_design(values, &finer).ok()
 }
 
 fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
@@ -3053,7 +3143,7 @@ fn adaptive_refinements(
                 term_index,
                 term_name: term_name.clone(),
                 current: current.clone(),
-                wanted: wants_refinement(result, basis, term_index, data, &proposed)?,
+                wanted: wants_refinement(result, basis, term_index, data, &proposed),
                 proposed,
                 added_width,
                 only: count == 1,
@@ -3134,6 +3224,13 @@ mod adaptive_spatial_resolution_tests {
         let noise = |i: i32| if i % 2 == 0 { 0.3 } else { -0.3 };
         assert_eq!(wanted("y ~ s(x)", None, noise, |x, _| 2.0 * x), [false]);
         assert_eq!(wanted("y ~ s(x)", None, noise, |x, _| (60.0 * x).sin()), [true]);
+        // Without noise a larger basis is better for ever, but no reason to refit.
+        assert_eq!(wanted("y ~ s(x)", None, |_| 0.0, |x, _| (6.0 * x).sin()), [false]);
+        // Both ends are flat.
+        let flat = "y ~ s(x, bc=clamped)";
+        assert_eq!(wanted(flat, None, noise, |_, _| 1.0), [false]);
+        let waves = |x: f64, _: f64| (20.0 * std::f64::consts::PI * x).cos();
+        assert_eq!(wanted(flat, None, noise, waves), [true]);
     }
 
     /// The same for a tensor smooth, split by split: a wave along `z` asks for a
@@ -3419,11 +3516,6 @@ fn fit_materialized_once_with_notes(
         request => fit_model(request)?,
     };
     inference_notes.advisories.extend(result.advisories());
-    if let (FitResult::Standard(fit), Some(inputs)) = (&result, &standard_covariate_frame) {
-        inference_notes
-            .advisories
-            .extend(falling_link::falling_link_notes(fit, inputs.prior_weights.view()));
-    }
     Ok(attach_basis_adequacy(
         result,
         standard_covariate_frame,

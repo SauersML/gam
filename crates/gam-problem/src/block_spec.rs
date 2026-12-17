@@ -1,6 +1,5 @@
 //! Data model for the blockwise carrier (subset moved down to `gam-problem`):
-//! parameter-block specs, the effective-Jacobian and channel-Hessian
-//! abstractions, per-block working sets and states, and the block geometry
+//! parameter-block specs, the effective-Jacobian abstraction, per-block working sets and states, and the block geometry
 //! directional derivative.
 //!
 //! The coefficient-group/label/prior types, `custom_family_block_role`, and the
@@ -15,74 +14,6 @@ use ndarray::{Array1, Array2};
 use crate::PenaltyMatrix;
 use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
 
-/// Per-subject channel Hessian provider for multi-output families.
-///
-/// The Fisher information decomposition for multi-output families is
-///
-/// ```text
-/// I(β) = Σ_i  J_iᵀ W_i J_i
-/// ```
-///
-/// where `J_i` is the channel-stacked Jacobian (shape `n_outputs × p` for
-/// subject `i`) and `W_i` is the `n_outputs × n_outputs` per-subject channel
-/// Hessian of the row negative log-likelihood (the second-derivative block of
-/// `−log L_i(u_i)` at a pilot β, PSD-clamped).
-///
-/// For single-output families this is the scalar IRLS weight; for multi-output
-/// families (survival marginal-slope: `n_outputs = 4`; location-scale:
-/// `n_outputs = 2`) it carries full cross-channel curvature.
-///
-/// The identifiability canonicalisation step uses the `n_outputs`-channel
-/// weighted joint design `W_joint = Σ_i sqrt(W_i) ⊗ J_i` to detect
-/// block-against-block aliasing.  When this trait is present on
-/// `ParameterBlockSpec::channel_hessian`, `canonicalize_for_identifiability_with_operating_scalars`
-/// routes through `audit_identifiability_channel_aware`; when absent it falls
-/// back to the scalar-weight flat audit.
-///
-/// # W-metric rank theorem
-///
-/// The canonicalisation computes `rank(J^T W J)` where `W_blkdiag =
-/// block-diagonal of per-subject W_i`.  This rank equals
-///
-/// ```text
-/// rank(J) − dim(range(J) ∩ ker(W_blkdiag))
-/// ```
-///
-/// i.e. columns of `J` that lie in the kernel of `W_blkdiag` (flat directions
-/// in the curvature landscape at the pilot β) are correctly identified as
-/// curvature-redundant and may be dropped.
-pub trait FamilyChannelHessian: Send + Sync {
-    /// Number of output channels `n_outputs` (= K in the row Jacobian).
-    fn n_outputs(&self) -> usize;
-
-    /// Number of subjects (rows).
-    fn n_subjects(&self) -> usize;
-
-    /// Fill the `n_outputs × n_outputs` per-subject channel Hessian `W_i`
-    /// into `out` (row-major, length `n_outputs * n_outputs`) for subject `i`.
-    /// Negative eigenvalues must be clamped to zero (PSD projection) before
-    /// or inside this call.
-    fn fill_subject(&self, i: usize, out: &mut [f64]);
-
-    /// Materialise the full `(n_subjects × n_outputs × n_outputs)` tensor.
-    /// Default implementation calls `fill_subject` for each row.
-    fn evaluate_full(&self) -> ndarray::Array3<f64> {
-        let n = self.n_subjects();
-        let k = self.n_outputs();
-        let mut out = ndarray::Array3::<f64>::zeros((n, k, k));
-        let mut buf = vec![0.0_f64; k * k];
-        for i in 0..n {
-            self.fill_subject(i, &mut buf);
-            for a in 0..k {
-                for b in 0..k {
-                    out[[i, a, b]] = buf[a * k + b];
-                }
-            }
-        }
-        out
-    }
-}
-
 /// β-linearization state passed to [`BlockEffectiveJacobian::effective_jacobian_at`].
 ///
 /// At pre-fit initialization, pass `beta = &[]` / zeros and `family_scalars = None`.
@@ -94,11 +25,6 @@ pub struct FamilyLinearizationState<'a> {
     /// Optional family-shared scalars at this β linearization.
     /// Downcast via `state.family_scalars.as_ref().and_then(|a| a.downcast_ref::<T>())`.
     pub family_scalars: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    /// Optional per-subject channel Hessian for multi-output families.
-    /// When `Some`, the identifiability canonicalisation step and the Gram
-    /// builder use the channel-stacked Fisher information instead of the
-    /// scalar-weight approximation.  Single-output families leave this `None`.
-    pub channel_hessian: Option<Arc<dyn FamilyChannelHessian>>,
     /// Probit frailty scale factor `s_f = 1/√(1+σ²)`.
     ///
     /// For survival marginal-slope families the slope η contribution is
@@ -152,10 +78,7 @@ pub trait BlockEffectiveJacobian: Send + Sync {
     /// `r * n_rows .. (r + 1) * n_rows` carry output channel `r`'s row
     /// Jacobian, so `stacked[r * n_rows + i, j]` is observation `i`'s row at
     /// output `r` and coefficient column `j`.  Every consumer that destacks
-    /// this matrix (audit, canonicaliser, fit) relies on this layout — see
-    /// `BlockJacobianAsRowOp::from_callback` for the destacking transpose.
-    /// For `n_outputs = 1` this is identical to the `(n_rows, p_block)` effective
-    /// design used by the flat identifiability audit.
+    /// this matrix (audit, canonicaliser, fit) relies on this layout.
     fn effective_jacobian_at(
         &self,
         state: &FamilyLinearizationState<'_>,
@@ -305,7 +228,6 @@ impl BlockEffectiveJacobian for GaugeComposedJacobian {
                     .as_slice()
                     .expect("GaugeComposedJacobian lifted beta is contiguous"),
                 family_scalars: state.family_scalars.clone(),
-                channel_hessian: state.channel_hessian.clone(),
                 probit_frailty_scale: state.probit_frailty_scale,
             };
             &lifted_state
@@ -316,7 +238,6 @@ impl BlockEffectiveJacobian for GaugeComposedJacobian {
                     .as_slice()
                     .expect("GaugeComposedJacobian zero raw beta is contiguous"),
                 family_scalars: state.family_scalars.clone(),
-                channel_hessian: state.channel_hessian.clone(),
                 probit_frailty_scale: state.probit_frailty_scale,
             };
             &lifted_state
@@ -389,7 +310,6 @@ mod gauge_composed_jacobian_tests {
         let reduced_state = FamilyLinearizationState {
             beta: &theta,
             family_scalars: None,
-            channel_hessian: None,
             probit_frailty_scale: 1.0,
         };
         let reduced = wrapped
@@ -400,7 +320,6 @@ mod gauge_composed_jacobian_tests {
         let raw_state = FamilyLinearizationState {
             beta: &raw_beta,
             family_scalars: None,
-            channel_hessian: None,
             probit_frailty_scale: 1.0,
         };
         let raw = wrapped
@@ -443,7 +362,6 @@ mod gauge_composed_jacobian_tests {
         let reduced_state = FamilyLinearizationState {
             beta: &theta,
             family_scalars: None,
-            channel_hessian: None,
             probit_frailty_scale: 1.0,
         };
 
@@ -464,7 +382,6 @@ mod gauge_composed_jacobian_tests {
         let state = FamilyLinearizationState {
             beta: &joint_like_beta,
             family_scalars: None,
-            channel_hessian: None,
             probit_frailty_scale: 1.0,
         };
 
@@ -628,7 +545,6 @@ impl ParameterBlockSpec {
         let state = FamilyLinearizationState {
             beta: &zeros,
             family_scalars: None,
-            channel_hessian: None,
             probit_frailty_scale: 1.0,
         };
         self.effective_jacobian_at(caller, &state)

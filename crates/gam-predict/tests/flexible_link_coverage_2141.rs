@@ -24,7 +24,7 @@ const SAMPLES: usize = 100;
 /// A probit model whose link is steeper in the middle than the probit it is fitted with.
 ///
 /// Only points with a true index within 1.5 are judged. Further out 95% intervals cover the truth
-/// 79 to 86% of the time (200 samples of this size), which is a fault of its own.
+/// 78 to 87% of the time (200 samples of this size), which is a fault of its own.
 fn true_eta(x: [f64; 2]) -> f64 {
     let index = 0.2 + 0.7 * x[0] - 0.5 * x[1];
     index + 0.8 * (1.5 * index).tanh()
@@ -80,6 +80,45 @@ fn only_a_flexible_link_summary_warns_about_its_tails() {
             .count();
         assert_eq!(found, warnings, "{link}: {notes:?}");
     }
+}
+
+/// A learned link never falls: along the index, and far beyond the rows of the fit too, the
+/// predicted probability only rises.
+#[test]
+fn a_learned_link_never_falls_4630() {
+    let mut steepest = 0.0_f64;
+    for seed in 0..4 {
+        let dataset = sample(seed);
+        let model = saved_fit("flexible(probit)", &dataset).expect("fit");
+        let fit = model.payload().fit_result.as_ref().expect("saved fit");
+        let mean = &fit.blocks[0].beta;
+        // Rows whose index rises evenly: they run along the two slopes.
+        let along = 1.0 / (mean[1] * mean[1] + mean[2] * mean[2]);
+        let grid = Array2::from_shape_fn((801, 2), |(i, j)| {
+            (i as f64 - 400.0) * 0.02 * mean[1 + j] * along
+        });
+        let columns = HashMap::from([("x1".to_string(), 0), ("x2".to_string(), 1)]);
+        let offset = Array1::zeros(grid.nrows());
+        let headers = Some(&dataset.headers);
+        let input = build_predict_input_for_model(
+            &model, grid.view(), &columns, headers, &offset, &offset, false,
+        )
+        .expect("prediction design");
+        let eta = model
+            .predictor()
+            .expect("predictor")
+            .predict_plugin_response(&input)
+            .expect("prediction")
+            .eta;
+        let rises: Vec<f64> = eta.iter().zip(eta.iter().skip(1)).map(|(a, b)| b - a).collect();
+        let least = rises.iter().copied().fold(f64::INFINITY, f64::min);
+        let most = rises.iter().copied().fold(0.0, f64::max);
+        println!("sample {seed}: steps of 0.02 in the index move the predictor by {least} to {most}");
+        assert!(least > -1e-8, "sample {seed}: the link falls by {least}");
+        steepest = steepest.max(most);
+    }
+    // A sample may call for no correction; the probit itself takes steps of 0.02.
+    assert!(steepest > 0.022, "no sample bends its link, the largest step is {steepest}");
 }
 
 #[test]

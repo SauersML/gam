@@ -9,8 +9,8 @@ from ._binding import extension_status
 from ._binding import rust_module as rust_module
 from ._calibrated_slope import CtnStage1 as CtnStage1
 from .errors import FormulaError
+from ._event_history import EventHistoryPredictor
 from ._fit_request import fit_request, fit_table
-from ._joint_events import JointEventModel
 from ._model import Model
 from ._multinomial import MultinomialModel
 from ._response_geometry import ResponseGeometryModel
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 # Every class ``load``/``loads`` can return; the payload header selects one.
 LoadedModel: TypeAlias = (
     "Model | MultinomialModel | ResponseGeometryModel"
-    " | JointEventModel"
+    " | EventHistoryPredictor"
 )
 
 
@@ -73,7 +73,7 @@ _PUBLIC_CLASSES: dict[str, Callable[[Any], LoadedModel]] = {
     "_FittedModel": Model,
     "_MultinomialModel": MultinomialModel,
     "_ResponseGeometryModel": ResponseGeometryModel,
-    "_JointEventModel": JointEventModel,
+    "_EventHistoryPredictor": EventHistoryPredictor,
 }
 
 
@@ -328,16 +328,16 @@ def fit(
 
     if response_columns is not None:
         rows, payload["training_table_kind"] = normalize_table(data)
-        return ResponseGeometryModel(
-            rust_module().fit_response_geometry_table(
-                rows,
-                formula,
-                json.dumps(payload),
-                response_geometry,
-                list(response_columns),
-                fisher_rao_w,
-            )
+        native = rust_module().fit_response_geometry_table(
+            rows,
+            formula,
+            json.dumps(payload),
+            response_geometry,
+            list(response_columns),
+            fisher_rao_w,
         )
+        emit_inference_warnings(native.inference_notes)
+        return ResponseGeometryModel(native)
     rows, payload["training_table_kind"] = fit_table(data, formula, payload)
     model = _public(
         rust_module().fit_table(
@@ -364,7 +364,7 @@ def load(path: str | Path) -> LoadedModel:
 
     Returns
     -------
-    Model, MultinomialModel, ResponseGeometryModel or JointEventModel
+    Model, MultinomialModel, ResponseGeometryModel or EventHistoryPredictor
         Fitted model ready for prediction.
 
     Examples
@@ -387,7 +387,7 @@ def loads(model_bytes: bytes) -> LoadedModel:
 
     Returns
     -------
-    Model, MultinomialModel, ResponseGeometryModel or JointEventModel
+    Model, MultinomialModel, ResponseGeometryModel or EventHistoryPredictor
         Fitted model ready for prediction.
 
     Raises

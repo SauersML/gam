@@ -126,7 +126,7 @@ fn single_penalty_bspline_design_is_scale_equivariant() {
         // Build on x and on 100*x. With the cyclic boundary the period scales
         // too, so rebuild the spec at scale for the cyclic case.
         let base = build_bspline_basis_1d(x.view(), &spec).unwrap();
-        let base_d = base.design.as_dense_ref().expect("dense").to_owned();
+        let base_d = base.design.to_dense();
 
         let xc = x.mapv(|v| v * 100.0);
         let spec_c = match spec.boundary {
@@ -141,9 +141,9 @@ fn single_penalty_bspline_design_is_scale_equivariant() {
             _ => spec.clone(),
         };
         let scaled = build_bspline_basis_1d(xc.view(), &spec_c).unwrap();
-        let scaled_d = scaled.design.as_dense_ref().expect("dense");
+        let scaled_d = scaled.design.to_dense();
 
-        let drift = (scaled_d - &base_d)
+        let drift = (&scaled_d - &base_d)
             .iter()
             .fold(0.0_f64, |m, v| m.max(v.abs()));
         assert!(

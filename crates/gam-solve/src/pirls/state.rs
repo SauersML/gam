@@ -528,8 +528,6 @@ pub struct PirlsResult {
     // Cached X·Qs for this PIRLS result (transformed design matrix)
     pub x_transformed: DesignMatrix,
     pub coordinate_frame: PirlsCoordinateFrame,
-    /// True when this fixed-rho inner solve completed on a GPU path.
-    pub used_device: bool,
     /// True when this result was compacted for REML LRU storage and needs
     /// cold artifacts (for example `x_transformed`) rehydrated before exact
     /// bundle construction.
@@ -644,7 +642,6 @@ impl PirlsResult {
                 Array2::zeros((0, 0)),
             )),
             coordinate_frame: self.coordinate_frame,
-            used_device: self.used_device,
             cache_compacted: true,
             min_penalized_deviance: self.min_penalized_deviance,
         }
@@ -702,7 +699,6 @@ impl PirlsResult {
             penalized_hessian_transformed: self.penalized_hessian_transformed.clone(),
             stabilizedhessian_transformed: self.stabilizedhessian_transformed.clone(),
             final_kkt_tolerance: self.final_kkt_tolerance,
-            used_device: self.used_device,
             deviance: self.deviance,
             edf: self.edf,
             stable_penalty_term: self.stable_penalty_term,

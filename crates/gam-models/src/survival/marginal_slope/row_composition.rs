@@ -3,10 +3,10 @@
 //! A row's negative log-likelihood is `ℓ(G(ζ))`. The row coordinate ζ is affine in β. Its
 //! z block holds the entry index `h₀`, the exit index `h₁`, the raw derivative index `d`
 //! and the wiggle coefficients γ; after it come the linear primaries, which are the slope
-//! channels, the identity-mapped flex coordinates and the absorbed influence offset. `G` maps ζ to
-//! the primaries. Only three of them can be nonlinear: `q₀ = h₀ + B(h₀)·γ`, `q₁ = h₁ + B(h₁)·γ` and
-//! `q̇₁ = (1 + B'(h₁)·γ)·d`, and each is at most linear in γ and in `d`. Without a time wiggle there
-//! is no γ, and `G` is the identity.
+//! channels and the identity-mapped flex coordinates. `G` maps ζ to the primaries. Only three of
+//! them can be nonlinear: `q₀ = h₀ + B(h₀)·γ`, `q₁ = h₁ + B(h₁)·γ` and `q̇₁ = (1 + B'(h₁)·γ)·d`,
+//! and each is at most linear in γ and in `d`. Without a time wiggle there is no γ, and `G` is the
+//! identity.
 //!
 //! With `Ã` the ζ image of the coefficients, a row contributes `Ãᵀ∇_ζ(ℓ∘G)` to the joint score and
 //! `Ãᵀ∇²_ζ(ℓ∘G)Ã` to the joint Hessian. An axis `x` (a coefficient direction, a design
@@ -529,10 +529,10 @@ impl ZetaRow<'_> {
     }
 }
 
-/// The row program the ℓ contractions of order four and five read: the FLEX program through its
-/// direction-independent base, or the rigid program at its resolved primary point (gam#3304).
+/// What the ℓ contractions read: the derivatives of a flexible row, or the rigid program at its
+/// resolved primary point (gam#3304).
 enum RowProgram<'f> {
-    Flex(FlexThirdRowBase),
+    Flex(FlexRowDerivatives),
     Rigid {
         inputs: RigidRowInputs<'f>,
         primaries: Vec<f64>,
@@ -555,8 +555,8 @@ struct RowCalculus<'f> {
     zeta: ZetaRow<'f>,
     gradient: Array1<f64>,
     hessian: Array2<f64>,
-    /// `∇³ℓ[e_k]` for every primary axis `k`. A FLEX row leaves it empty until a sweep over every
-    /// axis forms it, because each of its contractions runs the row program again.
+    /// `∇³ℓ[e_k]` for every primary axis `k`. A flexible row leaves it empty until a sweep over
+    /// every axis forms it, and contracts its own tensor before.
     third: Vec<Array2<f64>>,
     program: RowProgram<'f>,
 }
@@ -594,9 +594,7 @@ impl RowCalculus<'_> {
     /// `∇³ℓ[direction]`.
     fn third(&self, direction: &Array1<f64>) -> Result<Array2<f64>, String> {
         match &self.program {
-            RowProgram::Flex(base) if self.third.is_empty() => {
-                self.family.row_flex_third_contract_from_base(base, direction)
-            }
+            RowProgram::Flex(row) if self.third.is_empty() => Ok(row.third(direction)),
             _ => Ok(combine_axes(&self.third, direction)),
         }
     }
@@ -605,7 +603,7 @@ impl RowCalculus<'_> {
     fn fourth(&self, u: &Array1<f64>, v: &Array1<f64>) -> Result<Array2<f64>, String> {
         let family = self.family;
         match &self.program {
-            RowProgram::Flex(base) => family.row_flex_fourth_contract_from_base(base, u, v),
+            RowProgram::Flex(row) => Ok(row.fourth(u, v)),
             RowProgram::Rigid { inputs, primaries } => in_slope_frame!(family, P, Frame, {
                 let primaries = rigid_frame_point::<P>(primaries)?;
                 let fourth = rigid_row_derivative::<P, Frame>(4, &primaries, inputs)?;
@@ -619,9 +617,7 @@ impl RowCalculus<'_> {
     fn fourth_axes(&self, u: &Array1<f64>) -> Result<Vec<Array2<f64>>, String> {
         let family = self.family;
         match &self.program {
-            RowProgram::Flex(base) => unit_vectors(u.len())
-                .map(|axis| family.row_flex_fourth_contract_from_base(base, u, &axis))
-                .collect(),
+            RowProgram::Flex(row) => Ok(row.fourth_axes(u)),
             RowProgram::Rigid { inputs, primaries } => in_slope_frame!(family, P, Frame, {
                 let primaries = rigid_frame_point::<P>(primaries)?;
                 let fourth = rigid_row_derivative::<P, Frame>(4, &primaries, inputs)?;
@@ -635,9 +631,7 @@ impl RowCalculus<'_> {
     fn fifth_axes(&self, u: &Array1<f64>, v: &Array1<f64>) -> Result<Vec<Array2<f64>>, String> {
         let family = self.family;
         match &self.program {
-            RowProgram::Flex(base) => {
-                family.row_flex_fifth_contract_all_primary_axes_from_base(base, u, v)
-            }
+            RowProgram::Flex(row) => Ok(row.fifth_axes(u, v)),
             RowProgram::Rigid { inputs, primaries } => in_slope_frame!(family, P, Frame, {
                 let primaries = rigid_frame_point::<P>(primaries)?;
                 let fifth = rigid_row_derivative::<P, Frame>(5, &primaries, inputs)?;
@@ -1008,15 +1002,6 @@ impl<'f> RowComposition<'f> {
                 images[c].push(self.zeta_of(k), 1.0);
             }
         }
-        if let (Some(k), Some(range), Some(design)) = (
-            self.primary.infl,
-            slices.influence.as_ref(),
-            family.influence_absorber.as_ref(),
-        ) {
-            for (c, &value) in range.clone().zip(design.row(row)) {
-                images[c].push(self.zeta_of(k), value);
-            }
-        }
         Ok(ZetaRow {
             jq: geometry.q_rows(&[]),
             k0: geometry.q_matrices(&[]),
@@ -1054,16 +1039,23 @@ impl<'f> RowComposition<'f> {
     /// The row's negative log-likelihood with its primary gradient and Hessian.
     pub(crate) fn primary_terms(&self, row: usize, zeta: &ZetaRow<'_>) -> Result<JointTerms, String> {
         if self.family.flex_active() {
-            self.family.compute_row_flex_primary_gradient_hessian_exact(
-                row,
-                self.states,
-                &zeta.q_values(),
-                &self.primary,
-            )
+            let row = self.flex_row::<2>(row, zeta)?;
+            Ok((row.value(), row.gradient(), row.hessian()))
         } else {
             self.family
                 .compute_row_primary_gradient_hessian_uncached(row, self.states)
         }
+    }
+
+    /// The derivatives of the flexible row `row` in its primaries through order `ORDER`.
+    fn flex_row<const ORDER: usize>(
+        &self,
+        row: usize,
+        zeta: &ZetaRow<'_>,
+    ) -> Result<FlexRowDerivatives, String> {
+        let q = zeta.q_values();
+        let q = [q.q0, q.q1, q.qd1];
+        self.family.flex_row_derivatives::<ORDER>(row, self.states, &self.primary, q)
     }
 
     /// Row `row`'s calculus for ζ derivatives through order `order`.
@@ -1071,13 +1063,13 @@ impl<'f> RowComposition<'f> {
         let family = self.family;
         let zeta = self.row(row, order)?;
         let (gradient, hessian, third, program) = if family.flex_active() {
-            let (_, gradient, hessian) = self.primary_terms(row, &zeta)?;
-            let base = if order == 5 {
-                family.build_row_flex_fifth_base_with_states(row, self.states, &self.primary)?
-            } else {
-                family.build_row_flex_third_base_with_states(row, self.states, &self.primary)?
+            let derivatives = match order {
+                5 => self.flex_row::<5>(row, &zeta)?,
+                4 => self.flex_row::<4>(row, &zeta)?,
+                _ => self.flex_row::<3>(row, &zeta)?,
             };
-            (gradient, hessian, Vec::new(), RowProgram::Flex(base))
+            let (gradient, hessian) = (derivatives.gradient(), derivatives.hessian());
+            (gradient, hessian, Vec::new(), RowProgram::Flex(derivatives))
         } else {
             let inputs =
                 rigid_row_inputs(family, self.states, row, "survival marginal-slope composition")?;
@@ -1198,12 +1190,8 @@ impl<'f> RowComposition<'f> {
                 for row in range {
                     let zeta = self.row(row, 1)?;
                     let (nll, primary_gradient) = if family.flex_active() {
-                        family.compute_row_flex_primary_gradient_exact(
-                            row,
-                            self.states,
-                            &zeta.q_values(),
-                            &self.primary,
-                        )?
+                        let row = self.flex_row::<1>(row, &zeta)?;
+                        (row.value(), row.gradient())
                     } else {
                         let (nll, gradient, _) =
                             family.compute_row_primary_gradient_hessian_uncached(row, self.states)?;

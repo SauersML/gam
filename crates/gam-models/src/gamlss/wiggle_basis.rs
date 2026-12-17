@@ -42,12 +42,11 @@ pub(crate) trait MonotoneWiggleFamily {
         let mut basis = vec![self.wiggle_design(q0)?];
         let mut warp = vec![[1.0, 0.0, 0.0, 0.0]; q0.len()];
         for order in 1..=channels {
-            let derivative = monotone_wiggle_basis_with_derivative_order(
-                q0,
-                self.wiggle_knots(),
-                self.wiggle_degree(),
-                order,
-            )?;
+            let options = BasisOptions {
+                derivative_order: order,
+                ..BasisOptions::value()
+            };
+            let derivative = self.wiggle_basiswith_options(q0, options)?;
             wiggle_contraction_columns_match("basis", derivative.ncols(), beta_link_wiggle.len())?;
             for (warp, along) in warp.iter_mut().zip(derivative.dot(&beta_link_wiggle)) {
                 warp[order - 1] += along;

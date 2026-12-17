@@ -42,7 +42,7 @@ print(fits[-1].summary().smooth_terms_frame())
 ```
 
 `compare_models` ranks the fits by AIC corrected for smoothing-parameter
-selection and reports each one's Akaike evidence ratio against the winner;
+selection and reports each one's Akaike evidence ratio against the lowest;
 the full model wins by a ratio of about a hundred over the model without
 `year`. The term table
 shows `s(year, k=5)` with an edf near 1: `year` has only seven distinct

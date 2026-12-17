@@ -915,22 +915,6 @@ impl ResidualCascadeDesign {
         Ok(self.geometry.basis_row(&self.geometry.scaled(x)?))
     }
 
-    /// Penalty quadratic `c'Dc` of a coefficient vector.
-    pub fn penalty_value(&self, coeff: &[f64]) -> Result<f64, String> {
-        if coeff.len() != self.m {
-            return Err(format!(
-                "residual cascade: coefficient length {} != {}",
-                coeff.len(),
-                self.m
-            ));
-        }
-        Ok(coeff
-            .iter()
-            .zip(&self.pen_diag)
-            .map(|(&c, &d)| d * c * c)
-            .sum())
-    }
-
     /// `A = X'WX + λD` as a sorted upper triangle in CSC, or `None` past
     /// [`FACTOR_MAX_NNZ`] entries: the factor holds at least as many.
     ///
@@ -1135,16 +1119,6 @@ impl ResidualCascadeDesign {
         between + self.data.scatter
     }
 
-    /// Penalized residual `‖y − Xc‖²_W + λ·c'Dc`.
-    fn rss_pen(&self, lambda: f64, coeff: &[f64]) -> f64 {
-        let penalty: f64 = coeff
-            .iter()
-            .zip(&self.pen_diag)
-            .map(|(&c, &d)| lambda * d * c * c)
-            .sum();
-        self.misfit(coeff) + penalty
-    }
-
     /// Fit at a fixed `log λ` with σ² profiled.
     pub fn fit_at(&self, log_lambda: f64) -> Result<ResidualCascadeFit, String> {
         self.factorized_fit(log_lambda)?.ok_or_else(|| {
@@ -1181,7 +1155,9 @@ impl ResidualCascadeDesign {
         for (coefficient, trend) in coeff.iter_mut().zip(&self.trend) {
             *coefficient += trend;
         }
-        let rss_pen = self.rss_pen(lambda, &coeff);
+        let deviance = self.misfit(&coeff);
+        let roughness: f64 = coeff.iter().zip(&self.pen_diag).map(|(&c, &d)| d * c * c).sum();
+        let rss_pen = deviance + lambda * roughness;
         if !(rss_pen > 0.0) {
             return Err(format!(
                 "residual cascade: degenerate penalized residual {rss_pen}"
@@ -1200,7 +1176,7 @@ impl ResidualCascadeDesign {
             log_lambda,
             sigma2,
             restricted_loglik: -0.5 * (logdet + dof * sigma2.ln() + dof),
-            rss_pen,
+            deviance,
             refinement: None,
         }))
     }
@@ -1413,8 +1389,8 @@ pub struct ResidualCascadeFit {
     /// Restricted log-likelihood up to constants that depend on neither λ nor the depth of
     /// the cascade.
     pub restricted_loglik: f64,
-    /// Penalized residual `‖y − Xc‖²_W + λ·c'Dc`.
-    pub rss_pen: f64,
+    /// `‖y − Xc‖²_W` over the training rows.
+    pub deviance: f64,
     /// The comparison that ended the refinement, for a fit of [`fit_residual_cascade`]:
     /// among the levels compared, the one closest to being warranted.
     pub refinement: Option<RefinementCertificate>,
@@ -1439,6 +1415,11 @@ impl ResidualCascadeFit {
     /// posterior of `f(x)` is Student-t on these degrees of freedom.
     pub fn residual_degrees_of_freedom(&self) -> f64 {
         (self.training_sample_size - self.geometry.nullity()) as f64
+    }
+
+    /// Penalized residual `‖y − Xc‖²_W + λ·c'Dc`, from which σ² is profiled.
+    pub fn rss_pen(&self) -> f64 {
+        self.sigma2 * self.residual_degrees_of_freedom()
     }
 
     /// Posterior mean and variance `σ̂²·x'(X'WX+λD)⁻¹x` at a raw point.
@@ -1496,7 +1477,7 @@ impl ResidualCascadeFit {
             log_lambda: self.log_lambda,
             sigma2: self.sigma2,
             restricted_loglik: self.restricted_loglik,
-            rss_pen: self.rss_pen,
+            deviance: self.deviance,
             precision_col_ptr: symbolic.col_ptr().to_vec(),
             precision_row_idx: symbolic.row_idx().to_vec(),
             precision_values: values.to_vec(),
@@ -1551,7 +1532,7 @@ impl ResidualCascadeFit {
         }
         gam_problem::validate_log_strength(state.log_lambda)
             .map_err(|error| format!("residual cascade state: {error}"))?;
-        if !(positive(&[state.sigma2]) && finite(&[state.restricted_loglik, state.rss_pen])) {
+        if !(positive(&[state.sigma2]) && finite(&[state.restricted_loglik, state.deviance])) {
             return refused("invalid variance, likelihood or residual");
         }
         // Each column of the upper triangle ends with its diagonal entry.
@@ -1583,7 +1564,7 @@ impl ResidualCascadeFit {
             log_lambda: state.log_lambda,
             sigma2: state.sigma2,
             restricted_loglik: state.restricted_loglik,
-            rss_pen: state.rss_pen,
+            deviance: state.deviance,
             refinement: None,
         })
     }
@@ -1611,7 +1592,7 @@ pub struct ResidualCascadeState {
     pub log_lambda: f64,
     pub sigma2: f64,
     pub restricted_loglik: f64,
-    pub rss_pen: f64,
+    pub deviance: f64,
     pub precision_col_ptr: Vec<usize>,
     pub precision_row_idx: Vec<usize>,
     pub precision_values: Vec<f64>,
@@ -1628,9 +1609,9 @@ fn level_evidence(
     let dof = fit.residual_degrees_of_freedom();
     // Neither the decrease of a minimum over a larger space nor the log-determinant of
     // `I + PSD` is negative; rounding can make them so.
-    let gain = (fit.rss_pen - refined.rss_pen).max(0.0);
+    let gain = (fit.rss_pen() - refined.rss_pen()).max(0.0);
     let evidence = refined.restricted_loglik - fit.restricted_loglik;
-    let occam = (dof * (fit.rss_pen / refined.rss_pen).ln() - 2.0 * evidence).max(0.0);
+    let occam = (dof * (fit.rss_pen() / refined.rss_pen()).ln() - 2.0 * evidence).max(0.0);
     if !(gain.is_finite() && occam.is_finite() && evidence.is_finite()) {
         return Err(format!(
             "residual cascade: the comparison with the next level is not finite \
@@ -1640,7 +1621,7 @@ fn level_evidence(
     Ok(RefinementCertificate {
         gain,
         occam,
-        tolerance: -fit.rss_pen * (-occam / dof).exp_m1(),
+        tolerance: -fit.rss_pen() * (-occam / dof).exp_m1(),
         evidence,
     })
 }
@@ -1852,9 +1833,9 @@ mod tests {
         for (&coefficient, &expected) in fit.coeff.iter().zip(&reference.coeff) {
             assert!(close(coefficient, expected), "{coefficient} against {expected}");
         }
-        assert!(close(fit.rss_pen, reference.rss_pen + scatter), "{}", fit.rss_pen);
+        assert!(close(fit.rss_pen(), reference.rss_pen() + scatter), "{}", fit.rss_pen());
         assert_eq!(fit.training_sample_size(), rows.y.len());
-        assert!(close(fit.sigma2, fit.rss_pen / (rows.y.len() - 3) as f64));
+        assert!(close(fit.sigma2, fit.rss_pen() / (rows.y.len() - 3) as f64));
     }
 
     /// Repeated rows leave λ identified with more columns than sites, so the refinement goes
@@ -2003,10 +1984,10 @@ mod tests {
                 "premise: y'Wy − c'X'Wy = {closed_form:.6e} must not represent {reference:.6e}"
             );
             assert!(
-                (fit.rss_pen - reference).abs() <= band,
+                (fit.rss_pen() - reference).abs() <= band,
                 "penalized residual {:.6e} against {reference:.6e} (band {band:.3e}) at log \
                  lambda {log_lambda}",
-                fit.rss_pen
+                fit.rss_pen()
             );
         }
     }
@@ -2113,7 +2094,7 @@ mod tests {
             let fit = design
                 .fit_reml()
                 .unwrap_or_else(|error| panic!("side {side}, {levels} levels: {error}"));
-            assert!(fit.rss_pen > 0.0 && fit.log_lambda().is_finite());
+            assert!(fit.rss_pen() > 0.0 && fit.log_lambda().is_finite());
         }
     }
 
@@ -2354,7 +2335,7 @@ mod tests {
                     let deeper_fit = deeper.fit_at(fit.log_lambda).expect("deeper fit");
                     let comparison = level_evidence(&fit, &deeper_fit).expect("comparison");
                     assert!(
-                        comparison.gain > 5.0 * 1e-3 * fit.rss_pen,
+                        comparison.gain > 5.0 * 1e-3 * fit.rss_pen(),
                         "premise: a fixed bar would ask for more, {comparison}"
                     );
                     assert!(!comparison.warrants_refinement(), "n={n}: {comparison}");

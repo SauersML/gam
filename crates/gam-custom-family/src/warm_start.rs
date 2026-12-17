@@ -230,14 +230,10 @@ pub struct BlockwiseFitResultParts {
     /// its converged smoothing — the per-block `lambdas` are empty for it. `None`
     /// for every per-block-only family.
     pub joint_log_lambdas: Option<Array1<f64>>,
-    /// First-order ρ-uncertainty smoothing correction `C` (raw/lifted frame)
-    /// with its typed provenance (#2346): `V_c = V_cond + C` is published as
-    /// `beta_covariance_corrected`; `None` = typed absence (no outer ρ
-    /// curvature retained, or the interior V_ρ is not honestly finite).
-    pub smoothing_corrected: Option<(
-        Array2<f64>,
-        gam_solve::model_types::SmoothingCorrectionMethod,
-    )>,
+    /// The smoothing correction and the covariance it gives (#2346), in the
+    /// raw frame; `None` = typed absence (no outer ρ curvature retained, or the
+    /// interior V_ρ is not honestly finite).
+    pub smoothing_corrected: Option<crate::covariance::SmoothingCorrected>,
     /// Why no correction was minted on a fit that selected ρ (#2677).
     pub smoothing_correction_absence: Option<gam_solve::model_types::SmoothingCorrectionAbsence>,
 }
@@ -685,140 +681,37 @@ fn require_converged_outer_for_assembly(outer_converged: bool) -> Result<(), Cus
     })
 }
 
-/// Assemble the corrected covariance: `V_c = V_cond + C` (#2346), or, for a
-/// constrained fit whose geometry carries its smoothing-corrected θ-mixture,
-/// that mixture's covariance (gam#3229). At a constrained mode `V_cond + C` is
-/// not the covariance of any law this fit defines — the predictor reads the
-/// mixture — so the mixture's own covariance is what is published, and `C`
-/// stays the first-order channel the corrected-EDF reads.
-///
-/// Its diagonal goes through `gam_problem::se_from_covariance`, the gate the
-/// published standard errors are derived under (gam#2955), rather than a local
-/// `max(0, ·)` clamp. `V_c` is a *sum*, not a factorization, so a large negative
-/// correction on a weakly identified coefficient can drive a diagonal
-/// materially negative. A clamp publishes that coefficient with `SE = 0`, i.e.
-/// infinite precision and a Wald `p ≈ 0`; snapping a negative diagonal to zero
-/// is legitimate only inside the dimension-scaled backward-error bound, which is
-/// exactly the judgement `se_from_covariance` owns. Refusing here names the
-/// custom-family lane in the error, before the fit is minted.
-pub(crate) fn corrected_covariance(
-    smoothing_corrected: Option<&(
-        Array2<f64>,
-        gam_solve::model_types::SmoothingCorrectionMethod,
-    )>,
-    covariance_conditional: Option<&Array2<f64>>,
-    mixture_covariance: Option<Array2<f64>>,
-) -> Result<
-    (
-        Option<Array2<f64>>,
-        Option<gam_solve::model_types::SmoothingCorrectionMethod>,
-        Option<Array2<f64>>,
-    ),
-    CustomFamilyError,
-> {
-    let (Some((correction, method)), Some(v_cond)) = (smoothing_corrected, covariance_conditional)
-    else {
-        return Ok((None, None, None));
-    };
-    if correction.dim() != v_cond.dim() {
-        return Ok((None, None, None));
-    }
-    let corrected = match mixture_covariance {
-        Some(mixture) if mixture.dim() == v_cond.dim() => mixture,
-        Some(mixture) => {
-            return Err(CustomFamilyError::NumericalFailure {
-                reason: format!(
-                    "the constrained smoothing mixture is {:?} against a {:?} conditional \
-                     covariance",
-                    mixture.dim(),
-                    v_cond.dim()
-                ),
-            });
-        }
-        None => v_cond + correction,
-    };
-    gam_problem::se_from_covariance(&corrected).map_err(|reason| {
-        CustomFamilyError::NumericalFailure {
-            reason: format!(
-                "corrected covariance V_c = V_cond + C has an invalid diagonal: {reason}"
-            ),
-        }
-    })?;
-    Ok((Some(correction.clone()), Some(*method), Some(corrected)))
-}
-
-#[cfg(test)]
-mod corrected_covariance_tests {
-    use super::*;
-    use gam_solve::model_types::SmoothingCorrectionMethod;
-
-    fn first_order_method() -> SmoothingCorrectionMethod {
-        SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-            active_rank: 1,
-            rho_dimension: 1,
-        }
-    }
-
-    #[test]
-    fn corrected_standard_errors_are_the_covariance_diagonal_roots() {
-        let v_cond = Array2::from_diag(&Array1::from_vec(vec![4.0, 9.0]));
-        let correction = Array2::from_diag(&Array1::from_vec(vec![5.0, 7.0]));
-        let (_, _, corrected) = corrected_covariance(
-            Some(&(correction, first_order_method())),
-            Some(&v_cond),
-            None,
-        )
-        .expect("a positive-definite corrected covariance must be accepted");
-        let corrected = corrected.expect("corrected covariance is published");
-        assert_eq!(corrected[[0, 0]], 9.0);
-        assert_eq!(corrected[[1, 1]], 16.0);
-        // The published standard errors are derived from this one matrix (gam#2955).
-        let se = gam_problem::se_from_covariance(&corrected)
-            .expect("the corrected diagonal yields standard errors");
-        assert_eq!(se[0], 3.0);
-        assert_eq!(se[1], 4.0);
-    }
-
-    #[test]
-    fn a_materially_negative_corrected_diagonal_is_refused_not_clamped_to_zero() {
-        // `V_c = V_cond + C` with a correction that overwhelms the conditional
-        // variance of coefficient 1. The clamp this seam replaced published
-        // `SE = 0` here — an infinitely precise coefficient whose Wald p-value
-        // is 0 — so the guard is that assembly now fails instead.
-        let v_cond = Array2::from_diag(&Array1::from_vec(vec![4.0, 1.0]));
-        let correction = Array2::from_diag(&Array1::from_vec(vec![0.0, -3.0]));
-        let error = corrected_covariance(
-            Some(&(correction, first_order_method())),
-            Some(&v_cond),
-            None,
-        )
-        .expect_err("a materially negative corrected diagonal must be refused");
-        assert!(matches!(
-            error,
-            CustomFamilyError::NumericalFailure { reason }
-                if reason.contains("V_c = V_cond + C has an invalid diagonal")
-        ));
-    }
-
-    #[test]
-    fn a_dimension_mismatched_correction_publishes_no_corrected_pair() {
-        let v_cond = Array2::from_diag(&Array1::from_vec(vec![4.0, 9.0]));
-        let correction = Array2::from_diag(&Array1::from_vec(vec![1.0]));
-        let (correction_out, method, corrected) = corrected_covariance(
-            Some(&(correction, first_order_method())),
-            Some(&v_cond),
-            None,
-        )
-        .expect("a mismatched correction is a typed absence, not a failure");
-        assert!(correction_out.is_none());
-        assert!(method.is_none());
-        assert!(corrected.is_none());
-    }
+/// Refuse a covariance whose diagonal gives no standard errors, in this lane's
+/// name and before the fit is minted. They are derived from the matrix itself
+/// (gam#2955), under the one gate that knows which negative diagonal is only
+/// rounding; clamping a real one to zero would publish an infinitely precise
+/// coefficient (gam-2929).
+fn require_standard_errors(name: &str, covariance: &Array2<f64>) -> Result<(), CustomFamilyError> {
+    gam_problem::se_from_covariance(covariance)
+        .map(|_| ())
+        .map_err(|reason| CustomFamilyError::NumericalFailure {
+            reason: format!("{name} has an invalid diagonal: {reason}"),
+        })
 }
 
 #[cfg(test)]
 mod assembly_convergence_tests {
     use super::*;
+
+    #[test]
+    fn a_materially_negative_corrected_diagonal_is_refused_not_clamped_to_zero() {
+        let with_variance = |variance: f64| {
+            let diagonal = Array1::from_vec(vec![4.0, variance]);
+            require_standard_errors("corrected covariance V_c", &Array2::from_diag(&diagonal))
+        };
+        with_variance(9.0).expect("positive variances give standard errors");
+        let error = with_variance(-2.0).expect_err("a materially negative variance is refused");
+        assert!(matches!(
+            error,
+            CustomFamilyError::NumericalFailure { reason }
+                if reason.contains("V_c has an invalid diagonal")
+        ));
+    }
 
     fn parts_with_outer_evidence(
         outer_iterations: usize,
@@ -1181,44 +1074,20 @@ pub fn blockwise_fit_from_parts(
     // Hessian is reported unscaled (dispersion = 1) — the EDF trace is
     // dispersion-free, and downstream covariance scaling pairs `H` with the
     // family's own dispersion where needed.
-    // #2346: publish the first-order corrected covariance when the outer ρ
-    // curvature supplied one — `V_c = V_cond + C`, with the correction matrix
-    // and its typed method provenance carried exactly like the standard lane.
-    let (smoothing_correction, smoothing_correction_method, corrected_cov) =
-        corrected_covariance(
-            smoothing_corrected.as_ref(),
-            covariance_conditional.as_ref(),
-            // The mixture lives in the geometry's active frame, and the covariances
-            // this lane publishes are lifted to the raw frame by its gauge.
-            geom.constrained_posterior
-                .as_ref()
-                .and_then(|posterior| posterior.smoothing_mixture())
-                .map(|mixture| {
-                    mixture
-                        .covariance()
-                        .map(|covariance| geom.coefficient_gauge.lift_covariance(covariance))
-                        .ok_or_else(|| CustomFamilyError::NumericalFailure {
-                            reason: "the constrained smoothing mixture of a dense lane carries \
-                                     no dense covariance"
-                                .to_string(),
-                        })
-                })
-                .transpose()?,
-        )?;
-    // The published standard errors derive from the top-level covariance, the
-    // one store (gam#2955), so `display_coefficient_uncertainty()` (#2296) sees
-    // this lane's pairs whenever the matrices are published. The conditional
-    // diagonal goes through the same gate the corrected pair goes through above,
-    // so a refusal names this lane before the fit is minted (gam-2929).
-    covariance_conditional
-        .as_ref()
-        .map(gam_problem::se_from_covariance)
-        .transpose()
-        .map_err(|reason| CustomFamilyError::NumericalFailure {
-            reason: format!(
-                "conditional covariance V_cond has an invalid diagonal: {reason}"
-            ),
-        })?;
+    if let Some(corrected) = smoothing_corrected.as_ref() {
+        require_standard_errors("corrected covariance V_c", &corrected.covariance)?;
+    }
+    let (correction, first_order, corrected_cov) = match smoothing_corrected {
+        Some(corrected) => (
+            Some((corrected.correction, corrected.method)),
+            Some((corrected.first_order, corrected.method_first_order)),
+            Some(corrected.covariance),
+        ),
+        None => (None, None, None),
+    };
+    let (smoothing_correction, smoothing_correction_method) = correction.unzip();
+    let (smoothing_correction_first_order, smoothing_correction_method_first_order) =
+        first_order.unzip();
     // The likelihood curvature `H − S(λ)` beside `H`, so the smooth score test
     // can read the score's covariance off the fit as it does on the standard
     // lane. It is stored in `H`'s own frame. Under a gauge `β = Tθ + a` that
@@ -1237,13 +1106,8 @@ pub fn blockwise_fit_from_parts(
         penalty_block_trace: penalty_trace,
         edf_rank_bound: rank_bound,
         edf_total,
-        // This custom-family lane only ever computes the first-order IFT
-        // correction (never a cubature upgrade — see `smoothing_corrected`'s
-        // doc comment above), so its retained "first-order" pair is exactly
-        // its primary pair; mirror it so the #946 exact corrected-EDF/AIC
-        // channel keeps reading a populated value from this lane too.
-        smoothing_correction_first_order: smoothing_correction.clone(),
-        smoothing_correction_method_first_order: smoothing_correction_method,
+        smoothing_correction_first_order,
+        smoothing_correction_method_first_order,
         smoothing_correction,
         smoothing_correction_method,
         smoothing_correction_absence,
@@ -1273,7 +1137,6 @@ pub fn blockwise_fit_from_parts(
         reml_score: Some(penalized_objective),
         stable_penalty_term,
         penalized_objective: Some(penalized_objective),
-        used_device: false,
         outer_iterations,
         outer_converged,
         outer_gradient_norm,
@@ -1583,19 +1446,22 @@ impl CustomOuterState {
         };
         ModeStarts {
             incumbent: self.warm_start_for(theta),
+            walk: None,
             fixed,
         }
     }
 
-    /// The starts of one outer evaluation at `theta` once the cold-reeval latch holds
-    /// (#2349): the canonical seed and the fit's fixed starts, unless the latest filed mode
-    /// ([`Self::record_cold_mode`]) was solved at bitwise `theta` from a canonical seed of
-    /// this identity (#3322).
+    /// The starts of one outer evaluation at `theta` once the cold-reeval latch holds (#2349):
+    /// the canonical seed, which wins a tie, then the walk's own mode and the fit's fixed starts.
     ///
-    /// A cold evaluation is one deterministic computation of θ and the canonical seed, so
-    /// solving it again at that θ reproduces the filed selection, and the filed mode is served
-    /// alone. Without this every cold value probe's gradient, and every re-evaluation of the
-    /// terminal point, solved all three starts again: 12 s of a 19 s outer iteration on the
+    /// Without the walk's mode a trial beside an accepted point can publish a higher mode than
+    /// that point's own, and no step from there is accepted. A family whose inner objective has
+    /// one mode has no fixed starts, and the canonical seed is enough.
+    ///
+    /// Where the latest filed mode ([`Self::record_cold_mode`]) was solved at bitwise `theta`
+    /// from this walk's mode, or is that mode, solving again reproduces it, and it is served
+    /// alone (#3322). Without this every cold value probe's gradient, and every re-evaluation of
+    /// the terminal point, solved all three starts again: 12 s of a 19 s outer iteration on the
     /// event-history risk-set centred fit. Like a value probe's mode it is a start, not a
     /// value: the inner solve reuses it only when its own same-ρ check accepts it.
     pub(crate) fn cold_mode_starts_for<'a>(
@@ -1603,33 +1469,34 @@ impl CustomOuterState {
         theta: &Array1<f64>,
         canonical: Option<&'a ConstrainedWarmStart>,
     ) -> ModeStarts<'a> {
+        let walk = self.seed_for(theta);
+        let identity = SeedIdentity::of(walk);
         match &self.value_probe {
             Some(probe)
                 if probe.theta == theta_bits(theta)
-                    && probe.seed == SeedIdentity::of(canonical) =>
+                    && (probe.seed == identity
+                        || SeedIdentity::of(Some(&probe.mode)) == identity) =>
             {
                 ModeStarts {
                     incumbent: Some(&probe.mode),
+                    walk: None,
                     fixed: &[],
                 }
             }
             _ => ModeStarts {
                 incumbent: canonical,
+                walk: walk.filter(|_| !self.fixed_starts.is_empty()),
                 fixed: &self.fixed_starts,
             },
         }
     }
 
     /// File the selected mode of a converged cold evaluation at `theta`, value probe or
-    /// first-order, solved from the canonical seed `canonical` (#3322). It replaces the
-    /// previous filed mode, and [`Self::cold_mode_starts_for`] serves it at bitwise `theta`.
-    pub(crate) fn record_cold_mode(
-        &mut self,
-        theta: &Array1<f64>,
-        canonical: Option<&ConstrainedWarmStart>,
-        mode: ConstrainedWarmStart,
-    ) {
-        self.record_value_probe(theta, SeedIdentity::of(canonical), mode);
+    /// first-order (#3322). It replaces the previous filed mode, and
+    /// [`Self::cold_mode_starts_for`] serves it at bitwise `theta`.
+    pub(crate) fn record_cold_mode(&mut self, theta: &Array1<f64>, mode: ConstrainedWarmStart) {
+        let seed = SeedIdentity::of(self.seed_for(theta));
+        self.record_value_probe(theta, seed, mode);
     }
 
     /// The seed of one outer evaluation at `theta`: the certified mode a walk
@@ -1679,8 +1546,10 @@ impl CustomOuterState {
     /// outer cost-stall guard on a STUCK-stall escape; once seen it latches for
     /// the remainder of the run so ARC descends a consistent surface.
     pub(crate) fn take_force_cold(&mut self) -> bool {
-        if self.force_cold_signal.swap(false, Ordering::Relaxed) {
+        if self.force_cold_signal.swap(false, Ordering::Relaxed) && !self.force_cold_latched {
             self.force_cold_latched = true;
+            // The walk's mode won its ties there.
+            self.value_probe = None;
         }
         self.force_cold_latched
     }

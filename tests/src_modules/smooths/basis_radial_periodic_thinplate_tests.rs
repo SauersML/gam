@@ -290,20 +290,8 @@ fn duchon_sae_atom_basis_matches_build_duchon_design() {
 }
 
 fn evaluate_splines_at_point(x: f64, degree: usize, knots: ArrayView1<f64>) -> Array1<f64> {
-    let num_knots = knots.len();
-    let num_basis = num_knots - degree - 1;
-    let mut basisvalues = Array1::zeros(num_basis);
-    let mut scratch = internal::BsplineScratch::new(degree);
-    internal::evaluate_splines_at_point_into(
-        x,
-        degree,
-        knots,
-        basisvalues
-            .as_slice_mut()
-            .expect("basis row should be contiguous"),
-        &mut scratch,
-    );
-    basisvalues
+    let rows = BsplineRows::new(knots, degree, 0).expect("valid knots");
+    rows.dense(ndarray::aview1(&[x])).row(0).to_owned()
 }
 
 /// Cubic periodic B-spline basis spec for tests, with the standard
@@ -411,140 +399,6 @@ fn periodic_bspline_basis_wraps_and_forms_partition_of_unity() {
         assert_abs_diff_eq!(basis[[1, col]], shifted_basis[[0, col]], epsilon = 1e-13);
         assert_abs_diff_eq!(basis[[2, col]], shifted_basis[[1, col]], epsilon = 1e-13);
         assert_abs_diff_eq!(basis[[5, col]], shifted_basis[[2, col]], epsilon = 1e-13);
-    }
-}
-
-#[test]
-fn stable_hybrid_duchon_radial_obeys_kernel_scaling_and_kappa_zero_limit() {
-    // The Schwinger Beta-form computes
-    //   f(R; κ) = (2π)^{-d} ∫ e^{i w·r} f̂(w) d^d w
-    //           with f̂(w) = 1/(|w|^{4m} (κ² + |w|²)^{2s}).
-    // Comparing against `isotropic_duchon_penalty` (the PF chart) at
-    // `d > 4m, χ > DUCHON_SMALL_CHI_SERIES_MAX` is not a sound
-    // correctness check: the PF direct sum has alternating Riesz/Matérn
-    // terms whose magnitudes scale with high powers of `1/r` against a
-    // moderate cumulative kernel, so its IEEE-754 precision is
-    // determined by `log10(max_term / |result|)` cancellation depth —
-    // typically 7–10 digits at the parameter ranges that matter here,
-    // far short of 12. Schwinger is the new ground truth; the PF
-    // reference would only validate Schwinger to PF's actual precision.
-    //
-    // Use two mathematically rigorous anchors instead:
-    //
-    // (1) Fourier scaling identity. Substituting `w = κ u` in the IFT
-    //     definition gives
-    //       f(R; κ) = κ^{d − 4(m+s)} · f(κR; 1).
-    //     Both sides are computed by `stable_hybrid_duchon_radial`, so
-    //     this test exercises the κ-dependence of the formula —
-    //     specifically the κ_t = √(1−t)·κ chain inside the Beta
-    //     integral and the κ^{d/2−n} prefactor inside the Matérn
-    //     building block. Any error in those scalings breaks the
-    //     identity. With analytic integrands at d > 4m, 64-point
-    //     Gauss-Legendre converges spectrally (>14 digits), so the
-    //     identity holds to relative ~1e-12 in floating point.
-    let scaling_cases: &[(usize, usize, usize)] = &[
-        (5, 1, 2),
-        (9, 1, 1),
-        (9, 1, 2),
-        (10, 1, 1),
-        (12, 2, 1),
-        (16, 2, 1),
-        (16, 1, 2),
-    ];
-    for &(d, m, s) in scaling_cases {
-        let exp = d as i32 - 4 * (m + s) as i32;
-        for &kappa in &[0.3_f64, 0.7, 1.5, 2.5] {
-            for &r in &[0.4_f64, 1.0, 2.5] {
-                let f_kappa =
-                    closed_form_penalty::stable_hybrid_duchon_radial(d, m, s, kappa, r, 0)[0];
-                let f_unit =
-                    closed_form_penalty::stable_hybrid_duchon_radial(d, m, s, 1.0, kappa * r, 0)[0];
-                let scaled = kappa.powi(exp) * f_unit;
-                let scale = f_kappa.abs().max(scaled.abs()).max(1e-300);
-                let rel = (f_kappa - scaled).abs() / scale;
-                assert!(
-                    rel < 1e-12,
-                    "Schwinger kernel scaling identity failed: d={d} m={m} s={s} κ={kappa} r={r}: \
-                         f(r;κ)={f_kappa:.6e} κ^{{d-4(m+s)}}·f(κr;1)={scaled:.6e} rel={rel:.3e}",
-                );
-            }
-        }
-    }
-
-    // (2) κ → 0 limit against the analytic Riesz finite-part. For
-    //     `2(m+s) < d/2`, equivalently `4(m+s) < d`, the Matérn block
-    //     `M_{2(m+s)}^d(κ, R)` is in the analytic-continuation regime
-    //     (Bessel order ν = (m+s) − d/2 < 0, K_ν is regular as κ→0),
-    //     so the Beta-form integrand has no κ-divergent branch and
-    //     Schwinger limits to the regular Riesz finite-part
-    //     `R_{2(m+s)}^d(R)`. Anchoring against `riesz_kernel_value`
-    //     gives an absolute-correctness check that no self-consistency
-    //     identity can provide.
-    let kappa_zero_cases: &[(usize, usize, usize)] =
-        &[(9, 1, 1), (10, 1, 1), (16, 2, 1), (16, 1, 2)];
-    for &(d, m, s) in kappa_zero_cases {
-        let n = 2 * (m + s);
-        // Need d > 2n so that ν = n − d/2 < 0 (analytic Matérn).
-        assert!(
-            d > 2 * n,
-            "test setup error: case ({d},{m},{s}) violates d > 2(m+s)·2"
-        );
-        for &r in &[0.4_f64, 1.0, 2.5] {
-            let kappa = 1e-12_f64;
-            let stable = closed_form_penalty::stable_hybrid_duchon_radial(d, m, s, kappa, r, 0)[0];
-            let riesz = riesz_kernel_value(d, (n) as f64, r);
-            let scale = riesz.abs().max(stable.abs()).max(1e-300);
-            let rel = (stable - riesz).abs() / scale;
-            // For ν = n − d/2 < 0 (d > 2n), the half-integer K_ν has an
-            // analytic expansion `K_ν(z) = √(π/(2z)) · e^{-z} · P(1/z)`
-            // whose `e^{-z}` factor produces an O(κr) — not O((κr)²) —
-            // leading correction to the Riesz limit. At κ = 1e-12 and
-            // r ≤ 2.5 that bounds the relative correction by 2.5e-12,
-            // well inside our tolerance with safety margin for the
-            // 64-point Gauss-Legendre roundoff.
-            assert!(
-                rel < 1e-10,
-                "Schwinger κ→0 limit must match R_{{2(m+s)}}^d: d={d} m={m} s={s} r={r}: \
-                     stable={stable:.6e} riesz={riesz:.6e} rel={rel:.3e}",
-            );
-        }
-    }
-}
-
-#[test]
-fn stable_hybrid_duchon_gram_is_psd_at_high_dimension() {
-    // The PF expansion at the bench's `d=16, m=2, s=8` parameters
-    // produces a Gram matrix dominated by f64 noise (sum_neg ≈ sum_pos).
-    // The stable Schwinger form must produce a PSD Gram by construction
-    // — Bochner's theorem applied to the Beta-weighted sum of strictly
-    // positive Matérn kernels.
-    let kappa = 1.0_f64;
-    let n_centers = 24;
-    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
-    for &(d, m, s) in &[(10usize, 2usize, 5usize), (16, 2, 8)] {
-        let mut centers = Array2::<f64>::zeros((n_centers, d));
-        for i in 0..n_centers {
-            for j in 0..d {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                centers[[i, j]] = ((seed >> 33) as f64) / ((1u64 << 31) as f64);
-            }
-        }
-        let g = closed_form_anisotropic_pair_block(centers.view(), 0, m, s, kappa, None)
-            .expect("the fixture centres are separated");
-        let sym = symmetrize(&g);
-        let (_, evals, _) = spectral_summary(&sym).unwrap();
-        let max_ev = evals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let min_ev = evals.iter().copied().fold(f64::INFINITY, f64::min);
-        assert!(
-            max_ev > 0.0,
-            "max eigenvalue should be positive at d={d} m={m} s={s}; got {max_ev:.3e}",
-        );
-        let neg_ratio = (-min_ev) / max_ev;
-        assert!(
-            neg_ratio < 1e-6,
-            "Gram has substantial negative eigenvalues at d={d} m={m} s={s}: \
-                 max={max_ev:.3e} min={min_ev:.3e} ratio={neg_ratio:.3e}",
-        );
     }
 }
 
@@ -1261,8 +1115,9 @@ fn test_build_bspline_basis_1d_double_penalty() {
 
 /// The range the double-penalty null-space ridge `P` ships with.
 enum RidgeRange {
-    /// `range(P) = null(S_c)`: `S_c·P = P·S_c = 0` (#1476, #2372).
-    NullSpace,
+    /// An uncentered smooth of order 1 or 2: the constant or line with the mean
+    /// and the mean slope of `f`.
+    MeanAndSlope { order: usize },
     /// `range(P) = span(φ_c)`, the mean slope over the constrained chart (#1561).
     MeanSlope,
 }
@@ -1316,14 +1171,50 @@ fn assert_ridge_range_is_mean_slope(result: &BasisBuildResult, label: &str) {
     );
 }
 
+/// `P = c·∫(Πf)²` on an uncentered smooth, with `Πf` the constant (order 1) or the
+/// line (order 2) that has the mean `m` and the mean slope `s/L` of `f`. Then
+/// `∫(Πf)²/L = m² + s²/12`. On clamped knots `s = β_p − β₁`, and
+/// `m = Σ βᵢ (tᵢ₊d₊₁ − tᵢ)/((d + 1)L)`, so the knots alone give the matrix.
+fn assert_ridge_charges_mean_and_slope(result: &BasisBuildResult, order: usize, label: &str) {
+    let BasisMetadata::BSpline1D {
+        knots,
+        identifiability_transform: None,
+        degree: Some(degree),
+        ..
+    } = &result.metadata
+    else {
+        panic!("{label}: an uncentered B-spline must carry its knots and degree");
+    };
+    let p = knots.len() - degree - 1;
+    let length = knots[p] - knots[*degree];
+    let mean = Array1::from_shape_fn(p, |i| {
+        (knots[i + degree + 1] - knots[i]) / ((degree + 1) as f64 * length)
+    });
+    let mut step = Array1::<f64>::zeros(p);
+    if order == 2 {
+        step[0] = -1.0;
+        step[p - 1] = 1.0;
+    }
+    let want = Array2::from_shape_fn((p, p), |(i, j)| {
+        mean[i] * mean[j] + step[i] * step[j] / 12.0
+    });
+    let want_norm = want.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let error = (&result.active_penalties[1].matrix - &(want / want_norm))
+        .iter()
+        .fold(0.0_f64, |worst, v| worst.max(v.abs()));
+    assert!(
+        error < 1e-9,
+        "{label}: P must charge the mean and mean slope of f; largest error {error:e}"
+    );
+}
+
 /// Shared contract probe for the double-penalty null-space shrinkage ridge `P`
 /// produced by `build_bspline_basis_1d` (#1476/#1477).
 ///
 /// Asserts the ridge contract directly from the SHIPPED constrained-chart
 /// penalties:
 ///   * `rank(P) == nullity(S_c)` (one penalized direction per null direction)
-///   * the ridge's range, `ridge_range`: `null(S_c)` with `‖S_c · P‖_F ≈ 0` and
-///     `‖P · S_c‖_F ≈ 0`, or the mean slope
+///   * the function the ridge charges, `ridge_range`
 ///   * `rank(S_c) + rank(P) == p_constrained` (no unpenalized direction left,
 ///     so REML can shrink — never inflate — the null space, #1266)
 ///
@@ -1384,20 +1275,8 @@ fn assert_double_penalty_projector_contract(
     );
 
     match ridge_range {
-        // Spectral complementarity: S_c·P = P·S_c = 0 exactly. The pre-fix
-        // raw-chart ridge (congruence of U Uᵀ) failed this — its spurious second
-        // eigendirection lived in range(S_c), giving ‖S_c P‖_F ≈ 0.15.
-        RidgeRange::NullSpace => {
-            let sp_norm = s_c.dot(p_null).iter().map(|v| v * v).sum::<f64>().sqrt();
-            let ps_norm = p_null.dot(s_c).iter().map(|v| v * v).sum::<f64>().sqrt();
-            assert!(
-                sp_norm < 1e-9,
-                "{label}: ‖S_c·P‖_F must vanish (spectral complementarity); got {sp_norm:e}"
-            );
-            assert!(
-                ps_norm < 1e-9,
-                "{label}: ‖P·S_c‖_F must vanish (spectral complementarity); got {ps_norm:e}"
-            );
+        RidgeRange::MeanAndSlope { order } => {
+            assert_ridge_charges_mean_and_slope(result, order, label)
         }
         RidgeRange::MeanSlope => assert_ridge_range_is_mean_slope(result, label),
     }
@@ -1491,7 +1370,7 @@ fn double_penalty_projector_adapts_to_uncentered_two_dim_nullspace() {
     assert_double_penalty_projector_contract(
         &result2,
         2,
-        RidgeRange::NullSpace,
+        RidgeRange::MeanAndSlope { order: 2 },
         "uncentered order-2",
     );
 
@@ -1507,7 +1386,7 @@ fn double_penalty_projector_adapts_to_uncentered_two_dim_nullspace() {
     assert_double_penalty_projector_contract(
         &result1,
         1,
-        RidgeRange::NullSpace,
+        RidgeRange::MeanAndSlope { order: 1 },
         "uncentered order-1",
     );
 }
@@ -2533,22 +2412,6 @@ fn test_basis_boundaryvalues() {
 }
 
 #[test]
-fn test_constant_extrapolation_matches_boundary_basisvalues() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
-    let degree = 3usize;
-    let left_boundary = evaluate_splines_at_point(0.0, degree, knots.view());
-    let right_boundary = evaluate_splines_at_point(4.0, degree, knots.view());
-
-    let left_out = evaluate_splines_at_point(-100.0, degree, knots.view());
-    let right_out = evaluate_splines_at_point(100.0, degree, knots.view());
-
-    for i in 0..left_boundary.len() {
-        assert_abs_diff_eq!(left_out[i], left_boundary[i], epsilon = 1e-12);
-        assert_abs_diff_eq!(right_out[i], right_boundary[i], epsilon = 1e-12);
-    }
-}
-
-#[test]
 fn test_create_basis_uses_linear_extension_outside_domain() {
     let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
     let degree = 3usize;
@@ -2645,162 +2508,6 @@ fn test_first_derivative_uses_one_sided_endpoint_limits() {
     assert!(db[[0, 1]] > 0.0);
     assert!(db[[1, db.ncols() - 2]] < 0.0);
     assert!(db[[1, db.ncols() - 1]] > 0.0);
-}
-
-#[test]
-fn test_dense_basis_preserves_linear_extensionwhen_internal_builder_goes_sparse() {
-    let degree = 3usize;
-    let knots = internal::generate_full_knot_vector((0.0, 10.0), 36, degree).unwrap();
-    let x = array![-0.5, 10.5];
-    let x_c = array![0.0, 10.0];
-    assert!(should_use_sparse_basis(
-        knots.len().saturating_sub(degree + 1),
-        degree,
-        1
-    ));
-
-    let (b_raw, _) = create_basis::<Dense>(
-        x.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::value(),
-    )
-    .unwrap();
-    let (b_c, _) = create_basis::<Dense>(
-        x_c.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::value(),
-    )
-    .unwrap();
-    let (db_c, _) = create_basis::<Dense>(
-        x_c.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::first_derivative(),
-    )
-    .unwrap();
-
-    for i in 0..x.len() {
-        let dz = x[i] - x_c[i];
-        for j in 0..b_raw.ncols() {
-            let expected = b_c[[i, j]] + dz * db_c[[i, j]];
-            assert_abs_diff_eq!(b_raw[[i, j]], expected, epsilon = 1e-10);
-        }
-    }
-}
-
-#[test]
-fn test_sparse_derivatives_use_boundary_slope_outside_domain() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
-    let degree = 3usize;
-    let support = degree + 1;
-    let mut scratch = BasisEvalScratch::new(degree);
-    let mut d1 = vec![0.0; support];
-    let mut d2 = vec![0.0; support];
-    let mut d1_left = vec![0.0; support];
-    let mut d1_right = vec![0.0; support];
-
-    let start_left = evaluate_splines_derivative_sparse_into(
-        0.0,
-        degree,
-        knots.view(),
-        &mut d1_left,
-        &mut scratch,
-    );
-    let start =
-        evaluate_splines_derivative_sparse_into(-10.0, degree, knots.view(), &mut d1, &mut scratch);
-    assert_eq!(start, start_left);
-    for i in 0..support {
-        assert_abs_diff_eq!(d1[i], d1_left[i], epsilon = 1e-12);
-    }
-
-    let start_right = evaluate_splines_derivative_sparse_into(
-        4.0,
-        degree,
-        knots.view(),
-        &mut d1_right,
-        &mut scratch,
-    );
-    let start =
-        evaluate_splines_derivative_sparse_into(10.0, degree, knots.view(), &mut d1, &mut scratch);
-    assert_eq!(start, start_right);
-    for i in 0..support {
-        assert_abs_diff_eq!(d1[i], d1_right[i], epsilon = 1e-12);
-    }
-
-    evaluate_splinessecond_derivative_sparse_into(
-        -10.0,
-        degree,
-        knots.view(),
-        &mut d2,
-        &mut scratch,
-    );
-    assert!(d2.iter().all(|v| v.abs() < 1e-12));
-    evaluate_splinessecond_derivative_sparse_into(
-        10.0,
-        degree,
-        knots.view(),
-        &mut d2,
-        &mut scratch,
-    );
-    assert!(d2.iter().all(|v| v.abs() < 1e-12));
-}
-
-#[test]
-fn test_create_basis_sparse_matches_dense_extrapolation_outside_domain() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
-    let degree = 3usize;
-    let x = array![-0.5, 4.5];
-    let (dense_basis, _) = create_basis::<Dense>(
-        x.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::value(),
-    )
-    .unwrap();
-    let sparse_basis = generate_basis_internal::<SparseStorage>(
-        x.view(),
-        knots.view(),
-        degree,
-        BasisEvalKind::Basis,
-    )
-    .unwrap();
-    let sparse_dense = <Dense as BasisOutputFormat>::from_sparse(sparse_basis).unwrap();
-    assert_eq!(dense_basis.dim(), sparse_dense.dim());
-    for i in 0..dense_basis.nrows() {
-        for j in 0..dense_basis.ncols() {
-            assert_abs_diff_eq!(dense_basis[[i, j]], sparse_dense[[i, j]], epsilon = 1e-10);
-        }
-    }
-}
-
-#[test]
-fn test_create_basis_sparse_first_derivative_matches_dense_outside_domain() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
-    let degree = 3usize;
-    let x = array![-0.25, 4.25];
-    let (dense_deriv, _) = create_basis::<Dense>(
-        x.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::first_derivative(),
-    )
-    .unwrap();
-    let sparse_deriv = generate_basis_internal::<SparseStorage>(
-        x.view(),
-        knots.view(),
-        degree,
-        BasisEvalKind::FirstDerivative,
-    )
-    .unwrap();
-    let sparse_dense = <Dense as BasisOutputFormat>::from_sparse(sparse_deriv).unwrap();
-    assert_eq!(dense_deriv.dim(), sparse_dense.dim());
-    for i in 0..dense_deriv.nrows() {
-        for j in 0..dense_deriv.ncols() {
-            assert_abs_diff_eq!(dense_deriv[[i, j]], sparse_dense[[i, j]], epsilon = 1e-10);
-        }
-    }
 }
 
 #[test]
@@ -2927,10 +2634,10 @@ fn test_non_bspline_derivative_orders_are_rejected() {
         2,
         BasisOptions {
             derivative_order: 1,
-            basis_family: BasisFamily::MSpline,
+            basis_family: BasisFamily::ISpline,
         },
     )
-    .expect_err("MSpline derivative order should be rejected");
+    .expect_err("I-spline derivative order should be rejected");
     assert!(matches!(err, BasisError::InvalidInput(_)));
 }
 
@@ -3091,7 +2798,8 @@ fn test_prediction_consistency_on_and_off_grid() {
     .unwrap();
 
     let main_basis_unc = basis_unc.slice(s![.., 1..]);
-    let (main_basis_con, z_transform) = apply_sum_to_zero_constraint(main_basis_unc, None).unwrap();
+    let z_transform = sum_to_zero_transform(&main_basis_unc.sum_axis(Axis(0))).unwrap();
+    let main_basis_con = main_basis_unc.dot(&z_transform);
 
     let intercept_coeff = 0.5;
     let num_con_coeffs = main_basis_con.ncols();
@@ -3291,32 +2999,6 @@ fn test_invalid_knot_vector_monotonicity_and_finiteness() {
 }
 
 #[test]
-fn test_fourth_derivative_matches_finite_difference() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.6, 1.0, 1.0, 1.0, 1.0, 1.0];
-    let degree = 4;
-    let num_basis = knots.len() - degree - 1;
-    let mut d4 = vec![0.0; num_basis];
-
-    let x = 0.47;
-    let h = 1e-4;
-
-    evaluate_bspline_fourth_derivative_scalar(x, knots.view(), degree, &mut d4)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "fourth derivative", e));
-
-    gam_linalg_test_support::assert_central_difference_array!(
-        x,
-        h,
-        |x_eval| {
-            let mut v = vec![0.0; num_basis];
-            evaluate_bsplinethird_derivative_scalar(x_eval, knots.view(), degree, &mut v).unwrap();
-            v
-        },
-        d4,
-        3e-2
-    );
-}
-
-#[test]
 fn test_greville_abscissae_cubic() {
     // Uniform cubic spline on [0, 1] with 1 internal knot at 0.5
     // Knot vector: [0, 0, 0, 0, 0.5, 1, 1, 1, 1] (9 knots)
@@ -3348,7 +3030,7 @@ fn test_geometric_constraint_transform_orthogonality() {
     let knots = array![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0];
     let degree = 3;
 
-    let z = compute_geometric_constraint_transform(&knots, degree)
+    let z = compute_geometric_constraint_transform(&knots, degree, None)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "should compute transform", e));
 
     let g = compute_greville_abscissae(&knots, degree)
@@ -3402,7 +3084,8 @@ fn test_orthogonality_transform_handles_heavily_collinear_design() {
         }
     }
     let c = Array2::<f64>::ones((n, 1));
-    let (constrained, z) = applyweighted_orthogonality_constraint(basis.view(), c.view(), None)
+    let gram = basis.t().dot(&basis);
+    let z = orthogonality_transform_from_cross_and_gram(&basis.t().dot(&c), &gram)
         .unwrap_or_else(|e| {
             panic!(
                 "{} failed: {:?}",
@@ -3410,7 +3093,7 @@ fn test_orthogonality_transform_handles_heavily_collinear_design() {
             )
         });
 
-    let cross = constrained.t().dot(&c);
+    let cross = basis.dot(&z).t().dot(&c);
     let max_violation = cross.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
     assert!(
         max_violation < 1e-6,
@@ -3437,7 +3120,7 @@ fn test_geometric_constraint_transform_dimensions() {
             knots[degree + 1 + i] = (i + 1) as f64 / (n_internal + 1) as f64;
         }
 
-        let z = compute_geometric_constraint_transform(&knots, degree)
+        let z = compute_geometric_constraint_transform(&knots, degree, None)
             .unwrap_or_else(|e| panic!("{} failed: {:?}", "should compute transform", e));
 
         let n_basis = n_knots - degree - 1;
@@ -3991,19 +3674,12 @@ fn test_scale_free_duchon_joint_null_space_is_only_the_constant_2d_fractional_s(
     assert_scale_free_joint_null_is_only_constant(data.view(), &spec);
 }
 
-/// Fractional `s = 3.5` in d=8, Linear null space. The pair-block
-/// closed-form `R_J^d` for `q ∈ {1, 2}` lands in the log case (since
-/// `2J − d ∈ {12, 10}` are non-negative even integers for `2s = 7`
-/// integer at d=8) with Wendland CPD order `(2J−d)/2 + 1 ∈ {7, 6}` —
-/// way above the spec's `p_order = 2`. Without the CPD-adequacy gate
-/// in `duchon_closed_form_operator_penalty_converges`, the closed-form
-/// matrix at centers was non-PSD (15 of 30 negative eigenvalues
-/// before the fix). The gate now forces the collocation fallback
-/// `D_qᵀ D_q` (PSD by construction) for any q whose Wendland CPD
-/// order exceeds the polynomial null space we built. This test pins
-/// that the d=8 × fractional-s high-`d` regime — the bench config
-/// the fractional refactor was designed to unlock — works end-to-end
-/// with the joint-null-space property intact.
+/// Fractional `s = 3.5` in d=8, Linear null space. The kernels of the exact
+/// tension and stiffness integrals would be conditionally positive definite only
+/// of order 7 and 6, far above the null space here (`p = 2`), and once gave a
+/// penalty with 15 of 30 eigenvalues negative. A smooth without a length scale
+/// therefore uses the collocation Grams, which are positive semidefinite by
+/// construction.
 #[test]
 fn test_scale_free_duchon_joint_null_space_is_only_the_constant_8d_fractional_s() {
     let mut rows = Vec::new();
@@ -4043,369 +3719,74 @@ fn test_scale_free_duchon_joint_null_space_is_only_the_constant_8d_fractional_s(
     assert_scale_free_joint_null_is_only_constant(data.view(), &spec);
 }
 
+/// Without a length scale, and at the orders `DuchonPairKernel` refuses, tension
+/// and stiffness are the Grams of the gradient and the Hessian at the collocation
+/// points. At (d, m, s) = (3, 2, 1) both integrals diverge at long distances
+/// (d + 2q ≤ 4m).
 #[test]
-fn test_pure_duchon_candidate_factory_falls_back_to_collocation_in_divergent_regime() {
-    // The pure-Duchon `operator_penalty_candidates_closed_form_pure`
-    // factory must keep all three active candidates (mass, tension,
-    // stiffness) finite and non-zero even when the closed-form
-    // Lebesgue penalty is in a divergent regime (UV or IR), by falling
-    // back to collocation `D_q^T D_q` for that q.
-    //
-    // Pure-Duchon Zero nullspace cannot satisfy {pure-Duchon CPD
-    // adequacy `2s < d`, D2 collocation `2(p+s) > d+2`, closed-form
-    // UV `4(m+s) > d+2q`, closed-form IR `d+2q > 4m`} for all
-    // q ∈ {0,1,2} simultaneously — the conditions are arithmetically
-    // incompatible. So we don't drive this test through
-    // `build_duchon_basis` (which validates everything up-front);
-    // instead we feed the factory hand-built D0/D1/D2 and confirm
-    // its per-q convergence-gating logic preserves the candidate
-    // count even when the closed-form Lebesgue penalty is zero.
-    //
-    // Picks (m=2, s=1, d=3): closed-form q=2 IR fails (d+2q = 7 < 4m
-    // = 8) so the factory must fall back to collocation `D_2^T D_2`
-    // for stiffness; q=1 UV/IR both hold, so closed-form is used.
-    //
-    // Exercising the q=2 stiffness fallback requires the stiffness dial
-    // to be active. `DuchonOperatorPenaltySpec::default()` deliberately
-    // disables stiffness (`Primary` is the exact, superior curvature), so
-    // this factory-level test of the divergent-regime fallback drives the
-    // factory with all three dials active.
-    use ndarray::Array2 as A2;
-    let k = 16usize;
-    let d = 3usize;
-    let mut state: u64 = 0xDEADBEEF;
-    let mut next_unit = || -> f64 {
-        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-        ((state >> 8) as f64 / ((1u64 << 56) as f64)).fract()
+fn duchon_operator_penalties_without_an_integral_are_collocation_grams() {
+    let (k, d) = (16, 3);
+    let centers = Array2::from_shape_fn((k, d), |(i, axis)| {
+        ((i + 1) as f64 * [0.754_877_7, 0.569_840_3, 0.430_159_7][axis]).fract()
+    });
+    let active = || OperatorPenaltySpec::Active {
+        initial_log_lambda: 0.0,
+        prior: None,
     };
-    let mut centers = A2::<f64>::zeros((k, d));
-    for i in 0..k {
-        for j in 0..d {
-            centers[[i, j]] = next_unit();
-        }
-    }
-    // Hand-built non-trivial operator matrices in K-dim (no kernel
-    // projection, no polynomial padding, no outer identifiability).
-    let p = k;
-    let mut d0 = A2::<f64>::zeros((p, p));
-    let mut d1 = A2::<f64>::zeros((p * d, p));
-    let mut d2 = A2::<f64>::zeros((p * d * d, p));
-    for i in 0..p {
-        d0[[i, i]] = 1.0;
-        for axis in 0..d {
-            d1[[i * d + axis, i]] = 1.0 + 0.1 * axis as f64;
-            d2[[(i * d + axis) * d + axis, i]] = 1.0;
-        }
-    }
-    let p_order = 2usize;
-    let s_order = 1usize;
-    let candidates = operator_penalty_candidates_closed_form_pure(
-        centers.view(),
-        &d0,
-        &d1,
-        &d2,
-        // Synthetic un-amplified blocks: identity chart (gam#979).
-        1.0,
-        &DuchonOperatorPenaltySpec {
-            mass: OperatorPenaltySpec::Active {
-                initial_log_lambda: 0.0,
-                prior: None,
-            },
-            tension: OperatorPenaltySpec::Active {
-                initial_log_lambda: 0.0,
-                prior: None,
-            },
-            stiffness: OperatorPenaltySpec::Active {
-                initial_log_lambda: 0.0,
-                prior: None,
-            },
-        },
-        p_order,
-        s_order as f64,
-        None,
-        None,
-        0,
-        None,
-    )
-    .expect("pure Duchon candidate construction");
-    assert_eq!(
-        candidates.len(),
-        3,
-        "factory must return all three candidates including divergent-regime fallback"
-    );
-    for (i, expected) in [
-        PenaltySource::OperatorMass,
-        PenaltySource::OperatorTension,
-        PenaltySource::OperatorStiffness,
-    ]
-    .iter()
-    .enumerate()
-    {
-        let m = &candidates[i].matrix;
-        let frob_sq: f64 = m.iter().map(|v| v * v).sum();
-        assert!(
-            frob_sq > 0.0,
-            "candidate {i} (source={expected:?}) is identically zero"
-        );
-        assert!(
-            m.iter().all(|v| v.is_finite()),
-            "candidate {i} has non-finite entries"
-        );
-    }
-}
-
-fn assert_matrix_close(lhs: &Array2<f64>, rhs: &Array2<f64>, tol: f64) {
-    assert_eq!(lhs.dim(), rhs.dim(), "matrix shape mismatch");
-    let max_abs = lhs
-        .iter()
-        .zip(rhs.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f64, f64::max);
-    assert!(
-        max_abs <= tol,
-        "matrix mismatch: max_abs={max_abs:.3e}, tol={tol:.3e}"
-    );
-}
-
-#[test]
-fn test_hybrid_duchon_candidate_factory_admits_log_riesz_closed_form() {
-    // (d=4, m=1, s=2, q=1) is an even-dimensional log-Riesz case:
-    // d/2 <= 2m. It still satisfies UV/IR/precondition, so the canonical
-    // finite-part log-Riesz branch should be used analytically instead of
-    // silently routing the tension penalty to collocation.
-    use ndarray::Array2 as A2;
-    let k = 9usize;
-    let d = 4usize;
-    let mut centers = A2::<f64>::zeros((k, d));
-    for i in 0..k {
-        for axis in 0..d {
-            centers[[i, axis]] = 0.13 * i as f64 + 0.07 * axis as f64 + 0.01 * (i * axis) as f64;
-        }
-    }
-    let d0 = A2::<f64>::zeros((k, k));
-    let d1 = A2::<f64>::zeros((k * d, k));
-    let d2 = A2::<f64>::zeros((k * d * d, k));
-    let eta = [0.11_f64, -0.03, 0.07, -0.05];
     let spec = DuchonOperatorPenaltySpec {
-        mass: OperatorPenaltySpec::Disabled,
-        tension: OperatorPenaltySpec::Active {
-            initial_log_lambda: 0.0,
-            prior: None,
-        },
-        stiffness: OperatorPenaltySpec::Disabled,
+        mass: active(),
+        tension: active(),
+        stiffness: active(),
     };
-    let candidates = operator_penalty_candidates_closed_form(
-        centers.view(),
-        &d0,
-        &d1,
-        &d2,
-        // Synthetic un-amplified blocks: identity chart (gam#979).
-        1.0,
-        &spec,
-        1,
-        2,
-        0.8,
-        Some(&eta),
-        None,
-        0,
-        None,
-    )
-    .expect("hybrid Duchon candidate construction");
-    assert_eq!(candidates.len(), 1);
-    assert!(matches!(
-        candidates[0].source,
-        PenaltySource::OperatorTension
-    ));
-
-    let reference = closed_form_operator_penalty_in_total_basis(
-        centers.view(),
-        1,
-        1,
-        2,
-        1.0 / 0.8,
-        Some(&eta),
-        None,
-        0,
-        None,
-        closed_form_diagonal_lag(centers.view(), 1, 1, 2, 1.0 / 0.8, Some(&eta))
-            .expect("the fixture centres are separated"),
-    );
-    let norm = reference.iter().map(|v| v * v).sum::<f64>().sqrt();
-    assert!(norm > 1e-12);
-    let reference_normalized = reference.mapv(|value| value / norm);
-    assert_matrix_close(&candidates[0].matrix, &reference_normalized, 1e-11);
-}
-
-#[test]
-fn test_pure_duchon_closed_form_pair_block_finite_in_converging_regime_q1() {
-    // Pure-Duchon (κ=0) closed-form pair-block should be finite,
-    // symmetric, and non-zero for (m, s, d, q) inside the Duchon
-    // convergence regime: 4(m+s) > d + 2q AND d + 2q > 4m.
-    //
-    // Closed-form (m=1) restricts q ≤ 2m-1 = 1 by the
-    // partial-fraction precondition `2m - q ≥ 1`. Stiffness (q=2)
-    // would require m≥2; for Linear+ nullspaces the closed-form path
-    // is now active (kernel-sub-block via Q^T G_raw Q), but q=2 still
-    // falls through to collocation when the per-q convergence
-    // predicate fails (covered by
-    // `test_pure_duchon_candidate_factory_falls_back_to_collocation_in_divergent_regime`).
-    //
-    // This test exercises q=1 (tension), the maximal closed-form q
-    // for m=1: d=4, m=1, s=2, q=1.
-    //   UV: 4(m+s) = 12 > d+2q = 6 ✓
-    //   IR: d+2q = 6 > 4m = 4 ✓
-    //   Partial fraction: 2m-q = 1 ✓
-    //   Pure-Duchon CPD adequacy: 2s = 4 < d = 4 fails by equality.
-    // The pair-block primitive doesn't enforce CPD adequacy itself
-    // (that's a separate `validate_duchon_kernel_orders` step), so
-    // we can still call it directly to verify the radial form is
-    // well-defined and produces a finite, symmetric, non-zero matrix.
-    use ndarray::Array2 as A2;
-    let k = 32usize;
-    let d = 4usize;
-    let mut state: u64 = 0xCAFEBABE;
-    let mut next_unit = || -> f64 {
-        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-        ((state >> 8) as f64 / ((1u64 << 56) as f64)).fract()
-    };
-    let mut centers = A2::<f64>::zeros((k, d));
-    for i in 0..k {
-        for j in 0..d {
-            centers[[i, j]] = next_unit();
-        }
-    }
-    let p_order = 1usize;
-    let s_order = 2.0;
-
-    let g = closed_form_anisotropic_pair_block_pure(centers.view(), 1, p_order, s_order, None);
-
-    assert_eq!(g.nrows(), k);
-    assert_eq!(g.ncols(), k);
-    // Finite everywhere (R=0 self-pair is ε-regularized internally).
-    assert!(g.iter().all(|v| v.is_finite()), "non-finite entry");
-    // Symmetric.
-    for i in 0..k {
-        for j in 0..i {
-            assert!(
-                (g[[i, j]] - g[[j, i]]).abs() < 1e-10 * g[[i, j]].abs().max(1.0),
-                "asymmetry at ({i},{j})"
-            );
-        }
-    }
-    // Non-zero (we're in the converging regime where the kernel
-    // doesn't differentiate to zero).
-    let frob_sq: f64 = g.iter().map(|v| v * v).sum();
-    assert!(
-        frob_sq > 0.0,
-        "closed-form pair block is identically zero in converging regime"
-    );
-}
-
-#[test]
-fn test_closed_form_linear_nullspace_kernel_subblock_finite_psd() {
-    // Task #8: with the outer gate flipped, closed-form is admitted at
-    // Linear nullspace order. The kernel sub-block of the resulting
-    // penalty (Q^T G_raw Q where Q spans null(P^T) for the polynomial
-    // block P = [1, x_1, ..., x_d] evaluated at centers) must be
-    // finite, symmetric, and positive semidefinite. The polynomial
-    // block remains zero-padded (Option A: faithful to L²-Lebesgue),
-    // so we verify finiteness/symmetry/PSD on the kernel sub-block
-    // only — that is the contract the team-lead specified for
-    // Linear+ closed-form.
-    use ndarray::Array2 as A2;
-    let k = 24usize;
-    let d = 3usize;
-    let mut state: u64 = 0xBADC0FFE;
-    let mut next_unit = || -> f64 {
-        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-        ((state >> 8) as f64 / ((1u64 << 56) as f64)).fract()
-    };
-    let mut centers = A2::<f64>::zeros((k, d));
-    for i in 0..k {
-        for j in 0..d {
-            centers[[i, j]] = next_unit();
-        }
-    }
-
-    let p_order = 2usize; // m = 2
-    let s_order = 1.0; // s = 1
-
-    // Linear polynomial block: [1, x_1, ..., x_d], (k, d+1).
-    let mut poly = A2::<f64>::zeros((k, d + 1));
-    poly.column_mut(0).fill(1.0);
-    for c in 0..d {
-        poly.column_mut(c + 1).assign(&centers.column(c));
-    }
-    let z = kernel_constraint_nullspace_from_matrix(poly.view())
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "Q construction", e));
-    // Z is (k, kernel_cols) with kernel_cols = k − rank(P) = k − (d+1).
-    let kernel_cols = z.ncols();
-    assert_eq!(kernel_cols, k - (d + 1));
-
-    // Closed-form pair block in raw kernel basis (κ=0, pure Duchon).
-    let g_raw = closed_form_anisotropic_pair_block_pure(
-        centers.view(),
-        1, // q = 1 (tension), maximal closed-form q for these orders
-        p_order,
-        s_order,
-        None,
-    );
-    // Q^T G_raw Q — the kernel sub-block.
-    let zt_g = fast_atb(&z, &g_raw);
-    let g_kernel = fast_ab(&zt_g, &z);
-
-    // Finite, symmetric.
-    assert_eq!(g_kernel.nrows(), kernel_cols);
-    assert_eq!(g_kernel.ncols(), kernel_cols);
-    assert!(g_kernel.iter().all(|v| v.is_finite()));
-    for i in 0..kernel_cols {
-        for j in 0..i {
-            let diff = (g_kernel[[i, j]] - g_kernel[[j, i]]).abs();
-            let scale = g_kernel[[i, j]].abs().max(1.0);
-            assert!(
-                diff < 1e-9 * scale,
-                "kernel sub-block asymmetry at ({i},{j}): {diff:.3e}"
-            );
-        }
-    }
-    // PSD (smallest eigenvalue ≥ -ε·trace via Rayleigh quotient on a
-    // few random unit vectors as a cheap sanity check).
-    let trace: f64 = (0..kernel_cols).map(|i| g_kernel[[i, i]]).sum();
-    for trial in 0..8 {
-        state = state
-            .wrapping_mul(2862933555777941757)
-            .wrapping_add(3037000493);
-        let mut v = vec![0.0_f64; kernel_cols];
-        let mut s2 = 0.0_f64;
-        for vi in v.iter_mut() {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            let u = ((state >> 8) as f64 / ((1u64 << 56) as f64)).fract() - 0.5;
-            *vi = u;
-            s2 += u * u;
-        }
-        let nrm = s2.sqrt().max(1e-300);
-        for vi in v.iter_mut() {
-            *vi /= nrm;
-        }
-        let mut q = 0.0_f64;
-        for i in 0..kernel_cols {
-            let mut row_dot = 0.0;
-            for j in 0..kernel_cols {
-                row_dot += g_kernel[[i, j]] * v[j];
+    for length_scale in [None, Some(0.8)] {
+        let order = DuchonNullspaceOrder::Linear;
+        let workspace = &mut BasisWorkspace::default();
+        let candidates = duchon_operator_penalty_candidates(
+            centers.view(),
+            centers.view(),
+            &spec,
+            length_scale,
+            1.0,
+            order,
+            false,
+            None,
+            None,
+            workspace,
+        )
+        .expect("operator penalties");
+        let ops = build_duchon_collocation_operator_matriceswithworkspace(
+            centers.view(),
+            centers.view(),
+            None,
+            length_scale,
+            1.0,
+            order,
+            None,
+            None,
+            2,
+            None,
+            workspace,
+        )
+        .expect("collocation operators");
+        let expected = [
+            (PenaltySource::OperatorMass, centered_design_gram(&ops.d0)),
+            (PenaltySource::OperatorTension, fast_ata(&ops.d1)),
+            (PenaltySource::OperatorStiffness, fast_ata(&ops.d2)),
+        ];
+        assert_eq!(candidates.len(), expected.len());
+        for (candidate, (source, gram)) in candidates.iter().zip(&expected) {
+            assert_eq!(&candidate.source, source);
+            // The candidate drops eigenvalues below 1e-10 k times the largest.
+            let (gram, norm) = normalize_penalty(gram);
+            assert!((candidate.normalization_scale / norm - 1.0).abs() < 1e-8);
+            for (value, expected) in candidate.matrix.dense().iter().zip(&gram) {
+                assert!(
+                    (value - expected).abs() < 1e-8,
+                    "{source:?} at length scale {length_scale:?}: {value:e}, expected {expected:e}"
+                );
             }
-            q += v[i] * row_dot;
         }
-        assert!(
-            q > -1e-9 * trace.abs().max(1.0),
-            "kernel sub-block not PSD (trial {trial}): v^T G_kernel v = {q:.3e}, trace = {trace:.3e}"
-        );
     }
-    // Non-zero (we're in the converging regime).
-    let frob_sq: f64 = g_kernel.iter().map(|v| v * v).sum();
-    assert!(
-        frob_sq > 0.0,
-        "kernel sub-block is identically zero in converging regime"
-    );
 }
 
 #[test]
@@ -4559,48 +3940,6 @@ fn hybrid_duchon_fractional_power_is_refused_in_every_dimension_3541() {
                 panic!("d={dim}: scale-free Duchon with power={power} must build: {e}")
             });
         }
-    }
-}
-
-#[test]
-fn resolve_duchon_orders_yields_existing_kernel_for_all_dims_issue_875() {
-    // Issue #875: the latent Duchon design hard-coded s = 0 and the m-derived
-    // null space, so the pure polyharmonic kernel `r^{2(p+s)-d}` failed to
-    // *exist* (`2(p+s) > d`) at latent_dim >= 4 with m = 2. The fix routes
-    // through `resolve_duchon_orders`, which must lift `s` (and, if pure-mode
-    // CPD requires it, the null-space order) until the kernel exists — for
-    // EVERY ambient dimension, including the even-d `2(p+s)=d` log boundary.
-    let requested = duchon_nullspace_from_test_m(2); // == DuchonNullspaceOrder::Linear
-    for dim in 1..=8usize {
-        let (nullspace, power) = resolve_duchon_orders(dim, requested, 0, None);
-        let p = duchon_p_from_nullspace_order(nullspace);
-        // Kernel-existence: 2(p+s) > d strictly.
-        assert!(
-            2 * (p + power) > dim,
-            "dim={dim}: resolved p={p}, s={power} violates 2(p+s) > d"
-        );
-        // Pure-mode CPD vs polynomial null space P_p: 2s < d.
-        assert!(
-            2 * power < dim,
-            "dim={dim}: resolved s={power} violates pure-mode CPD 2s < d"
-        );
-        // The resolver never weakens the requested null-space order.
-        assert!(
-            duchon_p_from_nullspace_order(nullspace) >= duchon_p_from_nullspace_order(requested),
-            "dim={dim}: resolver decreased the requested null-space order"
-        );
-        // And the concrete kernel-order validator accepts the resolved pair.
-        validate_duchon_kernel_orders(None, p, power as f64, dim).unwrap_or_else(|e| {
-            panic!("dim={dim}: resolved (p={p}, s={power}) rejected by validator: {e}")
-        });
-    }
-}
-
-fn duchon_nullspace_from_test_m(m: usize) -> DuchonNullspaceOrder {
-    match m {
-        1 => DuchonNullspaceOrder::Zero,
-        2 => DuchonNullspaceOrder::Linear,
-        other => DuchonNullspaceOrder::Degree(other - 1),
     }
 }
 

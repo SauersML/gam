@@ -2,10 +2,7 @@
 //!
 //! The identifiability audit / canonicalization halts the large-scale
 //! 5-block shape (51 cols, rank 38) with
-//! `CustomFamilyError::IdentifiabilityFailure`. The release binary
-//! that emitted the failing log predates this gate — the literal
-//! phrase "family-specific reparameterisation required" does not
-//! appear in current source.
+//! `CustomFamilyError::IdentifiabilityFailure`.
 
 use gam::identifiability::audit::audit_identifiability;
 use ndarray::{Array1, Array2};
@@ -110,31 +107,3 @@ fn h2a_audit_marks_large_scale_shape_fatal() {
         audit.summary
     );
 }
-
-#[test]
-fn h2b_release_log_string_absent_from_current_source() {
-    // The user's installed release printed the literal phrase:
-    //   "alias(es) flagged; family-specific reparameterisation required"
-    // This phrase appears NOWHERE in current source — independent proof
-    // that the running binary is older than current main.
-    //
-    // We can only check this from inside the test by exercising a fatal
-    // audit on a known shape and confirming the modern summary uses
-    // either "FATAL" or "partial alias(es) below halt threshold" or
-    // "clean" instead.
-    let specs = build_large_scale_like_aliased_specs();
-    let audit = audit_identifiability(&specs).expect("audit must run");
-    assert!(
-        !audit
-            .summary
-            .contains("family-specific reparameterisation required"),
-        "release-only phrase leaked into current source: {:?}",
-        audit.summary
-    );
-    assert!(
-        !audit.summary.contains("alias(es) flagged;"),
-        "release-only phrase leaked into current source: {:?}",
-        audit.summary
-    );
-}
-

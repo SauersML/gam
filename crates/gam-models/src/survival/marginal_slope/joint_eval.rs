@@ -46,7 +46,6 @@ impl SurvivalMarginalSlopeFamily {
             Some(slices.slope),
             slices.score_warp,
             slices.link_dev,
-            slices.influence,
         ];
         Ok(FamilyEvaluation {
             log_likelihood,

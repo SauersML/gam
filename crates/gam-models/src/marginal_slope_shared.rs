@@ -6,8 +6,7 @@ use crate::custom_family::{CustomFamilyBlockPsiDerivative, ParameterBlockSpec};
 use crate::outer_subsample::WeightedOuterRow;
 use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
 use gam_math::nested_dual::JetField;
-use ndarray::{Array1, Array2, Axis};
-use std::ops::Range;
+use ndarray::{Array1, Array2};
 use std::sync::Arc;
 
 /// Canonical inner-cache `beta_seed` validator passed to the generic
@@ -54,18 +53,6 @@ pub use gam_problem::bail_if_cached_beta_non_finite;
 #[inline]
 pub(crate) const fn eval_coeff4_at(coefficients: &[f64; 4], z: f64) -> f64 {
     ((coefficients[3] * z + coefficients[2]) * z + coefficients[1]) * z + coefficients[0]
-}
-
-#[inline]
-pub(crate) fn add_scaled_coeff4(target: &mut [f64; 4], source: &[f64; 4], scale: f64) {
-    for j in 0..4 {
-        target[j] += scale * source[j];
-    }
-}
-
-#[inline]
-fn coeff4_dot(left: &[f64; 4], right: &[f64; 4]) -> f64 {
-    left[0] * right[0] + left[1] * right[1] + left[2] * right[2] + left[3] * right[3]
 }
 
 #[inline]
@@ -271,6 +258,38 @@ pub(crate) struct ObservedDenestedCellPartials {
     pub(crate) dc_dbbb: [f64; 4],
 }
 
+impl ObservedDenestedCellPartials {
+    /// The index's coefficient cubic on a score span and a link span, with its
+    /// partials in `(a, b)`.
+    pub(crate) fn on_spans(
+        score_span: LocalSpanCubic,
+        link_span: LocalSpanCubic,
+        a: f64,
+        b: f64,
+        scale: f64,
+    ) -> Self {
+        let scaled = |cubic| scale_coeff4(cubic, scale);
+        let (dc_da, dc_db) =
+            cubic_cell_kernel::denested_cell_coefficient_partials(score_span, link_span, a, b);
+        let (dc_daa, dc_dab, dc_dbb) =
+            cubic_cell_kernel::denested_cell_second_partials(score_span, link_span, a, b);
+        let (dc_daaa, dc_daab, dc_dabb, dc_dbbb) =
+            cubic_cell_kernel::denested_cell_third_partials(link_span);
+        Self {
+            coeff: scaled(cubic_cell_kernel::denested_cell_coefficients(score_span, link_span, a, b)),
+            dc_da: scaled(dc_da),
+            dc_db: scaled(dc_db),
+            dc_daa: scaled(dc_daa),
+            dc_dab: scaled(dc_dab),
+            dc_dbb: scaled(dc_dbb),
+            dc_daaa: scaled(dc_daaa),
+            dc_daab: scaled(dc_daab),
+            dc_dabb: scaled(dc_dabb),
+            dc_dbbb: scaled(dc_dbbb),
+        }
+    }
+}
+
 pub(crate) fn observed_denested_cell_partials(
     z_obs: f64,
     a: f64,
@@ -281,43 +300,6 @@ pub(crate) fn observed_denested_cell_partials(
     beta_w: Option<&Array1<f64>>,
     scale: f64,
 ) -> Result<ObservedDenestedCellPartials, String> {
-    let (score_span_obs, link_span_obs) =
-        observed_denested_spans(z_obs, a, b, score_warp, beta_h, link_dev, beta_w)?;
-    let coeff = scale_coeff4(
-        cubic_cell_kernel::denested_cell_coefficients(score_span_obs, link_span_obs, a, b),
-        scale,
-    );
-    let (dc_da_raw, dc_db_raw) =
-        cubic_cell_kernel::denested_cell_coefficient_partials(score_span_obs, link_span_obs, a, b);
-    let (dc_daa_raw, dc_dab_raw, dc_dbb_raw) =
-        cubic_cell_kernel::denested_cell_second_partials(score_span_obs, link_span_obs, a, b);
-    let (dc_daaa, dc_daab, dc_dabb, dc_dbbb) =
-        cubic_cell_kernel::denested_cell_third_partials(link_span_obs);
-    Ok(ObservedDenestedCellPartials {
-        coeff,
-        dc_da: scale_coeff4(dc_da_raw, scale),
-        dc_db: scale_coeff4(dc_db_raw, scale),
-        dc_daa: scale_coeff4(dc_daa_raw, scale),
-        dc_dab: scale_coeff4(dc_dab_raw, scale),
-        dc_dbb: scale_coeff4(dc_dbb_raw, scale),
-        dc_daaa: scale_coeff4(dc_daaa, scale),
-        dc_daab: scale_coeff4(dc_daab, scale),
-        dc_dabb: scale_coeff4(dc_dabb, scale),
-        dc_dbbb: scale_coeff4(dc_dbbb, scale),
-    })
-}
-
-/// The observed score-warp span at `z_obs` and link-deviation span at `a + b·z_obs`,
-/// with the zero cubic standing in for an absent deviation.
-fn observed_denested_spans(
-    z_obs: f64,
-    a: f64,
-    b: f64,
-    score_warp: Option<&crate::bms::DeviationRuntime>,
-    beta_h: Option<&Array1<f64>>,
-    link_dev: Option<&crate::bms::DeviationRuntime>,
-    beta_w: Option<&Array1<f64>>,
-) -> Result<(LocalSpanCubic, LocalSpanCubic), String> {
     let u_obs = a + b * z_obs;
     let score_span_obs = if let (Some(runtime), Some(beta_h)) = (score_warp, beta_h) {
         runtime.local_cubic_at(beta_h.view(), z_obs)?
@@ -329,89 +311,7 @@ fn observed_denested_spans(
     } else {
         zero_local_span_cubic()
     };
-    Ok((score_span_obs, link_span_obs))
-}
-
-/// `(coeff, dc_da, dc_daa)` of [`observed_denested_cell_partials`], the three channels a
-/// calibration Newton step reads, from the same spans and kernels and so bit-identical
-/// to those fields, without the slope and third partials that step discards.
-pub(crate) fn observed_denested_calibration_newton_coefficients(
-    z_obs: f64,
-    a: f64,
-    b: f64,
-    score_warp: Option<&crate::bms::DeviationRuntime>,
-    beta_h: Option<&Array1<f64>>,
-    link_dev: Option<&crate::bms::DeviationRuntime>,
-    beta_w: Option<&Array1<f64>>,
-    scale: f64,
-) -> Result<([f64; 4], [f64; 4], [f64; 4]), String> {
-    let (score_span_obs, link_span_obs) =
-        observed_denested_spans(z_obs, a, b, score_warp, beta_h, link_dev, beta_w)?;
-    let coeff = scale_coeff4(
-        cubic_cell_kernel::denested_cell_coefficients(score_span_obs, link_span_obs, a, b),
-        scale,
-    );
-    let (dc_da_raw, _) =
-        cubic_cell_kernel::denested_cell_coefficient_partials(score_span_obs, link_span_obs, a, b);
-    let (dc_daa_raw, _, _) =
-        cubic_cell_kernel::denested_cell_second_partials(score_span_obs, link_span_obs, a, b);
-    Ok((
-        coeff,
-        scale_coeff4(dc_da_raw, scale),
-        scale_coeff4(dc_daa_raw, scale),
-    ))
-}
-
-pub(crate) fn add_two_surface_psi_outer(
-    block_i: usize,
-    psi_row_i: &Array1<f64>,
-    block_j: usize,
-    psi_row_j: &Array1<f64>,
-    alpha: f64,
-    marginal_block: usize,
-    slope_block: usize,
-    h_mm: &mut Array2<f64>,
-    h_gg: &mut Array2<f64>,
-    h_mg: &mut Array2<f64>,
-) {
-    if alpha == 0.0 {
-        return;
-    }
-    let col_i = psi_row_i.view().insert_axis(Axis(1));
-    let row_j = psi_row_j.view().insert_axis(Axis(0));
-
-    if block_i == block_j {
-        let col_j = psi_row_j.view().insert_axis(Axis(1));
-        let row_i = psi_row_i.view().insert_axis(Axis(0));
-        let target = match block_i {
-            b if b == marginal_block => h_mm,
-            b if b == slope_block => h_gg,
-            _ => return,
-        };
-        ndarray::linalg::general_mat_mul(alpha, &col_i, &row_j, 1.0, target);
-        ndarray::linalg::general_mat_mul(alpha, &col_j, &row_i, 1.0, target);
-    } else {
-        let (marginal_row, slope_row) = if block_i == marginal_block {
-            (psi_row_i, psi_row_j)
-        } else {
-            (psi_row_j, psi_row_i)
-        };
-        let m_col = marginal_row.view().insert_axis(Axis(1));
-        let g_row = slope_row.view().insert_axis(Axis(0));
-        ndarray::linalg::general_mat_mul(alpha, &m_col, &g_row, 1.0, h_mg);
-    }
-}
-
-pub(crate) fn add_optional_vector(left: &mut Option<Array1<f64>>, right: &Option<Array1<f64>>) {
-    if let (Some(left), Some(right)) = (left.as_mut(), right.as_ref()) {
-        *left += right;
-    }
-}
-
-pub(crate) fn add_optional_matrix(left: &mut Option<Array2<f64>>, right: &Option<Array2<f64>>) {
-    if let (Some(left), Some(right)) = (left.as_mut(), right.as_ref()) {
-        *left += right;
-    }
+    Ok(ObservedDenestedCellPartials::on_spans(score_span_obs, link_span_obs, a, b, scale))
 }
 
 pub(crate) fn psi_derivative_location(
@@ -442,393 +342,6 @@ pub(crate) fn parameter_block_specs_match_rows(
             .all(|spec| spec.design.nrows() == expected_n && spec.offset.len() == expected_n)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct CoeffSupport {
-    pub(crate) include_primary: bool,
-    pub(crate) include_h: bool,
-    pub(crate) include_w: bool,
-}
-
-impl CoeffSupport {
-    #[inline]
-    pub(crate) fn without_primary(self) -> Self {
-        Self {
-            include_primary: false,
-            ..self
-        }
-    }
-}
-
-pub(crate) struct SparsePrimaryCoeffJetView<'a> {
-    primary_index: usize,
-    h_range: Option<Range<usize>>,
-    w_range: Option<Range<usize>>,
-    pub(crate) first: &'a [[f64; 4]],
-    pub(crate) a_first: &'a [[f64; 4]],
-    pub(crate) b_first: &'a [[f64; 4]],
-    pub(crate) aa_first: &'a [[f64; 4]],
-    pub(crate) ab_first: &'a [[f64; 4]],
-    pub(crate) bb_first: &'a [[f64; 4]],
-    pub(crate) aaa_first: &'a [[f64; 4]],
-    pub(crate) aab_first: &'a [[f64; 4]],
-    pub(crate) abb_first: &'a [[f64; 4]],
-    pub(crate) bbb_first: &'a [[f64; 4]],
-}
-
-impl<'a> SparsePrimaryCoeffJetView<'a> {
-    pub(crate) fn new(
-        primary_index: usize,
-        h_range: Option<&Range<usize>>,
-        w_range: Option<&Range<usize>>,
-        first: &'a [[f64; 4]],
-        a_first: &'a [[f64; 4]],
-        b_first: &'a [[f64; 4]],
-        aa_first: &'a [[f64; 4]],
-        ab_first: &'a [[f64; 4]],
-        bb_first: &'a [[f64; 4]],
-        aaa_first: &'a [[f64; 4]],
-        aab_first: &'a [[f64; 4]],
-        abb_first: &'a [[f64; 4]],
-        bbb_first: &'a [[f64; 4]],
-    ) -> Self {
-        Self {
-            primary_index,
-            h_range: h_range.cloned(),
-            w_range: w_range.cloned(),
-            first,
-            a_first,
-            b_first,
-            aa_first,
-            ab_first,
-            bb_first,
-            aaa_first,
-            aab_first,
-            abb_first,
-            bbb_first,
-        }
-    }
-
-    #[inline]
-    fn in_h_range(&self, idx: usize) -> bool {
-        self.h_range
-            .as_ref()
-            .map(|range| range.contains(&idx))
-            .unwrap_or(false)
-    }
-
-    #[inline]
-    fn in_w_range(&self, idx: usize) -> bool {
-        self.w_range
-            .as_ref()
-            .map(|range| range.contains(&idx))
-            .unwrap_or(false)
-    }
-
-    #[inline]
-    fn param_supported(&self, idx: usize, support: CoeffSupport) -> bool {
-        (support.include_primary && idx == self.primary_index)
-            || (support.include_h && self.in_h_range(idx))
-            || (support.include_w && self.in_w_range(idx))
-    }
-
-    pub(crate) fn directional_family(
-        &self,
-        family: &[[f64; 4]],
-        dir: &Array1<f64>,
-        support: CoeffSupport,
-    ) -> [f64; 4] {
-        let mut out = [0.0; 4];
-        if support.include_primary {
-            add_scaled_coeff4(
-                &mut out,
-                &family[self.primary_index],
-                dir[self.primary_index],
-            );
-        }
-        if support.include_h
-            && let Some(h_range) = self.h_range.as_ref()
-        {
-            for idx in h_range.clone() {
-                add_scaled_coeff4(&mut out, &family[idx], dir[idx]);
-            }
-        }
-        if support.include_w
-            && let Some(w_range) = self.w_range.as_ref()
-        {
-            for idx in w_range.clone() {
-                add_scaled_coeff4(&mut out, &family[idx], dir[idx]);
-            }
-        }
-        out
-    }
-
-    pub(crate) fn add_directional_family_adjoint(
-        &self,
-        family: &[[f64; 4]],
-        coeff_adjoint: &[f64; 4],
-        support: CoeffSupport,
-        direction_adjoint: &mut [f64],
-    ) {
-        assert!(direction_adjoint.len() > self.primary_index);
-        if support.include_primary {
-            direction_adjoint[self.primary_index] +=
-                coeff4_dot(coeff_adjoint, &family[self.primary_index]);
-        }
-        if support.include_h
-            && let Some(h_range) = self.h_range.as_ref()
-        {
-            for idx in h_range.clone() {
-                direction_adjoint[idx] += coeff4_dot(coeff_adjoint, &family[idx]);
-            }
-        }
-        if support.include_w
-            && let Some(w_range) = self.w_range.as_ref()
-        {
-            for idx in w_range.clone() {
-                direction_adjoint[idx] += coeff4_dot(coeff_adjoint, &family[idx]);
-            }
-        }
-    }
-
-    pub(crate) fn mixed_directional_from_b_family(
-        &self,
-        family: &[[f64; 4]],
-        dir_u: &Array1<f64>,
-        dir_v: &Array1<f64>,
-        support: CoeffSupport,
-    ) -> [f64; 4] {
-        let mut out = [0.0; 4];
-        let dir_u_primary = dir_u[self.primary_index];
-        let dir_v_primary = dir_v[self.primary_index];
-        if support.include_primary {
-            add_scaled_coeff4(
-                &mut out,
-                &family[self.primary_index],
-                dir_u_primary * dir_v_primary,
-            );
-        }
-        if support.include_h
-            && let Some(h_range) = self.h_range.as_ref()
-        {
-            for idx in h_range.clone() {
-                add_scaled_coeff4(
-                    &mut out,
-                    &family[idx],
-                    dir_u_primary * dir_v[idx] + dir_v_primary * dir_u[idx],
-                );
-            }
-        }
-        if support.include_w
-            && let Some(w_range) = self.w_range.as_ref()
-        {
-            for idx in w_range.clone() {
-                add_scaled_coeff4(
-                    &mut out,
-                    &family[idx],
-                    dir_u_primary * dir_v[idx] + dir_v_primary * dir_u[idx],
-                );
-            }
-        }
-        out
-    }
-
-    pub(crate) fn param_directional_from_b_family(
-        &self,
-        family: &[[f64; 4]],
-        param: usize,
-        dir: &Array1<f64>,
-        support: CoeffSupport,
-    ) -> [f64; 4] {
-        if param == self.primary_index {
-            return self.directional_family(family, dir, support);
-        }
-        if self.param_supported(param, support.without_primary()) {
-            let mut out = [0.0; 4];
-            add_scaled_coeff4(&mut out, &family[param], dir[self.primary_index]);
-            return out;
-        }
-        [0.0; 4]
-    }
-
-    pub(crate) fn add_param_directional_from_b_family_adjoint(
-        &self,
-        family: &[[f64; 4]],
-        param: usize,
-        coeff_adjoint: &[f64; 4],
-        support: CoeffSupport,
-        direction_adjoint: &mut [f64],
-    ) {
-        assert!(direction_adjoint.len() > self.primary_index);
-        if param == self.primary_index {
-            self.add_directional_family_adjoint(family, coeff_adjoint, support, direction_adjoint);
-        } else if self.param_supported(param, support.without_primary()) {
-            direction_adjoint[self.primary_index] += coeff4_dot(coeff_adjoint, &family[param]);
-        }
-    }
-
-    pub(crate) fn param_mixed_from_bb_family(
-        &self,
-        family: &[[f64; 4]],
-        param: usize,
-        dir_u: &Array1<f64>,
-        dir_v: &Array1<f64>,
-        support: CoeffSupport,
-    ) -> [f64; 4] {
-        if param == self.primary_index {
-            return self.mixed_directional_from_b_family(family, dir_u, dir_v, support);
-        }
-        if self.param_supported(param, support.without_primary()) {
-            let mut out = [0.0; 4];
-            add_scaled_coeff4(
-                &mut out,
-                &family[param],
-                dir_u[self.primary_index] * dir_v[self.primary_index],
-            );
-            return out;
-        }
-        [0.0; 4]
-    }
-
-    pub(crate) fn pair_from_b_family(
-        &self,
-        family: &[[f64; 4]],
-        u: usize,
-        v: usize,
-        support: CoeffSupport,
-    ) -> [f64; 4] {
-        if u == self.primary_index && v == self.primary_index {
-            if support.include_primary {
-                return family[self.primary_index];
-            }
-            return [0.0; 4];
-        }
-        if u == self.primary_index && self.param_supported(v, support.without_primary()) {
-            return family[v];
-        }
-        if v == self.primary_index && self.param_supported(u, support.without_primary()) {
-            return family[u];
-        }
-        [0.0; 4]
-    }
-
-    pub(crate) fn pair_directional_from_bb_family(
-        &self,
-        family: &[[f64; 4]],
-        u: usize,
-        v: usize,
-        dir: &Array1<f64>,
-        support: CoeffSupport,
-    ) -> [f64; 4] {
-        if u == self.primary_index && v == self.primary_index {
-            return self.directional_family(family, dir, support);
-        }
-        if u == self.primary_index && self.param_supported(v, support.without_primary()) {
-            let mut out = [0.0; 4];
-            add_scaled_coeff4(&mut out, &family[v], dir[self.primary_index]);
-            return out;
-        }
-        if v == self.primary_index && self.param_supported(u, support.without_primary()) {
-            let mut out = [0.0; 4];
-            add_scaled_coeff4(&mut out, &family[u], dir[self.primary_index]);
-            return out;
-        }
-        [0.0; 4]
-    }
-
-    pub(crate) fn add_pair_directional_from_bb_family_adjoint(
-        &self,
-        family: &[[f64; 4]],
-        u: usize,
-        v: usize,
-        coeff_adjoint: &[f64; 4],
-        support: CoeffSupport,
-        direction_adjoint: &mut [f64],
-    ) {
-        assert!(direction_adjoint.len() > self.primary_index);
-        if u == self.primary_index && v == self.primary_index {
-            self.add_directional_family_adjoint(family, coeff_adjoint, support, direction_adjoint);
-        } else if u == self.primary_index && self.param_supported(v, support.without_primary()) {
-            direction_adjoint[self.primary_index] += coeff4_dot(coeff_adjoint, &family[v]);
-        } else if v == self.primary_index && self.param_supported(u, support.without_primary()) {
-            direction_adjoint[self.primary_index] += coeff4_dot(coeff_adjoint, &family[u]);
-        }
-    }
-
-    pub(crate) fn pair_mixed_from_bbb_family(
-        &self,
-        family: &[[f64; 4]],
-        u: usize,
-        v: usize,
-        dir_u: &Array1<f64>,
-        dir_v: &Array1<f64>,
-        support: CoeffSupport,
-    ) -> [f64; 4] {
-        if u == self.primary_index && v == self.primary_index {
-            return self.mixed_directional_from_b_family(family, dir_u, dir_v, support);
-        }
-        if u == self.primary_index && self.param_supported(v, support.without_primary()) {
-            let mut out = [0.0; 4];
-            add_scaled_coeff4(
-                &mut out,
-                &family[v],
-                dir_u[self.primary_index] * dir_v[self.primary_index],
-            );
-            return out;
-        }
-        if v == self.primary_index && self.param_supported(u, support.without_primary()) {
-            let mut out = [0.0; 4];
-            add_scaled_coeff4(
-                &mut out,
-                &family[u],
-                dir_u[self.primary_index] * dir_v[self.primary_index],
-            );
-            return out;
-        }
-        [0.0; 4]
-    }
-}
-
-/// Row-index iteration choice for outer-only score/gradient passes.
-#[derive(Debug, Clone)]
-pub(crate) enum OuterRowIter {
-    /// Full data: iterate `0..n`.
-    All { n: usize },
-    /// Subsample: iterate `subsample.mask`.
-    Subset { mask: Arc<Vec<usize>> },
-}
-
-impl OuterRowIter {
-    /// Materialize the row indices as a `Vec<usize>`. Useful for callers
-    /// that want a `IntoParallelIterator<Item = usize>` source — `Vec<usize>`
-    /// satisfies that trait via rayon's blanket impl.
-    pub fn to_vec(&self) -> Vec<usize> {
-        match self {
-            OuterRowIter::All { n } => (0..*n).collect(),
-            OuterRowIter::Subset { mask } => mask.as_ref().clone(),
-        }
-    }
-}
-
-/// Choose the row-iteration strategy for an outer-only pass. When
-/// `opts.outer_score_subsample` is `Some`, returns the subsample mask;
-/// otherwise returns the full range `0..n`.
-///
-/// Callers using this helper iterate over row indices and must additionally
-/// consult [`outer_row_weights_by_index`] (or [`outer_weighted_rows`]) for
-/// per-row HT weights — a single global rescale is biased under stratified
-/// sampling and is no longer exposed.
-pub(crate) fn outer_row_indices(
-    opts: &crate::custom_family::BlockwiseFitOptions,
-    n: usize,
-) -> OuterRowIter {
-    match opts.outer_score_subsample.as_ref() {
-        Some(s) => OuterRowIter::Subset {
-            mask: Arc::clone(&s.mask),
-        },
-        None => OuterRowIter::All { n },
-    }
-}
-
 /// Per-row HT-weighted iteration: returns one `WeightedOuterRow` per
 /// retained row when a subsample is active; otherwise returns
 /// `(index, weight = 1.0, stratum = 0)` for every row in `0..n`.
@@ -845,28 +358,6 @@ pub(crate) fn outer_weighted_rows(
                 stratum: 0,
             })
             .collect(),
-    }
-}
-
-/// Dense-by-row HT weights of length `n`. Masked rows carry their HT
-/// weight; unmasked rows default to 1.0 so that callers who index by row
-/// regardless of subsampling still get a valid scalar (the consumer is
-/// expected to iterate only over `outer_row_indices`).
-pub(crate) fn outer_row_weights_by_index(
-    opts: &crate::custom_family::BlockwiseFitOptions,
-    n: usize,
-) -> Vec<f64> {
-    match opts.outer_score_subsample.as_ref() {
-        Some(s) => {
-            let mut weights = vec![1.0; n];
-            for r in s.rows.iter() {
-                if r.index < n {
-                    weights[r.index] = r.weight;
-                }
-            }
-            weights
-        }
-        None => vec![1.0; n],
     }
 }
 
@@ -1568,26 +1059,6 @@ mod outer_row_tests {
     use super::*;
     use crate::outer_subsample::OuterScoreSubsample;
 
-    #[test]
-    fn outer_row_indices_and_weights_round_trip_to_full_n_when_no_subsample() {
-        use crate::custom_family::BlockwiseFitOptions;
-        let opts = BlockwiseFitOptions::default();
-        let n = 100;
-        // Full-data path: per-row HT weights are all 1.0 (no subsample).
-        let weights = outer_row_weights_by_index(&opts, n);
-        assert_eq!(weights.len(), n);
-        for (i, w) in weights.iter().enumerate() {
-            assert!(
-                (w - 1.0).abs() < 1e-12,
-                "row {i} weight should be 1.0 in full-data path, got {w}"
-            );
-        }
-        let indices = outer_row_indices(&opts, n).to_vec();
-        assert_eq!(indices.len(), n);
-        let expected: Vec<usize> = (0..n).collect();
-        assert_eq!(indices, expected);
-    }
-
     // ---------------------------------------------------------------------------
     // Per-row Horvitz-Thompson semantics.
     //
@@ -1616,7 +1087,6 @@ mod outer_row_tests {
         // in stratum B) force the builder into the "max(1) for the rare
         // stratum, ceil for the bulk" regime, which is the exact case where
         // the legacy global-scale would give the wrong answer.
-        use std::sync::Arc;
         let n_full = 100usize;
         // Stratum A: a single rare row at index 0; per-row contribution c_A = 7.0.
         // Stratum B: rows 1..n_full; per-row contribution c_B = 1.0.
@@ -1666,19 +1136,6 @@ mod outer_row_tests {
             (legacy_global - true_sum).abs() > 50.0,
             "legacy global rescale must be biased here; got {legacy_global} vs true {true_sum}",
         );
-
-        // Routing through `outer_row_weights_by_index` gives the same row-
-        // indexed weights an outer-loop hot path would consume.
-        use crate::custom_family::BlockwiseFitOptions;
-        let mut opts = BlockwiseFitOptions::default();
-        opts.outer_score_subsample = Some(Arc::new(s));
-        let weights = outer_row_weights_by_index(&opts, n_full);
-        assert_eq!(weights.len(), n_full);
-        assert!((weights[0] - 1.0).abs() < 1e-12);
-        assert!((weights[1] - 49.5).abs() < 1e-12);
-        assert!((weights[2] - 49.5).abs() < 1e-12);
-        // Unmasked rows default to 1.0 (irrelevant for a subsample iter).
-        assert!((weights[50] - 1.0).abs() < 1e-12);
     }
 
     #[test]
@@ -1707,12 +1164,6 @@ mod outer_row_tests {
         assert!(
             (weighted[0].weight - 2.5).abs() < 1e-12 && (weighted[1].weight - 5.0).abs() < 1e-12,
             "outer_weighted_rows must preserve per-row Horvitz-Thompson weights exactly."
-        );
-
-        let dense = outer_row_weights_by_index(&opts, 5);
-        assert!(
-            (dense[1] - 2.5).abs() < 1e-12 && (dense[3] - 5.0).abs() < 1e-12,
-            "outer_row_weights_by_index must place retained-row weights at their original row indices."
         );
     }
 }

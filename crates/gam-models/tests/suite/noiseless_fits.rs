@@ -3,11 +3,15 @@
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_linalg::matrix::LinearOperator;
-use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
+use gam_models::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
 use gam_terms::smooth::build_term_collection_design;
 
-/// Fits `formula` to `rows`, whose last column is `y`. Returns the fitted values.
-fn fitted(formula: &str, headers: &[&str], rows: &[Vec<f64>]) -> Result<Vec<f64>, String> {
+/// Fits `formula` to `rows`, whose last column is `y`. Returns the fit and its fitted values.
+fn fit_of(
+    formula: &str,
+    headers: &[&str],
+    rows: &[Vec<f64>],
+) -> Result<(StandardFitResult, Vec<f64>), String> {
     let records = rows
         .iter()
         .map(|row| StringRecord::from(row.iter().map(f64::to_string).collect::<Vec<_>>()))
@@ -29,19 +33,29 @@ fn fitted(formula: &str, headers: &[&str], rows: &[Vec<f64>]) -> Result<Vec<f64>
         result.fit.outer_iterations,
         result.fit.lambdas.to_vec()
     );
-    Ok(design.apply(&result.fit.beta).to_vec())
+    let fitted = design.apply(&result.fit.beta).to_vec();
+    Ok((result, fitted))
 }
 
-/// The root mean squared error over the standard deviation of `y`, the last column.
+/// The fitted values of [`fit_of`].
+fn fitted(formula: &str, headers: &[&str], rows: &[Vec<f64>]) -> Result<Vec<f64>, String> {
+    fit_of(formula, headers, rows).map(|(_, fitted)| fitted)
+}
+
+/// The error of [`missed_share`] that the fit of `formula` makes.
 fn relative_error(formula: &str, headers: &[&str], rows: &[Vec<f64>]) -> Result<f64, String> {
-    let fitted = fitted(formula, headers, rows)?;
+    let error = missed_share(&fitted(formula, headers, rows)?, rows);
+    println!("{formula}: relative error {error:.3e}");
+    Ok(error)
+}
+
+/// The root mean squared error of `fitted` over the standard deviation of `y`, the last column.
+fn missed_share(fitted: &[f64], rows: &[Vec<f64>]) -> f64 {
     let y: Vec<f64> = rows.iter().map(|row| *row.last().expect("y")).collect();
     let mean = y.iter().sum::<f64>() / y.len() as f64;
     let spread: f64 = y.iter().map(|value| (value - mean).powi(2)).sum();
     let missed: f64 = fitted.iter().zip(&y).map(|(fit, value)| (fit - value).powi(2)).sum();
-    let error = (missed / spread).sqrt();
-    println!("{formula}: relative error {error:.3e}");
-    Ok(error)
+    (missed / spread).sqrt()
 }
 
 #[test]
@@ -132,4 +146,24 @@ fn a_steep_linear_term_leaves_the_smooth_beside_it_alone() {
         }
     }
     assert!(failures.is_empty(), "the wave has 0.7 and the noise 0.06:\n{}", failures.join("\n"));
+}
+
+/// `bc=anchored` makes the curve flat at both ends, and this one rises at 1 there. What is missed
+/// lies in the outermost knot spans and shrinks with the cube of their width, so that every larger
+/// basis is better. The fit still ends at the first size that misses less than a thousandth of the
+/// curve's spread: half as many columns miss more.
+#[test]
+fn a_curve_against_its_fixed_ends_does_not_grow_the_basis_for_ever() {
+    let rows: Vec<Vec<f64>> = (0..4000)
+        .map(|i| {
+            let x = f64::from(i) / 3999.0;
+            vec![x, x * (1.0 - x) * (1.0 + 0.5 * (std::f64::consts::PI * x).sin())]
+        })
+        .collect();
+    let headers = ["x", "y"];
+    let (result, fitted) = fit_of("y ~ s(x, bc=anchored)", &headers, &rows).expect("a fit");
+    let (columns, error) = (result.fit.beta.len(), missed_share(&fitted, &rows));
+    let half = format!("y ~ s(x, bc=anchored, k={})", columns / 2);
+    let half = relative_error(&half, &headers, &rows).expect("a fit of half the size");
+    assert!(error <= 1.0e-3 && half > 1.0e-3, "{columns} columns miss {error:e}, half {half:e}");
 }

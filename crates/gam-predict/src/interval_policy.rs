@@ -1190,6 +1190,21 @@ pub(crate) fn predict_with_uncertainty_generic<T: PredictionTransform>(
     })
 }
 
+/// Refuses a band for a new observation where the prediction path of `model` has none.
+pub fn require_observation_band(
+    model: &gam_models::inference::model::FittedModel,
+) -> Result<(), String> {
+    use gam_models::inference::model::PredictModelClass;
+    let kind = if model.predict_model_class() == PredictModelClass::Survival {
+        "survival"
+    } else if model.residual_cascade.is_some() {
+        "residual-cascade"
+    } else {
+        return Ok(());
+    };
+    Err(format!("a {kind} model has no interval for a new observation"))
+}
+
 /// What a prediction surface asks for, independent of how it renders the answer.
 pub struct PredictionRequest {
     /// `Some(level)` requests uncertainty at that central confidence level;
@@ -1300,10 +1315,9 @@ pub fn resolve_prediction_request(
                 (None, None, None) if prediction.observation_lower.is_some() => false,
                 (None, ..) => {
                     return Err(EstimationError::InvalidInput(
-                        "posterior-mean prediction returned no response-scale standard error, so \
-                         this model cannot report response-scale SE columns; the link-scale SE is \
-                         a different quantity and is not substituted for it. Where the model has \
-                         an observation interval, ask for that one"
+                        "this model has no standard error for its mean, so there is no interval \
+                         for the mean. For an interval for a new observation, add \
+                         observation_interval=True (--observation-interval on the command line)"
                             .to_string(),
                     ));
                 }

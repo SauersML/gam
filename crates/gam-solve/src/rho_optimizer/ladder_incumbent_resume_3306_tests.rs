@@ -13,6 +13,9 @@
 //! iterations from `(3, −1)`.
 
 use super::*;
+use crate::estimate::outer_eval_capture::{
+    InnerResidualCharge, InnerResidualSource, record_certificate_inner_residual,
+};
 use ndarray::array;
 
 const WALL: f64 = 1.0e2;
@@ -116,5 +119,102 @@ fn the_exact_curvature_retry_resumes_the_gradient_only_incumbent_3306() {
         *retry_start_cost < seed_cost,
         "the retry must start at the gradient-only attempt's descended incumbent \
          (cost {retry_start_cost:e} against seed cost {seed_cost:e})"
+    );
+}
+
+/// `f = ¼·(ρ − 1)²`.
+fn bowl_eval(rho: &Array1<f64>) -> OuterEval {
+    let gap = rho[0] - 1.0;
+    OuterEval {
+        cost: 0.25 * gap * gap,
+        gradient: array![0.5 * gap],
+        hessian: HessianValue::Dense(array![[0.5]]),
+        inner_beta_hint: None,
+    }
+}
+
+/// The error every value of the walled bowl states. A refused trial counts as a wall once
+/// its step's model promises no more than this, and a line search that halves its step gets
+/// there in a few trials.
+const VALUE_ERROR: f64 = 0.1;
+
+/// A search whose first two runs each meet a wall: the first once it has descended from
+/// the seed, the second at the seed. The third meets none.
+fn walled_bowl(trace: &mut Trace, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
+    let mut runs: Vec<usize> = trace.evaluations.iter().map(|(a, _, _)| *a).collect();
+    runs.push(trace.attempt);
+    runs.dedup();
+    let mut own = trace.evaluations.iter().filter(|(a, _, _)| *a == trace.attempt);
+    let known = own.clone().any(|(_, seen, _)| seen == rho);
+    let start = own.next().map(|(_, _, cost)| *cost);
+    let descended = start.is_some_and(|start| own.any(|(_, _, cost)| *cost < start));
+    let refused = !known
+        && match runs.len() {
+            1 => descended,
+            2 => start.is_some(),
+            _ => false,
+        };
+    if refused {
+        return Err(EstimationError::TrialPointRefused {
+            reason: "planted wall of the criterion's domain".to_string(),
+        });
+    }
+    let eval = bowl_eval(rho);
+    trace.evaluations.push((trace.attempt, rho.clone(), eval.cost));
+    record_certificate_inner_residual(InnerResidualCharge {
+        energy: VALUE_ERROR,
+        source: InnerResidualSource::InnerGradient,
+    });
+    Ok(eval)
+}
+
+/// A refused trial ends the descent along its own direction only (#3400). The exact-curvature
+/// retry searches from the derived start first; when that certifies nothing, it runs once more
+/// from the state the gradient-only run reached.
+#[test]
+fn a_walled_incumbent_is_resumed_when_the_derived_start_certifies_nothing_3400() {
+    let seed = array![-3.0];
+    let problem = OuterProblem::new(1)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(DeclaredHessianForm::Dense)
+        .with_prefer_gradient_only(true)
+        .with_bounds(Array1::from_elem(1, -20.0), Array1::from_elem(1, 20.0))
+        .with_initial_rho(seed.clone());
+    let mut obj = problem.build_objective(
+        Trace::default(),
+        |trace: &mut Trace, rho: &Array1<f64>| walled_bowl(trace, rho).map(|eval| eval.cost),
+        walled_bowl,
+        Some(|trace: &mut Trace| trace.attempt += 1),
+        None::<fn(&mut Trace, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+    );
+    let outcome = problem.run(&mut obj, "walled incumbent resume #3400");
+    let trace = &obj.state;
+    let mut starts: Vec<(usize, Array1<f64>)> = Vec::new();
+    for (attempt, rho, _) in &trace.evaluations {
+        if starts.last().is_none_or(|(last, _)| last != attempt) {
+            starts.push((*attempt, rho.clone()));
+        }
+    }
+    let first_run_lowest = trace
+        .evaluations
+        .iter()
+        .filter(|(attempt, _, _)| *attempt == starts[0].0)
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(_, rho, _)| rho.clone())
+        .expect("the first run evaluated its seed");
+    assert_eq!(first_run_lowest, array![-2.0], "the first run descends before it meets its wall");
+    assert_eq!(
+        starts.iter().map(|(_, rho)| rho.clone()).take(3).collect::<Vec<_>>(),
+        vec![seed.clone(), seed, first_run_lowest],
+        "seed, derived start, walled state; evaluations: {:?}",
+        trace.evaluations
+    );
+    let result = outcome.expect("the resumed run certifies an optimum");
+    let walled = bowl_eval(&array![-2.0]).cost;
+    assert!(
+        result.final_value < walled - 2.0 * VALUE_ERROR,
+        "ended at {:?}, {}, not resolvably below the walled state's {walled}",
+        result.rho,
+        result.final_value
     );
 }

@@ -35,10 +35,10 @@ pub use gam_problem::{BasisError, CovariateSpan};
 // Unified Basis Generation API
 // ============================================================================
 
-/// Options for basis generation, controlling derivative order.
+/// Which functions `create_basis` evaluates.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BasisOptions {
-    /// Derivative order: 0 = value (default), 1 = first derivative, 2 = second derivative
+    /// Derivative order; 0 is the value.
     pub derivative_order: usize,
     /// Basis family to evaluate.
     pub basis_family: BasisFamily,
@@ -84,8 +84,6 @@ pub enum BasisFamily {
     /// Standard B-splines.
     #[default]
     BSpline,
-    /// M-splines: normalized B-splines, M_i = ((k+1)/(t_{i+k+1}-t_i)) B_i.
-    MSpline,
     /// I-splines: integrated M-splines, implemented by right-cumulative
     /// sums of B-splines at degree k+1.
     ISpline,
@@ -1193,12 +1191,6 @@ pub struct DuchonBasisSpec {
 }
 
 impl DuchonBasisSpec {
-    /// Whether this is the hybrid Duchon–Matérn kernel (a κ exists), whatever
-    /// owns its width.
-    pub const fn is_hybrid(&self) -> bool {
-        self.length_scale.is_some()
-    }
-
     /// Whether the hybrid width is user-pinned (`length_scale=ℓ`).
     pub const fn length_scale_is_fixed(&self) -> bool {
         matches!(self.length_scale, Some(MaternLengthScale::Fixed(_)))
@@ -1348,62 +1340,6 @@ impl DuchonOperatorPenaltySpec {
             stiffness: gate(2.0),
         }
     }
-}
-
-/// Resolve a fully admissible Duchon `(nullspace_order, power)` pair.
-///
-/// Three constraints fold into one resolution:
-///   (a) operator collocation up to `max_op`:        `2(p + s) > d + max_op`
-///   (b) pure-mode CPD vs polynomial nullspace P_p:  `2s < d`
-///       (Wendland Thm 8.17: pure polyharmonic kernel of order m = p+s in
-///        R^d is CPD of order `m − ⌊d/2⌋ + 1[d even, log] / m − (d−1)/2
-///        [d odd]`, and Duchon interpolation against P_p is well-posed iff
-///        CPD order ≤ p, which collapses to `2s < d` since 2s, d are
-///        integers and 2s is even.)
-///   (a) implies the kernel-existence condition `2(p + s) > d`.
-///   (b) is dropped when `length_scale` is `Some` (hybrid Matérn-blended
-///       kernel is strictly PD, CPD order 0).
-///
-/// Strategy: at the requested `nullspace_order`, take the smallest `s`
-/// satisfying (a). If that `s` violates (b) in pure mode, escalate the
-/// nullspace order by one and retry. Termination: at `p ≥ ⌈(d+max_op)/2⌉ + 1`
-/// the operator constraint (a) admits `s = 0`, and `0 < d` satisfies (b)
-/// for any `d ≥ 1`, so escalation always converges.
-///
-/// The returned nullspace order is monotone in the request: it never
-/// decreases the user's requested order — only strengthens it when pure-mode
-/// CPD requires a richer polynomial absorption space.
-pub fn resolve_duchon_orders(
-    dim: usize,
-    requested_nullspace_order: DuchonNullspaceOrder,
-    max_operator_derivative_order: usize,
-    length_scale: Option<f64>,
-) -> (DuchonNullspaceOrder, usize) {
-    assert!(dim >= 1, "Duchon basis requires dim >= 1");
-    let pure = length_scale.is_none();
-    let mut nullspace = requested_nullspace_order;
-    // Bounded loop: escalation terminates by the argument above.
-    for _ in 0..=(dim + max_operator_derivative_order + 1) {
-        let p = duchon_p_from_nullspace_order(nullspace);
-        // Smallest s with 2(p + s) > d + max_op:
-        //   2p > d + max_op            ⇒ s = 0
-        //   else s = ⌈(d + max_op + 1 − 2p) / 2⌉ = (d + max_op + 2 − 2p) / 2
-        let s_op = if 2 * p > dim + max_operator_derivative_order {
-            0
-        } else {
-            (dim + max_operator_derivative_order + 2 - 2 * p) / 2
-        };
-        if !pure || 2 * s_op < dim {
-            return (nullspace, s_op);
-        }
-        nullspace = duchon_next_nullspace_order(nullspace);
-    }
-    // Bounded-loop fallback: by the analysis in the docstring, for
-    // `p >= ceil((dim + max_op) / 2) + 1` the operator constraint admits
-    // `s = 0` and (in pure mode) `0 < dim` satisfies the kernel-existence
-    // condition. The loop above always reaches that regime within the bound,
-    // so returning the last `nullspace` with `s = 0` is a valid answer.
-    (nullspace, 0)
 }
 
 #[inline]
@@ -1791,7 +1727,19 @@ pub enum PenaltySource {
         penalized_margins: Vec<usize>,
     },
     TensorGlobalRidge,
+    /// The jet energy of a measure-jet smooth at one scale of its band.
+    MeasureJetScale {
+        level: usize,
+    },
     Other(String),
+}
+
+impl PenaltySource {
+    /// Whether this is the curvature of a smooth, whose null space the ridge of the double
+    /// penalty shrinks. A smooth can have several: one for every scale or level.
+    pub(crate) fn is_curvature(&self) -> bool {
+        matches!(self, Self::Primary | Self::MeasureJetScale { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2130,103 +2078,6 @@ impl ConstructiveQuadratic {
         Self::from_energy_factor(factor, context)
     }
 
-    /// The rounding band of an assembled symmetric Gram,
-    /// `dim·ε·(max|Sᵢⱼ| + assembly_magnitude)`.
-    ///
-    /// `max|Sᵢⱼ|` bounds the eigensolver's backward error in the Gram's own
-    /// entries. `assembly_magnitude` is the largest entry of the absolute-summand
-    /// Gram the caller accumulated (`|D|ᵀ|D|` for `DᵀD`, `Σ|term|` for a Gram
-    /// summed in closed form), which bounds the rounding the assembly left in
-    /// those entries when its terms cancel. Both are absolute scales, never
-    /// relative to the Gram's spectrum: a near-underflow Gram carries rounding
-    /// that is large against its own eigenvalues.
-    pub fn gram_rounding_band(sym: &Array2<f64>, assembly_magnitude: f64) -> f64 {
-        let entrywise = sym.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
-        sym.nrows() as f64 * f64::EPSILON * (entrywise + assembly_magnitude.abs())
-    }
-
-    /// A Gram as a unit-Frobenius constructive quadratic that is a continuous
-    /// function of the Gram, with its normalization scale `c = ‖S₊‖_F`.
-    ///
-    /// Every positive eigenvalue is kept, and a negative eigenvalue is clamped to
-    /// zero only inside [`Self::gram_rounding_band`]. Beyond the band the Gram is
-    /// refused as [`BasisError::IndefinitePenalty`].
-    ///
-    /// [`Self::try_from_dense_psd`] instead keeps only eigenvalues above
-    /// `spectral_tolerance`, and refuses below minus it. The two differ in WHERE
-    /// they cut, not in kind: this constructor keeps every positive eigenvalue
-    /// and bands only the negatives, while the bridge bands both.
-    ///
-    /// THAT CUTOFF USED TO BE `dim·1e-10·max|ev|` AND IS NOT ANY MORE. It became
-    /// the eigensolver's own band `dim·ε·max|λ|` at `0f72c1e70e` (#2901), five
-    /// decades tighter. This paragraph described the old constant in the present
-    /// tense for nine days, and gam#1561 landed a repair aimed at it on the
-    /// strength of this sentence, quoting it rather than reading the predicate;
-    /// that commit had to be reverted (`264ea264d8`). What follows is the
-    /// HISTORY of the old constant, kept because it is why the rule changed:
-    ///
-    /// A cutoff relative to the spectrum is a topology decision. On a penalty
-    /// rebuilt while a length scale moves it changed between two nearby trials,
-    /// so the block lost a rank-one piece and the REML criterion jumped. Its
-    /// refusal cutoff also followed the spectrum down: a near-underflow tension
-    /// Gram whose largest eigenvalue was ≈1.8e-12 made a −5.585e-16 residual
-    /// fatal (MSI job 608882, periodic Matérn bug-hunt fixture, ψ = 5.577).
-    pub fn unit_frobenius_from_gram_within_rounding_band(
-        gram: &Array2<f64>,
-        assembly_magnitude: f64,
-        context: &str,
-    ) -> Result<(Self, f64), BasisError> {
-        if gram.nrows() != gram.ncols() {
-            crate::bail_dim_basis!(
-                "{context}: Gram must be square, got {}x{}",
-                gram.nrows(),
-                gram.ncols()
-            );
-        }
-        if gram.iter().any(|value| !value.is_finite()) || !assembly_magnitude.is_finite() {
-            crate::bail_invalid_basis!("{context}: Gram or its assembly magnitude is not finite");
-        }
-        let dim = gram.nrows();
-        if dim == 0 {
-            return Ok((Self::from_energy_factor(Array2::zeros((0, 0)), context)?, 1.0));
-        }
-        let sym = symmetrize_penalty(gram);
-        let rounding_band = Self::gram_rounding_band(&sym, assembly_magnitude);
-        let (evals, evecs) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
-        if let Some(&negative) = evals.iter().find(|&&value| value < -rounding_band) {
-            return Err(BasisError::IndefinitePenalty {
-                context: context.to_string(),
-                min_eigenvalue: negative,
-                tolerance: rounding_band,
-                guidance: format!(
-                    "the eigenvalue lies beyond the Gram's rounding band dim·ε·(max|S|={:e} + \
-                     assembly={assembly_magnitude:e})",
-                    sym.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()))
-                ),
-            });
-        }
-        let positive: Vec<usize> = evals
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &value)| (value > 0.0).then_some(index))
-            .collect();
-        let frobenius = positive
-            .iter()
-            .map(|&index| evals[index] * evals[index])
-            .sum::<f64>()
-            .sqrt();
-        let normalization_scale = if frobenius > 0.0 { frobenius } else { 1.0 };
-        let root_scale = normalization_scale.sqrt();
-        let mut factor = Array2::<f64>::zeros((positive.len(), dim));
-        for (row, &index) in positive.iter().enumerate() {
-            let scale = evals[index].sqrt() / root_scale;
-            for column in 0..dim {
-                factor[[row, column]] = scale * evecs[[column, index]];
-            }
-        }
-        Ok((Self::from_energy_factor(factor, context)?, normalization_scale))
-    }
-
     /// The authoritative rectangular energy factor.
     pub fn factor(&self) -> &Array2<f64> {
         &self.factor
@@ -2283,10 +2134,6 @@ impl ConstructiveQuadratic {
 
     /// Sum PSD quadratics by vertically concatenating their energy factors.
     pub fn sum(terms: &[Self], context: &str) -> Result<Self, BasisError> {
-        // A sum of one keeps its declared null frame.
-        if let [only] = terms {
-            return Ok(only.clone());
-        }
         let coefficient_dim = terms.first().map(|term| term.factor.ncols()).unwrap_or(0);
         if terms
             .iter()
@@ -2304,7 +2151,13 @@ impl ConstructiveQuadratic {
             factor.slice_mut(s![start..end, ..]).assign(&term.factor);
             start = end;
         }
-        Self::from_energy_factor(factor, context)
+        let mut out = Self::from_energy_factor(factor, context)?;
+        // What every term leaves free, the sum leaves free, and nothing else.
+        let frame = terms.first().and_then(|term| term.structural_null_frame.as_ref());
+        if terms.iter().all(|term| term.structural_null_frame.as_ref() == frame) {
+            out.structural_null_frame = frame.cloned();
+        }
+        Ok(out)
     }
 
     /// The exact zero quadratic on a coefficient chart of `dimension`.
@@ -2487,6 +2340,30 @@ pub struct BasisPsiDerivativeBundle {
     /// psi derivatives. Bundled callers consume this once instead of storing
     /// duplicate materialized/streaming operators in both derivative payloads.
     pub implicit_operator: Option<ImplicitDesignPsiDerivative>,
+}
+
+impl BasisPsiDerivativeBundle {
+    /// A bundle whose design derivatives live in `design_operator` alone; its
+    /// dense matrices are empty.
+    pub(crate) fn operator_backed(
+        design_operator: ImplicitDesignPsiDerivative,
+        penalties_derivative: Vec<Array2<f64>>,
+        penaltiessecond_derivative: Vec<Array2<f64>>,
+    ) -> Self {
+        Self {
+            first: BasisPsiDerivativeResult {
+                design_derivative: Array2::zeros((0, 0)),
+                penalties_derivative,
+                implicit_operator: None,
+            },
+            second: BasisPsiSecondDerivativeResult {
+                designsecond_derivative: Array2::zeros((0, 0)),
+                penaltiessecond_derivative,
+                implicit_operator: None,
+            },
+            implicit_operator: Some(design_operator),
+        }
+    }
 }
 
 /// Per-axis psi_a derivative package for anisotropic spatial terms.
@@ -2944,23 +2821,13 @@ pub(crate) fn orthogonality_transform_from_cross_and_gram(
     // ≥ k - q is always positive when k > q. The constraint nullspace is a
     // property of M alone; conditioning of the design only matters for the
     // downstream stabilization of B*K_raw.
-    let k = constraint_cross.nrows();
-    if k == 0 {
+    if constraint_cross.nrows() == 0 {
         return Err(BasisError::InsufficientColumnsForConstraint { found: 0 });
     }
-    let (transform_raw, rank) =
-        rrqr_nullspace_basis(constraint_cross).map_err(BasisError::LinalgError)?;
-    if rank >= k || transform_raw.ncols() == 0 {
-        return Err(BasisError::ConstraintNullspaceCollapsed {
-            site: "orthogonality_transform_from_cross_and_gram",
-            cross_rank: rank,
-            coeff_dim: k,
-            cross_frobenius: constraint_cross.iter().map(|v| v * v).sum::<f64>().sqrt(),
-            gram_spectrum: "not computed (structural cross-rank collapse: null(Mᵀ) is empty, \
-                            so no constrained design exists to eigendecompose)"
-                .to_string(),
-        });
-    }
+    let transform_raw = constraint_nullspace(
+        &constraint_cross.view(),
+        "orthogonality_transform_from_cross_and_gram",
+    )?;
 
     // Restrict K_raw to the directions the design actually spans. If the
     // constrained Gram K_raw^T G K_raw is rank-deficient (because some
@@ -3946,116 +3813,5 @@ mod containment_tests {
              vs raw {gap_norm}",
             largest / smallest
         );
-    }
-}
-
-#[cfg(test)]
-mod rounding_band_tests {
-    use super::*;
-
-    /// `H·diag(eigenvalues)·Hᵀ` with the Householder reflection
-    /// `H = I − 2vvᵀ/(vᵀv)`, `v = (1, …, 1)`, so every entry mixes every eigenvalue.
-    fn mixed_gram(eigenvalues: &[f64]) -> Array2<f64> {
-        let n = eigenvalues.len();
-        let householder =
-            Array2::<f64>::eye(n) - &Array2::<f64>::from_elem((n, n), 2.0 / n as f64);
-        let diagonal = Array2::from_diag(&ndarray::arr1(eigenvalues));
-        householder.dot(&diagonal).dot(&householder.t())
-    }
-
-    fn max_abs_difference(left: &Array2<f64>, right: &Array2<f64>) -> f64 {
-        left.iter()
-            .zip(right.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max)
-    }
-
-    /// The periodic Matérn trial at ψ = 5.577 (MSI job 608882) refused a tension
-    /// Gram whose largest eigenvalue was ≈1.8e-12 over a −5.585e-16 residual. A
-    /// residual inside the Gram's assembly band is rounding: it is clamped, and
-    /// only the positive spectrum enters the factor. The spectrum-relative cutoff
-    /// refuses the same Gram.
-    #[test]
-    fn a_negative_residual_inside_the_assembly_band_is_clamped_not_refused() {
-        let gram = mixed_gram(&[1.8e-12, 4.0e-13, -5.6e-16]);
-        let assembly_magnitude = 1.0;
-        let band = ConstructiveQuadratic::gram_rounding_band(&gram, assembly_magnitude);
-        assert!(band > 5.6e-16, "assembly band {band:e} must cover the residual");
-        let (quadratic, scale) = ConstructiveQuadratic::unit_frobenius_from_gram_within_rounding_band(
-            &gram,
-            assembly_magnitude,
-            "clamp pin",
-        )
-        .expect("a residual inside the assembly band is clamped, not refused");
-        assert_eq!(quadratic.factor().nrows(), 2, "only the positive spectrum enters the factor");
-        let expected_scale = (1.8e-12_f64.powi(2) + 4.0e-13_f64.powi(2)).sqrt();
-        assert!(
-            (scale - expected_scale).abs() <= 1e-6 * expected_scale,
-            "normalization scale {scale:e} must be the clamped Gram's Frobenius norm {expected_scale:e}"
-        );
-        assert!(
-            ConstructiveQuadratic::try_from_dense_psd(gram, "relative cutoff contrast").is_err(),
-            "the spectrum-relative cutoff refuses the same rounding residual"
-        );
-    }
-
-    #[test]
-    fn a_negative_eigenvalue_beyond_the_band_is_refused() {
-        let gram = mixed_gram(&[1.8e-12, 4.0e-13, -5.6e-16]);
-        let refused = ConstructiveQuadratic::unit_frobenius_from_gram_within_rounding_band(
-            &gram,
-            0.0,
-            "refusal pin",
-        );
-        assert!(
-            matches!(refused, Err(BasisError::IndefinitePenalty { .. })),
-            "without an assembly magnitude the residual lies beyond the entrywise band"
-        );
-    }
-
-    /// The criterion jump the rule removes: a positive eigenvalue crossing the old
-    /// relative cutoff `dim·1e-10·max|ev|` changed the dense block's rank between
-    /// two nearby Grams. Under the rounding band the block moves by the size of the
-    /// perturbation, never by a dropped rank-one piece. `try_from_dense_psd` reads
-    /// the eigensolver's own band `dim·ε·max|ev|` since `0f72c1e70e` (#2901), so it
-    /// keeps both eigenvalues too: neither route has a cutoff between the two Grams.
-    #[test]
-    fn the_block_is_continuous_across_the_old_relative_cutoff() {
-        let below = mixed_gram(&[1.0, 1.9e-10]);
-        let above = mixed_gram(&[1.0, 2.1e-10]);
-        for (gram, label) in [(&below, "below"), (&above, "above")] {
-            assert_eq!(
-                ConstructiveQuadratic::try_from_dense_psd(gram.clone(), label)
-                    .expect(label)
-                    .factor()
-                    .nrows(),
-                2,
-                "{label} the old cutoff, the eigensolver's band keeps the small eigenvalue"
-            );
-        }
-        let (below_quadratic, _) =
-            ConstructiveQuadratic::unit_frobenius_from_gram_within_rounding_band(&below, 0.0, "below")
-                .expect("below");
-        let (above_quadratic, _) =
-            ConstructiveQuadratic::unit_frobenius_from_gram_within_rounding_band(&above, 0.0, "above")
-                .expect("above");
-        assert_eq!(below_quadratic.factor().nrows(), 2);
-        assert_eq!(above_quadratic.factor().nrows(), 2);
-        let gap = max_abs_difference(below_quadratic.dense(), above_quadratic.dense());
-        assert!(
-            gap < 1e-10,
-            "the normalized blocks must differ by the perturbation, got {gap:e}"
-        );
-    }
-
-    #[test]
-    fn the_block_is_normalized_to_unit_frobenius_with_its_scale() {
-        let gram = Array2::from_diag(&ndarray::arr1(&[3.0, 4.0]));
-        let (quadratic, scale) =
-            ConstructiveQuadratic::unit_frobenius_from_gram_within_rounding_band(&gram, 0.0, "scale pin")
-                .expect("a PSD Gram is accepted");
-        assert!((scale - 5.0).abs() < 1e-12, "scale {scale} must be ‖S‖_F = 5");
-        let frobenius = quadratic.dense().iter().map(|v| v * v).sum::<f64>().sqrt();
-        assert!((frobenius - 1.0).abs() < 1e-12, "normalized block has ‖S‖_F = {frobenius}");
     }
 }

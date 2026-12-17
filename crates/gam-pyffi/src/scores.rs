@@ -8,12 +8,6 @@ use pyo3::types::{PyDict, PyList};
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(diagnostics_from_predictions, module)?)?;
-    module.add_function(wrap_pyfunction!(auc_from_predictions, module)?)?;
-    module.add_function(wrap_pyfunction!(brier_from_predictions, module)?)?;
-    module.add_function(wrap_pyfunction!(log_loss_from_predictions, module)?)?;
-    module.add_function(wrap_pyfunction!(nagelkerke_r2_from_predictions, module)?)?;
-    module.add_function(wrap_pyfunction!(gaussian_log_loss_from_predictions, module)?)?;
-    module.add_function(wrap_pyfunction!(gaussian_prediction_scores_from_predictions, module)?)?;
     module.add_function(wrap_pyfunction!(classification_metrics, module)?)?;
     module.add_function(wrap_pyfunction!(survival_concordance, module)?)?;
     module.add_function(wrap_pyfunction!(survival_score_grid_from_times, module)?)?;
@@ -44,83 +38,6 @@ fn diagnostics_from_predictions(
     let out = PyDict::new(py);
     out.set_item("residuals", PyList::new(py, diagnostics.residuals)?)?;
     out.set_item("metrics", metrics)?;
-    Ok(out.unbind())
-}
-
-#[pyfunction]
-fn auc_from_predictions(observed: Vec<f64>, predicted_mean: Vec<f64>) -> PyResult<f64> {
-    gam::inference::diagnostics::auc_from_predictions(&observed, &predicted_mean)
-        .map_err(py_value_error)
-}
-
-#[pyfunction]
-fn brier_from_predictions(observed: Vec<f64>, predicted_mean: Vec<f64>) -> PyResult<f64> {
-    gam::inference::diagnostics::brier_from_predictions(&observed, &predicted_mean)
-        .map_err(py_value_error)
-}
-
-#[pyfunction]
-fn log_loss_from_predictions(observed: Vec<f64>, predicted_mean: Vec<f64>) -> PyResult<f64> {
-    gam::inference::diagnostics::binary_log_loss_from_predictions(&observed, &predicted_mean)
-        .map_err(py_value_error)
-}
-
-#[pyfunction]
-fn nagelkerke_r2_from_predictions(
-    observed: Vec<f64>,
-    predicted_mean: Vec<f64>,
-    null_mean: f64,
-) -> PyResult<Option<f64>> {
-    gam::inference::diagnostics::nagelkerke_r_squared_from_predictions(
-        &observed,
-        &predicted_mean,
-        null_mean,
-    )
-    .map_err(py_value_error)
-}
-
-#[pyfunction]
-fn gaussian_log_loss_from_predictions(
-    observed: Vec<f64>,
-    predicted_mean: Vec<f64>,
-    sigma: Vec<f64>,
-) -> PyResult<f64> {
-    gam::inference::diagnostics::gaussian_log_loss_from_predictions(
-        &observed,
-        &predicted_mean,
-        &sigma,
-    )
-    .map_err(py_value_error)
-}
-
-#[pyfunction]
-fn gaussian_prediction_scores_from_predictions(
-    py: Python<'_>,
-    observed: Vec<f64>,
-    predicted_mean: Vec<f64>,
-    sigma: Vec<f64>,
-) -> PyResult<Py<PyDict>> {
-    let diag =
-        gam::inference::diagnostics::diagnostics_from_predictions(&observed, &predicted_mean)
-            .map_err(py_value_error)?;
-    let logloss = gam::inference::diagnostics::gaussian_log_loss_from_predictions(
-        &observed,
-        &predicted_mean,
-        &sigma,
-    )
-    .map_err(py_value_error)?;
-
-    let out = PyDict::new(py);
-    out.set_item("n_obs", diag.n_obs)?;
-    out.set_item("rmse", diag.rmse)?;
-    out.set_item("mse", diag.rmse * diag.rmse)?;
-    out.set_item("mae", diag.mae)?;
-    out.set_item("bias", diag.bias)?;
-    out.set_item("logloss", logloss)?;
-    match diag.r_squared {
-        Some(r2) => out.set_item("r2", r2)?,
-        None => out.set_item("r2", py.None())?,
-    }
     Ok(out.unbind())
 }
 

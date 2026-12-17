@@ -14,7 +14,7 @@ import pandas as pd
 import pytest
 
 import gamfit
-from gamfit.errors import DataError, SchemaMismatchError
+from gamfit.errors import DataError, FormulaError, SchemaMismatchError
 
 
 def _training_frame():
@@ -137,3 +137,29 @@ def test_the_response_of_a_row_to_predict_may_be_unknown(frame, unknown):
 def test_seen_levels_still_predict(label_model):
     predictions = label_model.predict(_predict_frame([0.25, 0.75], ["L0", "L2"]))
     assert np.all(np.isfinite(np.asarray(predictions, dtype=float)))
+
+
+def test_an_observation_band_needs_its_coverage(label_model, frame):
+    with pytest.raises(FormulaError, match="observation_interval=True needs interval="):
+        label_model.predict(frame, observation_interval=True)
+
+
+def test_an_observation_band_of_a_weighted_model_needs_the_weights(frame):
+    model = gamfit.fit(frame.assign(w=2.0), "y ~ s(x) + g", weights="w")
+    rows = _predict_frame([0.25, 0.75], ["L0", "L1"])
+    assert "posterior_mean_lower" in model.predict(rows, interval=0.9)
+    with pytest.raises(DataError, match="'w'"):
+        model.predict(rows, interval=0.9, observation_interval=True)
+
+
+@pytest.mark.parametrize(
+    ("option", "message"),
+    [
+        ({"observation_interval": True}, "leave out observation_interval="),
+        ({"time_grid": [1.0]}, "takes no time_grid="),
+        ({"covariance_mode": "conditional"}, "uses no covariance"),
+    ],
+)
+def test_a_conformal_set_refuses_what_it_does_not_read(label_model, frame, option, message):
+    with pytest.raises(FormulaError, match=message):
+        label_model.predict(frame, interval="conformal", training_data=frame, **option)

@@ -4,10 +4,10 @@ use gam::basis::BSplineEndpointBoundaryCondition::{Anchored, Clamped, Free};
 use gam::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
     BSplineIdentifiability, BSplineKnotSpec, BasisBuildResult, BasisError, BasisMetadata,
-    CenterStrategy, OneDimensionalBoundary, PeriodicBSplineBasisSpec, SphereMethod,
-    SphericalSplineBasisSpec, build_bspline_basis_1d, build_periodic_bspline_basis_1d,
-    build_spherical_spline_basis, cyclic_bspline_derivative_penalty_matrix,
-    evaluate_bspline_derivative_scalar, periodic_bspline_derivative_nd,
+    BasisOptions, CenterStrategy, Dense, KnotSource, OneDimensionalBoundary,
+    PeriodicBSplineBasisSpec, SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d,
+    build_periodic_bspline_basis_1d, build_spherical_spline_basis, create_basis,
+    cyclic_bspline_derivative_penalty_matrix, periodic_bspline_derivative_nd,
 };
 use ndarray::{Array1, Array2, Axis, array};
 use std::f64::consts::TAU;
@@ -149,10 +149,14 @@ fn endpoint_conditions_hold_exactly_in_every_combination() {
                 }
                 if constraints(end) > 0 {
                     let transform = identifiability_transform.as_ref().expect("a constraint");
-                    let mut slope = vec![0.0; transform.nrows()];
-                    evaluate_bspline_derivative_scalar(row as f64, knots.view(), 3, &mut slope)
-                        .expect("the slope evaluates");
-                    let slope = Array1::from_vec(slope).dot(transform);
+                    let (slope, _) = create_basis::<Dense>(
+                        array![row as f64].view(),
+                        KnotSource::Provided(knots.view()),
+                        3,
+                        BasisOptions::first_derivative(),
+                    )
+                    .expect("the slope evaluates");
+                    let slope = slope.dot(transform);
                     assert!(slope.iter().all(|v| v.abs() < 1e-9), "{what}: {slope}");
                 }
             }

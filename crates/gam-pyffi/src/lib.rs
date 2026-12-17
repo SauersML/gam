@@ -6,7 +6,6 @@ mod convert;
 mod errors;
 mod event_history_ffi;
 mod fit;
-mod joint_event_ffi;
 mod manifolds;
 mod multinomial;
 mod posterior;
@@ -69,7 +68,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     errors::register(module)?;
     event_history_ffi::register(module)?;
     fit::register(module)?;
-    joint_event_ffi::register(module)?;
     posterior::register(module)?;
     predict::register(module)?;
     reml::register(module)?;

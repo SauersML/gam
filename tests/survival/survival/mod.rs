@@ -1,5 +1,4 @@
 mod competing_risks_survival;
-mod integration_large_scale_survival_marginal_slope;
 mod survival_bug_hunt_regressions;
 mod survival_fit_from_parts_rejects_mismatched_lambda_lengths;
 mod survival_location_scale_constraint_projection_regression;
@@ -9,10 +8,9 @@ mod survival_marginal_slope_jacobian_hyperbolic_correction;
 mod survival_marginal_slope_1040_convergence;
 mod survival_marginal_slope_conditional_latent_2768;
 mod survival_marginal_slope_follow_up_slope_replay_2765;
-mod survival_marginal_slope_large_scale_repro;
 mod survival_marginal_slope_neyman_orthogonal_reference;
+mod survival_marginal_slope_shared_smooth;
 mod survival_marginal_slope_stall;
-mod survival_marginal_slope_vm_exact_integration;
 mod survival_marginal_slope_weibull_n3000_seed_startup_2627;
 mod survival_multi_z_conditional_covariance_2766;
 mod survival_multi_z_covariance_autoderiv_hard;

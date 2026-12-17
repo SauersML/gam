@@ -47,7 +47,17 @@ p-values in the row show what it would be without the small-sample correction.
   correction.
 
 When no valid test exists there is no p-value, and `p_value_unavailable` gives the
-reason. Shape-constrained smooths are one such case.
+reason:
+
+| Reason | Meaning |
+| --- | --- |
+| `shape_constrained` | The smooth has a `shape=`, so its estimate cannot fall on both sides of zero. |
+| `unpenalized_direction` | A part of the smooth, such as its straight line, is not shrunk by any penalty, as with `double_penalty=false`. |
+| `not_identified` | The other terms already explain everything this one could. |
+| `residual_df_unavailable` | The model has as many coefficients as there are rows. |
+| `indefinite_curvature` | The likelihood curves the wrong way in this term, which happens in custom families. |
+| `fit_curvature_unavailable`, `dispersion_unavailable` | The saved model does not hold what the test needs. |
+| starts with `random_effect_` | The variance test of a group could not be computed; the rest of the name says why. |
 
 p-values assume that you chose the model before you looked at the data. After
 trying many formulas, they are too small.

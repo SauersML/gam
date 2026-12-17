@@ -64,7 +64,9 @@ print(comparison["winner"], comparison["evidence_summary"])
 ```
 
 `compare_models` ranks fits by AIC, corrected for the estimation of the smoothing
-parameters. The fits must use the same response, rows and kind of likelihood; it
+parameters. Two fits whose AICs differ by less than `2 / n` are tied, for example
+when a smooth is switched off, and the one with fewer coefficients is ranked first.
+The fits must use the same response, rows and kind of likelihood; it
 refuses pairs that cannot be compared, such as Poisson and negative binomial.
 
 For the evidence for a single term, see [p-values](pvalues.md).
