@@ -266,6 +266,7 @@ fn latent_binary_row_fifth_is_the_directional_derivative_of_the_fourth_2677() {
 /// mean columns.
 fn stress_survival_family(n: usize) -> LatentSurvivalFamily {
     LatentSurvivalFamily {
+        entry_at_origin: Array1::from_elem(n, false),
         event_target: Array1::from_iter((0..n).map(|i| if i % 3 == 0 { 1u8 } else { 0u8 })),
         weights: Array1::from_iter((0..n).map(|i| 0.55 + 0.03 * ((i % 7) as f64))),
         latent_sd_fixed: None,
@@ -378,6 +379,7 @@ fn latent_survival_third_information_derivative_matches_difference_of_second_267
 
 fn binary_family() -> LatentBinaryFamily {
     LatentBinaryFamily {
+        entry_at_origin: Array1::from_elem(3, false),
         event_target: array![1u8, 0u8, 1u8],
         weights: array![1.0, 0.7, 0.9],
         latent_sd: 0.35,

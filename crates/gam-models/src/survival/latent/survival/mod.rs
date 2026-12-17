@@ -31,6 +31,7 @@ use crate::probability::{
 };
 use crate::quadrature::QuadratureContext;
 use crate::sigma_link::{exp_sigma_eta_for_sigma_scalar, exp_sigma_from_eta_scalar};
+use crate::survival::base::ENTRY_AT_ORIGIN_THRESHOLD;
 use crate::survival::construction::SurvivalBaselineConfig;
 use crate::survival::latent::interval::{
     LatentFrailtyResolution, LatentIntervalModel, LatentIntervalRowView,
@@ -359,6 +360,9 @@ pub struct LatentSurvivalFamily {
     pub weights: Array1<f64>,
     pub latent_sd_fixed: Option<f64>,
     pub hazard_loading: HazardLoading,
+    /// Rows entering at `age ≤ ENTRY_AT_ORIGIN_THRESHOLD`. Nothing precedes their entry, so
+    /// their likelihood is not conditioned on it.
+    pub entry_at_origin: Array1<bool>,
     pub unloaded_mass_entry: Array1<f64>,
     pub unloaded_mass_exit: Array1<f64>,
     pub unloaded_hazard_exit: Array1<f64>,
@@ -396,6 +400,9 @@ pub(crate) struct LatentBinaryFamily {
     pub weights: Array1<f64>,
     pub latent_sd: f64,
     pub hazard_loading: HazardLoading,
+    /// Rows entering at `age ≤ ENTRY_AT_ORIGIN_THRESHOLD`. Nothing precedes their entry, so
+    /// their likelihood is not conditioned on it.
+    pub entry_at_origin: Array1<bool>,
     pub unloaded_mass_entry: Array1<f64>,
     pub unloaded_mass_exit: Array1<f64>,
     pub x_time_entry: Array2<f64>,
@@ -673,6 +680,7 @@ pub(crate) fn fit_latent_survival_terms(
         weights: spec.weights.clone(),
         latent_sd_fixed: latent_sd,
         hazard_loading,
+        entry_at_origin: spec.age_entry.mapv(|age| age <= ENTRY_AT_ORIGIN_THRESHOLD),
         unloaded_mass_entry: spec.unloaded_mass_entry.clone(),
         unloaded_mass_exit: spec.unloaded_mass_exit.clone(),
         unloaded_hazard_exit: spec.unloaded_hazard_exit.clone(),
@@ -1201,6 +1209,7 @@ pub(crate) fn fit_latent_binary_terms(
         weights: spec.weights.clone(),
         latent_sd,
         hazard_loading,
+        entry_at_origin: spec.age_entry.mapv(|age| age <= ENTRY_AT_ORIGIN_THRESHOLD),
         unloaded_mass_entry: spec.unloaded_mass_entry.clone(),
         unloaded_mass_exit: spec.unloaded_mass_exit.clone(),
         x_time_entry: time_prepared.design_entry.clone(),
@@ -2004,7 +2013,7 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
     let entry_directions: [LatentKernelPrimaryDirection; K] = std::array::from_fn(|a| {
         latent_survival_map_entry_direction(latent_survival_basis_direction(a))
     });
-    let denominator = if q_entry == f64::NEG_INFINITY {
+    let denominator = if row.mass_entry == 0.0 {
         // Entry at time zero truncates nothing.
         B::Jet::row_constant(0.0)
     } else {
@@ -3306,11 +3315,6 @@ where
 impl LatentSurvivalFamily {
     /// Assemble the per-row [`LatentSurvivalRow`] for `row_idx` from the family's
     /// unloaded-mass/hazard fields and the supplied per-row time quantiles.
-    ///
-    /// Shared by every per-row reduction (log-likelihood, gradient, Hessian,
-    /// directional third derivatives): each previously inlined an identical
-    /// `event_type` lookup followed by the same 12-argument
-    /// `build_latent_survival_row` call. Behavior is unchanged.
     fn build_row_at(
         &self,
         row_idx: usize,
@@ -3324,6 +3328,7 @@ impl LatentSurvivalFamily {
             row_idx,
             self.hazard_loading,
             event_type,
+            self.entry_at_origin[row_idx],
             q_entry,
             q_exit,
             qdot_exit,
@@ -3398,6 +3403,7 @@ fn build_latent_survival_row(
     row_index: usize,
     hazard_loading: HazardLoading,
     event_type: LatentSurvivalEventType,
+    entry_at_origin: bool,
     q_entry: f64,
     q_exit: f64,
     qdot_exit: f64,
@@ -3414,7 +3420,7 @@ fn build_latent_survival_row(
             ),
         });
     }
-    if q_exit < q_entry {
+    if !entry_at_origin && q_exit < q_entry {
         return Err(LatentSurvivalError::NumericalFailure {
             reason: format!(
                 "latent survival requires q_exit >= q_entry so cumulative mass is monotone, got q_entry={q_entry}, q_exit={q_exit}"
@@ -3441,7 +3447,9 @@ fn build_latent_survival_row(
             ),
         });
     }
-    let mass_entry = q_entry.exp();
+    // The time basis evaluates an entry at the origin at a small positive age, where a
+    // baseline of small shape has already gathered mass; `H(0) = 0` has none.
+    let mass_entry = if entry_at_origin { 0.0 } else { q_entry.exp() };
     let mass_exit = q_exit.exp();
     let row = match event_type {
         LatentSurvivalEventType::RightCensored => {
@@ -3745,6 +3753,7 @@ pub struct LatentSurvivalAloRowInput<'a> {
     pub hazard_loading: HazardLoading,
     pub event_code: u8,
     pub prior_weight: f64,
+    pub entry_at_origin: bool,
     pub q_entry: f64,
     pub q_exit: f64,
     pub qdot_exit: f64,
@@ -3764,6 +3773,7 @@ pub struct LatentBinaryAloRowInput<'a> {
     pub hazard_loading: HazardLoading,
     pub event: u8,
     pub prior_weight: f64,
+    pub entry_at_origin: bool,
     pub q_entry: f64,
     pub q_exit: f64,
     pub mu: f64,
@@ -3874,6 +3884,7 @@ pub fn latent_survival_alo_row_geometry(
         0,
         input.hazard_loading,
         event_type,
+        input.entry_at_origin,
         input.q_entry,
         input.q_exit,
         input.qdot_exit,
@@ -3953,6 +3964,7 @@ pub fn latent_binary_alo_row_geometry(
         0,
         input.hazard_loading,
         LatentSurvivalEventType::RightCensored,
+        input.entry_at_origin,
         input.q_entry,
         input.q_exit,
         1.0,
@@ -4227,6 +4239,7 @@ impl LatentBinaryFamily {
             row_idx,
             self.hazard_loading,
             LatentSurvivalEventType::RightCensored,
+            self.entry_at_origin[row_idx],
             q_entry,
             q_exit,
             1.0,
