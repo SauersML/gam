@@ -109,6 +109,10 @@ fn without_an_average_the_correction_is_first_order_in_every_coordinate_2677() {
         let expected = slopes.dot(&variance).dot(&slopes.t());
         close(corrected.first_order.as_ref().expect("beside an average"), &expected, 1e-13);
         close(&corrected.correction, &expected, 1e-13);
+        assert_eq!(
+            corrected.method,
+            SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 1 }
+        );
     }
 
     let hessian = array![[4.0, 0.0], [0.0, 8.0]];
@@ -164,19 +168,18 @@ fn a_strength_at_its_limit_leaves_what_the_data_still_allow() {
     assert_eq!(corrected.first_order, Some(array![[0.0]]));
     assert_eq!(
         corrected.method,
-        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1 }
+        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 0 }
     );
 
     let expected = variance_by_integral(gram, response, 0.0, response / precision[[0, 0]]);
     close(&corrected.covariance, &array![[expected]], 1e-3);
 }
 
-/// An average that misses its precision doesn't cost the fit: the correction is the first-order one,
-/// and the fit says so. Here the strength is held at a limit where it hides 1e18 standard deviations
-/// of signal, so the coefficients on its line differ by their rounding. A response whose square is no
-/// number is an error.
+/// An average that misses its precision is refused with its reason, and so is one over a response
+/// whose square is no number. The first strength is held at a limit where it hides 1e18 standard
+/// deviations of signal, which no optimum does: the coefficients on its line differ by their rounding.
 #[test]
-fn an_average_that_misses_its_precision_leaves_the_first_order_correction() {
+fn an_average_that_misses_its_precision_is_refused() {
     let rho = 25.0_f64;
     let mut fixture = Fixture {
         specs: vec![block(vec![array![[1.0]]])],
@@ -188,17 +191,11 @@ fn an_average_that_misses_its_precision_leaves_the_first_order_correction() {
         excluded: vec![0],
     };
     let precision = array![[4.0 + rho.exp()]];
-    let corrected = fixture.averaged(&precision, &array![[1.0]]);
-    assert!(matches!(
-        corrected.method,
-        SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { .. }
-    ));
-    assert_eq!(corrected.correction, array![[0.0]]);
-    assert_eq!(corrected.first_order, None);
-    close(&corrected.covariance, &array![[precision[[0, 0]].recip()]], 1e-14);
-
-    fixture.response = array![1e200];
-    assert!(fixture.corrected(&precision, None, &array![[1.0]]).is_err());
+    for (response, reason) in [(2e18, "keeps an error of"), (1e200, "cannot be averaged")] {
+        fixture.response = array![response];
+        let refused = fixture.corrected(&precision, None, &array![[1.0]]).err().expect("refused");
+        assert!(refused.to_string().contains(reason), "{refused}");
+    }
 }
 
 /// Two blocks tied to one strength are one penalty: the correction is that of a single block

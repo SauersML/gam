@@ -29,7 +29,7 @@ pub(crate) fn assert_covariance(fit: &UnifiedFitResult) {
 pub(crate) fn assert_corrected(fit: &UnifiedFitResult) {
     assert!(fit.outer_iterations > 0, "no smoothing parameter was chosen");
     let rho_dimension = fit.lambdas.len();
-    let averaged = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension };
+    let averaged = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension, first_order: 0 };
     let absence = fit.smoothing_correction_absence();
     assert_eq!(fit.smoothing_correction_method(), Some(averaged), "{absence:?}");
     assert!(fit.beta_covariance_corrected().is_some(), "no corrected covariance");

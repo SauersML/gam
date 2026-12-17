@@ -2741,7 +2741,7 @@ fn survival_unified_fit_result(
                         let factor = ambient_conditional.dot(&u_mat).dot(&inverted.root);
                         let mut first_order = factor.dot(&factor.t());
                         gam_linalg::matrix::symmetrize_in_place(&mut first_order);
-                        let averaged = gam_solve::strength_average::QuadraticFit {
+                        let (averaged, method) = gam_solve::strength_average::QuadraticFit {
                             gram: &weighted_gram,
                             response: &(weighted_gram.dot(&beta) - &likelihood.gradient),
                             penalties: &survival_canonical_penalties(penalty_blocks, beta.len())
@@ -2749,25 +2749,9 @@ fn survival_unified_fit_result(
                             strengths: &lambdas,
                             noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                         }
-                        .averaged_correction(&ambient_conditional, &inverted.inverse())
-                        .map_err(failed)?;
-                        use gam_solve::model_types::SmoothingCorrectionMethod;
-                        let corrected = match averaged {
-                            Some(averaged) => {
-                                let method = SmoothingCorrectionMethod::AveragedOverStrengths {
-                                    rho_dimension: lambdas.len(),
-                                };
-                                (averaged, (method, Some(first_order)))
-                            }
-                            None => {
-                                let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                                    active_rank: inverted.root.ncols(),
-                                    rho_dimension: lambdas.len(),
-                                };
-                                (first_order, (method, None))
-                            }
-                        };
-                        (Some(corrected), None)
+                        .smoothing_correction(&ambient_conditional, &inverted.inverse())
+                        .map_err(|error| failed(error.to_string()))?;
+                        (Some((averaged, (method, Some(first_order)))), None)
                     }
                     Err(refusal) => (
                         None,

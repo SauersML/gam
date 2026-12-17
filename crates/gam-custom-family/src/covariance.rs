@@ -2380,28 +2380,27 @@ pub(crate) fn smoothing_corrected(
         let shifts = slopes.dot(&deviations);
         own = shifts.dot(&shifts.t());
     }
-    let averaged = QuadraticFit {
-        gram: &gram,
-        response: &response,
-        penalties: &penalties,
-        strengths: &strengths,
-        noise: NoiseVariance::Known(1.0),
-    }
-    .averaged_correction(&ambient, &rho_covariance)
-    .map_err(CustomFamilyError::trial_point)?;
-    let (mut correction, method, first_order) = match averaged {
-        Some(averaged) if count > 0 => (
-            own + &averaged,
-            SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: count },
-            Some(first_order),
-        ),
-        _ => {
-            let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                active_rank: inverted.root.ncols(),
-                rho_dimension: dimension,
-            };
-            (first_order, method, None)
+    let (mut correction, method, first_order) = if count > 0 {
+        let (averaged, method) = QuadraticFit {
+            gram: &gram,
+            response: &response,
+            penalties: &penalties,
+            strengths: &strengths,
+            noise: NoiseVariance::Known(1.0),
         }
+        .smoothing_correction(&ambient, &rho_covariance)
+        .map_err(|error| {
+            CustomFamilyError::trial_point(format!(
+                "the average over the smoothing parameters failed: {error}"
+            ))
+        })?;
+        (own + &averaged, method, Some(first_order))
+    } else {
+        let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
+            active_rank: inverted.root.ncols(),
+            rho_dimension: dimension,
+        };
+        (first_order, method, None)
     };
     symmetrize_dense_in_place(&mut correction);
 

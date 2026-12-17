@@ -37,15 +37,12 @@
 use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use crate::estimate::smooth_floor_dp;
 use crate::line_average::{Line, LineError, LinePoint, average_over_line};
+use crate::model_types::SmoothingCorrectionMethod;
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh, FaerSvd};
 use gam_linalg::roundoff::accumulation_growth;
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2, Axis, s};
-
-/// What intervals lack without an average.
-pub const FIRST_ORDER_ONLY: &str = "The intervals have only the first-order correction for the \
-    smoothing parameters. It leaves out every smoothing parameter at its limit, so they may be too narrow.";
 
 /// The largest error of an averaged mean, in its standard deviations, and of a variance, relative.
 const RESOLUTION: f64 = 1e-4;
@@ -130,28 +127,12 @@ impl QuadraticFit<'_> {
     /// coefficients are reported at their mode, so the average's distance from it belongs to their
     /// variance.
     ///
-    /// `None` where an average misses its precision. A fit is not lost over that: it publishes the
-    /// first-order correction and names that method.
-    pub fn averaged_correction(
+    /// The method says how many strengths have no average. One that misses its precision is an error.
+    pub fn smoothing_correction(
         &self,
         inverse: &Array2<f64>,
         rho_covariance: &Array2<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        match self.smoothing_correction(inverse, rho_covariance) {
-            Ok(correction) => Ok(Some(correction)),
-            Err(missed @ LineError::Unresolved { .. }) => {
-                log::warn!("{FIRST_ORDER_ONLY} The reason: {missed}");
-                Ok(None)
-            }
-            Err(failed) => Err(failed.to_string()),
-        }
-    }
-
-    fn smoothing_correction(
-        &self,
-        inverse: &Array2<f64>,
-        rho_covariance: &Array2<f64>,
-    ) -> Result<Array2<f64>, LineError<String>> {
+    ) -> Result<(Array2<f64>, SmoothingCorrectionMethod), LineError<String>> {
         let refused = |error: ndarray::ShapeError| LineError::Point(error.to_string());
         let p = inverse.nrows();
         let at_fit = self.noise.at_the_fit();
@@ -161,6 +142,7 @@ impl QuadraticFit<'_> {
         let mut shift = Array1::<f64>::zeros(p);
         let searched = rho_covariance.nrows();
         let mut slopes = Array2::<f64>::zeros((p, searched));
+        let mut first_order = 0;
         // The narrowed directions `V`, scaled so that the Hessian grows by `HV·VᵀH`, and `HV`.
         let mut narrowed = Array2::<f64>::zeros((p, 0));
         let mut images = Array2::<f64>::zeros((p, 0));
@@ -170,6 +152,8 @@ impl QuadraticFit<'_> {
                 let force = penalty.local.dot(&mode.slice(s![columns.clone()]));
                 let slope = inverse.slice(s![.., columns]).dot(&force) * -self.strengths[index];
                 slopes.column_mut(index).assign(&slope);
+                // A penalty without rows restrains nothing and lacks nothing.
+                first_order += usize::from(penalty.root.nrows() > 0);
                 continue;
             };
             for (direction, change) in average.change().into_iter().enumerate() {
@@ -211,7 +195,8 @@ impl QuadraticFit<'_> {
             row.scaled_add(entry, &shift);
         }
         gam_linalg::matrix::symmetrize_in_place(&mut correction);
-        Ok(correction)
+        let method = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: searched, first_order };
+        Ok((correction, method))
     }
 
     /// The average over the strength of penalty `index`. `None` where it doesn't exist: the data

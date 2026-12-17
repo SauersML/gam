@@ -404,8 +404,8 @@ pub(crate) fn first_order_correction(
 }
 
 /// The smoothing correction of a covariance that is averaged over every smoothing parameter, on the
-/// variance scale, `None` where an average misses its precision ([`crate::strength_average`]).
-/// `scale` is the coefficients' covariance scale.
+/// variance scale, with its method ([`crate::strength_average`]). `scale` is the coefficients'
+/// covariance scale.
 pub(crate) fn averaged_smoothing_correction(
     reml_state: &RemlState<'_>,
     fit: &pirls::PirlsResult,
@@ -414,7 +414,7 @@ pub(crate) fn averaged_smoothing_correction(
     hessian: &Array2<f64>,
     inverse: &Array2<f64>,
     rho_covariance: &Array2<f64>,
-) -> Result<Option<Array2<f64>>, EstimationError> {
+) -> Result<(Array2<f64>, crate::model_types::SmoothingCorrectionMethod), EstimationError> {
     use crate::strength_average::{NoiseVariance, QuadraticFit};
     let failed = |reason: String| {
         EstimationError::RemlOptimizationFailed(format!(
@@ -475,8 +475,8 @@ pub(crate) fn averaged_smoothing_correction(
         strengths,
         noise,
     }
-    .averaged_correction(inverse, rho_covariance)
-    .map_err(failed)
+    .smoothing_correction(inverse, rho_covariance)
+    .map_err(|error| failed(error.to_string()))
 }
 
 #[cfg(test)]

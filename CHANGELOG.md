@@ -421,8 +421,10 @@
 
   **Not covered:** fits too large for a dense covariance keep the first-order correction, and so
   does what a fit learns besides its smoothing parameters, such as a length scale or the shape of
-  a link. A fit whose average misses its precision keeps it too instead of being refused. Where the
-  intervals have only the first-order correction, the notes of the summary say so.
+  a link. A smoothing parameter has no average where the data say nothing about the coefficients that
+  it restrains, or where the likelihood without its penalty has no maximum. It keeps the first-order
+  correction. The notes of the summary say which intervals have only that one, and for how many
+  smoothing parameters. A fit whose average misses its precision is refused with the reason.
 
   What the 95 % band covers now, in simulations of 150 rows with Gaussian noise at three levels,
   each 1.4 times the one before:

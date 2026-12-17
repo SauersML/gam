@@ -230,20 +230,23 @@ fn the_summary_says_where_intervals_have_only_the_first_order_correction() {
     });
     let mut payload = fit_formula_to_payload("y ~ s(z)".to_string(), &encode(rows), &config("gaussian"))
         .expect("the fit certifies");
-    for averaged in [true, false] {
-        if !averaged {
-            let fit = payload.fit_result.as_mut().expect("a standard payload carries its fit");
-            let inference = fit.inference.as_mut().expect("the inference");
+    let averaged = |first_order| SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order };
+    let first_order = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { active_rank: 1, rho_dimension: 2 };
+    for (method, which) in [
+        (averaged(0), None),
+        (averaged(1), Some("for 1 of 2 smoothing parameters.")),
+        (first_order, Some("for the smoothing parameters.")),
+    ] {
+        let fit = payload.fit_result.as_mut().expect("a standard payload carries its fit");
+        let inference = fit.inference.as_mut().expect("the inference");
+        inference.smoothing_correction_method = Some(method);
+        if method == first_order {
             inference.smoothing_correction = inference.smoothing_correction_first_order.take();
-            inference.smoothing_correction_method =
-                Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                    active_rank: 1,
-                    rho_dimension: 1,
-                });
         }
         let model = FittedModel::from_payload(payload.clone());
         let notes = saved_model_summary(&model).expect("summary").notes;
-        let said = notes.iter().any(|note| note.contains("only the first-order correction"));
-        assert_eq!(said, !averaged, "{notes:?}");
+        let said = notes.iter().find(|note| note.contains("only the first-order correction"));
+        assert_eq!(said.is_some(), which.is_some(), "{notes:?}");
+        assert!(said.zip(which).is_none_or(|(said, which)| said.contains(which)), "{notes:?}");
     }
 }

@@ -80,7 +80,9 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// the retained ones are walls `c·u ≥ t` on their coordinates. It has one kind of term for
 /// all effects of factor levels and their combinations, and the coefficients of a smooth in
 /// the coordinates its own chart gives them.
-pub const MODEL_PAYLOAD_VERSION: u32 = 47;
+///
+/// 48 stores for how many smoothing parameters the correction is only of first order.
+pub const MODEL_PAYLOAD_VERSION: u32 = 48;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.

@@ -268,7 +268,8 @@ fn one_strength_gets_its_average() {
             noise,
         }
         .smoothing_correction(&inverse, &array![[0.5]])
-        .expect("a correction");
+        .expect("a correction")
+        .0;
         assert_close(&(inverse * 0.4 + correction), &law, 1e-8);
     }
     assert!(narrowed > 0, "no strength narrowed a direction");
@@ -298,7 +299,7 @@ fn many_strengths_on_the_same_directions_leave_a_positive_variance() {
         added += &average.directions.dot(&spread).dot(&average.directions.t());
     }
     assert!(added[[1, 1]] < 0.0, "a plain sum is positive too: {added}");
-    let correction = fit.smoothing_correction(&inverse, &Array2::eye(6)).expect("a correction");
+    let correction = fit.smoothing_correction(&inverse, &Array2::eye(6)).expect("a correction").0;
     let covariance = inverse + correction;
     let (variances, _) = covariance.eigh(Side::Lower).expect("a symmetric matrix");
     assert!(variances[0] > 0.01, "{covariance}");
@@ -350,7 +351,8 @@ fn data_without_noise_leave_nothing_to_average() {
         noise: NoiseVariance::Known(1.0),
     }
     .smoothing_correction(&inverse, &Array2::zeros((2, 2)))
-    .expect("the lines have an average");
+    .expect("the lines have an average")
+    .0;
     assert_close(&(&inverse + &correction), &inverse, 1e-9);
 }
 
@@ -363,7 +365,7 @@ fn a_penalty_that_restrains_nothing_changes_nothing() {
     let rho_covariance = Array2::from_diag(&array![0.5, 0.3, 0.7]);
     let corrected = |example: &Example| {
         let count = example.penalties.len();
-        QuadraticFit {
+        let (correction, method) = QuadraticFit {
             gram: &example.gram,
             response: &example.response,
             penalties: &example.penalties,
@@ -371,8 +373,12 @@ fn a_penalty_that_restrains_nothing_changes_nothing() {
             noise: NoiseVariance::Known(0.4),
         }
         .smoothing_correction(&inverse, &rho_covariance.slice(s![..count, ..count]).to_owned())
-        .expect("a correction")
-            + &inverse * 0.4
+        .expect("a correction");
+        assert_eq!(
+            method,
+            SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: count, first_order: 0 }
+        );
+        correction + &inverse * 0.4
     };
     let without = corrected(&example);
     example.penalties.push(penalty(Array2::zeros((0, 3)), 1, 4));
@@ -415,7 +421,8 @@ fn a_likelihood_without_a_mode_of_its_own_keeps_the_first_order_part() {
     };
     assert!(fit.averaged_over(0).expect("no failure").is_none());
     let inverse = Array2::from_diag(&array![1.0 / 3.0, 1.0 / 7.0, 1.0 / 1.8]);
-    let correction = fit.smoothing_correction(&inverse, &array![[0.7]]).expect("a correction");
+    let (correction, method) = fit.smoothing_correction(&inverse, &array![[0.7]]).expect("a correction");
+    assert_eq!(method, SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 1 });
     let gap = 1e-5;
     let slope = (mode(strength.ln() + gap) - mode(strength.ln() - gap)) / (2.0 * gap);
     for ((row, column), actual) in correction.indexed_iter() {
