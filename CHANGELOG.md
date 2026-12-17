@@ -518,12 +518,13 @@
 
   **Not covered:** fits too large for a dense covariance keep the first-order correction, and so
   does what a fit learns besides its smoothing parameters, such as a length scale or the shape of
-  a link. A fit whose average misses its precision keeps it too instead of being refused. So does a
-  fit whose posterior draws meet a constraint: a `shape=`, a `min=`, a `max=`, or the hazard of a
-  survival model, which cannot be negative. The average is over fits without that constraint, and with
-  it an interval could miss its own estimate. In a simulated fit with two competing risks 19 of 384
-  hazards lay above their own upper limit. Where the intervals have only the first-order correction,
-  the notes of the summary say so.
+  a link. A fit whose average misses its precision keeps it too instead of being refused. So do the
+  smoothing parameters of the coefficients under a constraint that posterior draws meet: a `shape=`, a
+  `min=`, a `max=`, or the hazard of a survival model, which cannot be negative. The average is over
+  fits without that constraint, and with it an interval could miss its own estimate. In a simulated
+  fit with two competing risks 19 of 384 hazards lay above their own upper limit. The other terms of
+  such a fit keep their average. Where the intervals have only the first-order correction, the notes
+  of the summary say so.
 
   What the 95 % band covers now, in simulations of 150 rows with Gaussian noise at three levels,
   each 1.4 times the one before:
@@ -581,9 +582,9 @@
   estimated at zero, one in six, where they held it in 64 % of cases; in the others it was 95 %. The
   extra width had hidden it. With the average, on 120 new tables, they hold the truth in 93 % of
   cases where the slope is 12 standard errors above the bound, as before, and are 13 % narrower.
-  Where posterior draws meet the bound there is no average, and they hold it less often than before:
-  90 % at 4 standard errors, 84 % at 1, and 89 % where the slope is below the bound. Before it was
-  95, 92 and 93 %.
+  Where posterior draws meet the bound, the groups are averaged in the same way. Without that they
+  held the truth in 90 % of cases at 4 standard errors, in 84 % at 1, and in 89 % where the slope is
+  below the bound; before this change it was 95, 92 and 93 %.
 
   An increasing smooth with flat stretches still covers too little (gam#4633): its 95 % band holds
   the truth in 81 % of cases, as before, where the smooth without the constraint is at 95 %. Of 400
