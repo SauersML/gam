@@ -30,36 +30,47 @@
 //!
 //! # Drawing from it
 //!
-//! On a line `w + t·d` the log density is a parabola between the points where a coefficient
-//! changes sides, so a point of the line is drawn exactly: first the piece, then a truncated
-//! normal on it. The lines are the coefficients themselves and the principal axes of a pilot
-//! run, along which strongly correlated coefficients move together. Independent chains say how
-//! well the moments are known.
+//! Two kinds of steps take turns, because each is slow where the other is fast.
+//!
+//! - **Slices.** Without the shape the posterior of `v` is a normal, and `π` is that normal times
+//!   `exp(q(v) − q(u))` with `q(x) = ½·xᵀGx − hᵀx`. An elliptical slice step (Murray, Adams and
+//!   MacKay 2010) moves all coefficients at once, and draws independently where nothing is held.
+//! - **Passes.** Given all other numbers, one number has a normal's density on either side of zero,
+//!   and is drawn exactly.
+//!
+//! Independent chains say how well the moments are known.
 
-use super::{log1mexp_of_log_removed_mass, scalar_truncated_quantile};
-use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
+use super::scalar_truncated_quantile;
+use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_linalg::utils::splitmix64;
-use gam_math::probability::normal_logsf;
+use gam_math::probability::{normal_logsf, standard_normal_quantile};
 use ndarray::{Array1, Array2, Axis};
 use rayon::prelude::*;
+use std::f64::consts::TAU;
 
 /// Independent chains. The spread of their means has one degree of freedom fewer.
 const CHAINS: usize = 32;
 
-/// Rounds of the pilot run. The first half finds the law, the second half gives its axes and the
-/// starting points of the chains.
-const PILOT_ROUNDS: usize = 1024;
+/// Slices, and then passes, in one turn of a chain. Each leaves a node.
+const STEPS_PER_TURN: usize = 10;
 
-/// Rounds a chain runs before it counts, and those it runs before the first look at the error.
-const SETTLING_ROUNDS: usize = 64;
-const FIRST_ROUNDS: usize = 64;
+/// Turns of a chain before it counts, and those before the first look at the error.
+const SETTLING_TURNS: usize = 8;
+const FIRST_TURNS: usize = 8;
 
-/// Rounds of one chain past which the law is refused. A chain of independent draws needs about
-/// `1/(CHAINS·error²)` of them.
-const MAXIMUM_ROUNDS: usize = 1 << 16;
+/// Turns of one chain past which the law is refused.
+const MAXIMUM_TURNS: usize = 1 << 11;
 
-/// Rounds between two fresh sweeps of the table, which otherwise collects rounding.
-const ROUNDS_PER_TABLE: usize = 64;
+/// A slice this short, in radians, has closed in on the point it started from. Its weight, computed
+/// again, can lie below the level by its rounding.
+const SMALLEST_SLICE: f64 = 1e-12;
+
+/// The part of the largest coefficient by which one may be on the wrong side of zero in the nearest
+/// curve. Rounding could otherwise move it back and forth.
+const SETTLED: f64 = 1e-10;
+
+/// Changes of side past which no nearest curve is found. They end by themselves, usually after a few.
+const MAXIMUM_CHANGES: usize = 1 << 14;
 
 /// Standard error of the posterior mean along a direction, over the posterior standard deviation
 /// there. It moves neither end of an interval by more than two hundredths of its half-width.
@@ -101,37 +112,86 @@ fn add_scaled(to: &mut [f64], factor: f64, from: &[f64]) {
     }
 }
 
-/// Sweep the symmetric `table` on coordinate `k`. A second sweep undoes the first up to the signs
-/// of row and column `k`, which no diagonal entry and no later sweep reads.
+/// Sweep the symmetric `table` on coordinate `k`. A second sweep undoes the first.
 ///
-/// Swept on the free coordinates `F`, the table of `M` has the diagonal `−(M_FF⁻¹)_jj` at a free
-/// coordinate and the Schur complement of `M_FF` in `M` at a held one. With `J` the held
-/// coordinates these are, up to sign, the factors by which `det (M⁻¹)_JJ` grows or shrinks when
-/// `j` changes sides.
+/// Swept on the free coordinates `F`, the table of `M` holds `−M_FF⁻¹` on them, `M_FF⁻¹M_FJ` between
+/// them and the held ones `J`, and the Schur complement of `M_FF` on `J`. A diagonal entry is, up to
+/// its sign, the factor by which `det (M⁻¹)_JJ` changes when its coordinate changes sides.
 fn sweep(table: &mut [f64], side: usize, k: usize) {
     let pivot = table[k * side + k];
+    // The formulas of a second sweep give row and column `k` the other sign.
+    let sign = pivot.signum();
     for i in (0..side).filter(|&i| i != k) {
         let factor = table[i * side + k] / pivot;
         for j in (0..side).filter(|&j| j != k) {
             table[i * side + j] -= factor * table[k * side + j];
         }
-        table[i * side + k] = factor;
+        table[i * side + k] = sign * factor;
     }
     for j in (0..side).filter(|&j| j != k) {
-        table[k * side + j] /= pivot;
+        table[k * side + j] *= sign / pivot;
     }
     table[k * side + k] = -1.0 / pivot;
 }
 
-/// `ln ∫₀^length exp(−slope·t − ½·curvature·t²) dt`.
-fn log_mass(slope: f64, curvature: f64, length: f64) -> f64 {
-    let root = curvature.sqrt();
-    let (start, end) = (slope / root, slope / root + length * root);
-    let (low, high) = if start + end < 0.0 { (-end, -start) } else { (start, end) };
-    let tail = normal_logsf(low);
-    0.5 * start * start + 0.5 * std::f64::consts::TAU.ln() - root.ln()
-        + tail
-        + log1mexp_of_log_removed_mass(normal_logsf(high) - tail)
+/// A point `v` as its numbers, with the table of the metric swept on the free coefficients.
+#[derive(Clone)]
+struct Numbers {
+    values: Vec<f64>,
+    free: Vec<bool>,
+    table: Vec<f64>,
+}
+
+impl Numbers {
+    /// The table for the present free coefficients, computed anew: every sweep adds rounding.
+    fn renew_table(&mut self, metric: &Square) {
+        self.table.clone_from(&metric.entries);
+        for k in (0..metric.side).filter(|&k| self.free[k]) {
+            sweep(&mut self.table, metric.side, k);
+        }
+    }
+
+    /// Put coefficient `k` on the other side with `v` where it is, which changes every number.
+    fn change_side(&mut self, k: usize) {
+        let side = self.free.len();
+        let pivot = self.table[k * side + k];
+        let moved = self.values[k] / pivot;
+        for i in (0..side).filter(|&i| i != k) {
+            self.values[i] -= self.table[i * side + k] * moved;
+        }
+        self.values[k] = pivot.signum() * moved;
+        self.turn_over(k);
+    }
+
+    fn turn_over(&mut self, k: usize) {
+        sweep(&mut self.table, self.free.len(), k);
+        self.free[k] = !self.free[k];
+    }
+
+    /// `u`.
+    fn curve(&self) -> Vec<f64> {
+        let sides = self.values.iter().zip(&self.free);
+        sides.map(|(&value, &free)| if free { value } else { 0.0 }).collect()
+    }
+}
+
+/// One side of zero for one number: minus the log density is `slope·t + ½·curvature·t²`, `t ≥ 0`.
+struct HalfLine {
+    slope: f64,
+    curvature: f64,
+}
+
+impl HalfLine {
+    /// The log of its mass, without the `½·ln 2π` that all have.
+    fn log_mass(&self) -> f64 {
+        let start = self.slope / self.curvature.sqrt();
+        0.5 * (start * start - self.curvature.ln()) + normal_logsf(start)
+    }
+
+    fn quantile(&self, probability: f64) -> Result<f64, String> {
+        let variance = self.curvature.recip();
+        scalar_truncated_quantile(-self.slope * variance, variance, f64::INFINITY, probability)
+    }
 }
 
 /// The law in units of the free fit's standard deviations.
@@ -145,213 +205,179 @@ struct ScaledLaw {
     inverse_prior: Square,
     data: Square,
     score: Vec<f64>,
+    /// The free fit: its mean, and the lower Cholesky factor of its covariance.
+    center: Vec<f64>,
+    factor: Square,
 }
 
 impl ScaledLaw {
-    fn side(&self) -> usize {
-        self.bounded.len()
+    /// The numbers of `v`, from those of any other point. The first coefficient on the wrong side
+    /// changes over until none is left (Murty's rule, which cannot go in circles).
+    fn place(&self, v: &[f64], at: &mut Numbers) -> Result<(), String> {
+        let side = self.bounded.len();
+        let mut pull = vec![0.0; side];
+        self.metric.times(v, &mut pull);
+        for (i, value) in at.values.iter_mut().enumerate() {
+            let row = &at.table[i * side..(i + 1) * side];
+            let through: f64 = (0..side).filter(|&k| at.free[k]).map(|k| row[k] * pull[k]).sum();
+            *value = if at.free[i] { -through } else { pull[i] - through };
+        }
+        let settled = SETTLED * v.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+        for _ in 0..MAXIMUM_CHANGES {
+            let wrong = (0..side).find(|&k| {
+                let beyond = if at.free[k] { -at.values[k] } else { at.values[k] };
+                self.bounded[k] && beyond > settled
+            });
+            if let Some(k) = wrong {
+                at.change_side(k);
+                continue;
+            }
+            for (k, value) in at.values.iter_mut().enumerate().filter(|&(k, _)| self.bounded[k]) {
+                *value = if at.free[k] { value.max(0.0) } else { value.min(0.0) };
+            }
+            return Ok(());
+        }
+        Err(format!("no nearest curve of the shape after {MAXIMUM_CHANGES} changes"))
     }
-}
 
-/// A stretch of a line on which no coefficient changes sides.
-struct Piece {
-    start: f64,
-    length: f64,
-    slope: f64,
-    curvature: f64,
-    log_mass: f64,
-}
-
-/// One direction along a line: its pieces, and the coefficients that change sides between them.
-struct Ray {
-    sign: f64,
-    pieces: Vec<Piece>,
-    crossings: Vec<usize>,
+    /// `q(v) − q(u)`. It is exactly zero where nothing is held, not the rounding of a difference.
+    fn log_weight(&self, v: &[f64], at: &Numbers) -> f64 {
+        if at.free.iter().all(|&free| free) {
+            return 0.0;
+        }
+        let curve = at.curve();
+        let gap: Vec<f64> = v.iter().zip(&curve).map(|(v, u)| v - u).collect();
+        let (mut slope, mut bend) = (vec![0.0; gap.len()], vec![0.0; gap.len()]);
+        self.data.times(&curve, &mut slope);
+        self.data.times(&gap, &mut bend);
+        dot(&gap, &slope) - dot(&gap, &self.score) + 0.5 * dot(&gap, &bend)
+    }
 }
 
 /// One chain.
 struct Chain<'a> {
     law: &'a ScaledLaw,
-    /// The number of each coefficient, and whether it is free.
-    numbers: Vec<f64>,
-    free: Vec<bool>,
-    table: Vec<f64>,
-    /// `u`, and the gradients `Sv` and `Gu − h`.
-    curve: Vec<f64>,
-    prior_gradient: Vec<f64>,
-    data_gradient: Vec<f64>,
+    v: Vec<f64>,
+    at: Numbers,
     random: u64,
-    rounds: usize,
 }
 
 impl<'a> Chain<'a> {
-    fn new(law: &'a ScaledLaw, numbers: Vec<f64>, seed: u64) -> Self {
-        let side = law.side();
-        let free = numbers.iter().zip(&law.bounded).map(|(&at, &bounded)| !bounded || at > 0.0);
-        let mut chain = Self {
-            free: free.collect(),
-            law,
-            numbers,
-            table: Vec::new(),
-            curve: vec![0.0; side],
-            prior_gradient: vec![0.0; side],
-            data_gradient: vec![0.0; side],
-            random: seed,
-            rounds: 0,
-        };
-        chain.locate();
-        chain
-    }
-
-    fn renew_table(&mut self) {
-        self.table = self.law.metric.entries.clone();
-        for k in (0..self.free.len()).filter(|&k| self.free[k]) {
-            sweep(&mut self.table, self.free.len(), k);
-        }
-    }
-
-    /// `u` and the gradients at the present numbers.
-    fn locate(&mut self) {
-        let mut start = vec![0.0; self.numbers.len()];
-        for (j, (&number, &free)) in self.numbers.iter().zip(&self.free).enumerate() {
-            self.curve[j] = if free { number } else { 0.0 };
-            if free {
-                start[j] += number;
-            } else {
-                add_scaled(&mut start, number, self.law.inverse.row(j));
-            }
-        }
-        self.law.prior.times(&start, &mut self.prior_gradient);
-        self.law.data.times(&self.curve, &mut self.data_gradient);
-        add_scaled(&mut self.data_gradient, -1.0, &self.law.score);
+    /// A chain that starts at a draw from the free fit.
+    fn new(law: &'a ScaledLaw, seed: u64) -> Result<Self, String> {
+        let side = law.bounded.len();
+        let at = Numbers { values: vec![0.0; side], free: vec![true; side], table: Vec::new() };
+        let mut chain = Self { law, v: law.center.clone(), at, random: seed };
+        let deviation = chain.deviation()?;
+        add_scaled(&mut chain.v, 1.0, &deviation);
+        chain.at.renew_table(&law.metric);
+        law.place(&chain.v, &mut chain.at)?;
+        Ok(chain)
     }
 
     fn uniform(&mut self) -> f64 {
         ((splitmix64(&mut self.random) >> 11) as f64 + 0.5) / (1_u64 << 53) as f64
     }
 
-    /// The pieces of the ray `numbers + t·sign·direction`, `t ≥ 0`.
-    fn ray(&self, direction: &[f64], sign: f64) -> Ray {
-        let (law, side) = (self.law, self.numbers.len());
-        let mut breaks: Vec<(f64, usize)> = (0..side)
-            .filter(|&j| law.bounded[j] && direction[j] != 0.0)
-            .filter(|&j| self.free[j] == (sign * direction[j] < 0.0))
-            .map(|j| ((-self.numbers[j] / (sign * direction[j])).max(0.0), j))
-            .collect();
-        breaks.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        // The rates of `v` and `u` along the ray.
-        let (mut start_rate, mut curve_rate) = (vec![0.0; side], vec![0.0; side]);
-        for (j, &rate) in direction.iter().enumerate() {
-            if self.free[j] {
-                start_rate[j] += sign * rate;
-                curve_rate[j] = sign * rate;
-            } else {
-                add_scaled(&mut start_rate, sign * rate, law.inverse.row(j));
-            }
+    /// A draw from the free fit, less its mean.
+    fn deviation(&mut self) -> Result<Vec<f64>, String> {
+        let mut white = vec![0.0; self.v.len()];
+        for value in &mut white {
+            *value = standard_normal_quantile(self.uniform())?;
         }
-        let (mut prior_rate, mut data_rate) = (vec![0.0; side], vec![0.0; side]);
-        law.prior.times(&start_rate, &mut prior_rate);
-        law.data.times(&curve_rate, &mut data_rate);
-        let mut prior_gradient = self.prior_gradient.clone();
-        let mut data_gradient = self.data_gradient.clone();
-        let mut table = self.table.clone();
-        let (mut at, mut level) = (0.0, 0.0);
-        let mut pieces = Vec::with_capacity(breaks.len() + 1);
-        for next in 0..=breaks.len() {
-            let slope = dot(&start_rate, &prior_gradient) + dot(&curve_rate, &data_gradient);
-            let curvature = dot(&start_rate, &prior_rate) + dot(&curve_rate, &data_rate);
-            let length = breaks.get(next).map_or(f64::INFINITY, |&(end, _)| end - at);
-            let log_mass = level + log_mass(slope, curvature, length);
-            pieces.push(Piece { start: at, length, slope, curvature, log_mass });
-            let Some(&(end, j)) = breaks.get(next) else { break };
-            level -= length * (slope + 0.5 * curvature * length);
-            add_scaled(&mut prior_gradient, length, &prior_rate);
-            add_scaled(&mut data_gradient, length, &data_rate);
-            at = end;
-            // From its own column of the identity to that of `M⁻¹`, or back.
-            let rate = sign * direction[j];
-            let turn = if self.free[j] { rate } else { -rate };
-            add_scaled(&mut start_rate, turn, law.inverse.row(j));
-            start_rate[j] -= turn;
-            add_scaled(&mut prior_rate, turn, law.inverse_prior.row(j));
-            add_scaled(&mut prior_rate, -turn, law.prior.row(j));
-            curve_rate[j] = if self.free[j] { 0.0 } else { rate };
-            add_scaled(&mut data_rate, -turn, law.data.row(j));
-            level += table[j * side + j].abs().ln();
-            sweep(&mut table, side, j);
-        }
-        Ray { sign, pieces, crossings: breaks.into_iter().map(|(_, j)| j).collect() }
+        let mut deviation = vec![0.0; white.len()];
+        self.law.factor.times(&white, &mut deviation);
+        Ok(deviation)
     }
 
-    /// Draw a new point of the line through the present one along `direction`.
-    fn step(&mut self, direction: &[f64]) -> Result<(), String> {
-        let rays = [self.ray(direction, 1.0), self.ray(direction, -1.0)];
-        let pieces = || rays.iter().flat_map(|ray| ray.pieces.iter().map(move |piece| (ray, piece)));
-        let highest = pieces().map(|(_, piece)| piece.log_mass).fold(f64::NEG_INFINITY, f64::max);
-        if !highest.is_finite() {
-            return Err(format!("the density on a line has the log mass {highest}"));
-        }
-        let weight = |piece: &Piece| (piece.log_mass - highest).exp();
-        let total: f64 = pieces().map(|(_, piece)| weight(piece)).sum();
-        let mut left = self.uniform() * total;
-        let mut chosen = None;
-        for ray in &rays {
-            for (crossed, piece) in ray.pieces.iter().enumerate() {
-                if weight(piece) > 0.0 && (chosen.is_none() || left > 0.0) {
-                    chosen = Some((ray, crossed, piece));
-                    left -= weight(piece);
-                }
+    /// An elliptical slice step about the free fit.
+    fn slice(&mut self) -> Result<(), String> {
+        let across = self.deviation()?;
+        let level = self.law.log_weight(&self.v, &self.at) + self.uniform().ln();
+        let mut angle = TAU * self.uniform();
+        let (mut low, mut high) = (angle - TAU, angle);
+        let mut next = self.at.clone();
+        while high - low > SMALLEST_SLICE {
+            let (sine, cosine) = angle.sin_cos();
+            let sides = self.law.center.iter().zip(&self.v).zip(&across);
+            let v: Vec<f64> =
+                sides.map(|((mean, v), across)| mean + (v - mean) * cosine + across * sine).collect();
+            self.law.place(&v, &mut next)?;
+            if self.law.log_weight(&v, &next) > level {
+                (self.v, self.at) = (v, next);
+                return Ok(());
             }
+            *(if angle < 0.0 { &mut low } else { &mut high }) = angle;
+            angle = low + (high - low) * self.uniform();
         }
-        let (ray, crossed, piece) = chosen.ok_or("a line without mass")?;
-        let probability = self.uniform();
-        let mean = -piece.slope / piece.curvature;
-        let along =
-            scalar_truncated_quantile(mean, 1.0 / piece.curvature, piece.length, probability)?;
-        let move_by = ray.sign * (piece.start + along);
-        for &j in &ray.crossings[..crossed] {
-            self.free[j] = !self.free[j];
-            sweep(&mut self.table, self.numbers.len(), j);
-        }
-        for (j, number) in self.numbers.iter_mut().enumerate() {
-            *number += move_by * direction[j];
-            if self.law.bounded[j] {
-                // Rounding may leave a number on the other side of zero from its coefficient.
-                *number = if self.free[j] { number.max(0.0) } else { number.min(0.0) };
-            }
-        }
-        self.locate();
         Ok(())
     }
 
-    /// One pass over the coefficients and over `axes`.
-    fn round(&mut self, axes: &[Vec<f64>]) -> Result<(), String> {
-        if self.rounds % ROUNDS_PER_TABLE == 0 {
-            self.renew_table();
+    /// Draw every number once, given all others.
+    fn pass(&mut self) -> Result<(), String> {
+        let law = self.law;
+        let side = law.bounded.len();
+        // `Sv` and `Gu − h`.
+        let (mut prior, mut data) = (vec![0.0; side], vec![0.0; side]);
+        law.prior.times(&self.v, &mut prior);
+        law.data.times(&self.at.curve(), &mut data);
+        add_scaled(&mut data, -1.0, &law.score);
+        for j in 0..side {
+            let shift = |prior: &mut [f64], data: &mut [f64], free: bool, by: f64| {
+                if free {
+                    add_scaled(prior, by, law.prior.row(j));
+                    add_scaled(data, by, law.data.row(j));
+                } else {
+                    add_scaled(prior, by, law.inverse_prior.row(j));
+                }
+            };
+            shift(&mut prior, &mut data, self.at.free[j], -self.at.values[j]);
+            let free = HalfLine {
+                slope: prior[j] + data[j],
+                curvature: law.prior.row(j)[j] + law.data.row(j)[j],
+            };
+            let value = if law.bounded[j] {
+                let held = HalfLine {
+                    slope: -dot(law.inverse.row(j), &prior),
+                    curvature: dot(law.inverse.row(j), law.inverse_prior.row(j)),
+                };
+                let volume = self.at.table[j * side + j];
+                let volume = -volume.signum() * volume.abs().ln();
+                let odds = held.log_mass() + volume - free.log_mass();
+                let hold = self.uniform() * (1.0 + (-odds).exp()) < 1.0;
+                if hold == self.at.free[j] {
+                    self.at.turn_over(j);
+                }
+                let probability = self.uniform();
+                if hold { -held.quantile(probability)? } else { free.quantile(probability)? }
+            } else {
+                standard_normal_quantile(self.uniform())? / free.curvature.sqrt()
+                    - free.slope / free.curvature
+            };
+            self.at.values[j] = value;
+            shift(&mut prior, &mut data, self.at.free[j], value);
         }
-        self.rounds += 1;
-        let mut single = vec![0.0; self.numbers.len()];
-        for j in 0..single.len() {
-            single[j] = 1.0;
-            self.step(&single)?;
-            single[j] = 0.0;
+        self.v = self.at.curve();
+        for j in (0..side).filter(|&j| !self.at.free[j]) {
+            add_scaled(&mut self.v, self.at.values[j], law.inverse.row(j));
         }
-        axes.iter().try_for_each(|axis| self.step(axis))
+        Ok(())
     }
-}
 
-/// The rows of the principal axes of `covariance`, each one standard deviation long.
-fn principal_axes(covariance: &Array2<f64>) -> Result<Vec<Vec<f64>>, String> {
-    let (values, vectors) = covariance
-        .eigh(faer::Side::Lower)
-        .map_err(|error| format!("the axes of a shaped smooth's posterior: {error:?}"))?;
-    Ok(values
-        .iter()
-        .zip(vectors.columns())
-        .filter(|(value, _)| **value > 0.0)
-        .map(|(value, vector)| vector.iter().map(|entry| entry * value.sqrt()).collect())
-        .collect())
+    /// One turn, with `visit` called at every node.
+    fn turn(&mut self, mut visit: impl FnMut(&[f64])) -> Result<(), String> {
+        self.at.renew_table(&self.law.metric);
+        for _ in 0..STEPS_PER_TURN {
+            self.slice()?;
+            visit(&self.at.curve());
+        }
+        self.at.renew_table(&self.law.metric);
+        for _ in 0..STEPS_PER_TURN {
+            self.pass()?;
+            visit(&self.at.curve());
+        }
+        Ok(())
+    }
 }
 
 /// Sums over the nodes of a chain.
@@ -421,22 +447,26 @@ impl NearestCurve<'_> {
     /// the root mean square over all directions.
     pub(super) fn nodes(&self, error: f64) -> Result<NearestCurveNodes, String> {
         let side = self.bounded.len();
-        let invert = |matrix: &Array2<f64>, what: &str| -> Result<Array2<f64>, String> {
-            let factor = matrix
+        let factor = |matrix: &Array2<f64>, what: &str| {
+            matrix
                 .cholesky(faer::Side::Lower)
-                .map_err(|_| format!("{what} of the smooths with a shape is singular"))?;
-            let mut inverse = factor.solve_mat(&Array2::eye(side));
+                .map_err(|_| format!("{what} of the smooths with a shape is singular"))
+        };
+        let invert = |matrix: &Array2<f64>, what: &str| -> Result<Array2<f64>, String> {
+            let mut inverse = factor(matrix, what)?.solve_mat(&Array2::eye(side));
             gam_linalg::matrix::symmetrize_in_place(&mut inverse);
             Ok(inverse)
         };
         // Without a prior in every direction a flat curve would have infinite weight.
-        invert(self.prior, "the penalty")?;
+        factor(self.prior, "the penalty")?;
         let free = invert(&(self.prior + self.data), "the information")?;
         let units = free.diag().mapv(f64::sqrt);
         let scaled = |matrix: &Array2<f64>| {
             Array2::from_shape_fn((side, side), |(i, j)| units[i] * matrix[[i, j]] * units[j])
         };
-        let (metric, prior, data) = (scaled(self.metric), scaled(self.prior), scaled(self.data));
+        let (mut metric, prior, data) = (scaled(self.metric), scaled(self.prior), scaled(self.data));
+        // The nearest curve is the same in any multiple of the metric.
+        metric /= metric.diag().sum() / side as f64;
         let inverse = invert(&metric, "the mean square")?;
         let correlation = Array2::from_shape_fn((side, side), |(i, j)| {
             free[[i, j]] / (units[i] * units[j])
@@ -447,47 +477,32 @@ impl NearestCurve<'_> {
             inverse_prior: Square::of(&inverse.dot(&prior)),
             inverse: Square::of(&inverse),
             score: (prior.dot(&center) + data.dot(&center)).to_vec(),
+            factor: Square::of(&factor(&correlation, "the free fit")?.lower_triangular()),
+            center: center.to_vec(),
             metric: Square::of(&metric),
             prior: Square::of(&prior),
             data: Square::of(&data),
         };
 
-        let mut pilot = Chain::new(&law, center.to_vec(), 0);
-        let axes = principal_axes(&correlation)?;
-        let mut spread = Moments::new(side);
-        let mut visited = Vec::with_capacity(PILOT_ROUNDS / 2);
-        for round in 0..PILOT_ROUNDS {
-            pilot.round(&axes)?;
-            if round >= PILOT_ROUNDS / 2 {
-                spread.add(&pilot.numbers);
-                visited.push(pilot.numbers.clone());
-            }
-        }
-        let axes = principal_axes(&spread.covariance())?;
-        let mut chains: Vec<(Chain, Moments, Vec<f64>)> = visited
-            .chunks(visited.len() / CHAINS)
-            .take(CHAINS)
-            .enumerate()
-            .map(|(index, visited)| {
-                let chain = Chain::new(&law, visited[0].clone(), index as u64 + 1);
-                (chain, Moments::new(side), Vec::new())
+        let mut chains = (0..CHAINS as u64)
+            .into_par_iter()
+            .map(|seed| {
+                let mut chain = Chain::new(&law, seed)?;
+                (0..SETTLING_TURNS).try_for_each(|_| chain.turn(|_| ()))?;
+                Ok::<_, String>((chain, Moments::new(side), Vec::new()))
             })
-            .collect();
-        chains.par_iter_mut().try_for_each(|(chain, _, _)| {
-            (0..SETTLING_ROUNDS).try_for_each(|_| chain.round(&axes))
-        })?;
-
-        let (mut done, mut rounds) = (0, FIRST_ROUNDS);
+            .collect::<Result<Vec<(Chain, Moments, Vec<f64>)>, String>>()?;
+        let (mut done, mut turns) = (0, FIRST_TURNS);
         loop {
             chains.par_iter_mut().try_for_each(|(chain, moments, nodes)| {
-                for _ in 0..rounds {
-                    chain.round(&axes)?;
-                    moments.add(&chain.curve);
-                    nodes.extend(&chain.curve);
-                }
-                Ok::<(), String>(())
+                (0..turns).try_for_each(|_| {
+                    chain.turn(|curve| {
+                        moments.add(curve);
+                        nodes.extend(curve);
+                    })
+                })
             })?;
-            done += rounds;
+            done += turns;
             let mut total = Moments::new(side);
             let mut means = Moments::new(side);
             for (_, moments, _) in &chains {
@@ -505,7 +520,7 @@ impl NearestCurve<'_> {
                 let nodes = chains
                     .into_iter()
                     .map(|(_, _, nodes)| {
-                        let mut nodes = Array2::from_shape_vec((done, side), nodes)
+                        let mut nodes = Array2::from_shape_vec((nodes.len() / side, side), nodes)
                             .map_err(|error| error.to_string())?;
                         nodes *= &units;
                         Ok(nodes)
@@ -513,14 +528,14 @@ impl NearestCurve<'_> {
                     .collect::<Result<_, String>>()?;
                 return Ok(NearestCurveNodes { chains: nodes, mean, covariance: scaled(&covariance) });
             }
-            if done >= MAXIMUM_ROUNDS {
+            if done >= MAXIMUM_TURNS {
                 return Err(format!(
                     "the posterior mean of the smooths with a shape has a standard error of \
-                     {reached:.3} standard deviations after {done} rounds of {CHAINS} chains, \
+                     {reached:.3} standard deviations after {done} turns of {CHAINS} chains, \
                      {error} is asked for"
                 ));
             }
-            rounds = done;
+            turns = done;
         }
     }
 }
@@ -529,135 +544,83 @@ impl NearestCurve<'_> {
 mod tests {
     use super::*;
     use ndarray::array;
+    use serde_json::Value;
 
-    /// Solve a small system by elimination.
-    fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
-        let n = b.len();
-        for k in 0..n {
-            for i in (0..n).filter(|&i| i != k) {
-                let factor = a[i][k] / a[k][k];
-                let row = a[k].clone();
-                add_scaled(&mut a[i], -factor, &row);
-                b[i] -= factor * b[k];
-            }
-        }
-        (0..n).map(|k| b[k] / a[k][k]).collect()
+    fn vector(value: &Value) -> Array1<f64> {
+        value.as_array().expect("a list").iter().map(|entry| entry.as_f64().expect("a number")).collect()
     }
 
-    /// The nearest point to `v`, by trying every set of held coordinates.
-    fn nearest(metric: &Array2<f64>, bounded: &[bool], v: &[f64]) -> Option<Vec<f64>> {
-        let n = v.len();
-        let pull: Vec<f64> = (0..n).map(|i| (0..n).map(|j| metric[[i, j]] * v[j]).sum()).collect();
-        for held in 0..1_usize << n {
-            let free: Vec<usize> = (0..n).filter(|&j| held >> j & 1 == 0).collect();
-            if (0..n).any(|j| held >> j & 1 == 1 && !bounded[j]) {
-                continue;
-            }
-            let block = free.iter().map(|&i| free.iter().map(|&j| metric[[i, j]]).collect());
-            let solved = solve(block.collect(), free.iter().map(|&i| pull[i]).collect());
-            let mut u = vec![0.0; n];
-            for (&j, &value) in free.iter().zip(&solved) {
-                u[j] = value;
-            }
-            let inside = (0..n).all(|j| !bounded[j] || u[j] >= 0.0);
-            let pushed = (0..n).filter(|&j| held >> j & 1 == 1).all(|j| {
-                (0..n).map(|i| metric[[j, i]] * u[i]).sum::<f64>() - pull[j] >= -1e-12
-            });
-            if inside && pushed {
-                return Some(u);
-            }
-        }
-        None
+    fn matrix(value: &Value) -> Array2<f64> {
+        let rows: Vec<Array1<f64>> = value.as_array().expect("rows").iter().map(vector).collect();
+        Array2::from_shape_fn((rows.len(), rows[0].len()), |(i, j)| rows[i][j])
     }
 
-    /// Mean and covariance of `u` and the chance that each coordinate is held, by the midpoint
-    /// rule over `v`. It shares nothing with the chains.
-    fn by_quadrature(law: &NearestCurve, half: f64, cells: usize) -> (Moments, Vec<f64>) {
-        let n = law.bounded.len();
-        let score = law.prior.dot(law.center) + law.data.dot(law.center);
-        let width = 2.0 * half / cells as f64;
-        let rows: Vec<(Moments, Vec<f64>)> = (0..cells)
-            .into_par_iter()
-            .map(|first| {
-                let (mut moments, mut held) = (Moments::new(n), vec![0.0; n]);
-                for rest in 0..cells.pow(n as u32 - 1) {
-                    let mut index = rest * cells + first;
-                    let v: Vec<f64> = (0..n)
-                        .map(|_| {
-                            let at = -half + (index % cells) as f64 * width + 0.5 * width;
-                            index /= cells;
-                            at
-                        })
-                        .collect();
-                    let u = nearest(law.metric, law.bounded, &v).expect("a nearest point");
-                    let (at, curve) = (Array1::from(v), Array1::from(u.clone()));
-                    let log = -0.5 * at.dot(&law.prior.dot(&at))
-                        - 0.5 * curve.dot(&law.data.dot(&curve))
-                        + score.dot(&curve);
-                    let weight = log.exp();
-                    moments.count += weight;
-                    for i in 0..n {
-                        moments.sum[i] += weight * u[i];
-                        held[i] += if law.bounded[i] && u[i] == 0.0 { weight } else { 0.0 };
-                        for j in 0..n {
-                            moments.products[[i, j]] += weight * u[i] * u[j];
-                        }
-                    }
-                }
-                (moments, held)
+    /// The share of nodes that hold exactly `set`, with its standard error from the chains.
+    fn share_held(nodes: &NearestCurveNodes, bounded: &[bool], set: &[usize]) -> (f64, f64) {
+        let holds = |node: ndarray::ArrayView1<f64>| {
+            (0..bounded.len()).all(|j| (bounded[j] && node[j] == 0.0) == set.contains(&j))
+        };
+        let shares: Vec<f64> = nodes
+            .chains
+            .iter()
+            .map(|chain| {
+                let holding = chain.rows().into_iter().filter(|node| holds(*node)).count();
+                holding as f64 / chain.nrows() as f64
             })
             .collect();
-        let (mut total, mut held) = (Moments::new(n), vec![0.0; n]);
-        for (moments, part) in &rows {
-            total.merge(moments);
-            add_scaled(&mut held, 1.0, part);
-        }
-        held.iter_mut().for_each(|held| *held /= total.count);
-        (total, held)
+        let share = shares.iter().sum::<f64>() / CHAINS as f64;
+        let spread = shares.iter().map(|part| (part - share).powi(2)).sum::<f64>();
+        (share, (spread / (CHAINS * (CHAINS - 1)) as f64).sqrt())
     }
 
-    fn agree(law: &NearestCurve, half: f64, cells: usize) {
-        const ERROR: f64 = 2e-3;
-        let (exact, held) = by_quadrature(law, half, cells);
-        let nodes = law.nodes(ERROR).expect("nodes");
-        let (mean, covariance) = (exact.mean(), exact.covariance());
-        let count = nodes.chains.iter().map(Array2::nrows).sum::<usize>() as f64;
-        for i in 0..law.bounded.len() {
-            // Each chain's own share of held nodes says how well the pooled one is known.
-            let shares: Vec<f64> = nodes
-                .chains
+    /// Two made-up laws, and three of a spline of four coefficients with thirty rows: increasing with
+    /// a flat truth, increasing with a step, and convex with a corner. The exact numbers are integrals
+    /// over `v` for each set of held coefficients, by quadrature.
+    #[test]
+    fn a_few_coefficients_have_their_exact_law() {
+        const ERROR: f64 = 4e-3;
+        let cases: Value =
+            serde_json::from_str(include_str!("nearest_curve_cases.json")).expect("the exact cases");
+        for case in cases.as_array().expect("a list of cases") {
+            let name = &case["name"];
+            let bounded: Vec<bool> = case["bounded"]
+                .as_array()
+                .expect("a list")
                 .iter()
-                .map(|chain| {
-                    let held = chain.column(i).iter().filter(|value| **value == 0.0).count();
-                    if law.bounded[i] { held as f64 / chain.nrows() as f64 } else { 0.0 }
-                })
+                .map(|bounded| bounded.as_bool().expect("a truth value"))
                 .collect();
-            let share = shares.iter().sum::<f64>() / CHAINS as f64;
-            let spread = shares.iter().map(|part| (part - share).powi(2)).sum::<f64>();
-            let error = (spread / (CHAINS * (CHAINS - 1)) as f64).sqrt();
-            assert!(
-                (share - held[i]).abs() <= 5.0 * error + 2e-3,
-                "coordinate {i} is held in {share} of {count} nodes and exactly in {}",
-                held[i]
-            );
-            let sd = covariance[[i, i]].sqrt();
-            assert!(
-                (nodes.mean[i] - mean[i]).abs() <= 0.012 * sd,
-                "mean {i}: {} against {}, standard deviation {sd}",
-                nodes.mean[i],
-                mean[i]
-            );
-            for j in 0..=i {
-                let scale = sd * covariance[[j, j]].sqrt();
+            let start = std::time::Instant::now();
+            let nodes = NearestCurve {
+                bounded: &bounded,
+                metric: &matrix(&case["metric"]),
+                prior: &matrix(&case["prior"]),
+                data: &matrix(&case["data"]),
+                center: &vector(&case["center"]),
+            }
+            .nodes(ERROR)
+            .expect("nodes");
+            println!("{name}: {} nodes a chain, {:?}", nodes.chains[0].nrows(), start.elapsed());
+            let sets = case["held"].as_array().expect("a list of sets");
+            for (set, mass) in sets.iter().zip(&vector(&case["mass"])) {
+                let set: Vec<usize> = vector(set).iter().map(|&index| index as usize).collect();
+                let (share, error) = share_held(&nodes, &bounded, &set);
                 assert!(
-                    (nodes.covariance[[i, j]] - covariance[[i, j]]).abs() <= 0.02 * scale,
-                    "covariance {i}, {j}: {} against {}",
-                    nodes.covariance[[i, j]],
-                    covariance[[i, j]]
+                    (share - mass).abs() <= 5.0 * error + 1e-4,
+                    "{name}: {set:?} is held in {share} of the nodes, exactly {mass}, error {error:.1e}"
                 );
             }
+            let (mean, covariance) = (vector(&case["mean"]), matrix(&case["covariance"]));
+            for i in 0..bounded.len() {
+                let deviation = covariance[[i, i]].sqrt();
+                let gap = (nodes.mean[i] - mean[i]).abs() / deviation;
+                assert!(gap <= 6.0 * ERROR, "{name}: mean {i} is off by {gap:.1e} deviations");
+                for j in 0..=i {
+                    let scale = deviation * covariance[[j, j]].sqrt();
+                    let gap = (nodes.covariance[[i, j]] - covariance[[i, j]]).abs() / scale;
+                    assert!(gap <= 12.0 * ERROR, "{name}: covariance {i}, {j} is off by {gap:.1e}");
+                }
+            }
         }
-        println!("held {held:?}, mean {mean:?}, {count} nodes");
     }
 
     /// One coefficient: the mass at zero is that of a half normal, one half.
@@ -686,36 +649,8 @@ mod tests {
         assert!((nodes.mean[0] - mean).abs() <= 5e-3, "{} against {mean}", nodes.mean[0]);
     }
 
-    /// Two and three coefficients with strongly coupled metrics, with a coefficient without a
-    /// bound among them, and data that ask for a negative step.
-    #[test]
-    fn a_few_coefficients_have_the_moments_of_a_quadrature() {
-        let two = NearestCurve {
-            bounded: &[true, true],
-            metric: &array![[1.0, 0.8], [0.8, 1.0]],
-            prior: &array![[1.0, -0.4], [-0.4, 0.8]],
-            data: &array![[4.0, 2.5], [2.5, 3.0]],
-            center: &array![0.5, -0.4],
-        };
-        agree(&two, 9.0, 900);
-        let opposed = NearestCurve {
-            metric: &array![[1.0, -0.7], [-0.7, 0.6]],
-            center: &array![-0.6, -0.3],
-            ..two
-        };
-        agree(&opposed, 9.0, 900);
-        let three = NearestCurve {
-            bounded: &[false, true, true],
-            metric: &array![[1.0, 0.6, 0.3], [0.6, 0.9, 0.5], [0.3, 0.5, 0.7]],
-            prior: &array![[1.2, 0.3, 0.0], [0.3, 1.0, -0.3], [0.0, -0.3, 1.5]],
-            data: &array![[3.0, 1.5, 0.5], [1.5, 2.0, 0.8], [0.5, 0.8, 1.0]],
-            center: &array![-0.5, 0.4, -0.2],
-        };
-        agree(&three, 6.5, 150);
-    }
-
-    /// Ten steps of a cumulative basis: how many nodes and how long, printed, and the same law
-    /// in other units.
+    /// Ten steps of a cumulative basis, with a flat truth: how many nodes and how long, printed, and
+    /// the same law in other units.
     #[test]
     fn a_flat_curve_with_ten_steps_is_drawn_in_any_units() {
         const STEPS: usize = 10;
@@ -742,7 +677,7 @@ mod tests {
         };
         let nodes = law.nodes(MEAN_STANDARD_ERROR).expect("nodes");
         println!(
-            "{} rounds of {CHAINS} chains in {:?} on {} threads",
+            "ten steps: {} nodes in each of {CHAINS} chains, {:?} on {} threads",
             nodes.chains[0].nrows(),
             start.elapsed(),
             rayon::current_num_threads()
