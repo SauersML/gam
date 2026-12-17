@@ -151,12 +151,34 @@ fn data_root_rows(
     if let Some(cached) = inputs.data_root.and_then(|cache| cache.lookup(inputs.weights)) {
         return Ok(cached);
     }
-    let n = inputs.design.nrows();
-    let p = inputs.design.ncols();
-    if inputs.weights.len() != n {
-        return Err(format!("{} weights against {n} design rows", inputs.weights.len()));
+    let (r, column_sq) = weighted_row_root(inputs.design, inputs.weights, None, governor)?;
+    let root = std::sync::Arc::new(DataRoot {
+        weights: inputs.weights.to_owned(),
+        rows: r.rows().into_iter().map(|row| row.to_owned()).collect(),
+        column_norms: column_sq.mapv(f64::sqrt),
+        source_rows: inputs.design.nrows(),
+    });
+    if let Some(cache) = inputs.data_root {
+        cache.store(std::sync::Arc::clone(&root));
     }
-    if inputs.weights.iter().any(|w| !(w.is_finite() && *w >= 0.0)) {
+    Ok(root)
+}
+
+/// The triangular factor of `√W·X`, or of `√W·[X z]` with a response `z`, and the squared lengths
+/// of its columns (see `data_root_rows`).
+pub(crate) fn weighted_row_root(
+    design: &DesignMatrix,
+    weights: ArrayView1<'_, f64>,
+    response: Option<ArrayView1<'_, f64>>,
+    governor: &MemoryGovernor,
+) -> Result<(Array2<f64>, Array1<f64>), String> {
+    let n = design.nrows();
+    let of_design = design.ncols();
+    let p = of_design + usize::from(response.is_some());
+    if weights.len() != n || response.is_some_and(|z| z.len() != n) {
+        return Err(format!("{} weights against {n} design rows", weights.len()));
+    }
+    if weights.iter().any(|w| !(w.is_finite() && *w >= 0.0)) {
         return Err("the weights are not all finite and non-negative, so √W·X does not exist".to_string());
     }
     // The block's size is a memory choice, not a numerical one: every step of the tree is the
@@ -164,23 +186,22 @@ fn data_root_rows(
     let block_rows = (4 * p).max(1024);
     let factor_blocks = |blocks: std::ops::Range<usize>| -> Result<_, String> {
         let rows = blocks.start * block_rows..(blocks.end * block_rows).min(n);
-        let mut block = inputs.design.try_row_chunk(rows.clone()).map_err(|e| {
+        let block = design.try_row_chunk(rows.clone()).map_err(|e| {
             format!("reading design rows {rows:?} for the data root failed: {e}")
         })?;
+        let mut columns = Array2::zeros((block.nrows(), p).f());
+        columns.slice_mut(s![.., ..of_design]).assign(&block);
+        drop(block);
+        if let Some(z) = response {
+            columns.column_mut(of_design).assign(&z.slice(s![rows.clone()]));
+        }
         let mut column_sq = Array1::<f64>::zeros(p);
-        for (mut row, &w) in block
-            .rows_mut()
-            .into_iter()
-            .zip(inputs.weights.slice(s![rows]))
-        {
+        for (mut row, &w) in columns.rows_mut().into_iter().zip(weights.slice(s![rows])) {
             row *= w.sqrt();
             for (total, v) in column_sq.iter_mut().zip(&row) {
                 *total += v * v;
             }
         }
-        let mut columns = Array2::zeros(block.raw_dim().f());
-        columns.assign(&block);
-        drop(block);
         Ok((householder_r(columns), column_sq))
     };
     type Factor = (Array2<f64>, Array1<f64>);
@@ -210,17 +231,7 @@ fn data_root_rows(
     } else {
         deterministic_try_block_fold_by_work(blocks, block_rows, factor_blocks, combine)
     }?;
-    let (r, column_sq) = folded.unwrap_or_else(|| (Array2::zeros((0, p)), Array1::zeros(p)));
-    let root = std::sync::Arc::new(DataRoot {
-        weights: inputs.weights.to_owned(),
-        rows: r.rows().into_iter().map(|row| row.to_owned()).collect(),
-        column_norms: column_sq.mapv(f64::sqrt),
-        source_rows: n,
-    });
-    if let Some(cache) = inputs.data_root {
-        cache.store(std::sync::Arc::clone(&root));
-    }
-    Ok(root)
+    Ok(folded.unwrap_or_else(|| (Array2::zeros((0, p)), Array1::zeros(p))))
 }
 
 /// How far `Σ log σ_i` off the assembled spectrum can be from the truth.
