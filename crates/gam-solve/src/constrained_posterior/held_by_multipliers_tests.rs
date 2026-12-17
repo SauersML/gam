@@ -93,7 +93,8 @@ fn check(cases: &[(&str, Array2<f64>)]) {
         let worst = errors((&mean, &covariance), (&exact.0, &exact.1));
         println!("{name}: errors of mean, spread and correlation {worst:.5?}; mean {mean:.5}, exact {:.5}", exact.0);
         println!("  covariance {covariance:.5?}, exact {:.5?}", exact.1);
-        // A correlation moves the spread of a sum of two coefficients by at most half its own error.
+        // Where a correlation is not negative, its error moves the spread of a sum of two such
+        // coefficients by at most half of itself; for a strongly negative one it is more.
         if !(worst[0] <= 5e-3 && worst[1] <= 5e-3 && worst[2] <= 1e-2) {
             red.push((*name, worst));
         }
