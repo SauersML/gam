@@ -646,6 +646,127 @@ mod tests {
         }
     }
 
+    /// A bound ten deviations away at the fitted strengths comes within reach once the strengths' own
+    /// uncertainty widens the law. The conditional law is then the plain normal one. The corrected
+    /// one is cut: the bounded coefficient is `N(1, 1)` on `[0, ∞)`, whose mean and variance are
+    /// closed forms, and a coefficient correlated with it moves along.
+    #[test]
+    fn a_bound_that_only_the_smoothing_uncertainty_reaches_cuts_the_corrected_law() {
+        let center = array![1.0, -0.4, 0.2];
+        let conditional = Array2::from_diag(&array![0.01, 0.04, 0.09]);
+        let smoothing = array![[0.99, 0.3, 0.0], [0.3, 0.16, 0.0], [0.0, 0.0, 0.0]];
+        let constraints =
+            gam_problem::LinearInequalityConstraints::new(array![[1.0, 0.0, 0.0]], array![0.0])
+                .expect("one bound");
+        let posterior = ConstrainedPosteriorGeometry::with_moments(
+            constraints,
+            center.clone(),
+            center.clone(),
+            None,
+        );
+        let (ambient, law) = posterior
+            .smoothing_corrected(&conditional, &smoothing, &Array1::zeros(3))
+            .expect("the corrected law");
+        let fit = survival_fit_from_parts(SurvivalLocationScaleFitResultParts {
+            training_sample_size: 32,
+            log_lambdas: array![0.0],
+            beta_time: center.slice(s![0..1]).to_owned(),
+            beta_threshold: center.slice(s![1..2]).to_owned(),
+            beta_log_sigma: center.slice(s![2..3]).to_owned(),
+            beta_link_wiggle: None,
+            link_wiggle_knots: None,
+            link_wiggle_degree: None,
+            lambdas_time: array![1.0],
+            lambdas_threshold: Array1::zeros(0),
+            lambdas_log_sigma: Array1::zeros(0),
+            lambdas_linkwiggle: None,
+            log_likelihood: 0.0,
+            reml_score: Some(0.0),
+            stable_penalty_term: 0.0,
+            penalized_objective: Some(0.0),
+            outer_iterations: 0,
+            outer_gradient_norm: None,
+            criterion_certificate: None,
+            outer_converged: true,
+            covariance_conditional: Some(conditional.clone()),
+            covariance_corrected: Some(law.covariance(&ambient).expect("its covariance")),
+            smoothing_correction: Some((
+                smoothing.clone(),
+                gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
+                    active_rank: 1,
+                    rho_dimension: 1,
+                },
+            )),
+            smoothing_correction_first_order: None,
+            smoothing_correction_absence: None,
+            geometry: Some(FitGeometry {
+                coefficient_gauge: Gauge::identity(&[1, 1, 1]),
+                penalized_hessian: Array2::from_diag(&conditional.diag().mapv(f64::recip)).into(),
+                constrained_posterior: Some(posterior),
+                working: None,
+            }),
+            penalty_block_trace: Vec::new(),
+            edf_by_block: Vec::new(),
+            edf_rank_bound: Vec::new(),
+            coefficient_mode_selection: Default::default(),
+            weighted_gram: None,
+        })
+        .expect("valid survival test fit");
+        let fitted = CoefficientLaw::of_fit(&fit, InferenceCovarianceMode::Conditional)
+            .expect("the conditional law");
+        assert!(fitted.is_normal());
+        assert!(
+            fitted
+                .far_constraints()
+                .expect("a normal law keeps the bounds it doesn't reach")
+                .stay_out_of_reach(|_| 0.0)
+        );
+        let widened = CoefficientLaw::of_fit(&fit, InferenceCovarianceMode::SmoothingCorrected)
+            .expect("the corrected law");
+        assert!(!widened.is_normal(), "the widened law reaches the bound");
+        let moments = widened
+            .integrate(
+                1,
+                &Functionals {
+                    scales: vec![FunctionalScale::Bounded; 3],
+                    banded: Vec::new(),
+                    level: 0.5,
+                    sums: Vec::new(),
+                },
+                &|nodes| Ok(nodes.to_owned()),
+                &|nodes, node, _, values| {
+                    values[0] = nodes[[node, 0]];
+                    values[1] = nodes[[node, 1]];
+                    values[2] = f64::from(nodes[[node, 0]] < 0.0);
+                },
+            )
+            .expect("certified moments")
+            .remove(0)
+            .moments;
+        // `N(1, 1)` cut at zero moves by `h = φ(1)/Φ(1)` and loses the variance `h + h²`.
+        let hazard = (-0.5_f64).exp()
+            / (2.0 * std::f64::consts::PI).sqrt()
+            / gam_math::probability::normal_cdf(1.0);
+        let removed = hazard + hazard * hazard;
+        let covariance = smoothing[[0, 1]];
+        for (at, mean, variance) in [
+            (0, center[0] + hazard, 1.0 - removed),
+            (1, center[1] + covariance * hazard, 0.2 - covariance.powi(2) * removed),
+        ] {
+            let deviation = variance.sqrt();
+            let slack = 4.0 * RELATIVE_ACCURACY * deviation;
+            let found = &moments[at];
+            assert!((found.mean() - mean).abs() <= slack, "{at}: {} for {mean}", found.mean());
+            assert!(
+                (found.variance().sqrt() - deviation).abs() <= slack,
+                "{at}: deviation {} for {deviation}",
+                found.variance().sqrt()
+            );
+            assert!((widened.mean()[at] - mean).abs() <= slack, "{at}: {}", widened.mean()[at]);
+        }
+        assert_eq!(moments[2].mean(), 0.0, "every node keeps to the bound");
+    }
+
     /// Two constraint rows that carry all but `1e-8` of a rank-three law's
     /// variance. `Σ − GWGᵀ` rounds at `1e-16`, far above the residual's own
     /// rounding band, so formed by subtraction the residual had an eigenvalue of
