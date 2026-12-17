@@ -127,6 +127,7 @@ posterior diagnostic.
 - The effect of `x` in `y ~ x + s(x, g, bs="re")` had a standard error that was too small.
 - Intervals of constrained fits with an estimated scale were too narrow.
 - Intervals of weak group effects beside a slope were too narrow: the 95% intervals held the truth in 87% of cases and hold it in 94% now (100 to 120 simulated tables). For strong groups it is 95%, as before.
+- For groups beside a slope with `min=` or `max=`, the 95% intervals are 11 to 13% narrower. They hold the truth in 91.5 to 95.0% of cases, against 92.3 to 95.0% in 0.1.277 (four distances of the slope from its limit, 120 simulated tables each).
 - p-values of expectile fits were too small.
 - Forecasts of rare events in event histories were too high, and two latent factors on one mark got a wrong likelihood.
 - Latent survival models left out the hazard before time 1e-9 for people without delayed entry. With a very small Weibull shape that is most of it.
@@ -176,7 +177,7 @@ Wrong or misleading, without a warning:
 
 - Where the true curve of a monotone smooth has a corner, the intervals are too narrow: they held the truth there in 42 and 74% of cases, against 91 and 92% with a plain `s(z)`. The 42% was measured before a repair that widens intervals beside a straight line ([#4643](https://github.com/SauersML/gam/issues/4643)).
 - A transformation-normal model with `duchon(..., length_scale=auto, scale_dims=true)` can stop away from its optimum, as in 0.1.277. On our test table a fixed length scale gave a sound fit ([#4567](https://github.com/SauersML/gam/issues/4567)).
-- Where a gamma response rises and falls again but is fitted as increasing, the 95% intervals hold the closest increasing curve in 63% of cases, against 69% in 0.1.277 ([#4642](https://github.com/SauersML/gam/issues/4642)).
+- Where a gamma response rises and falls again but is fitted as increasing, the intervals are far too narrow. The 95% intervals hold the closest increasing curve in 63% of cases, and in 0.1.277 in 69%. If the response may fall, leave out the `shape=` ([#4642](https://github.com/SauersML/gam/issues/4642)).
 - Interval-censored survival fits with very few events can report wrong effective degrees of freedom, as in 0.1.277: 1.84 instead of 2.15 with five events in 200 rows. The conditional AIC is then off by twice as much.
 - On small data, a multinomial fit with integer sample weights can differ from the fit with repeated rows. With 150 rows, the largest gap in a predicted probability was below 0.02 in 9 of 10 simulated data sets and 0.15 in the worst ([#4639](https://github.com/SauersML/gam/issues/4639)).
 
