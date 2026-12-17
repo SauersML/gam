@@ -31,6 +31,7 @@ fn publish_cancelling_parts(rho: f64, g: f64, scale: f64) {
             lambda: rho.exp(),
             block_quadratic: 0.0,
             rank: 1,
+            penalty_share: None,
             dim: 1,
             fixed_beta: 0.5 * scale,
             logdet_h: g - 0.5 * scale,

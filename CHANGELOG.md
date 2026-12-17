@@ -8,6 +8,11 @@
 - **A smooth beside a penalized slope gets the same basis in any unit of the slope's covariate.** On a
   covariate of size 1e8, such as a position in base pairs, the smooth's own penalties were taken for
   zero when the size of its basis was chosen. The size could be wrong, and the slope with it.
+- **The check for level stretches of the criterion takes fewer trials.** Before a fit is certified,
+  gam follows the criterion along every smoothing parameter that shows no minimum. It now reads from
+  the terms each slope is the sum of how far no slope can show, and leaves out the way beyond a limit
+  the parameter has practically reached. With an earlier form of this change a binary fit with two
+  flexible blocks on 6,000 rows took 248 s instead of 1,284, with the same predictions (one run each).
 - **A smooth keeps its straight line where its rows leave a gap.** In `s(x, by=g)`, a level whose rows
   cover only part of `x` lost the functions that none of its rows reach, and with them the straight
   line. Beyond its rows its curve then ran flat. In 12 simulated fits of a line that rises by 2, with
