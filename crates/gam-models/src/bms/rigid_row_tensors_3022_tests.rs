@@ -2,9 +2,6 @@
 //! tables shared through the same-β store. Readers that sweep every row
 //! concurrently build each row once, and the table's rows are bit-identical to
 //! a direct per-row build.
-//!
-//! Ban-scanner-safe: a bare `#[cfg(test)] mod rigid_row_tensors_3022_tests;` in
-//! `bms/mod.rs` with the allowed `*_tests` name.
 
 use super::exact_eval_cache::RowTensors;
 use super::multistart_member_2359_tests::{member, rigid_fixture};

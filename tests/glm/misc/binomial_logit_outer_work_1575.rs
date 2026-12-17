@@ -93,6 +93,7 @@ fn build_logit_three_smooth_problem() -> (Array2<f64>, Array1<f64>, Vec<Blockwis
 }
 
 fn logit_fit_options() -> FitOptions {
+    gam::init_parallelism();
     FitOptions {
         max_iter: 200,
         tol: 1e-7,

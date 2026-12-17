@@ -15,7 +15,7 @@
 //! crate's own header gives: a helper owning no model-layer type belongs in a
 //! leaf, so depending on it does not drag the solver stack into an unrelated
 //! test build. `gam-runtime` already owns the observability modules (`span`,
-//! `process_monitor`, `loop_progress`) and already depends on `log`.
+//! `loop_progress`) and already depends on `log`.
 //! `gam-test-support` re-exports it for consumers that use that path.
 //!
 //! Following the workspace convention for `test_support` modules, this is a
@@ -55,9 +55,6 @@ impl log::Log for StderrDiagnosticLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        // `record.args()` is formatted through `Display`, never `Debug`: the
-        // ban scanner rejects `{:?}` in `eprintln!`/`eprint!`, and a debug-format
-        // diagnostic is unreadable anyway.
         let mut stderr = std::io::stderr().lock();
         let written = writeln!(stderr, "[{}] {}", record.level(), record.args());
         // Flush per record: the diagnostics worth reading belong to runs that do

@@ -11,6 +11,7 @@
 
     fn learnable_sigma_test_family() -> LatentSurvivalFamily {
         LatentSurvivalFamily {
+            entry_at_origin: Array1::from_elem(2, false),
             event_target: array![1u8, 0u8],
             weights: array![1.0, 0.7],
             latent_sd_fixed: None,
@@ -46,6 +47,7 @@
             hazard_loading: HazardLoading::Full,
             event_code: 0,
             prior_weight: weight,
+            entry_at_origin: false,
             q_entry: -0.4,
             q_exit: 0.2,
             qdot_exit: 1.1,
@@ -95,6 +97,7 @@
             hazard_loading: HazardLoading::Full,
             event: 1,
             prior_weight: weight,
+            entry_at_origin: false,
             q_entry: -0.6,
             q_exit: 0.3,
             mu: -0.2,
@@ -181,6 +184,7 @@
 
     fn survival_stress_test_family(n: usize) -> LatentSurvivalFamily {
         LatentSurvivalFamily {
+            entry_at_origin: Array1::from_elem(n, false),
             event_target: Array1::from_iter((0..n).map(|i| if i % 3 == 0 { 1u8 } else { 0u8 })),
             weights: Array1::from_iter((0..n).map(|i| 0.55 + 0.03 * ((i % 7) as f64))),
             latent_sd_fixed: None,
@@ -334,20 +338,14 @@
                 name: (*name).to_string(),
                 design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::zeros((n, *p)))),
                 offset: Array1::zeros(n),
-                penalties: Vec::new(),
-                nullspace_dims: Vec::new(),
-                initial_log_lambdas: Array1::zeros(0),
-                initial_beta: None,
-                gauge_priority: 100,
-                jacobian_callback: None,
-                stacked_design: None,
-                stacked_offset: None,
+                ..ParameterBlockSpec::defaults()
             })
             .collect()
     }
 
     fn fixed_sigma_binary_test_family() -> LatentBinaryFamily {
         LatentBinaryFamily {
+            entry_at_origin: Array1::from_elem(2, false),
             event_target: array![1u8, 0u8],
             weights: array![1.0, 0.7],
             latent_sd: 0.35,
@@ -1593,7 +1591,6 @@
         let beta = survival_stress_test_joint_beta();
         let states = latent_survival_states_from_joint_beta(&family, &beta);
         let total = family.joint_slices().total;
-        assert!(family.joint_jeffreys_information_contracted_trace_hessian_available());
         // Signed and indefinite: callers fold gate and floor motion into W, so a
         // weight that happened to be PSD would not exercise the contract.
         let weight = Array2::from_shape_fn((total, total), |(i, j)| {
@@ -3222,6 +3219,50 @@
         }
     }
 
+    /// A row that enters at the origin is the row whose entry lies before any mass, whatever the
+    /// baseline has gathered at the small age that stands for the origin in the time basis.
+    #[test]
+    fn a_row_entering_at_the_origin_is_not_truncated() {
+        fn compare<F: LatentRowFamily>(origin: &F, truncated: &F, states: &[ParameterBlockState]) {
+            let mut before_any_mass = states.to_vec();
+            before_any_mass[0].eta.slice_mut(s![0..2]).fill(-700.0);
+            let rows = origin.rows_at(states).expect("rows at the origin");
+            let early_rows = truncated.rows_at(&before_any_mass).expect("rows of an early entry");
+            let ones = Array1::<f64>::ones(LATENT_SURVIVAL_PRIMARY_DIM);
+            for row in 0..2 {
+                let channels = |family: &F, at: &LatentPassRow<'_>| {
+                    let (value, gradient, information) = family.row_channels(at).expect("order two");
+                    let third = family.row_third(at, &ones).expect("third");
+                    let fourth = family.row_fourth(at, &ones, &ones).expect("fourth");
+                    let mut all = vec![value];
+                    all.extend(gradient.iter().chain(&information).chain(&third).chain(&fourth));
+                    all
+                };
+                let (at, early) = (rows(row).expect("row"), early_rows(row).expect("early row"));
+                let (found, expected) = (channels(origin, &at), channels(truncated, &early));
+                for (channel, (found, expected)) in found.iter().zip(&expected).enumerate() {
+                    assert!(
+                        (found - expected).abs() <= 1e-13 * expected.abs().max(1.0),
+                        "{} row {row}, channel {channel}: {found} against {expected}",
+                        F::LABEL
+                    );
+                }
+            }
+        }
+        let truncated = fixed_sigma_binary_test_family();
+        let mut origin = truncated.clone();
+        origin.entry_at_origin.fill(true);
+        let states = latent_binary_states_from_joint_beta(&origin, &array![0.15, 0.25, 0.1, -0.15]);
+        compare(&origin, &truncated, &states);
+
+        let truncated = learnable_sigma_test_family();
+        let mut origin = truncated.clone();
+        origin.entry_at_origin.fill(true);
+        let states =
+            latent_survival_states_from_joint_beta(&origin, &learnable_sigma_test_joint_beta());
+        compare(&origin, &truncated, &states);
+    }
+
     /// Entry at time zero (`q = −∞`) leaves the survival to exit untruncated.
     #[test]
     fn a_window_from_time_zero_is_the_survival_to_its_end() {
@@ -3371,6 +3412,7 @@
     fn full_loading_learned_sigma_family() -> LatentSurvivalFamily {
         let n = 4;
         LatentSurvivalFamily {
+            entry_at_origin: Array1::from_elem(n, false),
             event_target: array![1u8, 0u8, 1u8, 1u8],
             weights: array![1.0, 0.8, 1.0, 1.3],
             latent_sd_fixed: None,
@@ -3552,6 +3594,7 @@
     fn binary_baseline_chart_psi_terms_match_central_differences_2714() {
         let n = 4;
         let family = LatentBinaryFamily {
+            entry_at_origin: Array1::from_elem(n, false),
             event_target: array![1u8, 0u8, 1u8, 0u8],
             weights: array![1.0, 0.8, 1.1, 1.3],
             latent_sd: 0.4,
@@ -3686,6 +3729,7 @@
     fn loaded_vs_unloaded_learned_sigma_family() -> LatentSurvivalFamily {
         let n = 4;
         LatentSurvivalFamily {
+            entry_at_origin: Array1::from_elem(n, false),
             event_target: array![1u8, 0u8, LATENT_SURVIVAL_EVENT_INTERVAL, 1u8],
             weights: array![1.0, 0.8, 1.1, 1.3],
             latent_sd_fixed: None,
@@ -4054,6 +4098,7 @@
     fn binary_loaded_vs_unloaded_chart_psi_terms_match_central_differences_2714() {
         let n = 4;
         let family = LatentBinaryFamily {
+            entry_at_origin: Array1::from_elem(n, false),
             event_target: array![1u8, 0u8, 1u8, 0u8],
             weights: array![1.0, 0.8, 1.1, 1.3],
             latent_sd: 0.4,
@@ -4193,6 +4238,7 @@
     fn binary_baseline_chart_psi_pair_terms_match_central_differences_2677() {
         let n = 4;
         let family = LatentBinaryFamily {
+            entry_at_origin: Array1::from_elem(n, false),
             event_target: array![1u8, 0u8, 1u8, 0u8],
             weights: array![1.0, 0.8, 1.1, 1.3],
             latent_sd: 0.4,
@@ -4422,6 +4468,7 @@
                 0,
                 HazardLoading::Full,
                 latent_survival_event_type_for(event_code),
+                false,
                 -0.60,
                 0.10,
                 qdot_exit,

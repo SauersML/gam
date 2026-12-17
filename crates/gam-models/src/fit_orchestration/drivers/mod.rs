@@ -48,19 +48,11 @@ use gam_solve::mixture_link::{
 
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv};
 
-use gam_linalg::matrix::{DesignBlock, DesignMatrix, RandomEffectOperator, SymmetricMatrix};
-
-use gam_problem::LinearInequalityConstraints;
+use gam_linalg::matrix::{DesignBlock, DesignMatrix, SymmetricMatrix};
 
 use gam_problem::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, MixtureLinkState, ResponseFamily,
     SasLinkState, StandardLink,
-};
-
-use gam_terms::smooth::penalty_priors::realize_keyed_penalty_block_gamma_priors;
-
-use gam_terms::smooth::shape_constraints::{
-    linear_constraints_from_lower_bounds_global, merge_linear_constraints_global,
 };
 
 // Every `pub` item that `gam_terms::smooth` exposes (the `term_specs.rs`
@@ -117,19 +109,11 @@ include!("constant_curvature_profile.rs");
 // shape as the κ profile above, and kept out of the driver file for the same
 // reason.
 include!("measure_jet_range_seed.rs");
-// #1063/#2672: the per-term smooth likelihood-ratio test — the constrained
-// refit, the Lawley Bartlett factor and the null law the statistic is scored
-// against. A self-contained inference subsystem that only ever consumed the
-// driver's fit; same reason as the three above.
-include!("smooth_term_lr.rs");
 // #2774: the per-smooth basis-adequacy report — the enrichment each smooth is
-// tested against, and the fit-time advisory a failing term produces. Same shape
-// as the LR test above: a self-contained inference subsystem over the driver's
-// fit, kept out of the driver file for the same reason.
+// tested against, and the fit-time advisory a failing term produces. A
+// self-contained inference subsystem over the driver's fit, kept out of the
+// driver file for the same reason.
 include!("basis_adequacy.rs");
-// The per-term random-effect variance-component test. Reads the same retained
-// IRLS row state as the basis-adequacy report above.
-include!("random_effect_test.rs");
 
 #[cfg(test)]
 mod test_support {

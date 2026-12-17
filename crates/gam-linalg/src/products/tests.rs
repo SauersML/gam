@@ -228,23 +228,6 @@ fn fast_av_large_matches_ndarray_dot() {
     );
 }
 
-#[test]
-fn standard_fma_av_matches_ndarray_dot() {
-    let n = 73usize;
-    let p = 257usize;
-    let a = Array2::from_shape_fn((n, p), |(i, j)| {
-        ((i + 3 * j + 1) as f64).sin() / (j + 1) as f64
-    });
-    let v = Array1::from_shape_fn(p, |j| ((2 * j + 1) as f64).cos());
-    let want = a.dot(&v);
-    let mut got = Array1::<f64>::zeros(n);
-    av_into(a.view(), v.view(), got.view_mut(), fused_dot);
-    assert!(
-        max_abs_diff_1d(&got, &want) < 1e-12,
-        "standard-FMA matrix-vector product mismatch"
-    );
-}
-
 /// `fast_atv(A, v)` = A^T * v for small matrices (ndarray path).
 #[test]
 fn fast_atv_small_matches_ndarray_dot() {
@@ -425,11 +408,11 @@ fn fma_avx2_kernel_variants_are_bit_identical_to_the_baseline_bodies() {
     for seed in 0..64u64 {
         let len = 200 + (seed as usize % 57);
         let (a, b) = ill_conditioned_pair(len, 0x9E37_79B9 ^ seed.wrapping_mul(2654435761));
-        let baseline = [compensated_dot_body(&a, &b), fused_dot_body(&a, &b)];
-        // SAFETY: the assertion above established the CPU features these
-        // variants enable.
-        let variant = unsafe { [compensated_dot_fma_avx2(&a, &b), fused_dot_fma_avx2(&a, &b)] };
-        assert_eq!(variant.map(f64::to_bits), baseline.map(f64::to_bits), "dot seed={seed}");
+        let baseline = compensated_dot_body(&a, &b);
+        // SAFETY: the assertion above established the CPU features this
+        // variant enables.
+        let variant = unsafe { compensated_dot_fma_avx2(&a, &b) };
+        assert_eq!(variant.to_bits(), baseline.to_bits(), "dot seed={seed}");
         // Xᵀv block partial: `len` rows of width 7 (a remainder-bearing
         // width), and the axpy over the same data.
         let p = 7;

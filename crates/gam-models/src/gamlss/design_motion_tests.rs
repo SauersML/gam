@@ -395,14 +395,7 @@ fn spec(design: &Array2<f64>) -> ParameterBlockSpec {
         name: "block".to_string(),
         design: dense(design.slice(s![..N, ..]).to_owned()),
         offset: Array1::zeros(N),
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -553,6 +546,7 @@ fn mean_wiggle(link: StandardLink, weights: Array1<f64>) -> BinomialMeanWiggleFa
         link_kind: InverseLink::Standard(link),
         warp: CentredWarp::new(&wiggle_knots(), 3).expect("warp"),
         policy: gam_runtime::resource::ResourcePolicy::default_library(),
+        straight: false,
     }
 }
 
@@ -584,9 +578,11 @@ fn mean_wiggle_design_motion_matches_differences_932() {
 }
 
 /// The criterion of a fit whose length scales move the mean design, in two
-/// smoothing parameters and two ψ (#3201).
+/// smoothing parameters and two ψ (#3201). Its determinant leaves out the
+/// bending of the warped index, which the response of the mode keeps (#2748).
+/// The looser warp lies on the bound that keeps the link from falling.
 #[test]
-fn the_outer_hessian_matches_differences_of_its_gradient_3201() {
+fn the_outer_derivatives_match_differences_3201() {
     let mean = MovingBlock::new(PT, 2, 0.4);
     let basis = warp_basis(&mean.base);
     let family = mean_wiggle(StandardLink::Probit, case_weights());
@@ -624,25 +620,37 @@ fn the_outer_hessian_matches_differences_of_its_gradient_3201() {
         assert!(point.inner_converged, "the inner mode did not converge at {theta}");
         point
     };
-    let theta = Array1::from_vec(vec![-0.7, -1.2, 0.0, 0.0]);
-    let hessian = evaluate(&theta, EvalMode::ValueGradientHessian)
-        .outer_hessian
-        .materialize_dense()
-        .expect("outer Hessian")
-        .expect("the criterion has an exact Hessian");
-    let differences = |k: usize| {
-        richardson(|h| {
+    let bound = family.warp.never_falling();
+    for (warp_strength, on_the_bound) in [(5.0, false), (-1.2, true)] {
+        let theta = Array1::from_vec(vec![-0.7, warp_strength, 0.0, 0.0]);
+        let point = evaluate(&theta, EvalMode::ValueGradientHessian);
+        let warp = point.warm_start.block_beta_view(1).expect("the warp's coefficients");
+        let room = (bound.a.dot(&warp) - &bound.b).fold(f64::INFINITY, |least, &room| least.min(room));
+        eprintln!("warp strength {warp_strength}: least room {room:.3e}");
+        assert_eq!(room < 1e-6, on_the_bound, "least room {room:.3e} at {theta}");
+        let hessian = point
+            .outer_hessian
+            .materialize_dense()
+            .expect("outer Hessian")
+            .expect("the criterion has an exact Hessian");
+        let along = |k: usize, h: f64, mode: EvalMode| {
             let mut moved = theta.clone();
             moved[k] += h;
-            column(&evaluate(&moved, EvalMode::ValueAndGradient).gradient)
-        })
-    };
-    let mut want = Array2::<f64>::zeros((theta.len(), theta.len()));
-    for k in 0..theta.len() {
-        want.column_mut(k).assign(&differences(k).column(0));
+            evaluate(&moved, mode)
+        };
+        let mut slopes = Array2::<f64>::zeros((theta.len(), 1));
+        let mut curvatures = Array2::<f64>::zeros(hessian.dim());
+        for k in 0..theta.len() {
+            let slope = richardson(|h| scalar(along(k, h, EvalMode::ValueOnly).objective));
+            slopes[[k, 0]] = slope[[0, 0]];
+            let curvature =
+                richardson(|h| column(&along(k, h, EvalMode::ValueAndGradient).gradient));
+            curvatures.column_mut(k).assign(&curvature.column(0));
+        }
+        eprintln!("outer Hessian\n{hessian:.8}\ndifferences of the gradient\n{curvatures:.8}");
+        assert_close(&column(&point.gradient), &slopes, 1e-6, "outer gradient");
+        assert_close(&hessian, &curvatures, 1e-6, "outer Hessian");
     }
-    eprintln!("outer Hessian\n{hessian:.8}\ndifferences of the gradient\n{want:.8}");
-    assert_close(&hessian, &want, 1e-6, "outer Hessian");
 }
 
 /// Two ψ move the location design and one moves the log-σ design. Blocks that

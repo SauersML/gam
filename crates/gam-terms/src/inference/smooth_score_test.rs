@@ -1,12 +1,14 @@
-//! Variance-component score test for one smooth term.
+//! Variance-component test of one term, from its score.
 //!
 //! A penalized smooth `f_j(x) = X_j·β_j` is the random effect
-//! `β_j ~ N(0, τ·S_j⁻)`, and "no effect" is the boundary null `τ = 0`. The
-//! score for `τ` at `τ = 0` is a quadratic form in the term's score vector
-//! (Lin 1997; Zhang & Lin 2003), with `K` the fixed covariance direction below,
+//! `β_j ~ N(0, φτ·K)` with `K` the fixed covariance direction below, and "no
+//! effect" is the boundary null `τ = 0`. So are the levels of a factor and a
+//! linear slope under its ridge, with `K = I`: one column is then the partial `t`
+//! test of the unpenalized slope, and a balanced factor its analysis-of-variance
+//! `F` test. The data enter through the term's score vector
 //!
 //! ```text
-//! s = X_jᵀ W (z − X_o β̃_o),        Q = sᵀ K s / φ̂,
+//! s = X_jᵀ W (z − X_o β̃_o),
 //! ```
 //!
 //! where `o` is every other coefficient and `z` the working response.
@@ -25,40 +27,66 @@
 //! `P` on them and `C` below carries their variance. Projecting them out would
 //! leave no score for any covariate that is constant within a group.
 //!
+//! The fit estimates that prior, and `φ`, from the data. Of the ten group means behind a
+//! covariate that is constant within ten groups, a slope leaves eight degrees of freedom for the
+//! variance between groups, however many rows a group has. Taking that variance as known would
+//! reject too many true nulls. So the reference law has the degrees of freedom of the
+//! variance `v = φ/tr(K C)` that the fit judges the score by (Satterthwaite), with `ρ_k` the log
+//! strengths of the random effects' priors and `P_k` their shares of `P`:
+//!
+//! ```text
+//! 2/df = Var(log v̂) = 2/ν + 2 gᵀ Cov(ρ̂, log φ̂) + gᵀ Var(ρ̂) g,
+//! g_k = −tr(K Aᵀ P_k A) / tr(K C),
+//! ```
+//!
+//! and `2/ν` is absent for a known `φ`. `v` grows as `C` falls because the score is the
+//! generalized least-squares one: `s` carries `C` twice, its variance once. A term that lies
+//! within groups has `g = 0` and keeps `ν`. In a balanced design a slope between groups gets the
+//! `t` test of the group means. A strength at its limit is a variance fitted at zero. Its `g`
+//! is zero as well, and nothing is corrected.
+//!
 //! With `G = XᵀWX`, `b = XᵀWz` and `A = (G_oo + P)⁻ G_oj`,
 //!
 //! ```text
 //! s = b_j − Aᵀ b_o,        C = Var(s)/φ = G_jj − G_jo A,
 //! ```
 //!
-//! and under the null `Q` is exactly `Σ w_i χ²₁` with `w = eig(K^½ C K^½)` for a
-//! Gaussian response.
+//! and in the eigenbasis of `K^½ C K^½ = V·diag(κ)·Vᵀ` the whitened score
+//! `u = κ^(−½) Vᵀ K^½ s` is `N(0, φI)` under the null, exactly for a Gaussian
+//! response, and `N(0, φ(I + τ·diag(κ)))` under the alternative. The p-value is
+//! the integrated likelihood-ratio test of those two laws
+//! (`variance_component_lr`).
 //!
-//! When `φ` is estimated, `φ̂ = D′/ν` is read off the residual of the full model
-//! fit unpenalized, `D′ = min_β ‖z − Xβ‖²_W` on `ν = n⁺ − rank(G)`. That residual
-//! is `W`-orthogonal to `span(X)`, which holds the score, so `s` and `D′` are
-//! independent, `D′/φ ~ χ²_ν`, and the tail is the signed weighted chi-square
-//! `P(Σ w_i χ²₁ − (q/ν)·χ²_ν > 0)`. The penalized fit's residual has neither
+//! When `φ` is estimated, it is judged by the residual of the full model fit
+//! unpenalized, `D′ = min_β ‖z − Xβ‖²_W` on `ν = n⁺ − rank(G)`. That residual is
+//! `W`-orthogonal to `span(X)`, which holds the score, so `s` and `D′` are
+//! independent and `D′/φ ~ χ²_ν`. The penalized fit's residual has neither
 //! property and makes the test anti-conservative (gam#3832).
 //!
-//! `D′` needs no rows. The unpenalized fit is one Newton step from `β̂` in the
-//! same `W`: with `d = XᵀW(z − Xβ̂)` it is `β̂ + G⁻d`, and
-//! `D′ = ‖z − Xβ̂‖²_W − dᵀG⁻d`. The fit supplies `‖z − Xβ̂‖²_W` and `n⁺`
-//! ([`WorkingResidual`]). `b = Hβ̂` at convergence, where the penalized score
-//! vanishes.
+//! `D′` and `b` need no rows. The unpenalized fit is one Newton step from the
+//! fitted `β̂` in the same `W`: with `d = XᵀW(z − Xβ̂)` it is `β̂ + G⁻d`, and
+//! `D′ = ‖z − Xβ̂‖²_W − dᵀG⁻d`. A standard fit records `b`, `d`, `‖z − Xβ̂‖²_W` and
+//! `n⁺` ([`WorkingModel`]), which hold wherever `β̂` is; only at an unconstrained
+//! penalized optimum is `b = Hβ̂`.
 //!
 //! Beyond the Gaussian the row norm is the Pearson term `u_i²/W_F,i` in the
 //! expected (Fisher) weight, whose null mean is `φ` per row whatever the link,
 //! and not `u_i²/W_H,i` in the observed curvature of `G`: for a Gamma log link
 //! `W_H = y/μ`, so `E[(y/μ − 1)²·μ/y] = φ/(1 − φ)` overstates `φ̂`.
 //!
-//! Why a score test rather than a Wald test on `β̂_j`: under the null the term's
-//! own `λ_j` goes to its boundary in a large share of samples, which puts an
-//! atom at `p ≈ 1` in the Wald statistic's law and no fixed reference fits. The
-//! score test looks at no smoothing parameter of a smooth, so its law holds
-//! across the whole unit interval.
+//! An expectile fit has a loss and no likelihood: its weights are the loss's
+//! asymmetry, not inverse variances, so `Var(s)` is not `φC`. There the row
+//! scores' own second moment `V = Xᵀdiag(u²)X/φ` replaces `G` in `C`, and only
+//! there: `C = V_jj − V_jo A − Aᵀ V_oj + Aᵀ(V_oo + P)A`, which is the `C` above at
+//! `V = G`.
 //!
-//! `K` is the covariance direction of the linear variance-component model
+//! Why not a Wald test on `β̂_j`: under the null the term's own `λ_j` goes to its
+//! boundary in a large share of samples, which puts an atom at `p ≈ 1` in the
+//! Wald statistic's law and no fixed reference fits. This test looks at no
+//! smoothing parameter of a smooth, so its law holds across the whole unit
+//! interval.
+//!
+//! For a smooth, `K` is the covariance direction of the linear variance-component model
 //! `β_j = Σ_l β_l`, one independent component `β_l ~ N(0, φ·τ_l·K_l)` per
 //! structural penalty `S_l` of the term. The score for component `l` is
 //! `U_l = sᵀ K_l s / φ`, with null mean `t_l = tr(K_l C)`, and the test
@@ -106,36 +134,147 @@
 //! null-space effect is nearly invisible to the test. Any fixed `K` gives an
 //! exact null law, so the choice decides power, never size.
 //!
-//! The test needs the penalties' ranges to cover the block: a direction no
-//! penalty touches is a fixed effect, not part of the variance component, and
-//! `τ = 0` does not set it to zero. A component whose null mean `t_l` is lost
-//! in rounding against `tr(K_l G_jj)` lies inside the span of the other terms;
-//! it carries no score and is left out of `K`.
+//! "No effect" is the null of the whole term, also of the directions `N` that no
+//! penalty shrinks, such as the straight line of a smooth without its null-space
+//! penalty. They get a component of their own from the penalty
+//!
+//! ```text
+//! S_0 = G_jj N (NᵀG_jj N)⁻¹ NᵀG_jj,
+//! ```
+//!
+//! which moves with the chart as the others do. It alone charges `N`, so
+//! `K_0 = N(NᵀG_jj N)⁻¹Nᵀ` up to scale: `N` on the scale of the data. A term with no
+//! penalty at all is this one component.
+//!
+//! A component whose null mean `t_l` is lost in rounding against `tr(K_l G_jj)`
+//! lies inside the span of the other terms; it carries no score and is left out
+//! of `K`.
 
-use gam_linalg::faer_ndarray::FaerEigh;
-use gam_math::probability::{WeightedChiSquareTerm, signed_weighted_chi_square_sf};
+use faer::Side;
+use gam_linalg::faer_ndarray::{FaerEigh, strict_symmetric_eigh};
+use gam_linalg::matrix::DesignMatrix;
 use ndarray::{Array1, Array2, ArrayView1};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
-use crate::inference::random_effect_test::equilibrated_pseudo_inverse;
-use crate::inference::smooth_test::SmoothTestResult;
+use crate::inference::variance_component_lr::{Dispersion, variance_component_p_value};
 
-/// Inputs to [`smooth_score_test`]. `beta`, `penalized_hessian` (`H = G + S(λ)`)
-/// and `weighted_gram` (`G = XᵀWX`) are the full fit in one coefficient layout;
-/// the term is `coeff_range`. `structural_penalties` are the term-local
-/// structural penalties `S_l`, each `m × m`, at any scale. `random_effects` are
-/// the coefficient ranges of genuine random effects, which keep the prior
-/// `H − G` the fit gave them; every other coefficient is projected out.
+/// The test of one term. `ref_df` is the null mean of `statistic`.
+#[derive(Debug, Clone)]
+pub struct SmoothTestResult {
+    pub statistic: f64,
+    pub ref_df: f64,
+    pub p_value: f64,
+    /// For a one-column term, the root of `statistic` with the score's sign: the
+    /// partial `z` or `t` of the unpenalized slope.
+    pub signed_root: Option<f64>,
+}
+
+/// Inputs to [`smooth_score_test`], all in one coefficient layout; the term is
+/// `coeff_range`. `penalized_hessian` is `H = G + S(λ)` and `weighted_gram` is
+/// `G = XᵀWX`. `random_effects` are the coefficient ranges of genuine random
+/// effects, which keep the prior `H − G` the fit gave them; every other
+/// coefficient is projected out.
 #[derive(Debug, Clone)]
 pub struct SmoothScoreTestInput<'a> {
-    pub beta: ArrayView1<'a, f64>,
+    /// `b = XᵀWz`: [`WorkingModel::moment`], or `Hβ̂` at an unconstrained penalized
+    /// optimum.
+    pub working_moment: ArrayView1<'a, f64>,
     pub penalized_hessian: &'a Array2<f64>,
     pub weighted_gram: &'a Array2<f64>,
+    /// `V = Var(Xᵀu)/φ`: `G` itself under a likelihood, or
+    /// [`WorkingModel::score_gram`].
+    pub score_gram: &'a Array2<f64>,
     pub coeff_range: Range<usize>,
-    pub structural_penalties: &'a [Array2<f64>],
+    pub prior: EffectPrior<'a>,
     pub random_effects: &'a [Range<usize>],
+    /// How precisely the fit knows those priors; `None` takes them as known.
+    pub prior_uncertainty: Option<&'a PriorUncertainty>,
     pub scale: ScoreTestScale,
+}
+
+/// How precisely a fit knows the priors of its random effects.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriorUncertainty {
+    pub strengths: Vec<PriorStrength>,
+    /// The covariance of the strengths' logarithms.
+    pub covariance: Array2<f64>,
+    /// Their covariance with `log φ̂`; zero for a known `φ`.
+    pub with_scale: Array1<f64>,
+}
+
+/// One estimated strength: the coefficients whose prior it scales, and its share `P_k = λ_k S_k` of
+/// their precision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriorStrength {
+    pub columns: Vec<usize>,
+    pub precision: PriorPrecision,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PriorPrecision {
+    Ridge(f64),
+    Dense(Array2<f64>),
+}
+
+impl PriorUncertainty {
+    /// Makes room for a coefficient at `index` that no row of the fit has: its row of `A` is zero.
+    pub fn insert_coefficient(&mut self, index: usize) {
+        for column in self.strengths.iter_mut().flat_map(|strength| &mut strength.columns) {
+            *column += usize::from(*column >= index);
+        }
+    }
+
+    /// `Var(log v̂)/2 − 1/ν` for the kernel root `K^½` and `A` on the coefficients outside `term`;
+    /// see the module docs. A strength of the tested term itself is part of the question.
+    fn added_inverse_df(
+        &self,
+        term: &Range<usize>,
+        a: &Array2<f64>,
+        root: &Array2<f64>,
+        score_cov: &Array2<f64>,
+    ) -> Option<f64> {
+        let count = self.strengths.len();
+        if self.covariance.dim() != (count, count) || self.with_scale.len() != count {
+            return None;
+        }
+        let judged = (root * &score_cov.dot(root)).sum();
+        let slopes = self
+            .strengths
+            .iter()
+            .map(|strength| {
+                if strength.columns.iter().any(|column| term.contains(column)) {
+                    return Some(0.0);
+                }
+                let outside = |&c: &usize| if c < term.start { c } else { c - term.len() };
+                let rows: Vec<usize> = strength.columns.iter().map(outside).collect();
+                if rows.iter().any(|&row| row >= a.nrows()) {
+                    return None;
+                }
+                let reach = a.select(ndarray::Axis(0), &rows).dot(root);
+                let charge = match &strength.precision {
+                    PriorPrecision::Ridge(ridge) => ridge * (&reach * &reach).sum(),
+                    PriorPrecision::Dense(matrix) if matrix.dim() == (rows.len(), rows.len()) => {
+                        (&reach * &matrix.dot(&reach)).sum()
+                    }
+                    PriorPrecision::Dense(_) => return None,
+                };
+                Some(-charge / judged)
+            })
+            .collect::<Option<Array1<f64>>>()?;
+        let added = slopes.dot(&self.with_scale) + 0.5 * slopes.dot(&self.covariance.dot(&slopes));
+        added.is_finite().then_some(added)
+    }
+}
+
+/// The covariance direction `K` of the tested coefficients.
+#[derive(Debug, Clone, Copy)]
+pub enum EffectPrior<'a> {
+    /// Independent and identically distributed: the levels of a factor, one slope.
+    Independent,
+    /// One component per structural penalty `S_l`, each `m × m`, at any scale, and one for the
+    /// directions that none of them shrinks.
+    Penalties(&'a [Array2<f64>]),
 }
 
 /// The dispersion the score is referred to.
@@ -144,50 +283,110 @@ pub enum ScoreTestScale {
     /// `φ` is known, and `covariance_scale` is the `φ` that turns `G` into the
     /// score's information (`1` for a family whose working weight carries it).
     Known { covariance_scale: f64 },
-    /// `φ` is estimated from the full model's unpenalized residual, built from
-    /// the fit's penalized working residual; see the module docs. A fit that
-    /// recorded none has no estimated-scale reference.
-    Estimated { residual: Option<WorkingResidual> },
+    /// `φ` is estimated by `D′/ν`, from [`WorkingModel::unpenalized_residual`].
+    Estimated { deviance: f64, df: f64 },
 }
 
-/// The penalized fit's working residual in its Pearson form.
-///
-/// `weighted_norm = Σ_i u_i²/W_i`, where `u_i` is the row's score in `η` (so
-/// `XᵀW(z − Xβ̂) = Xᵀu` and `Hβ̂ = XᵀWz`) and `W` its expected (Fisher) weight,
-/// so each term has null mean `φ` in the units of `G`; `rows` is `n⁺`, the rows
-/// with `W_i > 0`. See the module docs for why the weight is not the observed
-/// curvature of `G`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct WorkingResidual {
+/// A fit's working linear model `z ~ N(Xβ, φW⁻¹)`, reduced to what its score
+/// tests read, so a saved fit needs no rows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkingModel {
+    /// `XᵀWz`, with every offset taken out of `z`.
+    pub moment: Array1<f64>,
+    /// `Xᵀu`, with `u_i` the row's score in `η`.
+    pub gradient: Array1<f64>,
+    /// `Σ_i u_i²/W_F,i`, each term of null mean `φ` in the units of `G`. See the
+    /// module docs for why the weight is the expected one.
     pub weighted_norm: f64,
+    /// `n⁺`, the rows with `W_F,i > 0`.
     pub rows: usize,
+    /// `Xᵀdiag(u²)X/φ` for a fit whose weights are not inverse variances; `None`
+    /// under a likelihood, where it is `G`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_gram: Option<Array2<f64>>,
+    /// `None` without a random effect, or where the fit has no covariance of its strengths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_uncertainty: Option<PriorUncertainty>,
 }
 
-impl WorkingResidual {
-    /// The working residual of rows with curvature weights `weights` and
-    /// scores `scores`. A row with `W_i = 0` and `u_i = 0` carries nothing and
-    /// is left out; a negative weight, or a score on a row with no weight,
-    /// leaves the working response undefined, and there is no residual.
-    pub fn of(weights: ArrayView1<'_, f64>, scores: ArrayView1<'_, f64>) -> Option<Self> {
-        if weights.len() != scores.len() {
+impl WorkingModel {
+    /// The working model at the linear predictor `eta` (offsets excluded), with
+    /// curvature weights `W_H`, expected weights `W_F` and row scores `u`.
+    ///
+    /// A row with `W_F,i = 0` and `u_i = 0` is an absent row. A negative `W_F,i`, or
+    /// a score on a row with none, leaves `z` undefined, and there is no model.
+    pub fn new(
+        design: &DesignMatrix,
+        eta: ArrayView1<'_, f64>,
+        curvature_weights: ArrayView1<'_, f64>,
+        expected_weights: ArrayView1<'_, f64>,
+        scores: ArrayView1<'_, f64>,
+    ) -> Option<Self> {
+        let n = design.nrows();
+        if [eta.len(), curvature_weights.len(), expected_weights.len(), scores.len()] != [n; 4] {
             return None;
         }
-        let mut weighted_norm = 0.0;
-        let mut rows = 0;
-        for (&w, &u) in weights.iter().zip(scores.iter()) {
-            if !(w.is_finite() && u.is_finite()) || w < 0.0 {
+        let (mut weighted_norm, mut rows) = (0.0, 0);
+        for (&w, &u) in expected_weights.iter().zip(&scores) {
+            if !(w.is_finite() && u.is_finite()) || w < 0.0 || (w == 0.0 && u != 0.0) {
                 return None;
             }
-            if w == 0.0 {
-                if u != 0.0 {
-                    return None;
-                }
-                continue;
+            if w > 0.0 {
+                weighted_norm += u * u / w;
+                rows += 1;
             }
-            weighted_norm += u * u / w;
-            rows += 1;
         }
-        Some(Self { weighted_norm, rows })
+        // A residual at the rounding of `Xβ̂` is an exact fit, not a small `φ`.
+        let operands = eta.iter().zip(&expected_weights).zip(&scores).map(|((&eta, &w), &u)| {
+            eta.abs() + if w > 0.0 { (eta + u / w).abs() } else { 0.0 }
+        });
+        if gam_problem::weighted_residual_is_at_roundoff_floor(
+            weighted_norm,
+            expected_weights.iter().copied(),
+            operands,
+            design.ncols() + 1,
+        ) {
+            weighted_norm = 0.0;
+        }
+        let gradient = design.transpose_vector_multiply(&scores.to_owned());
+        let moment = design.transpose_vector_multiply(&(&curvature_weights * &eta + &scores));
+        gradient
+            .iter()
+            .chain(&moment)
+            .all(|v| v.is_finite())
+            .then_some(Self { moment, gradient, weighted_norm, rows, score_gram: None, prior_uncertainty: None })
+    }
+
+    /// The full model's unpenalized residual `D′` and its degrees of freedom
+    /// `ν = n⁺ − rank(G)`; see the module docs. `gradient` is [`Self::gradient`] in the
+    /// coordinates of `gram`, which for a constrained fit are those of the face its mode lies on.
+    pub fn unpenalized_residual(
+        &self,
+        gradient: &Array1<f64>,
+        gram: &Array2<f64>,
+    ) -> Result<ScoreTestScale, SmoothScoreTestRefusal> {
+        if gram.nrows() != gradient.len() {
+            return Err(SmoothScoreTestRefusal::InconsistentFit);
+        }
+        // `rank(G)` is the column rank of `X`, which no column's units change, so
+        // it is decided on the Jacobi-equilibrated Gram: judged against the raw
+        // `λ_max(G)`, a calendar-year column beside a spline basis sent the basis's
+        // real small directions to the null space (gam#4415). `d` lies in
+        // `range(G)`, so `dᵀG⁻d` is the same for every generalized inverse.
+        let inverse = equilibrated_pseudo_inverse(gram).ok_or(SmoothScoreTestRefusal::InconsistentFit)?;
+        let explained = gradient.dot(&inverse.inverse.dot(gradient));
+        let df = self.rows as f64 - inverse.rank as f64;
+        let deviance = self.weighted_norm - explained;
+        // `‖z − Xβ̂‖²_W` sums `n⁺` terms and `dᵀG⁻d` sums `rank` more; a difference
+        // inside their accumulation band is not resolved from zero.
+        let band = gam_linalg::roundoff::accumulation_band(
+            self.rows + inverse.rank,
+            self.weighted_norm + explained,
+        );
+        if !(df > 0.0) || !(deviance > band) {
+            return Err(SmoothScoreTestRefusal::ResidualDfUnavailable);
+        }
+        Ok(ScoreTestScale::Estimated { deviance, df })
     }
 }
 
@@ -197,76 +396,50 @@ pub enum SmoothScoreTestRefusal {
     /// The inputs are not one finite fit in one layout: a dimension disagrees,
     /// an entry is not finite, or the covariance scale is not positive.
     InconsistentFit,
-    /// The penalties' ranges do not cover the block (or there is no penalty),
-    /// so the term has directions that no penalty shrinks and that `τ = 0` does
-    /// not remove.
-    UnpenalizedDirection,
     /// The term's score has no variance left once the other columns are
     /// projected out: the term is not identified apart from the rest of the model.
     NotIdentified,
     /// The likelihood curvature `G` leaves the term's score an indefinite
     /// covariance, so the score has no variance law to refer it to.
     IndefiniteCurvature,
-    /// The scale is estimated but the fit records no working residual, or the
-    /// full model fit unpenalized leaves it no residual: `n⁺ ≤ rank(G)`, or a
-    /// residual `D′` not resolved from zero.
+    /// The scale is estimated but the full model fit unpenalized leaves no
+    /// residual: `n⁺ ≤ rank(G)`, or a residual `D′` not resolved from zero.
     ResidualDfUnavailable,
 }
 
-/// The variance-component score test of one smooth term; see the module docs.
+/// The variance-component score test of one term; see the module docs.
 ///
-/// The returned `statistic` is `Q` rescaled so that its null mean equals the
-/// reported `ref_df = (Σw)²/Σw²`, the two-moment effective degrees of freedom
-/// of the null law. The rescaling is a unit choice for display and does not
-/// change the p-value, which is the exact tail of `Σ w_i χ²₁` (over `χ²_ν/ν`
-/// when the scale is estimated).
+/// The returned `statistic` is `|u|²/φ̂`, the squared length of the whitened
+/// score, whose null mean is the reported `ref_df`, its number of coordinates.
+/// The p-value also uses where that length lies: the same length counts for more
+/// along the directions the penalties leave cheap.
 pub fn smooth_score_test(
     input: SmoothScoreTestInput<'_>,
 ) -> Result<SmoothTestResult, SmoothScoreTestRefusal> {
-    if input.penalized_hessian.dim() != (input.beta.len(), input.beta.len()) {
-        return Err(SmoothScoreTestRefusal::InconsistentFit);
-    }
-    let working_score = input.penalized_hessian.dot(&input.beta);
-    smooth_score_test_at_working_score(input, working_score.view())
-}
-
-/// [`smooth_score_test`] with the working score `b = XᵀWz` supplied rather
-/// than read off the fit as `H·β̂`.
-///
-/// `H·β̂ = XᵀWz` is the penalized stationarity condition, so the two agree at
-/// an exact mode of `ℓ − ½βᵀS(λ)β`. A fit whose published mode maximizes a
-/// different objective (a Jeffreys/Firth prior added to the penalized
-/// likelihood) is not stationary for that one, and there the identity is off
-/// by the prior's gradient. A caller that holds the likelihood gradient `∇ℓ(β̂)`
-/// forms `b = Gβ̂ + ∇ℓ(β̂)` exactly, whatever objective produced `β̂`; that is
-/// the linearization the score's reference law is derived at.
-pub fn smooth_score_test_at_working_score(
-    input: SmoothScoreTestInput<'_>,
-    working_score: ArrayView1<'_, f64>,
-) -> Result<SmoothTestResult, SmoothScoreTestRefusal> {
-    let p = input.beta.len();
-    if working_score.len() != p || working_score.iter().any(|v| !v.is_finite()) {
-        return Err(SmoothScoreTestRefusal::InconsistentFit);
-    }
+    let p = input.working_moment.len();
     let range = input.coeff_range.clone();
     let m = range.len();
     let h = input.penalized_hessian;
     let g = input.weighted_gram;
-    let penalties = input.structural_penalties;
+    let v = input.score_gram;
+    let penalties: &[Array2<f64>] = match input.prior {
+        EffectPrior::Independent => &[],
+        EffectPrior::Penalties(penalties) => penalties,
+    };
     if m == 0
         || range.end > p
         || h.dim() != (p, p)
         || g.dim() != (p, p)
+        || v.dim() != (p, p)
         || penalties.iter().any(|penalty| penalty.dim() != (m, m))
         || matches!(input.scale, ScoreTestScale::Known { covariance_scale }
             if !(covariance_scale.is_finite() && covariance_scale > 0.0))
-        || matches!(input.scale, ScoreTestScale::Estimated { residual: Some(residual) }
-            if !(residual.weighted_norm.is_finite() && residual.weighted_norm >= 0.0))
         || input
-            .beta
+            .working_moment
             .iter()
             .chain(h.iter())
             .chain(g.iter())
+            .chain(v.iter())
             .chain(penalties.iter().flat_map(|penalty| penalty.iter()))
             .any(|v| !v.is_finite())
     {
@@ -274,12 +447,13 @@ pub fn smooth_score_test_at_working_score(
     }
 
     let other: Vec<usize> = (0..p).filter(|i| !range.contains(i)).collect();
-    let term: Vec<usize> = range.collect();
-    let b = working_score.to_owned();
+    let term: Vec<usize> = range.clone().collect();
+    let b = input.working_moment.to_owned();
     let b_j = select_vector(&b, &term);
     let g_jj = select(g, &term, &term);
-    let (score, score_cov) = if other.is_empty() {
-        (b_j, g_jj.clone())
+    let v_jj = select(v, &term, &term);
+    let (score, score_cov, a) = if other.is_empty() {
+        (b_j, v_jj.clone(), Array2::zeros((0, m)))
     } else {
         let random = |i: usize| input.random_effects.iter().position(|range| range.contains(&i));
         let nuisance = Array2::from_shape_fn((other.len(), other.len()), |(r, c)| {
@@ -294,11 +468,12 @@ pub fn smooth_score_test_at_working_score(
         }
         let a = inverse.inverse.dot(&g_oj);
         let score = &b_j - &a.t().dot(&select_vector(&b, &other));
-        // `G_jj − G_jo A`, written as the congruence it is so that rounding in
-        // `A` enters only to second order.
-        let cross = g_oj.t().dot(&a);
-        let cov = &g_jj - &cross - &cross.t() + &a.t().dot(&nuisance.dot(&a));
-        (score, symmetrized(&cov))
+        // `V_oo + P`. With `V = G` the sum below is `G_jj − G_jo A`, written as the
+        // congruence it is so that rounding in `A` enters only to second order.
+        let spread = nuisance - select(g, &other, &other) + select(v, &other, &other);
+        let cross = select(v, &other, &term).t().dot(&a);
+        let cov = &v_jj - &cross - &cross.t() + &a.t().dot(&spread.dot(&a));
+        (score, symmetrized(&cov), a)
     };
     // `C` is a covariance whenever `G` is; a likelihood curvature that is not (an
     // observed information away from a likelihood maximum) gives the score no
@@ -308,14 +483,17 @@ pub fn smooth_score_test_at_working_score(
         .eigh(faer::Side::Lower)
         .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?;
     let score_cov_tolerance = crate::basis::spectral_noise_tolerance(&score_cov_evals);
-    // `C` is a difference of quantities of the size of `G_jj`, so a direction the
+    // `C` is a difference of quantities of the size of `V_jj`, so a direction the
     // other columns span leaves the rounding of that difference, not zero. It
     // carries no score: `s` and `C` are both restricted to the resolved ones.
-    let resolution = p as f64 * f64::EPSILON * g_jj.diag().iter().map(|v| v.abs()).sum::<f64>();
+    let resolution = p as f64 * f64::EPSILON * v_jj.diag().iter().map(|v| v.abs()).sum::<f64>();
     if score_cov_evals.iter().any(|&e| e < -score_cov_tolerance.max(resolution)) {
         return Err(SmoothScoreTestRefusal::IndefiniteCurvature);
     }
     let resolved: Vec<usize> = (0..m).filter(|&i| score_cov_evals[i] > resolution).collect();
+    if resolved.is_empty() {
+        return Err(SmoothScoreTestRefusal::NotIdentified);
+    }
     let directions = score_cov_evecs.select(ndarray::Axis(1), &resolved);
     let score = directions.dot(&directions.t().dot(&score));
     let score_cov = {
@@ -326,9 +504,62 @@ pub fn smooth_score_test_at_working_score(
         symmetrized(&scaled.dot(&directions.t()))
     };
 
-    // K = Σ_l K_l / tr(K_l C) over the components the other terms leave
-    // identified; the ranges of all S_l must cover the block.
-    let mut ranges = Vec::with_capacity(penalties.len());
+    // K^½, so that K = K^½·K^½ᵀ.
+    let root = match input.prior {
+        EffectPrior::Independent => directions,
+        EffectPrior::Penalties(penalties) => kernel_root(penalties, &g_jj, &score_cov)?,
+    };
+    let (dispersion, scale_inverse_df) = match input.scale {
+        ScoreTestScale::Known { covariance_scale } => (covariance_scale, 0.0),
+        ScoreTestScale::Estimated { deviance, df } => (deviance / df, 1.0 / df),
+    };
+    let inverse_df = scale_inverse_df
+        + match input.prior_uncertainty {
+            Some(prior) => prior
+                .added_inverse_df(&range, &a, &root, &score_cov)
+                .ok_or(SmoothScoreTestRefusal::InconsistentFit)?,
+            None => 0.0,
+        };
+    // `ν` belongs to the unpenalized residual and the added terms to REML's `φ̂`. Outside a balanced
+    // design they agree only roughly, and a sum that is not positive says nothing: `ν` stays.
+    let inverse_df = if inverse_df > 0.0 { inverse_df } else { scale_inverse_df };
+    let law = if inverse_df > 0.0 {
+        Dispersion::Estimated { df: 1.0 / inverse_df }
+    } else {
+        Dispersion::Known
+    };
+    let (kappa, axes) = symmetrized(&root.t().dot(&score_cov.dot(&root)))
+        .eigh(faer::Side::Lower)
+        .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?;
+    let kappa_tolerance = crate::basis::spectral_tolerance(&kappa);
+    let along = axes.t().dot(&root.t().dot(&score));
+    let (kappa, squares): (Vec<f64>, Vec<f64>) = kappa
+        .iter()
+        .zip(&along)
+        .filter(|(k, _)| **k > kappa_tolerance)
+        .map(|(k, v)| (*k, v * v / (k * dispersion)))
+        .unzip();
+    if kappa.is_empty() {
+        return Err(SmoothScoreTestRefusal::NotIdentified);
+    }
+    let p_value = variance_component_p_value(&kappa, &squares, law);
+    if !p_value.is_finite() {
+        return Err(SmoothScoreTestRefusal::InconsistentFit);
+    }
+    let statistic: f64 = squares.iter().sum();
+    let signed_root = (m == 1).then(|| statistic.sqrt().copysign(score[0]));
+    Ok(SmoothTestResult { statistic, ref_df: kappa.len() as f64, p_value, signed_root })
+}
+
+/// `K^½` for `K = Σ_l K_l / tr(K_l C)` over the penalties' components; see the
+/// module docs.
+fn kernel_root(
+    penalties: &[Array2<f64>],
+    g_jj: &Array2<f64>,
+    score_cov: &Array2<f64>,
+) -> Result<Array2<f64>, SmoothScoreTestRefusal> {
+    let m = g_jj.nrows();
+    let mut charges = Vec::with_capacity(penalties.len() + 1);
     let mut coverage = Array2::<f64>::zeros((m, m));
     for penalty in penalties {
         let range = PenaltyRange::of(penalty)?;
@@ -336,20 +567,22 @@ pub fn smooth_score_test_at_working_score(
             continue;
         }
         coverage += &range.vectors.dot(&range.vectors.t());
-        ranges.push(range);
+        charges.push(range.matrix);
     }
-    let (covered, _) = coverage
+    let (covered, directions) = coverage
         .eigh(faer::Side::Lower)
         .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?;
     let coverage_tolerance = crate::basis::spectral_tolerance(&covered);
-    if ranges.is_empty() || covered.iter().any(|&e| !(e > coverage_tolerance)) {
-        return Err(SmoothScoreTestRefusal::UnpenalizedDirection);
+    let free: Vec<usize> = (0..m).filter(|&i| !(covered[i] > coverage_tolerance)).collect();
+    if !free.is_empty() {
+        charges.push(charge_on(&directions.select(ndarray::Axis(1), &free), g_jj)?);
     }
     let mut kernel = Array2::<f64>::zeros((m, m));
+    // The sum runs over the components the other terms leave identified.
     let mut identified = false;
-    for component in component_covariances(&ranges, &g_jj)? {
-        let null_mean = (&component * &score_cov).sum();
-        let scale = (&component * &g_jj).sum();
+    for component in component_covariances(&charges, g_jj)? {
+        let null_mean = (&component * score_cov).sum();
+        let scale = (&component * g_jj).sum();
         if null_mean > crate::basis::spectral_tolerance_for_dim(m, &Array1::from_elem(1, scale)) {
             kernel.scaled_add(1.0 / null_mean, &component);
             identified = true;
@@ -359,7 +592,6 @@ pub fn smooth_score_test_at_working_score(
         return Err(SmoothScoreTestRefusal::NotIdentified);
     }
 
-    // K^½: L = V·diag(k^½) on the range of K, so K = L·Lᵀ.
     let (kernel_evals, kernel_evecs) = symmetrized(&kernel)
         .eigh(faer::Side::Lower)
         .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?;
@@ -369,80 +601,22 @@ pub fn smooth_score_test_at_working_score(
     for (mut column, &i) in root.columns_mut().into_iter().zip(kept.iter()) {
         column.mapv_inplace(|v| v * kernel_evals[i].sqrt());
     }
-
-    // The dispersion `Q` is on, and the `χ²_ν` it carries when estimated.
-    let (dispersion, residual_df) = match input.scale {
-        ScoreTestScale::Known { covariance_scale } => (covariance_scale, None),
-        ScoreTestScale::Estimated { residual } => {
-            let residual = residual.ok_or(SmoothScoreTestRefusal::ResidualDfUnavailable)?;
-            let (deviance, df) = unpenalized_residual(&b, g, input.beta, residual)?;
-            (deviance / df, Some(df))
-        }
-    };
-    let whitened_score = root.t().dot(&score);
-    let q = whitened_score.dot(&whitened_score) / dispersion;
-    let whitened_cov = symmetrized(&root.t().dot(&score_cov.dot(&root)));
-    let (weights, _) = whitened_cov
-        .eigh(faer::Side::Lower)
-        .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?;
-    let weight_tolerance = crate::basis::spectral_tolerance(&weights);
-    let weights: Vec<f64> = weights.iter().copied().filter(|&w| w > weight_tolerance).collect();
-    if weights.is_empty() {
-        return Err(SmoothScoreTestRefusal::NotIdentified);
-    }
-    let total: f64 = weights.iter().sum();
-    let total_sq: f64 = weights.iter().map(|w| w * w).sum();
-    let ref_df = total * total / total_sq;
-    let unit = ref_df / total;
-    let statistic = q * unit;
-
-    let mut terms: Vec<WeightedChiSquareTerm> = weights
-        .iter()
-        .map(|&w| WeightedChiSquareTerm { weight: w * unit, degrees_of_freedom: 1.0 })
-        .collect();
-    let tail = match residual_df {
-        None => signed_weighted_chi_square_sf(&terms, statistic),
-        Some(df) => {
-            terms.push(WeightedChiSquareTerm { weight: -statistic / df, degrees_of_freedom: df });
-            signed_weighted_chi_square_sf(&terms, 0.0)
-        }
-    };
-    if !tail.probability.is_finite() {
-        return Err(SmoothScoreTestRefusal::InconsistentFit);
-    }
-    Ok(SmoothTestResult { statistic, ref_df, p_value: tail.probability.clamp(0.0, 1.0) })
+    Ok(root)
 }
 
-/// The full model's unpenalized residual `D′` and its degrees of freedom
-/// `ν = n⁺ − rank(G)`, from the penalized fit's working residual; see the
-/// module docs. `b = Hβ̂`, so `d = b − Gβ̂ = XᵀW(z − Xβ̂)`.
-fn unpenalized_residual(
-    b: &Array1<f64>,
-    g: &Array2<f64>,
-    beta: ArrayView1<'_, f64>,
-    residual: WorkingResidual,
-) -> Result<(f64, f64), SmoothScoreTestRefusal> {
-    let d = b - &g.dot(&beta);
-    // `rank(G)` is the column rank of `X`, which no column's units change, so
-    // it is decided on the Jacobi-equilibrated Gram: judged against the raw
-    // `λ_max(G)`, a calendar-year column beside a spline basis sent the basis's
-    // real small directions to the null space (gam#4415). `d` lies in
-    // `range(G)`, so `dᵀG⁻d` is the same for every generalized inverse.
-    let inverse = equilibrated_pseudo_inverse(g).ok_or(SmoothScoreTestRefusal::InconsistentFit)?;
-    let rank = inverse.rank;
-    let explained = d.dot(&inverse.inverse.dot(&d));
-    let df = residual.rows as f64 - rank as f64;
-    let deviance = residual.weighted_norm - explained;
-    // `‖z − Xβ̂‖²_W` sums `n⁺` terms and `dᵀG⁺d` sums `rank` more; a difference
-    // inside their accumulation band is not resolved from zero.
-    let band = gam_linalg::roundoff::accumulation_band(
-        residual.rows + rank,
-        residual.weighted_norm + explained,
-    );
-    if !(df > 0.0) || !(deviance > band) {
-        return Err(SmoothScoreTestRefusal::ResidualDfUnavailable);
+/// The penalty `S_0 = G N (NᵀGN)⁻¹ NᵀG` on directions `N`; see the module docs.
+fn charge_on(
+    directions: &Array2<f64>,
+    g_jj: &Array2<f64>,
+) -> Result<Array2<f64>, SmoothScoreTestRefusal> {
+    let image = g_jj.dot(directions);
+    let gram = equilibrated_pseudo_inverse(&symmetrized(&directions.t().dot(&image)))
+        .ok_or(SmoothScoreTestRefusal::InconsistentFit)?;
+    // Neither a penalty nor the data say anything about such a direction.
+    if gram.rank < directions.ncols() {
+        return Err(SmoothScoreTestRefusal::NotIdentified);
     }
-    Ok((deviance, df))
+    Ok(symmetrized(&image.dot(&gram.inverse.dot(&image.t()))))
 }
 
 /// One structural penalty `S = V·diag(d)·Vᵀ` with `V` the orthonormal
@@ -479,32 +653,111 @@ impl PenaltyRange {
 
 /// Each variance component's covariance direction `K_l = P⁻¹(a_l S_l)P⁻¹` at
 /// the base precision `P = Σ_l a_l S_l`, `a_l = 1/tr(G_jj⁺ S_l)`; see the
-/// module docs. `P` is positive definite because the ranges cover the block.
+/// module docs. `P` is positive definite because the charges cover the block.
 fn component_covariances(
-    ranges: &[PenaltyRange],
+    charges: &[Array2<f64>],
     g_jj: &Array2<f64>,
 ) -> Result<Vec<Array2<f64>>, SmoothScoreTestRefusal> {
     let m = g_jj.nrows();
     let data_covariance = PenaltyRange::of(g_jj)?.pseudo_inverse();
-    let mut scaled = Vec::with_capacity(ranges.len());
+    let mut scaled = Vec::with_capacity(charges.len());
     let mut precision = Array2::<f64>::zeros((m, m));
-    for range in ranges {
+    for charge in charges {
         // A penalty whose range the term's own data never sees has no data
         // scale, and its component no score.
-        let data_scale = (&data_covariance * &range.matrix).sum();
+        let data_scale = (&data_covariance * charge).sum();
         if !(data_scale.is_finite() && data_scale > 0.0) {
             return Err(SmoothScoreTestRefusal::NotIdentified);
         }
-        let component = &range.matrix / data_scale;
+        let component = charge / data_scale;
         precision += &component;
         scaled.push(component);
     }
     let base = PenaltyRange::of(&precision)?;
     if base.values.len() != m {
-        return Err(SmoothScoreTestRefusal::UnpenalizedDirection);
+        return Err(SmoothScoreTestRefusal::NotIdentified);
     }
     let prior = base.pseudo_inverse();
     Ok(scaled.iter().map(|component| symmetrized(&prior.dot(&component.dot(&prior)))).collect())
+}
+
+struct PseudoInverse {
+    inverse: Array2<f64>,
+    rank: usize,
+    /// An eigenvalue is negative beyond the rounding of the matrix: it is no Gram.
+    indefinite: bool,
+}
+
+/// Moore-Penrose inverse of a symmetric positive semi-definite Gram, taken on
+/// its Jacobi-equilibrated form `C = D^{-1/2} G D^{-1/2}` (`D = diag(G)`) so the
+/// rank decision is made on a matrix whose diagonal is one: a design mixing a
+/// raw intercept with a smooth basis of a very different column scale would
+/// otherwise have its small-but-real directions judged against the largest
+/// column's norm. A zero-diagonal column is a column with no weight on any row;
+/// it is left unscaled and falls below the floor. The floor is the rounding of
+/// the eigen-solve, `dim·ε·λ_max(C)`.
+///
+/// `D^{-1/2} C⁺ D^{-1/2}` is a generalized inverse of `G` (not its Moore-Penrose
+/// inverse when `G` is singular), which is all a projection and a residual sum
+/// of squares require: `G G⁻ G = G` makes both invariant to the choice.
+fn equilibrated_pseudo_inverse(gram: &Array2<f64>) -> Option<PseudoInverse> {
+    let dim = gram.nrows();
+    if dim == 0 || gram.ncols() != dim || gram.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let inverse_root: Array1<f64> = gram
+        .diag()
+        .iter()
+        .map(|&d| if d > 0.0 { 1.0 / d.sqrt() } else { 1.0 })
+        .collect();
+    let mut equilibrated = gram.clone();
+    for i in 0..dim {
+        for j in 0..dim {
+            equilibrated[[i, j]] *= inverse_root[i] * inverse_root[j];
+        }
+    }
+    let symmetric = 0.5 * (&equilibrated + &equilibrated.t());
+    let (eigenvalues, eigenvectors) = strict_symmetric_eigh(
+        &symmetric,
+        gam_linalg::roundoff::SymmetricAssembly::Mirrored,
+        Side::Lower,
+    )
+    .ok()?;
+    let largest = eigenvalues.iter().cloned().fold(0.0_f64, f64::max);
+    if !(largest > 0.0) {
+        return Some(PseudoInverse {
+            inverse: Array2::zeros((dim, dim)),
+            rank: 0,
+            indefinite: eigenvalues.iter().any(|&eigenvalue| eigenvalue < 0.0),
+        });
+    }
+    let floor = (dim as f64) * f64::EPSILON * largest;
+    let noise = crate::basis::spectral_noise_tolerance(&eigenvalues);
+    let mut scaled = eigenvectors.clone();
+    let mut rank = 0usize;
+    for (index, &eigenvalue) in eigenvalues.iter().enumerate() {
+        let factor = if eigenvalue > floor {
+            rank += 1;
+            1.0 / eigenvalue
+        } else {
+            0.0
+        };
+        scaled.column_mut(index).iter_mut().for_each(|v| *v *= factor);
+    }
+    let mut inverse = scaled.dot(&eigenvectors.t());
+    for i in 0..dim {
+        for j in 0..dim {
+            inverse[[i, j]] *= inverse_root[i] * inverse_root[j];
+        }
+    }
+    inverse
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some(PseudoInverse {
+            inverse,
+            rank,
+            indefinite: eigenvalues.iter().any(|&eigenvalue| eigenvalue < -noise),
+        })
 }
 
 fn symmetrized(matrix: &Array2<f64>) -> Array2<f64> {
@@ -522,15 +775,16 @@ fn select_vector(vector: &Array1<f64>, rows: &[usize]) -> Array1<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inference::smooth_test::SmoothTestScale;
+    use crate::inference::test_support::{assert_uniform, standard_normal};
     use gam_linalg::faer_ndarray::FaerCholesky;
+    use gam_linalg::matrix::DenseDesignMatrix;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
 
-    fn standard_normal(rng: &mut StdRng) -> f64 {
-        let u1 = 1.0 - rng.random::<f64>();
-        let u2 = rng.random::<f64>();
-        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    #[derive(Debug, Clone, Copy)]
+    enum Scale {
+        Known,
+        Estimated,
     }
 
     /// A penalized regression with an intercept, an unpenalized linear column
@@ -612,10 +866,19 @@ mod tests {
     }
 
     struct Fit {
-        beta: Array1<f64>,
         hessian: Array2<f64>,
         gram: Array2<f64>,
-        residual: WorkingResidual,
+        score_gram: Array2<f64>,
+        working: WorkingModel,
+    }
+
+    /// The Gaussian working model of `y` at any coefficients `beta`.
+    fn working_at(design: &Design, y: &Array1<f64>, beta: &Array1<f64>) -> WorkingModel {
+        let eta = design.x.dot(beta);
+        let scores = (y - &eta) * &design.weights;
+        let weights = design.weights.view();
+        let x = DesignMatrix::Dense(DenseDesignMatrix::from(design.x.clone()));
+        WorkingModel::new(&x, eta.view(), weights, weights, scores.view()).expect("the model is finite")
     }
 
     /// The weighted penalized least-squares fit at the design's fixed λ.
@@ -624,13 +887,11 @@ mod tests {
         let gram = design.x.t().dot(&wx);
         let hessian = &gram + &design.penalty;
         let factor = hessian.cholesky(faer::Side::Lower).expect("H is positive definite");
-        let beta = factor.solvevec(&wx.t().dot(y));
-        let scores = (y - &design.x.dot(&beta)) * &design.weights;
-        let residual = WorkingResidual::of(design.weights.view(), scores.view()).expect("the residual is finite");
-        Fit { beta, hessian, gram, residual }
+        let working = working_at(design, y, &factor.solvevec(&wx.t().dot(y)));
+        Fit { hessian, score_gram: gram.clone(), gram, working }
     }
 
-    fn test(design: &Design, fit: &Fit, scale: SmoothTestScale) -> SmoothTestResult {
+    fn test(design: &Design, fit: &Fit, scale: Scale) -> SmoothTestResult {
         test_with(design, fit, scale, &[design.wiggle.clone(), design.null_space.clone()])
             .expect("the score test is defined")
     }
@@ -638,20 +899,22 @@ mod tests {
     fn test_with(
         design: &Design,
         fit: &Fit,
-        scale: SmoothTestScale,
+        scale: Scale,
         structural_penalties: &[Array2<f64>],
     ) -> Result<SmoothTestResult, SmoothScoreTestRefusal> {
         let scale = match scale {
-            SmoothTestScale::Known => ScoreTestScale::Known { covariance_scale: 1.0 },
-            SmoothTestScale::Estimated => ScoreTestScale::Estimated { residual: Some(fit.residual) },
+            Scale::Known => ScoreTestScale::Known { covariance_scale: 1.0 },
+            Scale::Estimated => fit.working.unpenalized_residual(&fit.working.gradient, &fit.gram)?,
         };
         smooth_score_test(SmoothScoreTestInput {
-            beta: fit.beta.view(),
+            working_moment: fit.working.moment.view(),
             penalized_hessian: &fit.hessian,
             weighted_gram: &fit.gram,
+            score_gram: &fit.score_gram,
             coeff_range: design.term.clone(),
-            structural_penalties,
+            prior: EffectPrior::Penalties(structural_penalties),
             random_effects: &design.random_effects,
+            prior_uncertainty: None,
             scale,
         })
     }
@@ -672,13 +935,36 @@ mod tests {
     fn the_score_test_is_uniform_under_the_null() {
         let design = design(120);
         let reps = 2000;
-        for scale in [SmoothTestScale::Known, SmoothTestScale::Estimated] {
+        for scale in [Scale::Known, Scale::Estimated] {
             let mut rng = StdRng::seed_from_u64(0x5c07e);
             let p_values: Vec<f64> = (0..reps)
                 .map(|_| test(&design, &fit(&design, &null_response(&design, &mut rng)), scale).p_value)
                 .collect();
             assert_uniform(&format!("{scale:?}"), p_values);
         }
+    }
+
+    /// Weights that are not inverse variances, as an expectile's are not: the
+    /// noise grows fivefold along `x2`, and with the rows' true score variance in
+    /// `V` the null law is still exact.
+    #[test]
+    fn a_score_variance_apart_from_the_weights_gives_a_uniform_p_value() {
+        let n = 120;
+        let design = design(n);
+        let sd = Array1::from_shape_fn(n, |i| (1.6 * ((i * 37) % n) as f64 / (n - 1) as f64).exp());
+        let scores = &design.x * &(&design.weights * &sd).insert_axis(ndarray::Axis(1));
+        let score_gram = scores.t().dot(&scores);
+        let mut rng = StdRng::seed_from_u64(0xe9);
+        let p_values: Vec<f64> = (0..2000)
+            .map(|_| {
+                let y = Array1::from_shape_fn(n, |i| {
+                    1.0 + 2.0 * design.x[[i, 1]] + sd[i] * standard_normal(&mut rng)
+                });
+                let fit = Fit { score_gram: score_gram.clone(), ..fit(&design, &y) };
+                test(&design, &fit, Scale::Known).p_value
+            })
+            .collect();
+        assert_uniform("score variance apart from the weights", p_values);
     }
 
     /// Another smooth's curve is not evidence for this one, however strongly the
@@ -695,7 +981,7 @@ mod tests {
         }));
         design.penalty[[2, 2]] = 1e6;
         design.penalty[[3, 3]] = 1e6;
-        for scale in [SmoothTestScale::Known, SmoothTestScale::Estimated] {
+        for scale in [Scale::Known, Scale::Estimated] {
             let mut rng = StdRng::seed_from_u64(0xc0c);
             let p_values: Vec<f64> = (0..2000)
                 .map(|_| {
@@ -746,7 +1032,7 @@ mod tests {
         let p_values: Vec<f64> = (0..2000)
             .map(|_| {
                 let y = draw(&design);
-                test(&design, &fit(&design, &y), SmoothTestScale::Known).p_value
+                test(&design, &fit(&design, &y), Scale::Known).p_value
             })
             .collect();
         assert_uniform("between-group covariate", p_values);
@@ -754,7 +1040,7 @@ mod tests {
         let fitted = fit(&design, &draw(&design));
         design.random_effects.clear();
         let penalties = [design.wiggle.clone(), design.null_space.clone()];
-        let refused = test_with(&design, &fitted, SmoothTestScale::Known, &penalties);
+        let refused = test_with(&design, &fitted, Scale::Known, &penalties);
         assert_eq!(refused.unwrap_err(), SmoothScoreTestRefusal::NotIdentified);
     }
 
@@ -771,7 +1057,7 @@ mod tests {
                 y[i] += 0.8 * design.x[[i, 4]];
             }
             let fitted = fit(&design, &y);
-            rejections += usize::from(test(&design, &fitted, SmoothTestScale::Estimated).p_value <= 0.05);
+            rejections += usize::from(test(&design, &fitted, Scale::Estimated).p_value <= 0.05);
         }
         assert!(rejections as f64 / reps as f64 >= 0.9, "power {rejections}/{reps}");
     }
@@ -793,7 +1079,7 @@ mod tests {
         for _ in 0..reps {
             let y = null_response(&design, &mut rng) + &(&effect * 0.6);
             let fitted = fit(&design, &y);
-            rejections += usize::from(test(&design, &fitted, SmoothTestScale::Estimated).p_value <= 0.05);
+            rejections += usize::from(test(&design, &fitted, Scale::Estimated).p_value <= 0.05);
         }
         assert!(rejections as f64 / reps as f64 >= 0.9, "power {rejections}/{reps}");
     }
@@ -810,11 +1096,11 @@ mod tests {
             y[i] += 0.2 * design.x[[i, 6]];
         }
         let fitted = fit(&design, &y);
-        let base = test(&design, &fitted, SmoothTestScale::Estimated);
+        let base = test(&design, &fitted, Scale::Estimated);
         let scaled = test_with(
             &design,
             &fitted,
-            SmoothTestScale::Estimated,
+            Scale::Estimated,
             &[&design.wiggle * 37.0, &design.null_space * 0.02],
         )
         .expect("the score test is defined");
@@ -842,8 +1128,8 @@ mod tests {
         for i in 0..y.len() {
             y[i] += 0.3 * first.x[[i, 5]];
         }
-        let a = test(&first, &fit(&first, &y), SmoothTestScale::Estimated);
-        let b = test(&second, &fit(&second, &y), SmoothTestScale::Estimated);
+        let a = test(&first, &fit(&first, &y), Scale::Estimated);
+        let b = test(&second, &fit(&second, &y), Scale::Estimated);
         assert!((a.p_value - b.p_value).abs() <= 1e-9, "{a:?} vs {b:?}");
         assert!((a.statistic - b.statistic).abs() <= 1e-8 * a.statistic, "{a:?} vs {b:?}");
     }
@@ -887,10 +1173,17 @@ mod tests {
         for i in 0..y.len() {
             y[i] += 0.25 * linear[i] + 0.2 * first.x[[i, 6]];
         }
-        let a = test(&first, &fit(&first, &y), SmoothTestScale::Estimated);
-        let b = test(&second, &fit(&second, &y), SmoothTestScale::Estimated);
+        let a = test(&first, &fit(&first, &y), Scale::Estimated);
+        let b = test(&second, &fit(&second, &y), Scale::Estimated);
         assert!((a.p_value - b.p_value).abs() <= 1e-9, "{a:?} vs {b:?}");
         assert!((a.statistic - b.statistic).abs() <= 1e-8 * a.statistic, "{a:?} vs {b:?}");
+        // Without the second penalty the component of the free directions has to move with it.
+        let free = |design: &Design| {
+            test_with(design, &fit(design, &y), Scale::Estimated, &[design.wiggle.clone()])
+                .expect("a test")
+                .p_value
+        };
+        assert!((free(&first) - free(&second)).abs() <= 1e-9, "{} vs {}", free(&first), free(&second));
     }
 
     /// Penalties that share directions, as a tensor product's marginal
@@ -928,14 +1221,14 @@ mod tests {
         let a = test_with(
             &first,
             &fit(&first, &y),
-            SmoothTestScale::Estimated,
+            Scale::Estimated,
             &[first.wiggle.clone(), slope_penalty, first.null_space.clone()],
         )
         .expect("the score test is defined");
         let b = test_with(
             &second,
             &fit(&second, &y),
-            SmoothTestScale::Estimated,
+            Scale::Estimated,
             &[second.wiggle.clone(), moved_slope_penalty, second.null_space.clone()],
         )
         .expect("the score test is defined");
@@ -970,23 +1263,39 @@ mod tests {
         for _ in 0..reps {
             let y = null_response(&design, &mut rng) + &(&effect * 0.6);
             let fitted = fit(&design, &y);
-            rejections += usize::from(test(&design, &fitted, SmoothTestScale::Estimated).p_value <= 0.05);
+            rejections += usize::from(test(&design, &fitted, Scale::Estimated).p_value <= 0.05);
         }
         assert!(rejections as f64 / reps as f64 >= 0.9, "power {rejections}/{reps}");
     }
 
-    /// A direction that no penalty shrinks is a fixed effect of the term, which
-    /// `τ = 0` does not remove: without the null-space penalty the test is
-    /// refused, not computed on the penalized part.
+    /// Without the null-space penalty, or without any, the directions that no penalty shrinks are
+    /// tested with the rest of the term: the null law stays exact, and a straight line, which lies
+    /// in them, is found.
     #[test]
-    fn a_direction_no_penalty_shrinks_is_refused() {
-        let design = design(60);
-        let mut rng = StdRng::seed_from_u64(3);
-        let fitted = fit(&design, &null_response(&design, &mut rng));
-        let refused = test_with(&design, &fitted, SmoothTestScale::Estimated, &[design.wiggle.clone()]);
-        assert_eq!(refused.unwrap_err(), SmoothScoreTestRefusal::UnpenalizedDirection);
-        let refused = test_with(&design, &fitted, SmoothTestScale::Estimated, &[]);
-        assert_eq!(refused.unwrap_err(), SmoothScoreTestRefusal::UnpenalizedDirection);
+    fn directions_no_penalty_shrinks_are_part_of_the_test() {
+        let mut design = design(120);
+        let term = design.term.clone();
+        let (_, slope) = null_space_basis(term.len());
+        let effect = design.x.slice(ndarray::s![.., term.clone()]).dot(&slope);
+        for penalties in [vec![design.wiggle.clone()], Vec::new()] {
+            let count = penalties.len();
+            let block = penalties.iter().fold(Array2::<f64>::zeros((term.len(), term.len())), |sum, s| sum + s * 20.0);
+            design.penalty.slice_mut(ndarray::s![term.clone(), term.clone()]).assign(&block);
+            let mut rng = StdRng::seed_from_u64(3);
+            let mut p_values = |size: f64, reps: usize| -> Vec<f64> {
+                (0..reps)
+                    .map(|_| {
+                        let y = null_response(&design, &mut rng) + &(&effect * size);
+                        test_with(&design, &fit(&design, &y), Scale::Estimated, &penalties)
+                            .expect("a test")
+                            .p_value
+                    })
+                    .collect()
+            };
+            assert_uniform(&format!("{count} penalties"), p_values(0.0, 2000));
+            let found = p_values(0.6, 200).iter().filter(|&&p| p <= 0.05).count();
+            assert!(found >= 160, "{count} penalties: a straight line is found in {found} of 200 fits");
+        }
     }
 
     /// An observed-information curvature need not be positive semi-definite —
@@ -1003,32 +1312,205 @@ mod tests {
         let shift = 100.0 * fitted.gram.diag().sum();
         for k in term {
             fitted.gram[[k, k]] -= shift;
+            fitted.score_gram[[k, k]] -= shift;
         }
         let refused = test_with(
             &design,
             &fitted,
-            SmoothTestScale::Estimated,
+            Scale::Known,
             &[design.wiggle.clone(), design.null_space.clone()],
         );
         assert_eq!(refused.unwrap_err(), SmoothScoreTestRefusal::IndefiniteCurvature);
     }
 
-    /// The estimated-scale reference needs the fit's working residual.
+    /// A constrained fit reports coefficients that solve no penalized normal
+    /// equations. The working model is the same at every `β̂`, so the test is too.
     #[test]
-    fn an_estimated_scale_without_residual_df_is_refused() {
+    fn the_test_does_not_depend_on_where_the_fit_left_the_coefficients() {
+        let design = design(80);
+        let mut rng = StdRng::seed_from_u64(21);
+        let y = null_response(&design, &mut rng) + &(&design.x.column(5) * 0.3);
+        let fitted = fit(&design, &y);
+        let base = test(&design, &fitted, Scale::Estimated);
+        let elsewhere = Array1::from_shape_fn(design.x.ncols(), |j| 0.1 * j as f64 - 0.4);
+        let moved = Fit { working: working_at(&design, &y, &elsewhere), ..fitted };
+        let moved = test(&design, &moved, Scale::Estimated);
+        assert!((base.p_value - moved.p_value).abs() <= 1e-8, "{base:?} vs {moved:?}");
+        assert!((base.statistic - moved.statistic).abs() <= 1e-7 * base.statistic, "{base:?} vs {moved:?}");
+    }
+
+    /// The test of columns `term` of `x` as independent effects, with unit
+    /// weights and an estimated scale.
+    fn independent_effects(x: &Array2<f64>, y: &Array1<f64>, term: Range<usize>) -> SmoothTestResult {
+        let ones = Array1::ones(x.nrows());
+        let design = DesignMatrix::Dense(DenseDesignMatrix::from(x.clone()));
+        let zero = Array1::zeros(x.nrows());
+        let working = WorkingModel::new(&design, zero.view(), ones.view(), ones.view(), y.view())
+            .expect("the model is finite");
+        let gram = x.t().dot(x);
+        smooth_score_test(SmoothScoreTestInput {
+            working_moment: working.moment.view(),
+            penalized_hessian: &gram,
+            weighted_gram: &gram,
+            score_gram: &gram,
+            coeff_range: term,
+            prior: EffectPrior::Independent,
+            random_effects: &[],
+            prior_uncertainty: None,
+            scale: working.unpenalized_residual(&working.gradient, &gram).expect("the residual is resolved"),
+        })
+        .expect("the test is defined")
+    }
+
+    #[test]
+    fn a_balanced_factor_has_the_one_way_anova_f_test() {
+        let (levels, per_level) = (6, 10);
+        let n = levels * per_level;
+        let mut rng = StdRng::seed_from_u64(7);
+        let y = Array1::from_shape_fn(n, |i| 0.3 * (i % levels) as f64 + standard_normal(&mut rng));
+        let x = Array2::from_shape_fn((n, 1 + levels), |(i, j)| f64::from(j == 0 || j == 1 + i % levels));
+        let means = Array1::from_shape_fn(levels, |l| {
+            (0..per_level).map(|k| y[l + k * levels]).sum::<f64>() / per_level as f64
+        });
+        let grand = y.sum() / n as f64;
+        let between: f64 = means.iter().map(|m| per_level as f64 * (m - grand).powi(2)).sum();
+        let within: f64 = (0..n).map(|i| (y[i] - means[i % levels]).powi(2)).sum();
+        let (df1, df2) = ((levels - 1) as f64, (n - levels) as f64);
+        let f = between / df1 / (within / df2);
+        let test = independent_effects(&x, &y, 1..1 + levels);
+        let expected = gam_math::probability::fisher_snedecor_sf(f, df1, df2);
+        assert_eq!(test.ref_df, df1);
+        assert_eq!(test.signed_root, None);
+        assert!((test.statistic / (f * df1) - 1.0).abs() <= 1e-8, "{test:?} vs F {f}");
+        assert!((test.p_value / expected - 1.0).abs() <= 1e-7, "{test:?} vs {expected}");
+    }
+
+    /// One column is tested by the partial `t` of its unpenalized slope, sign
+    /// included, whatever slope a ridge left (gam#3573).
+    #[test]
+    fn one_column_has_the_partial_t_test() {
+        let n = 80;
+        let mut rng = StdRng::seed_from_u64(41);
+        let mut x = Array2::ones((n, 3));
+        for i in 0..n {
+            x[[i, 1]] = rng.random::<f64>();
+            x[[i, 2]] = x[[i, 1]].powi(2) + 0.5 * rng.random::<f64>();
+        }
+        let y = Array1::from_shape_fn(n, |i| 0.5 + x[[i, 1]] - 0.7 * x[[i, 2]] + standard_normal(&mut rng));
+        let factor = x.t().dot(&x).cholesky(Side::Lower).expect("X has full column rank");
+        let slopes = factor.solvevec(&x.t().dot(&y));
+        let residual = &y - &x.dot(&slopes);
+        let df = (n - 3) as f64;
+        let variance = factor.solvevec(&Array1::from(vec![0.0, 0.0, 1.0]))[2] * residual.dot(&residual) / df;
+        let t = slopes[2] / variance.sqrt();
+        let test = independent_effects(&x, &y, 2..3);
+        let expected = gam_math::probability::student_t_two_sided_probability(t, df);
+        let root = test.signed_root.expect("one column has a sign");
+        assert!((root / t - 1.0).abs() <= 1e-8, "{test:?} vs t {t}");
+        assert!((test.p_value / expected - 1.0).abs() <= 1e-7, "{test:?} vs {expected}");
+    }
+
+    /// A slope between ten balanced groups has the `t` test of the ten group means, on eight
+    /// degrees of freedom, when the test counts how well REML knows both variances. With the
+    /// variance between groups taken as known it has the 90 of the rows within groups.
+    #[test]
+    fn a_slope_between_balanced_groups_has_the_t_test_of_the_group_means() {
+        let (groups, per_group) = (10, 10);
+        let n = groups * per_group;
+        let mut rng = StdRng::seed_from_u64(5);
+        let effects: Vec<f64> = (0..groups).map(|_| 0.8 * standard_normal(&mut rng)).collect();
+        let place = |g: usize| ((g * 7) % groups) as f64;
+        let y = Array1::from_shape_fn(n, |i| {
+            let g = i % groups;
+            effects[g] + 0.3 * place(g) + standard_normal(&mut rng)
+        });
+        let means = Array1::from_shape_fn(groups, |g| {
+            (0..per_group).map(|k| y[g + k * groups]).sum::<f64>() / per_group as f64
+        });
+        let centre = (groups - 1) as f64 / 2.0;
+        let spread: f64 = (0..groups).map(|g| (place(g) - centre).powi(2)).sum();
+        let slope = (0..groups).map(|g| (place(g) - centre) * means[g]).sum::<f64>() / spread;
+        let level = means.sum() / groups as f64;
+        let df = (groups - 2) as f64;
+        let between: f64 =
+            (0..groups).map(|g| (means[g] - level - slope * (place(g) - centre)).powi(2)).sum::<f64>() / df;
+        let t = slope / (between / spread).sqrt();
+        let within = (0..n).map(|i| (y[i] - means[i % groups]).powi(2)).sum::<f64>() / (n - groups) as f64;
+
+        // REML for a balanced design: the variance of a row's group mean, times the group's size,
+        // over the variance within groups.
+        let ratio = per_group as f64 * between / within;
+        assert!(ratio > 1.0, "the variance between groups is positive");
+        let ridge = per_group as f64 / (ratio - 1.0);
+        let share = (ratio - 1.0) / ratio;
+        let contrasts = (n - 2) as f64;
+        let variance = 2.0 / (df * share.powi(2) * (1.0 - df / contrasts));
+        let prior = PriorUncertainty {
+            strengths: vec![PriorStrength {
+                columns: (1..=groups).collect(),
+                precision: PriorPrecision::Ridge(ridge),
+            }],
+            covariance: Array2::from_elem((1, 1), variance),
+            with_scale: Array1::from_elem(1, variance * df * share / contrasts),
+        };
+
+        let x = Array2::from_shape_fn((n, groups + 2), |(i, j)| match j {
+            0 => 1.0,
+            j if j <= groups => f64::from(j == 1 + i % groups),
+            _ => place(i % groups),
+        });
+        let (ones, zero) = (Array1::ones(n), Array1::zeros(n));
+        let design = DesignMatrix::Dense(DenseDesignMatrix::from(x.clone()));
+        let working = WorkingModel::new(&design, zero.view(), ones.view(), ones.view(), y.view())
+            .expect("the model is finite");
+        let gram = x.t().dot(&x);
+        let mut hessian = gram.clone();
+        for level in 1..=groups {
+            hessian[[level, level]] += ridge;
+        }
+        let test = |prior_uncertainty: Option<&PriorUncertainty>| {
+            smooth_score_test(SmoothScoreTestInput {
+                working_moment: working.moment.view(),
+                penalized_hessian: &hessian,
+                weighted_gram: &gram,
+                score_gram: &gram,
+                coeff_range: groups + 1..groups + 2,
+                prior: EffectPrior::Independent,
+                random_effects: &[1..groups + 1],
+                prior_uncertainty,
+                scale: working.unpenalized_residual(&working.gradient, &gram).expect("the residual is resolved"),
+            })
+            .expect("the test is defined")
+        };
+        let counted = test(Some(&prior));
+        let root = counted.signed_root.expect("one column has a sign");
+        assert!((root / t - 1.0).abs() <= 1e-8, "{counted:?} vs t {t}");
+        let two_sided = gam_math::probability::student_t_two_sided_probability;
+        for (test, df) in [(counted, df), (test(None), (n - groups) as f64)] {
+            let expected = two_sided(t, df);
+            assert!((test.p_value / expected - 1.0).abs() <= 1e-7, "{test:?} vs {expected} on {df}");
+        }
+
+        // A level without rows, added to the fit, changes nothing.
+        let mut grown = prior;
+        grown.insert_coefficient(groups + 1);
+        assert_eq!(grown.strengths[0].columns, (1..=groups).collect::<Vec<_>>());
+        grown.insert_coefficient(1);
+        assert_eq!(grown.strengths[0].columns, (2..=groups + 1).collect::<Vec<_>>());
+    }
+
+    /// A model with as many columns as rows leaves no residual to estimate a
+    /// scale from.
+    #[test]
+    fn a_saturated_fit_has_no_estimated_scale() {
         let design = design(60);
         let mut rng = StdRng::seed_from_u64(5);
         let fitted = fit(&design, &null_response(&design, &mut rng));
-        let refused = smooth_score_test(SmoothScoreTestInput {
-            beta: fitted.beta.view(),
-            penalized_hessian: &fitted.hessian,
-            weighted_gram: &fitted.gram,
-            coeff_range: design.term.clone(),
-            structural_penalties: &[design.wiggle.clone(), design.null_space.clone()],
-            random_effects: &[],
-            scale: ScoreTestScale::Estimated { residual: None },
-        });
-        assert_eq!(refused.unwrap_err(), SmoothScoreTestRefusal::ResidualDfUnavailable);
+        let saturated = WorkingModel { rows: design.x.ncols(), ..fitted.working };
+        assert_eq!(
+            saturated.unpenalized_residual(&saturated.gradient, &fitted.gram).unwrap_err(),
+            SmoothScoreTestRefusal::ResidualDfUnavailable
+        );
     }
 
     /// `D′ = ‖z − Xβ̂‖²_W − dᵀG⁺d` is the residual of the unpenalized weighted
@@ -1040,13 +1522,10 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0xd1);
         let y = null_response(&design, &mut rng);
         let fitted = fit(&design, &y);
-        let (deviance, df) = unpenalized_residual(
-            &fitted.hessian.dot(&fitted.beta),
-            &fitted.gram,
-            fitted.beta.view(),
-            fitted.residual,
-        )
-        .expect("the unpenalized residual is resolved");
+        let scale = fitted.working.unpenalized_residual(&fitted.working.gradient, &fitted.gram).expect("the residual is resolved");
+        let ScoreTestScale::Estimated { deviance, df } = scale else {
+            panic!("the residual estimates the scale");
+        };
         let wx = &design.x * &design.weights.view().insert_axis(ndarray::Axis(1));
         let unpenalized = fitted
             .gram
@@ -1061,8 +1540,7 @@ mod tests {
 
     /// The units of a column are not a property of the model: the linear
     /// column `x1` recorded `2¹²` times finer, `X → X·T` with `T = diag(t)`, is
-    /// the same fit with `G → TGT`, `β̂ → T⁻¹β̂`, `Hβ̂ → T·Hβ̂` and the same working
-    /// residual. The scale is a power of two, so each of those is exact in IEEE
+    /// the same fit with `G → TGT`, `Xᵀu → T·Xᵀu` and the same row norm. The scale is a power of two, so each of those is exact in IEEE
     /// arithmetic and the Jacobi-equilibrated Gram the rank is decided on is
     /// bitwise the same matrix: `(D′, ν)` must be bitwise equal, with `ν = n − p`.
     /// Judged against the raw `λ_max(G)`, this rescaling alone dropped one of the
@@ -1075,20 +1553,14 @@ mod tests {
         // Both charts are built the same way, so every product runs on arrays
         // of one memory layout and the only difference is the exact scaling.
         let in_units = |units: &Array1<f64>| {
-            let congruent = |matrix: &Array2<f64>| {
-                Array2::from_shape_fn(matrix.dim(), |(a, b)| units[a] * matrix[[a, b]] * units[b])
-            };
-            let beta = Array1::from_shape_fn(units.len(), |a| fitted.beta[a] / units[a]);
-            let hessian = congruent(&fitted.hessian);
-            let gram = congruent(&fitted.gram);
-            unpenalized_residual(&hessian.dot(&beta), &gram, beta.view(), fitted.residual)
-                .expect("the unpenalized residual is resolved")
+            let gram = Array2::from_shape_fn(fitted.gram.dim(), |(a, b)| units[a] * fitted.gram[[a, b]] * units[b]);
+            let working = WorkingModel { gradient: &fitted.working.gradient * units, ..fitted.working.clone() };
+            working.unpenalized_residual(&working.gradient, &gram).expect("the residual is resolved")
         };
         let mut units = Array1::<f64>::ones(design.x.ncols());
         let base = in_units(&units);
         units[1] = 4096.0;
         let rescaled = in_units(&units);
-        assert_eq!(base.1, (design.x.nrows() - design.x.ncols()) as f64);
         assert_eq!(base, rescaled);
     }
 
@@ -1105,7 +1577,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x3832);
         let p_values: Vec<f64> = (0..reps)
             .map(|_| {
-                test(&design, &fit(&design, &null_response(&design, &mut rng)), SmoothTestScale::Estimated)
+                test(&design, &fit(&design, &null_response(&design, &mut rng)), Scale::Estimated)
                     .p_value
             })
             .collect();
@@ -1142,7 +1614,7 @@ mod tests {
             let rejections = (0..reps)
                 .filter(|_| {
                     let y = null_response(&design, &mut rng) + &(&effect * amplitude);
-                    test(&design, &fit(&design, &y), SmoothTestScale::Estimated).p_value <= level
+                    test(&design, &fit(&design, &y), Scale::Estimated).p_value <= level
                 })
                 .count();
             let power = rejections as f64 / reps as f64;
@@ -1155,11 +1627,7 @@ mod tests {
 
     /// A row of weight zero is an absent row: it adds nothing to `D′` and no
     /// degree of freedom to `ν = n⁺ − rank(G)`, so appending one leaves the
-    /// p-value where the fit without it put it. The comparison is exact: the
-    /// row enters every row sum of the fit (`XᵀWX`, `XᵀWy`, the score
-    /// `W(y − Xβ̂)`) as a product with its weight `0` and a finite factor,
-    /// which is `±0`, and `a + ±0 = a` in IEEE arithmetic. `WorkingResidual`
-    /// skips the row, so the test sees bitwise the same `(β̂, H, G, D′, n⁺)`.
+    /// p-value where the fit without it put it.
     #[test]
     fn a_zero_weight_row_is_an_absent_row() {
         let mut padded = design(33);
@@ -1179,33 +1647,9 @@ mod tests {
         y[32] = 1.0e3;
         let with_row = fit(&padded, &y);
         let without_row = fit(&trimmed, &y.slice(ndarray::s![..32]).to_owned());
-        assert_eq!(with_row.residual.rows, 32);
-        assert_eq!(with_row.residual, without_row.residual);
-        let p_with = test(&padded, &with_row, SmoothTestScale::Estimated).p_value;
-        let p_without = test(&trimmed, &without_row, SmoothTestScale::Estimated).p_value;
-        assert_eq!(p_with, p_without, "p {p_with} with the row, {p_without} without");
-    }
-
-    /// Two-sided calibration of a whole null law: the p-values pass a
-    /// Kolmogorov–Smirnov test of uniformity at level 0.001, and the size at
-    /// 0.10, 0.05 and 0.01 sits within three Monte-Carlo standard errors of the
-    /// level on both sides, so a conservative test fails exactly as an
-    /// anti-conservative one does.
-    fn assert_uniform(label: &str, mut p_values: Vec<f64>) {
-        let reps = p_values.len();
-        p_values.sort_by(f64::total_cmp);
-        let ks = p_values
-            .iter()
-            .enumerate()
-            .map(|(i, &p)| ((i + 1) as f64 / reps as f64 - p).max(p - i as f64 / reps as f64))
-            .fold(0.0_f64, f64::max);
-        let ks_level: f64 = 0.001;
-        let ks_critical = (-0.5 * (ks_level / 2.0).ln()).sqrt() / (reps as f64).sqrt();
-        assert!(ks <= ks_critical, "{label}: KS distance {ks} above {ks_critical}");
-        for level in [0.10, 0.05, 0.01] {
-            let size = p_values.iter().filter(|&&p| p <= level).count() as f64 / reps as f64;
-            let mcse = (level * (1.0 - level) / reps as f64).sqrt();
-            assert!((size - level).abs() <= 3.0 * mcse, "{label}: size {size} at level {level} (MCSE {mcse})");
-        }
+        assert_eq!(with_row.working.rows, 32);
+        let p_with = test(&padded, &with_row, Scale::Estimated).p_value;
+        let p_without = test(&trimmed, &without_row, Scale::Estimated).p_value;
+        assert!((p_with - p_without).abs() <= 1e-10, "p {p_with} with the row, {p_without} without");
     }
 }

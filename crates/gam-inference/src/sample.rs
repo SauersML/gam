@@ -42,12 +42,9 @@ use gam_models::survival::predict::{
     resolve_saved_survival_time_columns, resolve_termspec_for_prediction,
     saved_baseline_timewiggle_components, saved_survival_runtime_baseline_config,
 };
-use gam_models::survival::royston_parmar::{
-    RoystonParmarSharedTimeCovariateInputs, working_model_from_time_covariateshared,
-};
 use gam_models::survival::{
-    PenaltyBlock, PenaltyBlocks, SurvivalMonotonicityPenalty, SurvivalSpec,
-    covariate_penalty_blocks,
+    PenaltyBlock, PenaltyBlocks, SurvivalBaselineOffsets, SurvivalTimeCovarInputs,
+    WorkingModelSurvival, covariate_penalty_blocks,
 };
 use gam_models::wiggle::{buildwiggle_block_input_from_orders, split_wiggle_penalty_orders};
 use gam_solve::estimate::validate_all_finite;
@@ -207,6 +204,20 @@ pub fn sample_saved_model(
     }
 }
 
+/// Refuse Gaussian draws for a fit that withheld its covariance, with the fit's own
+/// reason. The penalised Hessian it still carries gives back exactly what it declined:
+/// a spread without the uncertainty the fit could not account for, and nothing in the
+/// draws would say so (gam#2985).
+fn refuse_withheld_covariance(
+    fit: &gam_solve::estimate::UnifiedFitResult,
+    rationale: &str,
+) -> Result<(), String> {
+    match fit.artifacts.covariance_declined.as_ref() {
+        Some(declined) => Err(format!("{rationale}: {}", declined.explain())),
+        None => Ok(()),
+    }
+}
+
 /// Draw iid samples from the fit's PUBLISHED Gaussian posterior
 /// approximation `N(mode, V)`, where `V` is the smoothing-corrected `Vp`
 /// whenever the fit carries one and the conditional `Vb = cov_scale·H⁻¹`
@@ -229,6 +240,7 @@ pub(crate) fn laplace_gaussian_fallback(
 ) -> Result<NutsResult, String> {
     validate_nuts_config(cfg).map_err(String::from)?;
     let fit = fit_result_from_saved_model_for_prediction(model)?;
+    refuse_withheld_covariance(&fit, rationale)?;
     let mut mode = fit.beta.clone();
     if let Some(shift) = fit.posterior_shift().map_err(|error| error.to_string())? {
         mode += shift;
@@ -272,19 +284,6 @@ pub(crate) fn laplace_gaussian_fallback(
         (Some(corrected), _) => published(corrected, InferenceCovarianceMode::SmoothingCorrected)?,
         (None, Some(conditional)) => published(conditional, InferenceCovarianceMode::Conditional)?,
         (None, None) => {
-            // An expectile fit's Hessian rebuilds the Gaussian working-model
-            // `Vb`, not the sandwich its bands and summary are priced from.
-            if let gam_models::inference::model::FittedEstimator::Expectile { .. } =
-                model.estimator()
-            {
-                return Err(match fit.artifacts.covariance_declined.as_ref() {
-                    Some(declined) => format!("{rationale}: {}", declined.explain()),
-                    None => format!(
-                        "{rationale}: this expectile fit published no sandwich covariance to \
-                         draw from; refit"
-                    ),
-                });
-            }
             let h = fit.penalized_hessian().ok_or_else(|| {
                 format!(
                     "{rationale}: posterior fallback requires the explicit penalised Hessian; \
@@ -864,6 +863,7 @@ fn sample_standard_truncated(
     cfg: &NutsConfig,
 ) -> Result<NutsResult, String> {
     validate_nuts_config(cfg).map_err(String::from)?;
+    refuse_withheld_covariance(fit, "standard constrained-coefficient posterior")?;
     // Consume the persisted inequality-truncated posterior identity (#2417 /
     // #2419) rather than re-deriving it from the rebuilt design: the reported
     // coefficient vector is the feasible KKT mode, which is NOT the ambient
@@ -878,8 +878,14 @@ fn sample_standard_truncated(
          inequality-truncated posterior identity; refit with the current schema"
             .to_string()
     })?;
-    let mode = constrained.mode.clone();
-    let center = constrained.unconstrained_center()?.clone();
+    // In the units of the solve, whose tolerance the feasible start answers to.
+    let unit = constrained.coefficient_unit();
+    let mode = &constrained.mode / unit;
+    let center = constrained.unconstrained_center()? / unit;
+    let constraints = gam_problem::LinearInequalityConstraints {
+        a: constrained.constraints.a.clone(),
+        b: &constrained.constraints.b / unit,
+    };
     let p = mode.len();
     if p == 0 {
         return Err(
@@ -899,20 +905,21 @@ fn sample_standard_truncated(
     let penalized_hessian =
         explicit_fit_hessian_for_whitening(&fit, p, "saved standard constrained model")?;
     let sqrt_cov_scale =
-        sampling_sqrt_covariance_scale(&fit, "standard constrained-coefficient posterior")?;
+        sampling_sqrt_covariance_scale(&fit, "standard constrained-coefficient posterior")? / unit;
 
-    // Diagnosed in the active frame the chains move in: a rectangular gauge can
-    // add deterministic raw coordinates, whose zero variance has no R-hat.
-    let mut result = sample_truncated_gaussian_posterior(
+    let mut draws = sample_truncated_gaussian_posterior(
         &center,
         &mode,
         penalized_hessian,
         sqrt_cov_scale,
-        &constrained.constraints,
+        &constraints,
         cfg.n_samples,
         chain_stream_seed(cfg.seed, 0, 0x7290_C047_5D6E_B14Du64),
-    )?
-    .into_result(PosteriorSampler::TruncatedLaplaceHmc);
+    )?;
+    draws.chains *= unit;
+    // Diagnosed in the active frame the chains move in: a rectangular gauge can
+    // add deterministic raw coordinates, whose zero variance has no R-hat.
+    let mut result = draws.into_result(PosteriorSampler::TruncatedLaplaceHmc);
 
     // Public draws use the saved/raw coefficient order. The persisted
     // inequalities and precision live in the gauge's active frame, so sample
@@ -1143,33 +1150,30 @@ fn sample_survival(
             *eta += &offset;
         }
     }
-    let mut survival = working_model_from_time_covariateshared(
-        PenaltyBlocks::new(penalties),
-        SurvivalMonotonicityPenalty { tolerance: 0.0 },
-        SurvivalSpec::Net,
-        RoystonParmarSharedTimeCovariateInputs {
+    let mut survival = WorkingModelSurvival::from_time_and_covariates(
+        SurvivalTimeCovarInputs {
             age_entry: age_entry.view(),
             age_exit: age_exit.view(),
             event_target: event_target.view(),
-            event_competing: Array1::zeros(n).view(),
-            weights: saved_prior_weights(model, data, col_map)?.view(),
+            sampleweight: saved_prior_weights(model, data, col_map)?.view(),
             time_entry,
             time_exit,
             time_derivative,
             covariates: Arc::new(dense(&covariates.design, "covariate")?),
-            monotonicity_constraint_rows: None,
-            monotonicity_constraint_offsets: None,
-            eta_offset_entry: Some(eta_offset_entry.view()),
-            eta_offset_exit: Some(eta_offset_exit.view()),
-            derivative_offset_exit: Some(derivative_offset_exit.view()),
         },
+        SurvivalBaselineOffsets {
+            eta_entry: eta_offset_entry.view(),
+            eta_exit: eta_offset_exit.view(),
+            derivative_exit: derivative_offset_exit.view(),
+        },
+        PenaltyBlocks::new(penalties),
     )
     .map_err(|e| format!("failed to construct survival model: {e}"))?;
     let cone = if weibull || p_time == 0 {
         None
     } else {
         survival
-            .set_structural_monotonicity(true, p_time)
+            .set_structural_monotonicity(p_time)
             .map_err(|e| format!("failed to enable structural monotonicity: {e}"))?;
         let mut normals = Array2::<f64>::zeros((p_time, p));
         normals.diag_mut().fill(1.0);
@@ -1437,14 +1441,10 @@ mod tests {
         assert_eq!(saved, ndarray::array![[1.5, 3.0, 2.0], [-2.5, 7.0, -4.0]]);
     }
 
-    /// A Gaussian location-scale fit is solved on the standardized response and saved in the
-    /// response's units. With a link wiggle its posterior is truncated to nonnegative wiggle
-    /// coefficients, and its draws must come out in the saved units: their mean is the
-    /// published posterior mean, within five Monte Carlo standard errors.
-    #[test]
-    fn link_wiggle_location_scale_draws_average_to_the_saved_coefficients() {
+    /// A Gaussian location-scale fit of 200 rows, with or without a link wiggle.
+    fn location_scale_payload(wiggle: bool) -> gam_models::inference::model::FittedModelPayload {
         use gam_models::fit_orchestration::{
-            FitConfig, FitRequest, FitResult, LinkWiggleConfig, fit_model, materialize,
+            FitConfig, FitRequest, FitResult, LinkWiggleFormulaSpec, fit_model, materialize,
         };
         use gam_models::inference::model_payload_builders::payload_for_gaussian_location_scale;
 
@@ -1467,7 +1467,7 @@ mod tests {
         let FitRequest::GaussianLocationScale(location_scale) = &mut request else {
             panic!("a noise formula makes a Gaussian location-scale request");
         };
-        location_scale.wiggle = Some(LinkWiggleConfig {
+        location_scale.wiggle = wiggle.then(|| LinkWiggleFormulaSpec {
             degree: 3,
             num_internal_knots: 4,
             penalty_orders: vec![2],
@@ -1476,10 +1476,43 @@ mod tests {
         let FitResult::GaussianLocationScale(result) = fit_model(request).expect("fit") else {
             panic!("a Gaussian location-scale request gives such a fit");
         };
-        let payload =
-            payload_for_gaussian_location_scale("y ~ x".to_string(), &data, &config, result)
-                .expect("payload");
-        let model = SavedModel::from_payload(payload);
+        payload_for_gaussian_location_scale("y ~ x".to_string(), &data, &config, result)
+            .expect("payload")
+    }
+
+    /// The covariance a fit withholds is withheld from its draws, with and without a
+    /// coefficient cone, although both could be drawn from the Hessian it carries.
+    #[test]
+    fn a_withheld_covariance_refuses_draws_with_its_reason_2985() {
+        for wiggle in [false, true] {
+            let mut payload = location_scale_payload(wiggle);
+            let config = NutsConfig { n_samples: 50, seed: 2985 };
+            let draw = |payload| {
+                constrained_laplace_fallback(&SavedModel::from_payload(payload), &config, "draws")
+            };
+            let fit = payload.fit_result.as_mut().expect("a fitted state");
+            fit.covariance_conditional = None;
+            fit.covariance_corrected = None;
+            draw(payload.clone()).expect("without a record the Hessian serves the draws");
+            let fit = payload.fit_result.as_mut().expect("a fitted state");
+            fit.artifacts.covariance_declined = Some(
+                gam_solve::model_types::CovarianceDeclined::
+                    BmsGeneratedRegressorResidualRepairChannelUnavailable {
+                        unavailable_channel: "the test took it away".to_string(),
+                    },
+            );
+            let error = draw(payload).expect_err("a withheld covariance gives no draws");
+            assert!(error.contains("the test took it away"), "wiggle {wiggle}: {error}");
+        }
+    }
+
+    /// A Gaussian location-scale fit is solved on the standardized response and saved in the
+    /// response's units. With a link wiggle its posterior is truncated to nonnegative wiggle
+    /// coefficients, and its draws must come out in the saved units: their mean is the
+    /// published posterior mean, within five Monte Carlo standard errors.
+    #[test]
+    fn link_wiggle_location_scale_draws_average_to_the_saved_coefficients() {
+        let model = SavedModel::from_payload(location_scale_payload(true));
         let saved = fit_result_from_saved_model_for_prediction(&model).expect("saved fit").beta;
         let draws = constrained_laplace_fallback(
             &model,

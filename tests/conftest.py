@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import import_module
 from math import erf, floor, sqrt
+from pathlib import Path
 from statistics import NormalDist
 from typing import Protocol, TypeVar, cast
 
@@ -148,6 +151,17 @@ def replications_resolving_both_tails(nominal: float) -> int:
     calibrated one, so a size or coverage audit must run at least this many."""
     z2 = _coverage_z() ** 2
     return floor(z2 * nominal / (1.0 - nominal)) + 1
+
+
+@pytest.fixture
+def gam_program() -> str:
+    """The built ``gam`` program. Without one the test fails and is not skipped."""
+    target = Path(__file__).resolve().parents[1] / "target"
+    places = [os.environ.get("GAM_BIN"), target / "release/gam", target / "debug/gam"]
+    for place in [*places, shutil.which("gam")]:
+        if place and Path(place).exists():
+            return str(place)
+    raise AssertionError("no `gam` program in GAM_BIN, target/ or PATH")
 
 
 @pytest.fixture

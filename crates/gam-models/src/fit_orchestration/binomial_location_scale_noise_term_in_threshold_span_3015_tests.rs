@@ -20,18 +20,9 @@
 //! log-σ is linear in the shared column and requires the fit to recover that slope.
 
 use super::{FitConfig, FitResult, fit_from_formula};
+use gam_test_support::rng::TestRng;
 
 const ROWS: usize = 800;
-
-fn uniform(state: &mut u64) -> f64 {
-    (gam_linalg::utils::splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn normal(state: &mut u64) -> f64 {
-    let u1 = uniform(state).max(f64::MIN_POSITIVE);
-    let u2 = uniform(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
 
 /// Rows of `(y, x1, x2, x3, x4)` with independent standard-normal covariates and
 /// `P(y = 1) = probability(x)`.
@@ -47,12 +38,12 @@ fn table_with_x4_unit(
     x4_unit: f64,
     probability: impl Fn(&[f64]) -> f64,
 ) -> gam_data::EncodedDataset {
-    let mut state = 3015u64;
+    let mut rng = TestRng::new(3015);
     let headers = ["y", "x1", "x2", "x3", "x4"].map(String::from).to_vec();
     let records = (0..rows)
         .map(|_| {
-            let x: Vec<f64> = (0..4).map(|_| normal(&mut state)).collect();
-            let y = if uniform(&mut state) < probability(&x) { 1.0 } else { 0.0 };
+            let x: Vec<f64> = (0..4).map(|_| rng.normal()).collect();
+            let y = if rng.unit() < probability(&x) { 1.0 } else { 0.0 };
             let mut row = vec![format!("{y}")];
             row.extend(x.iter().enumerate().map(|(j, v)| {
                 let recorded = if j == 3 { x4_unit * v } else { *v };

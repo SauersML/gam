@@ -938,24 +938,6 @@ fn validate_term_collection_design(
             .into());
         }
     }
-    if let Some(bounds) = design.coefficient_lower_bounds.as_ref() {
-        if bounds.len() != p {
-            return Err(GamlssError::ConstraintViolation {
-                reason: format!(
-                    "{label}.coefficient_lower_bounds length mismatch: got {}, expected {p}",
-                    bounds.len()
-                ),
-            }
-            .into());
-        }
-        for (idx, &bound) in bounds.iter().enumerate() {
-            if !(bound.is_finite() || bound == f64::NEG_INFINITY) {
-                return Err(GamlssError::NonFinite { reason: format!(
-                    "{label}.coefficient_lower_bounds[{idx}] must be finite or -inf, got {bound}",
-                ) }.into());
-            }
-        }
-    }
     if let Some(constraints) = design.linear_constraints.as_ref() {
         validate_all_finite_estimation(
             &format!("{label}.linear_constraints.a"),
@@ -2265,6 +2247,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         link_kind,
         warp: CentredWarp::new(&wiggle_knots, wiggle_degree)?,
         policy: gam_runtime::resource::ResourcePolicy::default_library(),
+        straight: false,
     };
     let pilot_log_lambdas =
         fitted_log_lambdas(&pilot_fit.lambdas, "binomial mean-wiggle pilot lambda")?;

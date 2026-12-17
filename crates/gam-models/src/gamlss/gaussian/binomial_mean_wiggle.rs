@@ -4,6 +4,7 @@
 // resolve through the parent namespace.
 use super::*;
 
+use crate::gamlss::channel_rows::dot;
 use gam_row_macros::row_program;
 
 /// A binomial response with a learned link, `g(μ) = q = η + h(η)` for the warp `h` of a
@@ -17,6 +18,9 @@ pub struct BinomialMeanWiggleFamily {
     pub warp: CentredWarp,
     /// The memory policy of the designs that the length scales move.
     pub policy: gam_runtime::resource::ResourcePolicy,
+    /// Whether the joint Hessian takes `q` as straight in the coefficients. See
+    /// [`CustomFamily::criterion_curvature_family`].
+    pub(crate) straight: bool,
 }
 
 impl MonotoneWiggleFamily for BinomialMeanWiggleFamily {
@@ -71,6 +75,21 @@ pub(crate) struct MeanWiggleRow {
     warp: [f64; 4],
     /// Derivatives one to four of the loss in `q`.
     loss: [f64; 4],
+    /// Whether the matrices leave out `ℓ′∇²q`.
+    straight: bool,
+}
+
+impl MeanWiggleRow {
+    /// `∇²q z`.
+    fn slope_along(&self, z: &[f64; 5]) -> [f64; 5] {
+        [self.warp[1] * z[0] + z[2], 0.0, z[0], 0.0, 0.0]
+    }
+}
+
+/// `Σ w (l rᵀ + r lᵀ)` over `(w, l, r)`.
+fn symmetric_products<const N: usize>(terms: [(f64, [f64; 5], [f64; 5]); N]) -> [[f64; 5]; 5] {
+    let entry = |c: usize, d: usize| terms.iter().map(|(w, l, r)| w * (l[c] * r[d] + r[c] * l[d])).sum();
+    std::array::from_fn(|c| std::array::from_fn(|d| entry(c, d)))
 }
 
 impl ChannelRow<5> for MeanWiggleRow {
@@ -95,6 +114,35 @@ impl ChannelRow<5> for MeanWiggleRow {
         mean_wiggle_loss_fourth_contracted(
             0.0, 0.0, 0.0, 0.0, 0.0, d1, d2, d3, d4, m1, m2, m3, m4, z, w,
         )
+    }
+
+    /// `G = ℓ″ ∇q ∇qᵀ` and its derivatives.
+    fn straight(&self, along: &[&[f64; 5]]) -> Option<[[f64; 5]; 5]> {
+        if !self.straight {
+            return None;
+        }
+        let ([d1, _, d3, _], [_, m2, m3, m4]) = (self.warp, self.loss);
+        let slope = [d1, 1.0, 0.0, 0.0, 0.0];
+        Some(match *along {
+            [] => symmetric_products([(0.5 * m2, slope, slope)]),
+            [z] => symmetric_products([
+                (0.5 * m3 * dot(&slope, z), slope, slope),
+                (m2, self.slope_along(z), slope),
+            ]),
+            [z, w, ..] => {
+                let (q_z, q_w) = (dot(&slope, z), dot(&slope, w));
+                let (slope_z, slope_w) = (self.slope_along(z), self.slope_along(w));
+                let both = z[0] * w[0];
+                let slope_zw = [d3 * both + z[0] * w[3] + z[3] * w[0], 0.0, 0.0, both, 0.0];
+                symmetric_products([
+                    (0.5 * (m4 * q_z * q_w + m3 * dot(z, &slope_w)), slope, slope),
+                    (m3 * q_z, slope_w, slope),
+                    (m3 * q_w, slope_z, slope),
+                    (m2, slope_zw, slope),
+                    (m2, slope_z, slope_w),
+                ])
+            }
+        })
     }
 }
 
@@ -124,6 +172,7 @@ impl ChannelRowFamily<5> for BinomialMeanWiggleFamily {
             Ok(MeanWiggleRow {
                 warp: warp[i],
                 loss: self.loss_derivatives(self.y[i], self.weights[i], q, directions == 2)?,
+                straight: self.straight,
             })
         });
         Ok(LikelihoodRows {
@@ -185,6 +234,16 @@ impl BinomialMeanWiggleFamily {
 impl CustomFamily for BinomialMeanWiggleFamily {
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
         true
+    }
+
+    /// The row Hessian is `ℓ″ ∇q ∇qᵀ + ℓ′ ∇²q`. The second part, the bending of `q` in the index
+    /// and the warp, has the sign of the row's residual. It can cancel the first at the mode, but
+    /// not in a neighbourhood of it: the loss keeps rising there, and a determinant of the sum
+    /// falls without limit while the integral it stands for does not (gam#2748). The criterion
+    /// therefore reads the first part alone. That part is never negative for the log-concave
+    /// links (all but cauchit), and for cauchit it is what a fit with the link fixed at `q` has.
+    fn criterion_curvature_family(&self) -> Option<Self> {
+        Some(Self { straight: true, ..self.clone() })
     }
 
     fn block_linear_constraints(
@@ -514,32 +573,6 @@ impl CustomFamily for BinomialMeanWiggleFamily {
     design_motion_hooks!();
 }
 
-impl CustomFamilyGenerative for BinomialMeanWiggleFamily {
-    fn generativespec(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<GenerativeSpec, String> {
-        validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
-        let eta = &block_states[Self::BLOCK_ETA].eta;
-        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
-        if eta.len() != self.y.len() || etaw.len() != self.y.len() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialMeanWiggleFamily generative size mismatch".to_string(),
-            }
-            .into());
-        }
-        let mean = gamlss_rowwise_map_result(self.y.len(), |i| {
-            let jet = inverse_link_jet_for_inverse_link(&self.link_kind, eta[i] + etaw[i])
-                .map_err(|e| format!("fixed-link wiggle inverse-link evaluation failed: {e}"))?;
-            Ok(jet.mu)
-        })?;
-        Ok(GenerativeSpec {
-            mean,
-            noise: NoiseModel::Bernoulli,
-        })
-    }
-}
-
 #[cfg(test)]
 mod learned_link_tests {
     use super::*;
@@ -555,19 +588,13 @@ mod learned_link_tests {
             link_kind: InverseLink::Standard(StandardLink::Logit),
             warp,
             policy: gam_runtime::resource::ResourcePolicy::default_library(),
+            straight: false,
         };
         let spec = ParameterBlockSpec {
             name: "wiggle".to_string(),
             design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
             offset: Array1::zeros(n),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         (family, spec)
     }
@@ -762,25 +789,76 @@ mod learned_link_tests {
         ]
     }
 
+    /// Rows with two directions, all entries between -1 and 1.
+    fn random_rows() -> impl FnMut() -> (MeanWiggleRow, [f64; 5], [f64; 5]) {
+        let mut state = 0x9324_BA7C_u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        };
+        move || {
+            let row = MeanWiggleRow {
+                warp: std::array::from_fn(|_| next()),
+                loss: std::array::from_fn(|_| next()),
+                straight: false,
+            };
+            let u: [f64; 5] = std::array::from_fn(|_| next());
+            let v: [f64; 5] = std::array::from_fn(|_| next());
+            (row, u, v)
+        }
+    }
+
+    /// The curvature the criterion reads, and its derivatives, are the row's less those of
+    /// `ℓ′ ∇²q`. The derivatives of `q` are the row's own at the loss `ℓ(q) = q`.
+    #[test]
+    fn the_criterion_leaves_out_the_bending_of_the_predictor_alone_2748() {
+        let mut draw = random_rows();
+        for _ in 0..500 {
+            let (mut row, u, v) = draw();
+            assert!(row.straight(&[]).is_none(), "the likelihood's own rows are whole");
+            row.straight = true;
+            let [m1, m2, m3, _] = row.loss;
+            let predictor = MeanWiggleRow { loss: [1.0, 0.0, 0.0, 0.0], ..row };
+            let (slope, bending) = predictor.gradient_hessian();
+            let (bending_u, bending_v) = (predictor.third(&u), predictor.third(&v));
+            let (q_u, q_v) = (dot(&slope, &u), dot(&slope, &v));
+            let q_uv = dot(&u, &bending.map(|line| dot(&line, &v)));
+            let orders = [
+                (row.straight(&[]), row.gradient_hessian().1, vec![(m1, bending)]),
+                (row.straight(&[&u]), row.third(&u), vec![(m2 * q_u, bending), (m1, bending_u)]),
+                (
+                    row.straight(&[&u, &v]),
+                    row.fourth(&u, &v),
+                    vec![
+                        (m3 * q_u * q_v + m2 * q_uv, bending),
+                        (m2 * q_u, bending_v),
+                        (m2 * q_v, bending_u),
+                        (m1, predictor.fourth(&u, &v)),
+                    ],
+                ),
+            ];
+            for (directions, (straight, whole, bent)) in orders.into_iter().enumerate() {
+                let straight = straight.expect("a straight row");
+                for c in 0..5 {
+                    for d in 0..5 {
+                        let bent: f64 = bent.iter().map(|(weight, part)| weight * part[c][d]).sum();
+                        let (got, want) = (straight[c][d], whole[c][d] - bent);
+                        assert!(
+                            (got - want).abs() <= 1e-13,
+                            "{directions} directions, entry {c}, {d}: {got:e} against {want:e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The row's third and fourth derivatives against the hand factorizations
     /// they replaced, in value and in speed (#932). The entries that
     /// `TAYLOR_ORDER` rules out are exactly zero.
     #[test]
     fn mean_wiggle_rows_match_and_are_not_slower_than_hand_932() {
-        let mut state = 0x9324_BA7C_u64;
-        let mut next = || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
-        };
-        let mut draw = || {
-            let row = MeanWiggleRow {
-                warp: std::array::from_fn(|_| next()),
-                loss: std::array::from_fn(|_| next()),
-            };
-            let u: [f64; 5] = std::array::from_fn(|_| next());
-            let v: [f64; 5] = std::array::from_fn(|_| next());
-            (row, u, v)
-        };
+        let mut draw = random_rows();
         let agree = |derived: &[f64], hand: &[f64]| {
             for (channel, (derived, hand)) in derived.iter().zip(hand).enumerate() {
                 assert!(

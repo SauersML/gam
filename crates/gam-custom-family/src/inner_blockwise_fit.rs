@@ -604,7 +604,7 @@ fn clip_infeasible_candidate_to_certified_feasible_chord(
     // only to start that search closer to the answer, and fall back to the
     // whole chord when it declines to answer.
     let (raw_boundary_step, ratio_test_row) = constraints
-        .max_feasible_step(reference.view(), direction.view(), &[])
+        .max_feasible_step(reference.view(), direction.view())
         .map_err(|error| {
             CustomFamilyError::trial_point(format!(
                 "feasible-chord boundary ratio test failed: {error}"
@@ -904,18 +904,13 @@ fn certified_reduced_face_candidate(
                 normalized_a.row_mut(row).mapv_inplace(|value| value / norm);
                 normalized_b[row] /= norm;
             }
-            let groups = unique.iter().copied().map(|row| vec![row]).collect();
-            let (a, b, groups, _dependence) =
-                gam_solve::active_set::rank_reduce_rows_pivoted_qr_with_dependence(
-                    normalized_a,
-                    normalized_b,
-                    groups,
-                );
-            let representatives = groups
-                .into_iter()
-                .filter_map(|group| group.into_iter().min())
-                .collect();
-            Ok((a, b, representatives))
+            let kept =
+                gam_solve::active_set::independent_row_positions(normalized_a.view());
+            Ok((
+                normalized_a.select(ndarray::Axis(0), &kept),
+                normalized_b.select(ndarray::Axis(0), &kept),
+                kept.into_iter().map(|row| unique[row]).collect(),
+            ))
         };
     let model_gain = |delta: &Array1<f64>| {
         let h_delta = exact_hessian.dot(delta);
@@ -1040,7 +1035,7 @@ fn certified_reduced_face_candidate(
             // expensive part.
             //
             // (The redundancy itself is now also gone at its source: the scan
-            // in `rank_reduce_rows_pivoted_qr_with_dependence` reorthogonalizes,
+            // in `independent_row_positions` reorthogonalizes,
             // so it no longer keeps a row whose independence is an artifact of
             // its own accumulated loss of orthogonality. This path does not
             // depend on that — it is total over rank-deficient faces either
@@ -1535,18 +1530,11 @@ fn canonical_accepted_active_rows(
     let Some(constraints) = constraints else {
         return Ok(endpoint_active.to_vec());
     };
-    gam_solve::active_set::ConstraintSetReducedFace::reduced_face(
+    gam_solve::active_set::independent_tight_rows(
         constraints,
         accepted_beta.view(),
         gam_solve::active_set::ACTIVE_SET_WORKING_FACE_TOL,
     )
-    .map_err(|error| CustomFamilyError::trial_point(error.to_string()))
-    .map(|face| {
-        face.representatives
-            .into_iter()
-            .map(|row| row.index())
-            .collect()
-    })
     .map_err(|error| {
         CustomFamilyError::trial_point(format!(
             "accepted constrained-Newton canonical face reduction failed: {error}"
@@ -5325,5 +5313,7 @@ pub(crate) struct BorrowedJointDerivProvider<'a> {
     /// to the per-pair `compute_d2h` dispatch and preserves the historical
     /// dispatch cost.
     pub(crate) compute_d2h_many: Option<&'a DriftSecondDerivManyFn<'a>>,
-    pub(crate) family_outer_hessian_operator: Option<Arc<dyn gam_problem::HessianOperator>>,
+    /// The motion of [`StationarityRemainder`], where the drifts above are of a curvature that
+    /// is not the inner objective's Hessian.
+    pub(crate) stationarity_motion: Option<ModeResponseRhsCorrectionFn>,
 }

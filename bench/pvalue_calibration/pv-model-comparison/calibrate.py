@@ -1,7 +1,7 @@
 """Seeded Monte Carlo calibration for lane pv-model-comparison.
 
 Surface 2, ``basis_check``: the penalized score lack-of-fit p-value that
-``Summary.basis_checks`` / ``Model.basis_check`` report per smooth. Under an
+``Summary.basis_checks`` reports per smooth. Under an
 adequate basis (a smooth truth, default ``s(x)``) it must be U(0, 1): a
 two-sided KS test and ``P(p <= a) = a`` within Monte Carlo error at every
 level, so a conservative p-value fails exactly as an anti-conservative one

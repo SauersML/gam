@@ -302,11 +302,7 @@ mod tests {
             penalties,
             nullspace_dims: vec![0; penalty_count],
             initial_log_lambdas: Array1::from_vec(initial_log_lambdas),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         }
     }
 

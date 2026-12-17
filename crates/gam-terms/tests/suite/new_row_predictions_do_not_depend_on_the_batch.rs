@@ -83,7 +83,7 @@ fn spatial_and_tensor_predictions_are_functions_of_the_row() {
         ("matern(x1, x2, centers=15, length_scale=0.4)", Some(0.7)),
         ("duchon(x1, x2, centers=15)", None),
         ("duchon(x1, x2, centers=15, length_scale=0.4)", Some(0.7)),
-        ("thinplate(x1, x2, centers=15)", Some(0.7)),
+        ("tps(x1, x2, centers=15)", Some(0.7)),
         ("te(x1, x2, k=5)", None),
         ("duchon(x1, centers=12, periodic=true, period=1)", None),
     ] {
@@ -124,4 +124,31 @@ fn spatial_and_tensor_predictions_are_functions_of_the_row() {
             together.view(),
         );
     }
+}
+
+/// Wrapping is a separate property from replaying the fitted kernel: a replay
+/// with the wrong spline order still wraps, so the test above has to compare the
+/// frozen design with the fitted one, and this one compares it with itself a
+/// whole period away.
+#[test]
+fn a_periodic_duchon_repeats_after_one_period() {
+    let data = training_data();
+    let here = Array2::from_shape_fn((11, data.values.ncols()), |(i, column)| match column {
+        1 => i as f64 / 10.0,
+        2 => (0.754_877_666_25 * (i + 1) as f64).fract(),
+        _ => 0.0,
+    });
+    let mut one_period_on = here.clone();
+    one_period_on.column_mut(1).mapv_inplace(|x| x + 1.0);
+    let parsed = parse_formula("y ~ duchon(x1, centers=12, periodic=true, period=1)")
+        .expect("parse the formula");
+    let spec = build_termspec(&parsed.terms, &data, &data.column_map(), &mut Vec::new())
+        .expect("build the term spec");
+    let design = build_term_collection_design(data.values.view(), &spec).expect("fit design");
+    let frozen = freeze_term_collection_from_design(&spec, &design).expect("freeze the fit design");
+    assert_same_rows(
+        "one period on",
+        rows(one_period_on.view(), &frozen).view(),
+        rows(here.view(), &frozen).view(),
+    );
 }

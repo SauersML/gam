@@ -112,7 +112,7 @@ def _term_formula(t: TermSpec) -> str:
         if p["k"] is not None:
             opts += f", k={p['k']}"
         if p["periodic"]:
-            opts += ", periods=[1, None], origins=[0, None]"
+            opts += ", period=[1, None], origin=[0, None]"
         return f"te({c('ta')}, {c('tb')}{opts})"
     if t.kind == "te3":
         opts = "" if p["k"] is None else f", k={p['k']}"
@@ -128,7 +128,7 @@ def _term_formula(t: TermSpec) -> str:
     if t.kind == "group":
         return f"group({c('gg')})"
     if t.kind == "cyclic":
-        return f"cyclic({c('ct')}, period_start=0, period_end=1)"
+        return f"cyclic({c('ct')}, origin=0, period=1)"
     if t.kind == "iso2d":
         return f"s({c('da')}, {c('db')})"
     if t.kind == "shape":

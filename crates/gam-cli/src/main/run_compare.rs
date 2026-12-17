@@ -27,9 +27,8 @@ pub(crate) fn run_compare(args: CompareArgs) -> CliResult<()> {
         .models
         .iter()
         .map(|path| {
-            SavedModel::load_from_path(path).map_err(|err| {
-                CliError::from(err).context(&format!("compare: failed to load {}", path.display()))
-            })
+            load_formula_model(path, "compare")
+                .map_err(|err| err.context(&format!("compare: failed to load {}", path.display())))
         })
         .collect::<CliResult<Vec<_>>>()?;
     let named = names.into_iter().zip(models.iter()).collect::<Vec<_>>();

@@ -1,11 +1,2 @@
-mod bimodal_two_bumps_recovery;
-mod duplicate_x_rows_safety;
-mod extrapolation_does_not_explode;
-mod feature_scale_stress;
-mod fuzz_fit_invariants;
-mod low_noise_recovers_truth_tightly;
-mod many_centers_does_not_degrade;
-mod robust_clean_fit_invariance;
-mod robust_clean_fit_invariance_families;
-mod robust_never_fail_stress;
-mod step_function_recovery;
+mod curves_with_a_known_truth;
+mod small_and_degenerate_fits;
