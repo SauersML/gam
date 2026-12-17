@@ -275,7 +275,8 @@ pub(crate) fn laplace_gaussian_fallback(
                 covariance.dim()
             ));
         }
-        let factor = covariance.cholesky(Side::Lower).map_err(|err| {
+        let nearest = fit.covariance_change().map(|change| covariance + change);
+        let factor = nearest.as_ref().unwrap_or(covariance).cholesky(Side::Lower).map_err(|err| {
             format!("{rationale}: Cholesky factorisation of the {label} covariance failed: {err:?}")
         })?;
         Ok((factor.lower_triangular(), source))
@@ -332,8 +333,13 @@ pub(crate) fn laplace_gaussian_fallback(
                      given the ones before it, so the posterior has no finite spread along it"
                 ));
             }
-            let inverse = back_substitution_lower_transpose_matrix(&lower, &Array2::eye(p));
-            (inverse * sqrt_cov_scale, InferenceCovarianceMode::Conditional)
+            let root =
+                back_substitution_lower_transpose_matrix(&lower, &Array2::eye(p)) * sqrt_cov_scale;
+            if fit.covariance_change().is_some() {
+                published(&root.dot(&root.t()), InferenceCovarianceMode::Conditional)?
+            } else {
+                (root, InferenceCovarianceMode::Conditional)
+            }
         }
     };
 

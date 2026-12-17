@@ -408,8 +408,9 @@ impl ParametricColumnConditioning {
             return Ok(result);
         }
         result.beta = self.backtransform_beta(&result.beta);
-        if let PosteriorCenter::Shifted(shift) = &mut result.artifacts.posterior_center {
+        if let PosteriorCenter::Shifted { shift, change } = &mut result.artifacts.posterior_center {
             *shift = self.backtransform_beta(shift);
+            *change = change.as_ref().map(|change| self.backtransform_covariance(change));
         }
         result.covariance_conditional = result
             .covariance_conditional

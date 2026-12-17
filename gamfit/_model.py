@@ -63,7 +63,8 @@ class AffineDesign:
 
     ``posterior_center`` is the centre of the posterior they are the covariances
     of. ``coefficients`` are its mode, and under a curved link the two differ:
-    :meth:`Model.predict` averages around the centre. It is ``None`` where the
+    :meth:`Model.predict` averages over the normal nearest to the posterior, whose
+    centre and covariances these are. The centre is ``None`` where the
     data say too little for one, and ``predict`` refuses there.
 
     ``eta_gradient`` is ``d eta / d coefficients``, which pairs with the

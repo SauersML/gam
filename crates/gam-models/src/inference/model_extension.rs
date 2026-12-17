@@ -538,8 +538,11 @@ fn insert_coefficient_into_saved_fit(
         ));
     }
     fit.beta = insert_array1(&fit.beta, index, value);
-    if let PosteriorCenter::Shifted(shift) = &mut fit.artifacts.posterior_center {
+    if let PosteriorCenter::Shifted { shift, change } = &mut fit.artifacts.posterior_center {
         *shift = insert_array1(shift, index, 0.0);
+        if let Some(change) = change {
+            *change = insert_symmetric_array2(change, index, 0.0)?;
+        }
     }
     let block_idx = fit
         .blocks

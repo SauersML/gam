@@ -71,7 +71,8 @@ fn validate_dense_prediction_covariance(
 }
 
 /// `Cov(β | λ̂)`: the covariance the fit published, else `scale·H⁻¹` from the penalized Hessian it
-/// saved. A fit with neither has no posterior to integrate, and the plug-in is not a substitute.
+/// saved, each with what the posterior's nearest normal adds to it. A fit with neither has no
+/// posterior to integrate, and the plug-in is not a substitute.
 pub(crate) fn conditional_covariance<'a>(
     fit: &'a UnifiedFitResult,
     expected_dim: usize,
@@ -81,7 +82,9 @@ pub(crate) fn conditional_covariance<'a>(
     let mut rejected = String::new();
     if let Some(covariance) = fit.beta_covariance() {
         match validate_dense_prediction_covariance(covariance.view(), expected_dim, label) {
-            Ok(()) => return Ok(PredictionCovarianceBackend::from_dense(covariance)),
+            Ok(()) => {
+                return Ok(PredictionCovarianceBackend::from_dense(covariance).nearest_normal(fit));
+            }
             Err(reason) => rejected = format!(" (rejected: {reason})"),
         }
     }
@@ -113,6 +116,7 @@ pub(crate) fn conditional_covariance<'a>(
         Some(lift) => backend.with_gauge_lift(lift),
         None => Ok(backend),
     })
+    .map(|backend| backend.nearest_normal(fit))
     .map_err(|err| {
         EstimationError::InvalidInput(format!(
             "{label}: failed to build the saved penalized-Hessian precision: {err}"
@@ -142,10 +146,10 @@ pub fn reported_covariance<'a>(
     if let Some(covariance) = fit.beta_covariance_corrected() {
         validate_dense_prediction_covariance(covariance.view(), expected_dim, label)
             .map_err(EstimationError::InvalidInput)?;
-        return Ok(PredictionCovarianceBackend::from_dense(covariance));
+        return Ok(PredictionCovarianceBackend::from_dense(covariance).nearest_normal(fit));
     }
     if let Some(backend) = smoothing_corrected_factorized_backend(fit, expected_dim, label)? {
-        return Ok(backend);
+        return Ok(backend.nearest_normal(fit));
     }
     // Without a smoothing coordinate the correction is the zero matrix, so `Vp` is `Vb`.
     if !fit.has_smoothing_coordinate() {

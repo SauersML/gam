@@ -4,7 +4,9 @@
 //! little is known about it. Under a log link a row whose predictor is hardly known is refused alone;
 //! a fit in which every row is like that is refused, and the refusal names the events.
 
+use faer::Side;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
+use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_linalg::matrix::DesignMatrix;
 use gam_models::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
 use gam_predict::{
@@ -12,7 +14,7 @@ use gam_predict::{
 };
 use gam_problem::EstimationError;
 use gam_solve::model_types::PosteriorCenter;
-use ndarray::Array1;
+use ndarray::{Array1, Array2, Axis};
 
 /// Evenly spaced rows with a response of one at `events` and zero elsewhere.
 fn data(rows: usize, events: &[usize]) -> EncodedDataset {
@@ -72,6 +74,49 @@ fn averaged_predictions_add_up_to_the_events() {
         let center = 0.5 * (&band.eta_lower + &band.eta_upper);
         assert!((&center - &found.eta).sum() < 0.0, "{family}");
     }
+}
+
+/// The published covariance has the curvature at the mode. A prediction averages over the inverse of
+/// the curvature that is averaged under that covariance itself, and five events make the two differ.
+#[test]
+fn the_covariance_is_the_inverse_of_its_own_averaged_curvature() {
+    let model = fitted("binomial", 300, &[40, 130, 170, 220, 285]).expect("a fit");
+    let fit = &model.fit;
+    let at_mode = fit.beta_covariance().expect("a covariance");
+    let covariance = at_mode + fit.covariance_change().expect("another covariance");
+    let shift = fit.posterior_shift().expect("a centre").expect("beside the mode");
+    let x = model.design.design.to_dense();
+    let spreads = |covariance: &Array2<f64>| (&x.dot(covariance) * &x).sum_axis(Axis(1)).mapv(f64::sqrt);
+    let (spread, mode) = (spreads(&covariance), x.dot(&fit.beta));
+    let centre = &mode + &x.dot(shift);
+    let bend = |eta: f64| 1.0 / ((1.0 + eta.exp()) * (1.0 + (-eta).exp()));
+    let more: Array1<f64> = (0..300)
+        .map(|row| {
+            let (mut sum, mut mass) = (0.0, 0.0);
+            for node in -80..=80 {
+                let z = f64::from(node) / 10.0;
+                let weight = (-0.5 * z * z).exp();
+                sum += weight * bend(centre[row] + z * spread[row]);
+                mass += weight;
+            }
+            sum / mass - bend(mode[row])
+        })
+        .collect();
+    let invert = |matrix: &Array2<f64>| {
+        let factor = matrix.cholesky(Side::Lower).expect("a positive definite matrix");
+        factor.solve_mat(&Array2::eye(matrix.nrows()))
+    };
+    let curvature = invert(at_mode) + x.t().dot(&(&x * &more.insert_axis(Axis(1))));
+    let wanted = spreads(&invert(&curvature));
+    let found = predicted(&model).expect("a mean").credible.expect("its band").eta_standard_error;
+    let published = spreads(at_mode);
+    let mut moved = 0.0_f64;
+    for row in 0..300 {
+        assert!((spread[row] / wanted[row] - 1.0).abs() < 5e-3, "{} {}", spread[row], wanted[row]);
+        assert!((found[row] / spread[row] - 1.0).abs() < 1e-8, "{} {}", found[row], spread[row]);
+        moved = moved.max((spread[row] / published[row] - 1.0).abs());
+    }
+    assert!(moved > 0.02, "the spreads moved by {moved} at most");
 }
 
 #[test]
