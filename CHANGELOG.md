@@ -1,12 +1,13 @@
 ## Unreleased
 
-- **One row the data say little about no longer stops a prediction.** A curved-link model refused every
-  prediction as soon as the linear predictor of one training row had a posterior standard deviation
+- **One row the data say little about no longer stops a prediction.** A model with a curved link, such as
+  logit or log, refused every prediction as soon as the linear predictor of one training row had a posterior standard deviation
   above 8, as in a group without events. Such a row now has no posterior mean and no band: they are
   NaN, `mean_plugin` and the linear predictor stay, and every other row is predicted. Python warns
   with `GamInferenceWarning` and keeps the reason in the table's `missing_mean_note`; `gam predict`
-  prints it as a note. Only a fit in which every row is like that is still refused. The limit of 8
-  is where a mean counts as unknown. It promises no accuracy for the rows below it.
+  prints it as a note. Prediction is still refused where every training row is like that. The limit
+  of 8 is where a mean counts as unknown. It promises no accuracy for the rows below it. Inverse and
+  square-root links have no such limit.
 - **A complementary log-log model with few events predicts.** The search for the posterior's centre
   ended with "saturated Bernoulli row inconsistent with response" where a row without an event could
   have a probability that rounds to one. It now reads the slope of the log likelihood itself.
