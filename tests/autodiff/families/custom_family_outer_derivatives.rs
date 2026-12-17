@@ -43,9 +43,7 @@ fn evaluate<F: CustomFamily + Clone + Send + Sync + 'static>(
     mode: EvalMode,
 ) -> CustomFamilyJointHyperResult {
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         compute_covariance: false,
-        ridge_floor: 1e-12,
         inner_tol,
         ..BlockwiseFitOptions::default()
     };
