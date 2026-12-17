@@ -25,6 +25,10 @@
   square) over the rest of the range, and is now off by 0.03. Where the level has rows the curves
   change little. `x + s(x)` with a gap in `x` had the same fault. A function is now left out only when
   neither the rows nor a penalty say anything about it.
+- **Shaped smooths with many functions fit up to 14 times faster.** The averages over the
+  coefficients that a shape allows are taken to a standard error of 0.003 of their spread, no longer
+  0.001. A rising smooth with 101 functions and 400 rows takes 11 seconds instead of 150. In nearly
+  all of 29 fits the ends of the 95 % band moved by less than 1 % of its width, in one by 1.7 %.
 - **A smooth's basis no longer grows for a gain that cannot be seen.** A fit with default bases was
   fitted again with larger ones for any gain of evidence above the least its criterion resolves. The
   smooths of a fit may now give up log evidence of a hundredth of its degrees of freedom together:
