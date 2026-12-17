@@ -27,25 +27,42 @@ pub(super) const LANES: usize = 4;
 /// One number for each of those strengths.
 pub(super) type Lanes = [f64; LANES];
 
-/// The scale of the working data: known, or profiled from the squares that a curve leaves.
+/// The bounds of the scale that the weights of working data leave out. Between them it is
+/// profiled from the squares that a curve leaves.
+#[derive(Clone, Copy, Debug)]
+pub struct Scale {
+    least: f64,
+    most: f64,
+}
+
+impl Scale {
+    pub const PROFILED: Self = Self::at_least(0.0);
+
+    pub const fn known(scale: f64) -> Self {
+        Self { least: scale, most: scale }
+    }
+
+    pub const fn at_least(least: f64) -> Self {
+        Self { least, most: f64::INFINITY }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Noise {
-    pub(super) known: Option<f64>,
+    pub(super) bounds: Scale,
     /// The rows that carry weight, less the unpenalized functions.
     pub(super) freedom: f64,
 }
 
 impl Noise {
     pub(super) fn scale(&self, misfit: f64) -> f64 {
-        self.known.unwrap_or(misfit / self.freedom)
+        (misfit / self.freedom).max(self.bounds.least).min(self.bounds.most)
     }
 
     /// Twice the negative log likelihood that `misfit` leaves, increasing in it.
     pub(super) fn cost(&self, misfit: f64) -> f64 {
-        match self.known {
-            Some(scale) => misfit / scale,
-            None => self.freedom * ((misfit / self.freedom).ln() + 1.0),
-        }
+        let scale = self.scale(misfit);
+        self.freedom * scale.ln() + misfit / scale
     }
 }
 
@@ -66,7 +83,7 @@ pub(super) struct Evidence {
     pub(super) free: f64,
     /// `λβ̂ᵀSβ̂`, the derivative of `misfit`.
     pub(super) bent: f64,
-    /// `φ`: known, or profiled and then increasing in `ρ`.
+    /// `φ`, which does not fall with `ρ`.
     pub(super) scale: f64,
     /// The weighted squares the curve leaves, with those of its penalty.
     pub(super) misfit: f64,
@@ -192,10 +209,9 @@ pub(super) trait SizeScore: Sync {
         let pitch = (b.misfit - a.misfit).max(0.0) / growth;
         let base = a.misfit.min(b.misfit);
         let beside = |tangent: f64, fall: f64, from: f64, to: f64| {
-            let turn = match noise.known {
-                Some(scale) => fall * scale / pitch,
-                None => fall * (base - pitch) / (pitch * (noise.freedom - fall)),
-            };
+            let profiled = fall * (base - pitch) / (pitch * (noise.freedom - fall));
+            let at_bound = |scale: f64| fall * scale / pitch;
+            let turn = profiled.max(at_bound(noise.bounds.least)).min(at_bound(noise.bounds.most));
             let at = |t: f64| 0.5 * (noise.cost(base + pitch * t.exp_m1()) + tangent - fall * t);
             // Where the cost grows more slowly than `fall` throughout there is no turn.
             [from, turn.ln().clamp(from, to), to].map(at).into_iter().fold(f64::INFINITY, f64::min)
@@ -353,7 +369,7 @@ impl SpectralModel {
             lines,
             spread,
             observations,
-            noise: Noise { known: data.scale, freedom: observations - lines as f64 },
+            noise: Noise { bounds: data.scale, freedom: observations - lines as f64 },
             range: (least + log_gradient_resolution(), most - log_gradient_resolution()),
             errors: [error / see, error / bend],
         };
